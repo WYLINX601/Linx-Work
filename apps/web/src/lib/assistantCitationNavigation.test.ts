@@ -109,9 +109,9 @@ describe("assistant citation navigation", () => {
   it("keeps quotes from forks on their own thread", () => {
     const forkShell = { lineage: { ...sideChatShell.lineage, sideChat: false } };
 
-    expect(assistantCitationNavigation(sideChatCitation, forkShell).params.threadId).toBe(
-      sideChatCitation.threadId,
-    );
+    expect(assistantCitationNavigation(sideChatCitation, forkShell)).toMatchObject({
+      params: { threadId: sideChatCitation.threadId },
+    });
   });
 
   it("leaves an unrelated route alone", async () => {

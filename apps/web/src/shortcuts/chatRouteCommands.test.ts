@@ -7,6 +7,11 @@ import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import * as previewActions from "../components/preview/previewActionBus";
 import * as settings from "../hooks/useSettings";
 import * as storage from "../hooks/useLocalStorage";
+import * as newThread from "../hooks/useHandleNewThread";
+import {
+  deriveLogicalProjectKeyFromSettings,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
 import * as threadActions from "../lib/chatThreadActions";
 import * as entities from "../state/entities";
 import * as projectsState from "../state/projects";
@@ -31,6 +36,43 @@ function project(id: string): Project {
 }
 
 describe("new thread commands", () => {
+  it.each(["chat.new", "chat.newLocal"] as const)(
+    "%s uses the routed project even with multiple projects",
+    (command) => {
+      const active = project("active");
+      const projectKey = deriveLogicalProjectKeyFromSettings(
+        active,
+        selectProjectGroupingSettings(DEFAULT_CLIENT_SETTINGS),
+      );
+      using _settings = vi
+        .spyOn(settings, "getClientSettings")
+        .mockReturnValue(DEFAULT_CLIENT_SETTINGS);
+      using _projects = vi
+        .spyOn(entities, "readProjects")
+        .mockReturnValue([project("other"), active]);
+      const handleNewThread = vi.fn().mockResolvedValue(null);
+      using _handler = vi
+        .spyOn(newThread, "createNewThreadHandler")
+        .mockReturnValue(handleNewThread);
+      using openPicker = vi
+        .spyOn(commandPalette, "openCommandPalette")
+        .mockImplementation(() => {});
+      using register = vi.spyOn(dispatcher, "registerCommands").mockReturnValue(() => {});
+      const router = { state: { matches: [{ params: { projectKey } }] } } as unknown as AnyRouter;
+      using stack = new DisposableStack();
+      stack.defer(installChatRouteCommands(router));
+      register.mock.calls[0]![0][command]!({
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      } as unknown as KeyboardEvent);
+      expect(handleNewThread).toHaveBeenCalledWith(
+        { environmentId: "local", projectId: "active" },
+        { routeProjectKey: projectKey },
+      );
+      expect(openPicker).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     { mode: "normal", count: 2, command: "chat.new", picker: true },
     { mode: "boring", count: 2, command: "chat.new", picker: true },

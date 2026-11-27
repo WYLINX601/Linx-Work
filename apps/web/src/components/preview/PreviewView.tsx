@@ -28,7 +28,7 @@ import {
   resolveSearchUrlTemplate,
 } from "@t3tools/shared/preview";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { use, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import {
   BROWSER_HISTORY_MAX_ENTRIES_PER_PROJECT,
@@ -90,6 +90,7 @@ import { PreviewFileNotShown, PreviewUnreachable } from "./PreviewUnreachable";
 import type { MessageResolver } from "~/i18n/messages";
 import { revealInFileExplorerLabel } from "./fileExplorerLabel";
 import { Badge } from "~/components/ui/badge";
+import { HiddenThreadContext } from "../chat/backgroundThread";
 import { BrowserSurfaceSlot } from "~/browser/BrowserSurfaceSlot";
 import {
   alternatePreviewRuntime,
@@ -177,9 +178,11 @@ export function PreviewView({
   threadRef,
   tabId: requestedTabId,
   configuredUrls,
-  visible,
+  visible: panelVisible,
   onSendAnnotation,
 }: Props) {
+  const hidden = use(HiddenThreadContext);
+  const visible = panelVisible && !hidden;
   const gt = useGT();
   const messages = useMessages();
   const urlInputRef = useRef<HTMLInputElement | null>(null);

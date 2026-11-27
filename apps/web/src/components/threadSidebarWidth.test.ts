@@ -4,15 +4,14 @@ import {
   clampThreadSidebarWidth,
   resolveInitialThreadSidebarWidth,
   resolveThreadSidebarMaximumWidth,
-  resolveThreadSidebarMinimumWidth,
+  THREAD_SIDEBAR_MIN_WIDTH,
 } from "./threadSidebarWidth";
 
 function renderedWidth(sidebarWidth: number, viewportWidth: number): number {
-  const minimumWidth = resolveThreadSidebarMinimumWidth(0);
   return clampThreadSidebarWidth(
     sidebarWidth,
-    minimumWidth,
-    resolveThreadSidebarMaximumWidth(viewportWidth, minimumWidth),
+    THREAD_SIDEBAR_MIN_WIDTH,
+    resolveThreadSidebarMaximumWidth(viewportWidth),
   );
 }
 
@@ -27,5 +26,13 @@ describe("thread sidebar width", () => {
     const sidebarWidth = resolveInitialThreadSidebarWidth(null);
     expect(renderedWidth(sidebarWidth, 840)).toBe(208);
     expect(renderedWidth(sidebarWidth, 1638)).toBe(256);
+  });
+
+  it("reserves the navigation rail and main stage while retaining the narrow desktop minimum", () => {
+    expect(resolveThreadSidebarMaximumWidth(768)).toBe(208);
+    expect(resolveThreadSidebarMaximumWidth(896)).toBe(208);
+    expect(resolveThreadSidebarMaximumWidth(900)).toBe(212);
+    expect(resolveThreadSidebarMaximumWidth(1024.75)).toBe(336);
+    expect(renderedWidth(350, 1024)).toBe(336);
   });
 });

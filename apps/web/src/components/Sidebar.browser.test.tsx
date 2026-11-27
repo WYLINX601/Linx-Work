@@ -32,6 +32,9 @@ import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
+import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
+import { useUiStateStore } from "../uiStateStore";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SidebarProvider } from "./ui/sidebar";
@@ -129,7 +132,9 @@ describe("sidebar header new thread", () => {
       expect(startThread).not.toHaveBeenCalled();
     } else {
       expect(openCommandPalette).not.toHaveBeenCalled();
-      expect(startThread).toHaveBeenCalledExactlyOnceWith(currentProjectRef);
+      expect(startThread).toHaveBeenCalledExactlyOnceWith(currentProjectRef, {
+        routeProjectKey: null,
+      });
     }
   });
 });
@@ -189,7 +194,7 @@ describe("sidebar project folder new thread", () => {
     );
     await userEvent.click(screen.getByRole("button", { name: "New thread in acme/demo-repo" }));
 
-    expect(startThread).toHaveBeenCalledExactlyOnceWith(dev1ProjectRef);
+    expect(startThread).toHaveBeenCalledExactlyOnceWith(dev1ProjectRef, { routeProjectKey: null });
   });
 });
 
@@ -572,5 +577,102 @@ describe("sidebar settled pagination", () => {
     const loadedRows = screen.container.querySelectorAll("[data-thread-item]").length;
     await act(() => moreButton.click());
     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
+  });
+});
+
+describe("locked project sidebar", () => {
+  function setupLockedProject() {
+    const current = project("locked");
+    const other = project("other");
+    const startThread = vi.fn().mockResolvedValue(null);
+    vi.mocked(useProjects).mockReturnValue([current, other]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([
+      makeThreadFixture({
+        environmentId: current.environmentId,
+        id: ThreadId.make("locked-thread"),
+        projectId: current.id,
+        title: "Locked work",
+      }),
+      makeThreadFixture({
+        environmentId: other.environmentId,
+        id: ThreadId.make("other-thread"),
+        projectId: other.id,
+        title: "Other work",
+      }),
+    ]);
+    vi.mocked(useHandleNewThread).mockReturnValue({
+      activeDraftThread: null,
+      activeThread: null,
+      defaultProjectRef: scopeProjectRef(current.environmentId, current.id),
+      defaultProjectFallbackReady: true,
+      handleNewThread: startThread,
+      routeDraftId: null,
+      routeThreadRef: null,
+    });
+    const group = buildSidebarProjectSnapshots({
+      projects: [current],
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: current.environmentId,
+      resolveEnvironmentLabel: () => null,
+    })[0]!;
+    return { current, group, startThread };
+  }
+
+  it("locks rows and new threads without changing the Home filter or honoring Shift", async () => {
+    const { current, group, startThread } = setupLockedProject();
+    const previousScope = useUiStateStore.getState().sidebarProjectScopeKeys;
+    using _restore = {
+      [Symbol.dispose]: () => useUiStateStore.getState().setSidebarProjectScopeKeys(previousScope),
+    };
+    useUiStateStore.getState().setSidebarProjectScopeKeys(["unrelated-home-filter"]);
+    useThreadSelectionStore.getState().toggleThread("local:other-thread");
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar lockedProjectKey={group.projectKey} />
+      </SidebarProvider>,
+    );
+    await expect.element(screen.getByText("Locked work", { exact: true })).toBeVisible();
+    expect(screen.getByText("Other work", { exact: true }).query()).toBeNull();
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+    await userEvent.click(screen.getByRole("button", { name: "New thread", exact: true }), {
+      modifiers: ["Shift"],
+    });
+    expect(startThread).toHaveBeenCalledExactlyOnceWith(
+      scopeProjectRef(current.environmentId, current.id),
+      { routeProjectKey: group.projectKey },
+    );
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual(["unrelated-home-filter"]);
+  });
+
+  it("keeps a missing or cold project empty instead of showing Home threads", async () => {
+    setupLockedProject();
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar lockedProjectKey="missing-project" />
+      </SidebarProvider>,
+    );
+    expect(screen.getByText("Locked work", { exact: true }).query()).toBeNull();
+    expect(screen.getByText("Other work", { exact: true }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Show all projects" }).query()).toBeNull();
+  });
+
+  it("uses page search shortcuts and hides duplicate project header actions", async () => {
+    const { group } = setupLockedProject();
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar lockedProjectKey={group.projectKey} projectPage />
+      </SidebarProvider>,
+      { router: `/projects/${encodeURIComponent(group.projectKey)}` },
+    );
+    expect(screen.getByRole("button", { name: "New thread", exact: true }).query()).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Project settings", exact: true }).query(),
+    ).toBeNull();
+    await userEvent.keyboard("/");
+    expect(document.activeElement).toBe(
+      screen.getByRole("combobox", { name: "Search threads" }).element(),
+    );
+    await userEvent.type(screen.getByRole("combobox", { name: "Search threads" }), "work");
+    expect(screen.getByRole("combobox", { name: "Search threads" }).element()).toHaveValue("work");
   });
 });

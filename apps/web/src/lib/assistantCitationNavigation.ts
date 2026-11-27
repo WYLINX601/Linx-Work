@@ -15,6 +15,8 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 import { useEffect } from "react";
 
+import { contextualThreadLocation } from "./contextualThreadLocation";
+import { readRouteProjectKey } from "../threadRoutes";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useQuietThreadShell } from "~/state/entities";
 import { randomUUID } from "./utils";
@@ -63,13 +65,22 @@ function sideChatParentId(sourceThread: SourceThread) {
 }
 
 /** Side chat quotes open on their parent thread, where the side chat is a tab. */
-export function assistantCitationRoute(citation: AssistantCitation, sourceThread: SourceThread) {
+export function assistantCitationRoute(
+  citation: AssistantCitation,
+  sourceThread: SourceThread,
+  projectKey: string | null = null,
+) {
   return {
-    to: "/$environmentId/$threadId" as const,
-    params: {
-      environmentId: citation.environmentId,
-      threadId: sideChatParentId(sourceThread) ?? citation.threadId,
-    },
+    ...contextualThreadLocation(
+      {
+        kind: "server",
+        threadRef: scopeThreadRef(
+          citation.environmentId,
+          sideChatParentId(sourceThread) ?? citation.threadId,
+        ),
+      },
+      projectKey,
+    ),
     hash: assistantCitationHash(citation),
     resetScroll: false,
   };
@@ -79,9 +90,10 @@ export function assistantCitationRoute(citation: AssistantCitation, sourceThread
 export function assistantCitationNavigation(
   citation: AssistantCitation,
   sourceThread: SourceThread,
+  projectKey: string | null = null,
 ) {
   return {
-    ...assistantCitationRoute(citation, sourceThread),
+    ...assistantCitationRoute(citation, sourceThread, projectKey),
     state: { assistantCitationActivation: randomUUID() },
   };
 }
@@ -112,8 +124,10 @@ export function revealSideChatCitation(
     .openThread(scopeThreadRef(citation.environmentId, parentThreadId), citation.threadId);
   if (routeThreadRef.threadId === parentThreadId) return;
   return router.navigate({
-    to: "/$environmentId/$threadId",
-    params: { environmentId: citation.environmentId, threadId: parentThreadId },
+    ...contextualThreadLocation(
+      { kind: "server", threadRef: scopeThreadRef(citation.environmentId, parentThreadId) },
+      readRouteProjectKey(router.state.matches.at(-1)?.params ?? {}),
+    ),
     hash: true,
     state: (state) => ({ ...state, assistantCitationActivation: activation }),
     replace: true,

@@ -1,3 +1,4 @@
+import { contextualThreadLocation } from "../lib/contextualThreadLocation";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
@@ -41,11 +42,7 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentShell } from "../state/shell";
 import { useAtomCommand } from "../state/use-atom-command";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
-import {
-  buildDraftThreadRouteParams,
-  buildThreadRouteParams,
-  resolveThreadRouteTarget,
-} from "../threadRoutes";
+import { readRouteProjectKey, resolveThreadRouteTarget } from "../threadRoutes";
 import { toastManager } from "./ui/toast";
 import { readIssueListPreferences } from "./issue/issueListPreferences";
 
@@ -167,10 +164,10 @@ export function ReopenClosedViewShortcut() {
       destination = linkOptions({ to: "/issues", search: readIssueListPreferences() });
     } else {
       const draftId = thread === null ? drafts.getDraftIdByRef(ref) : null;
-      destination =
-        draftId !== null
-          ? linkOptions({ to: "/draft/$draftId", params: buildDraftThreadRouteParams(draftId) })
-          : linkOptions({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(ref) });
+      destination = contextualThreadLocation(
+        draftId !== null ? { kind: "draft", draftId } : { kind: "server", threadRef: ref },
+        readRouteProjectKey(router.state.matches.at(-1)?.params ?? {}),
+      );
     }
 
     const { history } = router;

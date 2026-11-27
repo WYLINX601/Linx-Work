@@ -1,12 +1,13 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import { useMatches } from "@tanstack/react-router";
+import { useMatches, useParams } from "@tanstack/react-router";
 import { useState } from "react";
 
 import {
   getAppModalReturnThreadTarget,
+  getAppModalReturnProjectKey,
   isAppModalPage,
 } from "../components/sidebar/mainAppLocation";
-import type { ThreadRouteTarget } from "../threadRoutes";
+import { readRouteProjectKey, type ThreadRouteTarget } from "../threadRoutes";
 import { useThreadRouteTarget } from "./useThreadRouteTarget";
 
 function threadRouteTargetKey(target: ThreadRouteTarget | null) {
@@ -17,15 +18,26 @@ function threadRouteTargetKey(target: ThreadRouteTarget | null) {
 /** Settings and Usage render over the thread that opened them; that thread stays the shown one. */
 export function useShownThreadRouteTarget() {
   const routeTarget = useThreadRouteTarget();
+  const projectKey = useParams({ strict: false, select: readRouteProjectKey });
   // Read matches, not location, so this agrees with the params useThreadRouteTarget reads.
   const modalOpen = useMatches({
     select: (matches) => matches.some((match) => isAppModalPage(match.pathname)),
   });
-  const [backgroundTarget, setBackgroundTarget] = useState(() =>
-    modalOpen ? getAppModalReturnThreadTarget() : routeTarget,
+  const [background, setBackground] = useState(() =>
+    modalOpen
+      ? { target: getAppModalReturnThreadTarget(), projectKey: getAppModalReturnProjectKey() }
+      : { target: routeTarget, projectKey },
   );
-  if (!modalOpen && threadRouteTargetKey(backgroundTarget) !== threadRouteTargetKey(routeTarget)) {
-    setBackgroundTarget(routeTarget);
+  if (
+    !modalOpen &&
+    (threadRouteTargetKey(background.target) !== threadRouteTargetKey(routeTarget) ||
+      background.projectKey !== projectKey)
+  ) {
+    setBackground({ target: routeTarget, projectKey });
   }
-  return { shownTarget: modalOpen ? backgroundTarget : routeTarget, modalOpen };
+  return {
+    shownTarget: modalOpen ? background.target : routeTarget,
+    shownProjectKey: modalOpen ? background.projectKey : projectKey,
+    modalOpen,
+  };
 }

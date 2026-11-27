@@ -115,7 +115,10 @@ import {
   useComposerDraftStore,
   useComposerThreadDraft,
 } from "../../composerDraftStore";
-import { buildDraftThreadRouteParams, buildThreadRouteParams } from "../../threadRoutes";
+import {
+  useContextualThreadLocation,
+  useThreadRouteProjectKey,
+} from "../../lib/contextualThreadLocation";
 import { ComposerStashBadge } from "./ComposerStashBadge";
 import { ComposerStashMenu } from "./ComposerStashMenu";
 import { useComposerTriggerState } from "./useComposerTriggerState";
@@ -910,6 +913,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const getComposerDraft = useComposerDraftStore((store) => store.getComposerDraft);
   const setComposerDraftReplyTo = useComposerDraftStore((store) => store.setReplyTo);
   const navigate = useNavigate();
+  const threadLocation = useContextualThreadLocation();
+  const projectKey = useThreadRouteProjectKey();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts or releases server attachment uploads as upload capability, limits and draft attachments change
   useEffect(() => {
@@ -1989,14 +1994,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           // The route, not the draft target: a queued-message edit has a draft id but no route.
           open: () =>
             void (routeKind === "draft" && typeof composerDraftTarget === "string"
-              ? navigate({
-                  to: "/draft/$draftId",
-                  params: buildDraftThreadRouteParams(composerDraftTarget),
-                })
-              : navigate({
-                  to: "/$environmentId/$threadId",
-                  params: buildThreadRouteParams(routeThreadRef),
-                })),
+              ? navigate(threadLocation({ kind: "draft", draftId: composerDraftTarget }))
+              : navigate(threadLocation({ kind: "server", threadRef: routeThreadRef }))),
         },
     readDraft: () => {
       const snapshot = readComposerSnapshot();
@@ -2779,7 +2778,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 const source = readThreadShell(
                   scopeThreadRef(citation.environmentId, citation.threadId),
                 );
-                void navigate(assistantCitationNavigation(citation, source));
+                void navigate(assistantCitationNavigation(citation, source, projectKey));
               }}
             >
               {assistantCitationLabel(replyTo.citation)}

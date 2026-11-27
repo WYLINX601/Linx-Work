@@ -17,6 +17,7 @@ import { cn } from "../../lib/utils";
 import { useIssuesSupported, usePullRequestsSupported } from "../../state/environments";
 import { APP_BASE_NAME } from "../../branding";
 import { LinxLockup } from "../brand/LinxLockup";
+import { ContextSidebarNoticeFooter } from "../shell/ContextSidebarNoticeFooter";
 import {
   resolveEnvironmentIdentificationPillLabel,
   resolveSidebarStageBackdropVariant,
@@ -42,7 +43,6 @@ import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
-import { observeResize } from "~/lib/observeResize";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -64,7 +64,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   return (
     <div
       className={cn(
-        "relative flex h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center gap-2 pr-3",
+        "relative flex h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center gap-2 pr-3 md:hidden",
         isElectron && "drag-region",
       )}
     >
@@ -98,34 +98,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   );
 });
 
-export function SidebarBrandWidthProbe({
-  isElectron,
-  onWidthChange,
-}: {
-  isElectron: boolean;
-  onWidthChange: (width: number) => void;
-}) {
-  const observeWidth = (probe: HTMLDivElement) => {
-    return observeResize(probe, ([entry]) => {
-      if (entry) onWidthChange(entry.borderBoxSize[0]?.inlineSize ?? probe.offsetWidth);
-    });
-  };
-
-  return (
-    <div
-      aria-hidden="true"
-      className="pointer-events-none invisible fixed top-0 left-0 flex w-max border-r border-transparent pr-3"
-      ref={observeWidth}
-    >
-      <div className="ml-[var(--workspace-titlebar-content-left)] flex gap-1">
-        <SidebarBrandMark />
-        {isElectron ? <div className="w-[calc(2*var(--workspace-titlebar-control-size))]" /> : null}
-      </div>
-    </div>
-  );
-}
-
-function HistoryNavigationButton({
+export function HistoryNavigationButton({
   direction,
   onBackdrop,
 }: {
@@ -301,6 +274,9 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
 });
 
 export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
+  const { isMobile } = useSidebar();
+  if (!isMobile) return <ContextSidebarNoticeFooter />;
+
   return (
     <SidebarFooter>
       <SidebarProviderUpdatePill />

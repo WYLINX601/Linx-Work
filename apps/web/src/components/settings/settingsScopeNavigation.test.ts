@@ -10,6 +10,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { resolveSettingsScope } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
+import { SETTINGS_SEARCH_ITEMS, SETTINGS_SECTION_LABELS } from "./settingsSearch";
 
 import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
 
@@ -53,17 +54,35 @@ function createSettingsRouter(initialEntry = "/settings/general") {
     path: "scheduled-tasks",
     validateSearch: validateScheduledTasksSearch,
   });
-  const legacyProject = createRoute({
-    getParentRoute: () => root,
-    path: "projects/$projectKey",
-    beforeLoad: ({ params }) => {
+  const experts = createRoute({
+    getParentRoute: () => settings,
+    path: "experts",
+    validateSearch: (raw: Record<string, unknown>) =>
+      typeof raw.environmentId === "string" && raw.environmentId.trim().length > 0
+        ? { environmentId: EnvironmentId.make(raw.environmentId.trim()) }
+        : {},
+    beforeLoad: ({ search }) => {
+      const environment =
+        search.environmentId ??
+        (typeof search.machine === "string" && search.machine.trim().length > 0
+          ? search.machine.trim()
+          : undefined);
       throw redirect({
-        to: "/settings/projects",
-        search: { project: params.projectKey, machine: undefined },
+        to: "/studio/experts",
+        search: environment ? { environment } : {},
         replace: true,
       });
     },
   });
+  const studio = createRoute({
+    getParentRoute: () => root,
+    path: "studio",
+    validateSearch: (raw: Record<string, unknown>) =>
+      typeof raw.environment === "string" && raw.environment.trim().length > 0
+        ? { environment: raw.environment.trim() }
+        : {},
+  });
+  const studioExperts = createRoute({ getParentRoute: () => studio, path: "experts" });
   return createRouter({
     routeTree: root.addChildren([
       settings.addChildren([
@@ -73,8 +92,9 @@ function createSettingsRouter(initialEntry = "/settings/general") {
         sourceControl,
         providers,
         scheduledTasks,
+        experts,
       ]),
-      legacyProject,
+      studio.addChildren([studioExperts]),
     ]),
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
@@ -213,17 +233,15 @@ describe("settings scope navigation", () => {
     expect(reloaded.state.location.search).toEqual(checkoutSearch);
   });
 
-  it("redirects legacy project links without carrying the prior checkout scope", async () => {
+  it("opens project settings directly and clears the prior checkout scope", async () => {
     const router = createSettingsRouter();
     await router.navigate({ to: "/settings/general", search: checkoutSearch });
     await router.navigate({
-      to: "/projects/$projectKey",
-      params: { projectKey: "legacy-project" },
+      to: "/settings/projects",
+      search: { project: "example-project", machine: undefined, checkout: undefined },
     });
-    expect(router.state.redirect).not.toBeUndefined();
-    await router.navigate(router.state.redirect!.options);
     expect(router.state.location.pathname).toBe("/settings/projects");
-    expect(router.state.location.search).toEqual({ project: "legacy-project" });
+    expect(router.state.location.search).toEqual({ project: "example-project" });
   });
 
   it("keeps scope through the settings index redirect", async () => {
@@ -233,6 +251,32 @@ describe("settings scope navigation", () => {
     await router.navigate(router.state.redirect!.options);
     expect(router.state.location.pathname).toBe("/settings/general");
     expect(router.state.location.search).toEqual({ machine: "remote-server" });
+  });
+
+  it("redirects legacy /settings/experts URLs to /studio/experts with replace and removes experts from settings catalog", async () => {
+    expect(Object.keys(SETTINGS_SECTION_LABELS)).not.toContain("/settings/experts");
+    expect(
+      SETTINGS_SEARCH_ITEMS.some(
+        (item) => String(item.id) === "linx-experts" || String(item.to) === "/settings/experts",
+      ),
+    ).toBe(false);
+
+    const router = createSettingsRouter("/settings/experts?machine=remote-server");
+    await router.load();
+    expect(router.state.redirect?.options.replace).toBe(true);
+    await router.navigate(router.state.redirect!.options);
+    expect(router.state.location.pathname).toBe("/studio/experts");
+    expect(router.state.location.search).toEqual({ environment: "remote-server" });
+
+    const byEnvId = createSettingsRouter();
+    await byEnvId.navigate({
+      to: "/settings/experts",
+      search: { environmentId: EnvironmentId.make("env-2") },
+    });
+    expect(byEnvId.state.redirect?.options.replace).toBe(true);
+    await byEnvId.navigate(byEnvId.state.redirect!.options);
+    expect(byEnvId.state.location.pathname).toBe("/studio/experts");
+    expect(byEnvId.state.location.search).toEqual({ environment: "env-2" });
   });
 });
 

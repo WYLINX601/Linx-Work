@@ -1,0 +1,704 @@
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  type LinxMcpConnectionSummary,
+} from "@t3tools/contracts";
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
+import { Link } from "@tanstack/react-router";
+import { T, useGT, useMessages, Var } from "gt-react";
+import { BotIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
+import { useState } from "react";
+
+import { m } from "../../i18n/messages";
+import {
+  archiveExpert,
+  linxExpertDefinition,
+  linxExpertDefinitions,
+  linxMcpConnection,
+  linxMcpConnections,
+  linxSkillPackages,
+  saveExpert,
+} from "../../state/linx";
+import { useEnvironmentQuery } from "../../state/query";
+import { useEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
+import { Input } from "../ui/input";
+import { Spinner } from "../ui/spinner";
+import { Textarea } from "../ui/textarea";
+import {
+  StudioIndexItem,
+  StudioMasterDetailLayout,
+  StudioPermissionNotice,
+  StudioSectionCard,
+  StudioViewHeader,
+} from "./StudioShellChrome";
+
+interface SkillChoice {
+  readonly packageId: string;
+  readonly revision: number;
+  readonly contentHash: string;
+}
+
+interface GrantChoice {
+  readonly connectionId: string;
+  readonly revision: number;
+  readonly tools: ReadonlyArray<string>;
+}
+
+interface ExpertEditorForm {
+  readonly title: string;
+  readonly persona: string;
+  readonly skills: ReadonlyArray<SkillChoice>;
+  readonly grants: ReadonlyArray<GrantChoice>;
+}
+
+const EMPTY_FORM: ExpertEditorForm = {
+  title: "",
+  persona: "",
+  skills: [],
+  grants: [],
+};
+
+export function StudioExpertsPage({
+  environmentId,
+  environmentSearch,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentSearch?: string | undefined;
+}) {
+  const gt = useGT();
+  const mf = useMessages();
+  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const definitions = useEnvironmentQuery(linxExpertDefinitions({ environmentId, input: {} }));
+  const skills = useEnvironmentQuery(linxSkillPackages({ environmentId, input: {} }));
+  const connections = useEnvironmentQuery(linxMcpConnections({ environmentId, input: {} }));
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [showArchived, setShowArchived] = useState(true);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [edit, setEdit] = useState<{
+    readonly key: string;
+    readonly form: ExpertEditorForm;
+  } | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const runSave = useAtomCommand(saveExpert, { reportFailure: false });
+  const runArchive = useAtomCommand(archiveExpert, { reportFailure: false });
+
+  const errorText = (result: AtomCommandResult<unknown, unknown> | null): string | null => {
+    if (result?._tag !== "Failure") return null;
+    return thrownErrorMessage(result.cause, mf) ?? mf(m("The request failed."));
+  };
+
+  const experts = definitions.data ?? [];
+  const packages = skills.data ?? [];
+  const mcpConnections = connections.data ?? [];
+  const archivedCount = experts.filter((expert) => expert.archived).length;
+  const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
+  const visibleExperts = experts.filter((expert) => {
+    if (!showArchived && expert.archived && expert.expertId !== selectedId) return false;
+    if (!normalizedQuery) return true;
+    return expert.title.toLocaleLowerCase().includes(normalizedQuery);
+  });
+
+  const effectiveSelectedId = creating
+    ? null
+    : (selectedId ?? visibleExperts[0]?.expertId ?? experts[0]?.expertId ?? null);
+
+  const detail = useEnvironmentQuery(
+    effectiveSelectedId !== null && !creating
+      ? linxExpertDefinition({ environmentId, input: { expertId: effectiveSelectedId } })
+      : null,
+  );
+
+  const loaded = creating ? null : detail.data;
+  const archived = loaded?.archived ?? false;
+  const selectionKey = creating
+    ? "new"
+    : loaded === null || loaded === undefined
+      ? "empty"
+      : `${loaded.expertId}:${loaded.currentRevision}`;
+  const form: ExpertEditorForm =
+    edit?.key === selectionKey
+      ? edit.form
+      : creating || loaded === null || loaded === undefined
+        ? EMPTY_FORM
+        : {
+            title: loaded.title,
+            persona: loaded.persona,
+            skills: loaded.skillSelection,
+            grants: loaded.mcpGrants,
+          };
+
+  const updateForm = (update: (current: ExpertEditorForm) => ExpertEditorForm) => {
+    setEdit({ key: selectionKey, form: update(form) });
+  };
+
+  const startNew = () => {
+    setCreating(true);
+    setSelectedId(null);
+    setEdit(null);
+    setError(null);
+  };
+
+  const selectExpert = (expertId: string) => {
+    setCreating(false);
+    setSelectedId(expertId);
+    setEdit(null);
+    setError(null);
+  };
+
+  const toggleSkill = (packageId: string, checked: boolean) => {
+    updateForm((current) => {
+      if (!checked) {
+        return {
+          ...current,
+          skills: current.skills.filter((skill) => skill.packageId !== packageId),
+        };
+      }
+      const installed = packages.find((entry) => entry.packageId === packageId);
+      if (installed === undefined) return current;
+      return {
+        ...current,
+        skills: [
+          ...current.skills.filter((skill) => skill.packageId !== packageId),
+          {
+            packageId: installed.packageId,
+            revision: installed.currentRevision,
+            contentHash: installed.contentHash,
+          },
+        ],
+      };
+    });
+  };
+
+  const save = async () => {
+    if (!canManage || pending !== null) return;
+    if (form.title.trim().length === 0) {
+      setError(mf(m("Give the expert a title.")));
+      return;
+    }
+    if (form.grants.some((grant) => grant.tools.length === 0)) {
+      setError(mf(m("Select at least one MCP tool for every granted connection.")));
+      return;
+    }
+    setPending("save");
+    setError(null);
+    const content = {
+      title: form.title.trim(),
+      persona: form.persona,
+      references: loaded?.references ?? [],
+      skillSelection: form.skills,
+      mcpGrants: form.grants,
+    };
+    const result = await runSave({
+      environmentId,
+      input:
+        loaded === null || loaded === undefined
+          ? content
+          : {
+              ...content,
+              expertId: loaded.expertId,
+              expectedRevision: loaded.currentRevision,
+            },
+    });
+    setPending(null);
+    const failure = errorText(result);
+    if (failure !== null) {
+      setError(failure);
+      return;
+    }
+    setCreating(false);
+    setEdit(null);
+    if (result._tag === "Success") {
+      setSelectedId(result.value.expertId);
+    }
+    definitions.refresh();
+    detail.refresh();
+  };
+
+  const archive = async () => {
+    if (!canManage || loaded === null || loaded === undefined || pending !== null) return;
+    setPending("archive");
+    setError(null);
+    const result = await runArchive({
+      environmentId,
+      input: { expertId: loaded.expertId, expectedRevision: loaded.currentRevision },
+    });
+    setPending(null);
+    const failure = errorText(result);
+    if (failure !== null) {
+      setError(failure);
+      return;
+    }
+    definitions.refresh();
+    detail.refresh();
+  };
+
+  const studioSearch = environmentSearch ? { environment: environmentSearch } : {};
+  const showEditor = creating || effectiveSelectedId !== null;
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <StudioViewHeader
+        title={gt("Experts")}
+        description={gt(
+          "Experts freeze a persona and skill set into an immutable snapshot. Chats keep the snapshot they started with.",
+        )}
+        actions={
+          <Button size="sm" disabled={!canManage || pending !== null} onClick={startNew}>
+            <PlusIcon className="size-3.5" />
+            {gt("New expert")}
+          </Button>
+        }
+      />
+      <StudioMasterDetailLayout
+        index={
+          <>
+            <div className="space-y-2 border-b border-border/60 p-3">
+              <div className="flex h-8 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
+                <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                <input
+                  type="text"
+                  aria-label={gt("Search experts")}
+                  placeholder={gt("Search experts")}
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    aria-label={gt("Clear search")}
+                    onClick={() => setSearchQuery("")}
+                    className="text-muted-foreground hover:text-foreground"
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                ) : null}
+              </div>
+              {archivedCount > 0 ? (
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <Checkbox
+                      checked={showArchived}
+                      onCheckedChange={(checked) => setShowArchived(checked === true)}
+                    />
+                    <span>{gt("Show archived ({count})", { count: archivedCount })}</span>
+                  </label>
+                </div>
+              ) : null}
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-2">
+              {definitions.isPending ? (
+                <div className="flex items-center justify-center py-8">
+                  <Spinner />
+                </div>
+              ) : null}
+              <ul className="space-y-1">
+                {creating ? (
+                  <li className="list-none">
+                    <StudioIndexItem selected draft onClick={startNew}>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">
+                          {form.title.trim() || gt("Untitled expert")}
+                        </span>
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {gt("Unsaved draft")}
+                        </span>
+                      </span>
+                      <Badge size="sm" variant="secondary">
+                        {gt("Draft")}
+                      </Badge>
+                    </StudioIndexItem>
+                  </li>
+                ) : null}
+                {visibleExperts.map((expert) => (
+                  <li key={expert.expertId} className="list-none">
+                    <StudioIndexItem
+                      selected={!creating && effectiveSelectedId === expert.expertId}
+                      onClick={() => selectExpert(expert.expertId)}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">{expert.title}</span>
+                        <span className="block truncate font-mono text-xs text-muted-foreground">
+                          <T>
+                            v<Var>{expert.currentRevision}</Var> ·{" "}
+                            <Var>{expert.contentHash.slice(0, 8)}</Var>
+                          </T>
+                        </span>
+                      </span>
+                      {expert.archived ? (
+                        <Badge size="sm" variant="secondary">
+                          {gt("Archived")}
+                        </Badge>
+                      ) : null}
+                    </StudioIndexItem>
+                  </li>
+                ))}
+              </ul>
+              {!definitions.isPending && !creating && visibleExperts.length === 0 ? (
+                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+                  {normalizedQuery
+                    ? gt("No matching experts.")
+                    : gt("No experts yet. Create one to use it from the composer.")}
+                </p>
+              ) : null}
+            </div>
+          </>
+        }
+        editor={
+          !showEditor ? (
+            <Empty className="flex-1">
+              <EmptyMedia variant="icon">
+                <BotIcon />
+              </EmptyMedia>
+              <EmptyHeader>
+                <EmptyTitle>{gt("No experts yet")}</EmptyTitle>
+                <EmptyDescription>
+                  {gt("Create an expert to freeze a persona, skill set, and MCP tool grants.")}
+                </EmptyDescription>
+              </EmptyHeader>
+              <Button size="sm" disabled={!canManage} onClick={startNew}>
+                <PlusIcon className="size-3.5" />
+                {gt("New expert")}
+              </Button>
+            </Empty>
+          ) : !creating && detail.isPending && loaded === undefined ? (
+            <div className="flex flex-1 items-center justify-center">
+              <Spinner />
+            </div>
+          ) : (
+            <>
+              <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-6 py-5">
+                <div className="mx-auto w-full max-w-3xl space-y-5">
+                  {!canManage ? <StudioPermissionNotice /> : null}
+                  <StudioSectionCard
+                    title={creating ? gt("New expert") : (loaded?.title ?? gt("Expert editor"))}
+                    description={
+                      archived
+                        ? gt("This expert is archived. Existing chats keep their snapshot.")
+                        : gt("Saving appends a new immutable revision; saved chats do not move.")
+                    }
+                    headerRight={
+                      loaded ? (
+                        <Badge size="sm" variant={archived ? "secondary" : "outline"}>
+                          <T>
+                            v<Var>{loaded.currentRevision}</Var>
+                          </T>
+                        </Badge>
+                      ) : null
+                    }
+                  >
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {gt("Title")}
+                      </span>
+                      <Input
+                        value={form.title}
+                        disabled={!canManage || archived || pending !== null}
+                        onChange={(event) =>
+                          updateForm((current) => ({ ...current, title: event.target.value }))
+                        }
+                      />
+                    </label>
+                    <label className="block space-y-1.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        {gt("Persona")}
+                      </span>
+                      <Textarea
+                        rows={8}
+                        value={form.persona}
+                        disabled={!canManage || archived || pending !== null}
+                        onChange={(event) =>
+                          updateForm((current) => ({ ...current, persona: event.target.value }))
+                        }
+                      />
+                    </label>
+                  </StudioSectionCard>
+
+                  <StudioSectionCard
+                    title={gt("Skills")}
+                    description={gt(
+                      "Select imported skill packages to freeze into this expert's snapshot.",
+                    )}
+                    headerRight={
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        render={<Link to="/studio/skills" search={studioSearch} />}
+                      >
+                        {gt("Manage skills")}
+                      </Button>
+                    }
+                  >
+                    {packages.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">
+                        {gt("No skill packages imported yet.")}
+                      </p>
+                    ) : (
+                      <ul className="space-y-2">
+                        {packages.map((installed) => {
+                          const selected = form.skills.find(
+                            (skill) => skill.packageId === installed.packageId,
+                          );
+                          return (
+                            <li
+                              key={installed.packageId}
+                              className="flex items-center gap-2.5 text-sm"
+                            >
+                              <Checkbox
+                                aria-label={installed.name}
+                                checked={selected !== undefined}
+                                disabled={
+                                  !canManage || archived || pending !== null || installed.archived
+                                }
+                                onCheckedChange={(checked) =>
+                                  toggleSkill(installed.packageId, checked === true)
+                                }
+                              />
+                              <span className="min-w-0 flex-1 truncate">
+                                <span className="font-medium">{installed.name}</span>
+                                <span className="ml-2 font-mono text-xs text-muted-foreground">
+                                  <T>
+                                    v<Var>{installed.currentRevision}</Var> ·{" "}
+                                    <Var>{installed.contentHash.slice(0, 8)}</Var>
+                                  </T>
+                                </span>
+                              </span>
+                              {selected !== undefined &&
+                              selected.revision !== installed.currentRevision ? (
+                                <span className="shrink-0 text-xs text-muted-foreground">
+                                  <T>
+                                    frozen at v<Var>{selected.revision}</Var>
+                                  </T>
+                                </span>
+                              ) : null}
+                              {installed.archived ? (
+                                <Badge size="sm" variant="secondary">
+                                  {gt("Archived")}
+                                </Badge>
+                              ) : null}
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )}
+                  </StudioSectionCard>
+
+                  <StudioSectionCard
+                    title={gt("MCP tools")}
+                    description={gt(
+                      "Grant specific approved tools from configured MCP connections.",
+                    )}
+                    headerRight={
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        render={<Link to="/studio/mcp" search={studioSearch} />}
+                      >
+                        {gt("Manage connections")}
+                      </Button>
+                    }
+                  >
+                    {mcpConnections.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">
+                        {gt("No MCP connections yet. Add one in MCP connections to grant tools.")}
+                      </p>
+                    ) : (
+                      <ul className="space-y-3">
+                        {mcpConnections.map((connection) => (
+                          <StudioMcpGrantPicker
+                            key={connection.connectionId}
+                            environmentId={environmentId}
+                            connection={connection}
+                            grant={form.grants.find(
+                              (grant) => grant.connectionId === connection.connectionId,
+                            )}
+                            disabled={!canManage || archived || pending !== null}
+                            onChange={(next) =>
+                              updateForm((current) => ({
+                                ...current,
+                                grants:
+                                  next === null
+                                    ? current.grants.filter(
+                                        (grant) => grant.connectionId !== connection.connectionId,
+                                      )
+                                    : [
+                                        ...current.grants.filter(
+                                          (grant) => grant.connectionId !== connection.connectionId,
+                                        ),
+                                        next,
+                                      ],
+                              }))
+                            }
+                          />
+                        ))}
+                      </ul>
+                    )}
+                  </StudioSectionCard>
+                </div>
+              </div>
+
+              <div
+                data-studio-actions=""
+                className="shrink-0 border-t border-border/60 bg-background/95 px-6 py-3 backdrop-blur-sm"
+              >
+                <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {!creating && loaded !== null && loaded !== undefined && !archived ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={!canManage || pending !== null}
+                        onClick={() => void archive()}
+                      >
+                        {gt("Archive expert")}
+                      </Button>
+                    ) : null}
+                    {error !== null ? (
+                      <p role="alert" className="text-xs text-destructive">
+                        {error}
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {pending !== null ? <Spinner /> : null}
+                    {creating || edit !== null ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={pending !== null}
+                        onClick={() => {
+                          setCreating(false);
+                          setEdit(null);
+                          setError(null);
+                        }}
+                      >
+                        {gt("Cancel")}
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      disabled={!canManage || archived || pending !== null}
+                      onClick={() => void save()}
+                    >
+                      {creating ? gt("Create expert") : gt("Save revision")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </>
+          )
+        }
+      />
+    </div>
+  );
+}
+
+function StudioMcpGrantPicker({
+  environmentId,
+  connection,
+  grant,
+  disabled,
+  onChange,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly connection: LinxMcpConnectionSummary;
+  readonly grant: GrantChoice | undefined;
+  readonly disabled: boolean;
+  readonly onChange: (next: GrantChoice | null) => void;
+}) {
+  const gt = useGT();
+  const detail = useEnvironmentQuery(
+    grant === undefined
+      ? null
+      : linxMcpConnection({
+          environmentId,
+          input: { connectionId: connection.connectionId },
+        }),
+  );
+  const tools = detail.data?.tools ?? [];
+  const unavailable = disabled || connection.disabled;
+  return (
+    <li className="space-y-1.5 text-sm">
+      <div className="flex items-center gap-2">
+        <Checkbox
+          aria-label={connection.name}
+          checked={grant !== undefined}
+          disabled={unavailable}
+          onCheckedChange={(checked) =>
+            onChange(
+              checked === true
+                ? {
+                    connectionId: connection.connectionId,
+                    revision: connection.currentRevision,
+                    tools: [],
+                  }
+                : null,
+            )
+          }
+        />
+        <span className="min-w-0 flex-1 truncate">
+          <span className="font-medium">{connection.name}</span>
+          <span className="ml-2 font-mono text-xs text-muted-foreground">
+            <T>
+              v<Var>{connection.currentRevision}</Var> · <Var>{connection.toolCount}</Var> tools
+            </T>
+          </span>
+        </span>
+        {connection.disabled ? (
+          <Badge size="sm" variant="secondary">
+            {gt("Disabled")}
+          </Badge>
+        ) : null}
+        {grant !== undefined && grant.revision !== connection.currentRevision ? (
+          <span className="text-xs text-muted-foreground">
+            <T>
+              frozen at v<Var>{grant.revision}</Var>
+            </T>
+          </span>
+        ) : null}
+      </div>
+      {grant === undefined ? null : detail.isPending ? (
+        <p className="pl-6 text-xs text-muted-foreground">{gt("Loading tools…")}</p>
+      ) : detail.error ? (
+        <p className="pl-6 text-xs text-destructive">{gt("Tools could not be loaded.")}</p>
+      ) : (
+        <ul className="space-y-1 pl-6">
+          {tools.map((tool) => (
+            <li key={tool.name} className="flex items-center gap-2">
+              <Checkbox
+                aria-label={tool.name}
+                checked={grant.tools.includes(tool.name)}
+                disabled={unavailable}
+                onCheckedChange={(checked) =>
+                  onChange({
+                    ...grant,
+                    tools:
+                      checked === true
+                        ? [...grant.tools, tool.name].sort()
+                        : grant.tools.filter((name) => name !== tool.name),
+                  })
+                }
+              />
+              <span className="min-w-0 truncate font-mono text-xs">{tool.name}</span>
+              {tool.description.length > 0 ? (
+                <span className="min-w-0 truncate text-xs text-muted-foreground">
+                  {tool.description}
+                </span>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}

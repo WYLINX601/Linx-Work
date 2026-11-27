@@ -7,7 +7,7 @@ import {
   FILL_PREVIEW_VIEWPORT,
   ThreadId,
 } from "@t3tools/contracts";
-import { type ComponentProps } from "react";
+import { type ComponentProps, useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -187,6 +187,11 @@ import { resolveResponsiveBrowserViewportSize } from "~/browser/browserViewportL
 import { useBrowserPointerStore } from "~/browser/browserPointerStore";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
+import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
+import { HiddenThreadContext } from "../chat/backgroundThread";
+import { ChatCanvas } from "../chat/ChatCanvas";
+import { createChatCanvasStore } from "../chat/canvasStore";
+import { ThreadPreviewMiniPlayer, useThreadPreviewCanvasSource } from "./ThreadPreviewMiniPlayer";
 import { dispatchPreviewAction } from "./previewActionBus";
 import { PreviewView } from "./PreviewView";
 import { ToastProvider } from "~/components/ui/toast";
@@ -248,9 +253,63 @@ function setup() {
   });
   usePreviewMiniPlayerStore.setState({ byThreadKey: {} });
   useBrowserPointerStore.setState({ byTabId: {} });
+  useBrowserSurfaceStore.setState({ byTabId: {} });
+}
+
+function BackgroundPreviewHarness({ hidden, panelLast }: { hidden: boolean; panelLast: boolean }) {
+  const [store] = useState(createChatCanvasStore);
+  const miniPlayer = usePreviewMiniPlayerStore(
+    (state) => Object.values(state.byThreadKey)[0] ?? null,
+  );
+  const preview = useThreadPreviewCanvasSource(TEST_THREAD_REF, miniPlayer);
+  return (
+    <HiddenThreadContext value={hidden}>
+      <ChatCanvas
+        store={store}
+        threadRef={TEST_THREAD_REF}
+        preview={preview}
+        composerOverlayElement={null}
+      >
+        {panelLast ? null : view()}
+        {miniPlayer ? (
+          <ThreadPreviewMiniPlayer threadRef={TEST_THREAD_REF} miniPlayer={miniPlayer} />
+        ) : null}
+        {panelLast ? view() : null}
+      </ChatCanvas>
+    </HiddenThreadContext>
+  );
 }
 
 describe("PreviewView", () => {
+  it.each([false, true])(
+    "hides the owning native surface while the thread is covered (panel last: %s)",
+    async (panelLast) => {
+      setup();
+      usePreviewMiniPlayerStore
+        .getState()
+        .open(TEST_THREAD_REF, { kind: "browser", tabId: "tab-1" });
+      const container = document.createElement("div");
+      container.style.cssText = "display:flex;position:fixed;inset:0;width:1200px;height:800px";
+      await using screen = await render(
+        <BackgroundPreviewHarness hidden={false} panelLast={panelLast} />,
+        { container },
+      );
+      const presentation = () => useBrowserSurfaceStore.getState().byTabId[TEST_RUNTIME_TAB_ID];
+      await vi.waitFor(() => expect(presentation()?.visible).toBe(true));
+      const slots = [...screen.container.querySelectorAll("[data-browser-surface-slot]")];
+      expect(slots).toHaveLength(2);
+
+      await screen.rerender(<BackgroundPreviewHarness hidden panelLast={panelLast} />);
+      expect(presentation()?.visible).toBe(false);
+      await act(() => window.dispatchEvent(new Event("resize")));
+      expect(presentation()?.visible).toBe(false);
+      expect([...screen.container.querySelectorAll("[data-browser-surface-slot]")]).toEqual(slots);
+
+      await screen.rerender(<BackgroundPreviewHarness hidden={false} panelLast={panelLast} />);
+      await vi.waitFor(() => expect(presentation()?.visible).toBe(true));
+    },
+  );
+
   it.each(["mailto:alice@example.com", "http://"])(
     "reports rejected address %s without navigating or recording it",
     async (address) => {

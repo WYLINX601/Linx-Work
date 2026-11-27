@@ -14,6 +14,8 @@ import { linkedThreadRouteParams } from "./linkedThreadSurface";
 import { makeThreadProjectionFixture } from "./test-fixtures";
 
 import {
+  buildContextualThreadLocation,
+  isAnyThreadRoutePathname,
   isThreadRoutePathname,
   isThreadRouteSnapshotAuthoritative,
   resolveActiveThreadRouteRef,
@@ -48,6 +50,35 @@ describe("threadRoutes", () => {
         scopeThreadRef("env-1" as never, ThreadId.make("mcp%3Aexample")),
       ),
     ).toBe(true);
+  });
+
+  it("keeps same-project thread navigation and encoded route parameters", async () => {
+    const root = createRootRoute();
+    const thread = createRoute({
+      getParentRoute: () => root,
+      path: "projects/$projectKey/threads/$environmentId/$threadId",
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([thread]),
+      history: createMemoryHistory(),
+    });
+    const projectKey = "github.com/pingdotgg/t3code";
+    const ref = scopeThreadRef("local" as never, ThreadId.make("mcp:example"));
+    const target = { kind: "server", threadRef: ref } as const;
+    const same = buildContextualThreadLocation(target, projectKey, projectKey);
+    await router.navigate(same);
+    expect(router.state.location.pathname).toBe(
+      "/projects/github.com%2Fpingdotgg%2Ft3code/threads/local/mcp%3Aexample",
+    );
+    expect(router.state.matches.at(-1)?.params).toEqual({ ...ref, projectKey });
+    expect(isAnyThreadRoutePathname(router.state.location.pathname)).toBe(true);
+    expect(isThreadRoutePathname(router.state.location.pathname, ref)).toBe(true);
+    expect(isAnyThreadRoutePathname("/projects/example")).toBe(false);
+    expect(isAnyThreadRoutePathname("/settings/general")).toBe(false);
+    expect(buildContextualThreadLocation(target, projectKey, "other")).toEqual({
+      to: "/$environmentId/$threadId",
+      params: ref,
+    });
   });
 
   it("matches encoded MCP thread IDs from router navigation", async () => {

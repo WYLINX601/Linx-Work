@@ -1,0 +1,526 @@
+import {
+  EnvironmentId,
+  type LinxExpertDefinition,
+  type LinxExpertDefinitionSummary,
+  type LinxMcpConnectionSummary,
+  type LinxSkillPackageSummary,
+  type LinxSuiteDetail,
+} from "@t3tools/contracts";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
+
+import { render } from "../../../test/render";
+import { Route as SettingsExpertsRoute } from "../../routes/_chat.settings.experts";
+import { Route as StudioRoute } from "../../routes/_chat.studio";
+import { Route as StudioExpertsRoute } from "../../routes/_chat.studio.experts";
+import { Route as StudioIndexRoute } from "../../routes/_chat.studio.index";
+import { Route as StudioMcpRoute } from "../../routes/_chat.studio.mcp";
+import { Route as StudioSkillsRoute } from "../../routes/_chat.studio.skills";
+import { Route as StudioSuitesRoute } from "../../routes/_chat.studio.suites";
+import { AppSidebarLayout } from "../AppSidebarLayout";
+import { domainRouteMemory } from "../shell/domainRouteMemory";
+import type { StudioEnvironmentSummary } from "./useStudioEnvironment";
+
+type QueryTag =
+  | { readonly kind: "experts"; readonly environmentId: EnvironmentId }
+  | { readonly kind: "expertDetail"; readonly environmentId: EnvironmentId; readonly id: string }
+  | { readonly kind: "skills"; readonly environmentId: EnvironmentId }
+  | { readonly kind: "mcp"; readonly environmentId: EnvironmentId }
+  | { readonly kind: "mcpDetail"; readonly environmentId: EnvironmentId; readonly id: string }
+  | { readonly kind: "suites"; readonly environmentId: EnvironmentId }
+  | { readonly kind: "suiteDetail"; readonly environmentId: EnvironmentId; readonly id: string };
+
+const ENV_1 = EnvironmentId.make("env-1");
+const ENV_2 = EnvironmentId.make("env-2");
+const ENV_OFFLINE = EnvironmentId.make("env-offline");
+
+const UPDATED_AT = "2026-11-26T00:00:00.000Z";
+
+function makeEnvironment(
+  id: EnvironmentId,
+  label: string,
+  phase: "connected" | "disconnected",
+): StudioEnvironmentSummary {
+  return {
+    environmentId: id,
+    label,
+    connection: { phase },
+    entry: { enabled: true },
+    serverConfig: null,
+  } as unknown as StudioEnvironmentSummary;
+}
+
+const fixture = vi.hoisted(() => ({
+  environments: [] as ReadonlyArray<StudioEnvironmentSummary>,
+  primaryEnvironmentId: null as EnvironmentId | null,
+  isReady: true,
+  canManage: true,
+  expertsByEnv: {} as Record<string, ReadonlyArray<LinxExpertDefinitionSummary>>,
+  expertDetailByKey: {} as Record<string, LinxExpertDefinition>,
+  skillsByEnv: {} as Record<string, ReadonlyArray<LinxSkillPackageSummary>>,
+  mcpByEnv: {} as Record<string, ReadonlyArray<LinxMcpConnectionSummary>>,
+  suitesByEnv: {} as Record<string, ReadonlyArray<LinxSuiteDetail>>,
+  command: vi.fn(),
+}));
+
+vi.mock(import("../Sidebar"), () => ({
+  default: (() => <button type="button">Home sidebar</button>) as never,
+}));
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  const { Atom } = await import("effect/reactivity");
+  const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
+  return {
+    ...actual,
+    primaryServerKeybindingsAtom: Atom.make(compileResolvedKeybindingsConfig([])),
+  };
+});
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  useEnvironments: (() => ({
+    environments: fixture.environments,
+    isReady: fixture.isReady,
+  })) as never,
+  usePrimaryEnvironmentId: () => fixture.primaryEnvironmentId,
+}));
+vi.mock(import("../../state/session"), async (original) => ({
+  ...(await original()),
+  useEnvironmentScope: () => fixture.canManage,
+}));
+vi.mock(import("../../state/linx"), async (original) => ({
+  ...(await original()),
+  linxExpertDefinitions: (({ environmentId }: { environmentId: EnvironmentId }) => ({
+    kind: "experts",
+    environmentId,
+  })) as never,
+  linxExpertDefinition: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { expertId: string };
+  }) => ({
+    kind: "expertDetail",
+    environmentId,
+    id: input.expertId,
+  })) as never,
+  linxSkillPackages: (({ environmentId }: { environmentId: EnvironmentId }) => ({
+    kind: "skills",
+    environmentId,
+  })) as never,
+  linxMcpConnections: (({ environmentId }: { environmentId: EnvironmentId }) => ({
+    kind: "mcp",
+    environmentId,
+  })) as never,
+  linxMcpConnection: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { connectionId: string };
+  }) => ({
+    kind: "mcpDetail",
+    environmentId,
+    id: input.connectionId,
+  })) as never,
+  linxSuites: (({ environmentId }: { environmentId: EnvironmentId }) => ({
+    kind: "suites",
+    environmentId,
+  })) as never,
+  linxSuiteDetail: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { suiteId: string };
+  }) => ({
+    kind: "suiteDetail",
+    environmentId,
+    id: input.suiteId,
+  })) as never,
+}));
+vi.mock(import("../../state/query"), async (original) => ({
+  ...(await original()),
+  useEnvironmentQuery: ((query: QueryTag | null) => {
+    const refresh = vi.fn();
+    if (query === null) {
+      return { isPending: false, data: undefined, refresh };
+    }
+    switch (query.kind) {
+      case "experts":
+        return { isPending: false, data: fixture.expertsByEnv[query.environmentId] ?? [], refresh };
+      case "expertDetail":
+        return {
+          isPending: false,
+          data: fixture.expertDetailByKey[`${query.environmentId}:${query.id}`] ?? null,
+          refresh,
+        };
+      case "skills":
+        return { isPending: false, data: fixture.skillsByEnv[query.environmentId] ?? [], refresh };
+      case "mcp":
+        return { isPending: false, data: fixture.mcpByEnv[query.environmentId] ?? [], refresh };
+      case "mcpDetail":
+        return { isPending: false, data: null, refresh };
+      case "suites":
+        return { isPending: false, data: fixture.suitesByEnv[query.environmentId] ?? [], refresh };
+      case "suiteDetail":
+        return {
+          isPending: false,
+          data:
+            (fixture.suitesByEnv[query.environmentId] ?? []).find(
+              (suite) => suite.suiteId === query.id,
+            ) ?? null,
+          refresh,
+        };
+    }
+  }) as never,
+}));
+vi.mock(import("../../state/use-atom-command"), async (original) => ({
+  ...(await original()),
+  useAtomCommand: (() => fixture.command) as never,
+}));
+
+function resetFixtures() {
+  fixture.environments = [
+    makeEnvironment(ENV_1, "Primary Mac", "connected"),
+    makeEnvironment(ENV_2, "Remote Linux", "connected"),
+    makeEnvironment(ENV_OFFLINE, "Offline Box", "disconnected"),
+  ];
+  fixture.primaryEnvironmentId = ENV_1;
+  fixture.isReady = true;
+  fixture.canManage = true;
+  fixture.command
+    .mockReset()
+    .mockResolvedValue({ _tag: "Success", value: { connectionId: "c-1" } });
+
+  const expert1: LinxExpertDefinitionSummary = {
+    expertId: "exp-1",
+    title: "Security Auditor",
+    currentRevision: 2,
+    snapshotId: "snap-1",
+    updatedAt: UPDATED_AT,
+    archived: false,
+    contentHash: "a".repeat(64),
+  };
+  fixture.expertsByEnv = {
+    [ENV_1]: [expert1],
+    [ENV_2]: [
+      {
+        expertId: "exp-2",
+        title: "Remote Reviewer",
+        currentRevision: 1,
+        snapshotId: "snap-2",
+        updatedAt: UPDATED_AT,
+        archived: false,
+        contentHash: "b".repeat(64),
+      },
+    ],
+  };
+  fixture.expertDetailByKey = {
+    [`${ENV_1}:exp-1`]: {
+      ...expert1,
+      persona: "Audit every pull request.",
+      references: [],
+      createdAt: UPDATED_AT,
+      skillSelection: [
+        {
+          packageId: "skill-1",
+          revision: 1,
+          contentHash: "c".repeat(64),
+        },
+      ],
+      mcpGrants: [],
+    },
+    [`${ENV_2}:exp-2`]: {
+      expertId: "exp-2",
+      title: "Remote Reviewer",
+      currentRevision: 1,
+      snapshotId: "snap-2",
+      updatedAt: UPDATED_AT,
+      createdAt: UPDATED_AT,
+      archived: false,
+      contentHash: "b".repeat(64),
+      persona: "Review remote code.",
+      references: [],
+      skillSelection: [],
+      mcpGrants: [],
+    },
+  };
+  fixture.skillsByEnv = {
+    [ENV_1]: [
+      {
+        packageId: "skill-1",
+        name: "OWASP Checklist",
+        currentRevision: 2,
+        archived: false,
+        contentHash: "d".repeat(64),
+        updatedAt: UPDATED_AT,
+      },
+    ],
+    [ENV_2]: [],
+  };
+  fixture.mcpByEnv = {
+    [ENV_1]: [
+      {
+        connectionId: "mcp-1",
+        name: "GitHub Tools",
+        endpoint: "http://127.0.0.1:4100/mcp",
+        authKind: "none",
+        currentRevision: 1,
+        toolCount: 2,
+        disabled: false,
+        updatedAt: UPDATED_AT,
+      },
+    ],
+    [ENV_2]: [],
+  };
+  fixture.suitesByEnv = {
+    [ENV_1]: [],
+    [ENV_2]: [],
+  };
+}
+
+function setupShellState() {
+  const keys = ["chat_thread_sidebar_open", "chat_thread_sidebar_width"];
+  const previous = keys.map((key) => localStorage.getItem(key));
+  localStorage.setItem(keys[0]!, JSON.stringify(true));
+  localStorage.removeItem(keys[1]!);
+  domainRouteMemory.clear();
+  resetFixtures();
+  return {
+    [Symbol.dispose]() {
+      keys.forEach((key, index) => {
+        const value = previous[index];
+        if (value == null) localStorage.removeItem(key);
+        else localStorage.setItem(key, value);
+      });
+      domainRouteMemory.clear();
+    },
+  };
+}
+
+function createStudioRouter(initialEntry: string) {
+  const root = createRootRoute({
+    component: () => (
+      <AppSidebarLayout>
+        <Outlet />
+      </AppSidebarLayout>
+    ),
+  });
+  const chat = createRoute({ getParentRoute: () => root, id: "_chat" });
+  const studio = createRoute({
+    getParentRoute: () => chat,
+    path: "studio",
+    validateSearch: StudioRoute.options.validateSearch,
+    component: StudioRoute.options.component!,
+  });
+  const studioIndex = createRoute({
+    getParentRoute: () => studio,
+    path: "/",
+    beforeLoad: (ctx) => {
+      (StudioIndexRoute.options.beforeLoad as (input: unknown) => void)(ctx);
+    },
+  });
+  const studioExperts = createRoute({
+    getParentRoute: () => studio,
+    path: "experts",
+    component: StudioExpertsRoute.options.component!,
+  });
+  const studioSuites = createRoute({
+    getParentRoute: () => studio,
+    path: "suites",
+    component: StudioSuitesRoute.options.component!,
+  });
+  const studioSkills = createRoute({
+    getParentRoute: () => studio,
+    path: "skills",
+    component: StudioSkillsRoute.options.component!,
+  });
+  const studioMcp = createRoute({
+    getParentRoute: () => studio,
+    path: "mcp",
+    component: StudioMcpRoute.options.component!,
+  });
+  const settings = createRoute({
+    getParentRoute: () => chat,
+    path: "settings",
+    validateSearch: (raw: Record<string, unknown>) =>
+      typeof raw.machine === "string" && raw.machine.trim().length > 0
+        ? { machine: raw.machine.trim() }
+        : {},
+    component: () => <Outlet />,
+  });
+  const settingsExperts = createRoute({
+    getParentRoute: () => settings,
+    path: "experts",
+    validateSearch: SettingsExpertsRoute.options.validateSearch,
+    beforeLoad: (ctx) => {
+      (SettingsExpertsRoute.options.beforeLoad as (input: unknown) => void)(ctx);
+    },
+  });
+  const settingsConnections = createRoute({
+    getParentRoute: () => settings,
+    path: "connections",
+    component: () => <div>Connections page</div>,
+  });
+
+  return createRouter({
+    routeTree: root.addChildren([
+      chat.addChildren([
+        studio.addChildren([studioIndex, studioExperts, studioSuites, studioSkills, studioMcp]),
+        settings.addChildren([settingsExperts, settingsConnections]),
+      ]),
+    ]),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
+    disableGlobalCatchBoundary: true,
+  });
+}
+
+describe("AI Studio domain", () => {
+  it("redirects /studio and legacy /settings/experts with replace and preserves environment across 2-group sidebar", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+
+    const legacyRouter = createStudioRouter("/settings/experts?machine=env-2");
+    await using legacyScreen = await render(<RouterProvider router={legacyRouter} />, {
+      router: false,
+    });
+    await vi.waitFor(() => {
+      expect(legacyRouter.state.location.pathname).toBe("/studio/experts");
+      expect(legacyRouter.state.location.search).toEqual({ environment: "env-2" });
+    });
+
+    const studioNav = legacyScreen.getByRole("navigation", { name: "AI Studio" });
+    await expect.element(studioNav).toBeVisible();
+    expect(studioNav.element().textContent).toContain("Roles");
+    expect(studioNav.element().textContent).toContain("Capabilities");
+    await expect
+      .element(legacyScreen.getByRole("heading", { name: "Remote Reviewer" }))
+      .toBeVisible();
+
+    for (const [label, expectedPath] of [
+      ["Suites", "/studio/suites"],
+      ["Skills", "/studio/skills"],
+      ["MCP connections", "/studio/mcp"],
+      ["Experts", "/studio/experts"],
+    ] as const) {
+      await userEvent.click(legacyScreen.getByRole("link", { name: label, exact: true }));
+      await vi.waitFor(() => {
+        expect(legacyRouter.state.location.pathname).toBe(expectedPath);
+        expect(legacyRouter.state.location.search).toEqual({ environment: "env-2" });
+      });
+    }
+  });
+
+  it("keeps Experts skill selection free of Archive skill actions while Skills owns archival", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/studio/experts"));
+    await expect.element(screen.getByText("OWASP Checklist")).toBeVisible();
+    await expect.element(screen.getByText("frozen at v1")).toBeVisible();
+    // Only Expert archival is present on Experts; no Skill Archive button exists here.
+    expect(screen.container.querySelectorAll("button")).not.toHaveLength(0);
+    const archiveButtons = [...screen.container.querySelectorAll("button")].filter(
+      (button) => button.textContent?.trim() === "Archive",
+    );
+    expect(archiveButtons).toHaveLength(0);
+
+    await userEvent.click(screen.getByRole("link", { name: "Skills", exact: true }));
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe("/studio/skills"));
+    await expect.element(screen.getByText("OWASP Checklist")).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Archive", exact: true }))
+      .toBeVisible();
+  });
+
+  it("remounts and wipes in-flight MCP bearer secret when switching Studio environments", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/mcp?environment=env-1");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    await userEvent.click(screen.getByRole("button", { name: "New connection", exact: true }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Authentication" }));
+    await userEvent.click(page.getByRole("option", { name: "Bearer token" }));
+    const tokenInput = screen.getByLabelText("Bearer token");
+    await tokenInput.fill("sk-secret-env-1");
+    await expect.element(tokenInput).toHaveValue("sk-secret-env-1");
+
+    await userEvent.click(screen.getByRole("combobox", { name: "AI Studio environment" }));
+    await userEvent.click(page.getByRole("option", { name: "Remote Linux" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe("/studio/mcp");
+      expect(router.state.location.search).toEqual({ environment: "env-2" });
+    });
+
+    // Remounted subtree clears both the draft creation state and the unsaved secret.
+    await expect.element(screen.getByText("No MCP connections yet")).toBeVisible();
+    await userEvent.click(
+      screen.getByRole("button", { name: "New connection", exact: true }).first(),
+    );
+    await userEvent.click(screen.getByRole("combobox", { name: "Authentication" }));
+    await userEvent.click(page.getByRole("option", { name: "Bearer token" }));
+    await expect.element(screen.getByLabelText("Bearer token")).toHaveValue("");
+  });
+
+  it("blocks silent fallback on an offline target environment until the user explicitly switches", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/experts?environment=env-offline");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    await expect.element(screen.getByText("Environment disconnected")).toBeVisible();
+    expect(router.state.location.search).toEqual({ environment: "env-offline" });
+    await expect
+      .element(screen.getByRole("button", { name: "New expert" }))
+      .not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Switch to Primary Mac" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.search).toEqual({ environment: "env-1" });
+    });
+    await expect.element(screen.getByRole("heading", { name: "Security Auditor" })).toBeVisible();
+  });
+
+  it("stacks Master-Detail vertically below 700px container width and side-by-side above 700px", async () => {
+    using _state = setupShellState();
+    const router = createStudioRouter("/studio/experts?environment=env-1");
+    await page.viewport(1280, 800);
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    await expect.element(screen.getByRole("heading", { name: "Experts" })).toBeVisible();
+    await vi.waitFor(() => {
+      const indexEl = screen.container.querySelector<HTMLElement>("[data-studio-index]");
+      const editorEl = screen.container.querySelector<HTMLElement>("[data-studio-editor]");
+      expect(indexEl).not.toBeNull();
+      expect(editorEl).not.toBeNull();
+      const indexRect = indexEl!.getBoundingClientRect();
+      const editorRect = editorEl!.getBoundingClientRect();
+      expect(editorRect.left).toBeGreaterThanOrEqual(indexRect.right - 1);
+      expect(Math.abs(indexRect.top - editorRect.top)).toBeLessThan(2);
+    });
+
+    await page.viewport(840, 800);
+    await vi.waitFor(() => {
+      const indexEl = screen.container.querySelector<HTMLElement>("[data-studio-index]")!;
+      const editorEl = screen.container.querySelector<HTMLElement>("[data-studio-editor]")!;
+      const indexRect = indexEl.getBoundingClientRect();
+      const editorRect = editorEl.getBoundingClientRect();
+      expect(editorRect.top).toBeGreaterThanOrEqual(indexRect.bottom - 1);
+      expect(Math.abs(indexRect.left - editorRect.left)).toBeLessThan(2);
+    });
+  });
+});

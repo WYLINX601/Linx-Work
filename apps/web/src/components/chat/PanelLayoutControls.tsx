@@ -6,9 +6,11 @@ import {
   Minimize2Icon,
 } from "lucide-react";
 import { useGT } from "gt-react";
-import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
+import { memo, type ReactNode, use, useLayoutEffect, useRef } from "react";
 
 import { cn } from "~/lib/utils";
+
+import { HiddenThreadContext } from "./backgroundThread";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
@@ -184,10 +186,12 @@ export const RightPanelMaximizeControl = memo(function RightPanelMaximizeControl
 /** The thread panel toggle on a header whose right side the inline right panel covers. */
 export function ThreadPanelHeaderControl(props: PanelLayoutControlsProps) {
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
+  const hidden = use(HiddenThreadContext);
+  if (hidden) return null;
   return (
     <div
       className={cn(
-        "absolute top-[var(--workspace-controls-top)] right-[calc(env(safe-area-inset-right)+0.75rem)] z-50 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]",
+        "absolute top-[var(--mainstage-controls-top)] right-[calc(env(safe-area-inset-right)+0.75rem)] z-50 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]",
         mobileSidebarSheetMounted && "hidden",
       )}
       data-workspace-titlebar-controls
@@ -229,11 +233,13 @@ export function WorkspaceTitlebarControls(props: {
   }, [rightPanelOpen, maximized]);
 
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
+  const hidden = use(HiddenThreadContext);
+  if (hidden) return null;
   return (
     <div
       ref={controlsRef}
       className={cn(
-        "pointer-events-none fixed top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
+        "pointer-events-none fixed top-[calc(var(--shell-top-offset)+var(--mainstage-controls-top))] right-[var(--mainstage-controls-right)] z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
         mobileSidebarSheetMounted && "hidden",
       )}
       data-workspace-titlebar-controls

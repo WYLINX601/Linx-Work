@@ -70,7 +70,11 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { newMessageId, newThreadId } from "~/lib/utils";
 import { readPendingWorkspaceDefault, useNewThreadHandler } from "../../hooks/useHandleNewThread";
-import { buildThreadRouteParams } from "../../threadRoutes";
+import { useContextualThreadLocation } from "../../lib/contextualThreadLocation";
+import {
+  deriveLogicalProjectKeyFromSettings,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
 import {
   beginBackgroundDraftSubmissionByRef,
   clearBackgroundDraftSubmissionByRef,
@@ -100,7 +104,7 @@ import {
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { runMobileComposerTransition } from "./draftHeroTransition";
-import { useClientSettingsHydrated } from "../../hooks/useSettings";
+import { getClientSettings, useClientSettingsHydrated } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { environmentPresentations } from "../../state/presentation";
 import {
@@ -382,6 +386,7 @@ export function useComposerSend(input: ComposerSendInput) {
   const linkedEnvironments = useLinkedEnvironments(environmentId);
   const handleNewThread = useNewThreadHandler();
   const navigate = useNavigate();
+  const threadLocation = useContextualThreadLocation();
   const clientSettingsHydrated = useClientSettingsHydrated();
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
@@ -989,6 +994,11 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
+    const targetProjectKey = deriveLogicalProjectKeyFromSettings(
+      activeProject,
+      selectProjectGroupingSettings(getClientSettings()),
+      { groupScratchProjects: true },
+    );
     const threadIdForSend = activeThread.id;
     const sendSnapshot = snapshotComposerSend({
       prompt: promptForSend,
@@ -1153,8 +1163,7 @@ export function useComposerSend(input: ComposerSendInput) {
       latest.markDraftThreadPromoting(composerDraftTarget, threadRef);
       if (isCurrentRouteThread()) {
         await navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(threadRef),
+          ...threadLocation({ kind: "server", threadRef }, targetProjectKey),
         });
       }
       void recordPromptSent(environmentId);
@@ -1238,8 +1247,7 @@ export function useComposerSend(input: ComposerSendInput) {
       latest.markDraftThreadPromoting(composerDraftTarget, threadRef);
       if (isCurrentRouteThread()) {
         await navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(threadRef),
+          ...threadLocation({ kind: "server", threadRef }, targetProjectKey),
         });
       }
       void recordPromptSent(environmentId);
@@ -1798,8 +1806,10 @@ export function useComposerSend(input: ComposerSendInput) {
                 children: m(msg("Open", { $context: "verb, opens the background thread" })),
                 onClick: () => {
                   void navigate({
-                    to: "/$environmentId/$threadId",
-                    params: buildThreadRouteParams(backgroundThreadRef),
+                    ...threadLocation(
+                      { kind: "server", threadRef: backgroundThreadRef },
+                      targetProjectKey,
+                    ),
                   });
                 },
               },
@@ -1910,7 +1920,7 @@ export function useComposerSend(input: ComposerSendInput) {
               actionProps: {
                 children: m(msg("Open draft")),
                 onClick: () => {
-                  void navigate({ to: "/draft/$draftId", params: { draftId } });
+                  void navigate(threadLocation({ kind: "draft", draftId }, targetProjectKey));
                 },
               },
             }),

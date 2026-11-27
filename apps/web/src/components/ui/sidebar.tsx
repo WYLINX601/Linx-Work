@@ -107,7 +107,7 @@ function useMobileSidebarSheetMounted() {
 }
 
 // The `max-md` breakpoint, also read when a shortcut fires.
-const SIDEBAR_MOBILE_QUERY = "(max-width: 767px)";
+const SIDEBAR_MOBILE_QUERY = "(max-width: 767.98px)";
 
 function isMobileViewport(): boolean {
   return typeof window !== "undefined" && window.matchMedia(SIDEBAR_MOBILE_QUERY).matches;
@@ -205,6 +205,10 @@ function SidebarProvider({
     store.getSnapshot,
     store.getSnapshot,
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Synchronize the external drawer store with the viewport so widening cannot leave a stale open sheet.
+  React.useEffect(() => {
+    if (!isMobile) store.setOpenMobile(false);
+  }, [isMobile, store]);
   const [mobileSheetMounted, setMobileSheetMounted] = React.useState(false);
   if (openMobile && !mobileSheetMounted) {
     setMobileSheetMounted(true);
@@ -284,6 +288,8 @@ function Sidebar({
   variant = "sidebar",
   collapsible = "offcanvas",
   resizable = false,
+  transientlyHidden = false,
+  desktopRail,
   className,
   children,
   ...props
@@ -292,6 +298,8 @@ function Sidebar({
   variant?: "sidebar" | "floating" | "inset";
   collapsible?: "offcanvas" | "icon" | "none";
   resizable?: boolean | SidebarResizableOptions;
+  transientlyHidden?: boolean;
+  desktopRail?: React.ReactNode;
 }) {
   const { isMobile, state, openMobile, setOpenMobile, setMobileSheetMounted } = useSidebar();
   const gt = useGT();
@@ -305,6 +313,8 @@ function Sidebar({
 
   const resolvedResizable = resolveSidebarResizable({ collapsible, isMobile, resizable });
   const instanceContextValue: SidebarInstanceContextProps = { side, resizable: resolvedResizable };
+
+  if (!isMobile && transientlyHidden) return null;
 
   if (collapsible === "none") {
     return (
@@ -377,7 +387,10 @@ function Sidebar({
   return (
     <SidebarInstanceContext value={instanceContextValue}>
       <div
-        className="group peer hidden text-sidebar-foreground md:block"
+        className={cn(
+          "group peer hidden text-sidebar-foreground md:block",
+          desktopRail && "relative",
+        )}
         data-collapsible={state === "collapsed" ? collapsible : ""}
         data-collapsible-mode={collapsible}
         inert={offcanvasCollapsed}
@@ -401,9 +414,10 @@ function Sidebar({
         <div
           className={cn(
             "fixed inset-y-0 z-10 hidden h-svh w-(--sidebar-width) md:flex",
+            "group-data-[shell-chrome=workspace]/sidebar-wrapper:top-(--shell-top-offset) group-data-[shell-chrome=workspace]/sidebar-wrapper:z-15 group-data-[shell-chrome=workspace]/sidebar-wrapper:h-auto",
             "[[data-panel-animations=true]_&]:transition-[left,right,width] [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-out",
             side === "left"
-              ? "left-0 group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-width)*-1)]"
+              ? "[--sidebar-shell-left:0px] group-data-[shell-chrome=workspace]/sidebar-wrapper:[--sidebar-shell-left:var(--global-nav-rail-width)] left-(--sidebar-shell-left) group-data-[collapsible=offcanvas]:left-[calc(var(--sidebar-shell-left)-var(--sidebar-width))]"
               : "right-0 group-data-[collapsible=offcanvas]:right-[calc(var(--sidebar-width)*-1)]",
             variant === "floating" || variant === "inset"
               ? "p-2 group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4))+2px)]"
@@ -421,6 +435,7 @@ function Sidebar({
             {children}
           </div>
         </div>
+        {desktopRail}
       </div>
     </SidebarInstanceContext>
   );
@@ -587,6 +602,7 @@ function SidebarRail({
               "-translate-x-1/2 group-data-[side=left]:-right-4 absolute inset-y-0 z-20 hidden w-4 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=right]:left-0 sm:flex [[data-collapsible=offcanvas][data-state=collapsed]_&]:pointer-events-none",
               "[[data-panel-animations=true]_&]:transition-all [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-out",
               "touch-none",
+              "group-data-[shell-chrome=workspace]/sidebar-wrapper:z-35",
               canResize
                 ? "cursor-col-resize"
                 : "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize [[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",

@@ -48,6 +48,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarInput,
+  useSidebar,
 } from "../ui/sidebar";
 import { scrollToSettingsTarget } from "./settingsLayout";
 import {
@@ -64,6 +65,7 @@ import {
   useHasSecretProvidersEnvironment,
 } from "./useAvailableSettingsSearchItems";
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
+import { ContextSidebarNotices } from "../shell/ContextSidebarNoticeFooter";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 
 const SnapShotIcon = createLucideIcon("snap-shot", [
@@ -102,7 +104,6 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/keybindings": KeyboardIcon,
   "/settings/snap-shot": SnapShotIcon,
   "/settings/providers": BotIcon,
-  "/settings/experts": BotIcon,
   "/settings/threads": MessagesSquareIcon,
   "/settings/browser": GlobeIcon,
   "/settings/devices": SmartphoneIcon,
@@ -134,14 +135,45 @@ function SettingsSectionIcon({ to }: { to: SettingsPath }) {
   return <Icon className="size-4 h-5 shrink-0 text-(--sidebar-icon-color)" />;
 }
 
-export function SettingsSidebarNav({ pathname }: { pathname: string }) {
+export function SettingsSidebarNav({
+  pathname,
+  hostedInSidebar = false,
+}: {
+  pathname: string;
+  hostedInSidebar?: boolean;
+}) {
+  return hostedInSidebar ? (
+    <HostedSettingsSidebarNav pathname={pathname} />
+  ) : (
+    <SettingsSidebarNavContent pathname={pathname} />
+  );
+}
+
+function HostedSettingsSidebarNav({ pathname }: { pathname: string }) {
+  const { open, setOpen } = useSidebar();
+  return <SettingsSidebarNavContent pathname={pathname} sidebar={{ open, setOpen }} />;
+}
+
+function SettingsSidebarNavContent({
+  pathname,
+  sidebar,
+}: {
+  pathname: string;
+  sidebar?: Pick<ReturnType<typeof useSidebar>, "open" | "setOpen">;
+}) {
   const gt = useGT();
   const m = useMessages();
-  const navArea = workspaceAreaProps("settings-nav", 0, gt("Settings sections"));
+  const hostedInSidebar = sidebar !== undefined;
+  const sidebarOpen = sidebar?.open ?? true;
+  const setSidebarOpen = sidebar?.setOpen;
+  const navArea = hostedInSidebar
+    ? undefined
+    : workspaceAreaProps("settings-nav", 0, gt("Settings sections"));
   const navigate = useNavigate();
   const currentHash = useLocation({ select: (location) => location.hash });
   const activePath = SETTINGS_DETAIL_PAGE_PARENTS[pathname] ?? pathname;
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const selectSearchAfterOpenRef = useRef(false);
   const [query, setQuery] = useState("");
   // Below md the nav is an icon rail; searching expands it over the page.
   const [compactSearchOpen, setCompactSearchOpen] = useState(false);
@@ -189,18 +221,27 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
       }
 
       event.preventDefault();
+      selectSearchAfterOpenRef.current = true;
       setCompactSearchOpen(true);
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
+      setSidebarOpen?.(true);
+      if (sidebarOpen) {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [sidebarOpen, setSidebarOpen]);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the search input DOM node after the compact search opens
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focus waits until React removes inert from the expanded sidebar and reveals compact search
   useEffect(() => {
-    if (compactSearchOpen) searchInputRef.current?.focus();
-  }, [compactSearchOpen]);
+    if (!compactSearchOpen || !sidebarOpen) return;
+    searchInputRef.current?.focus();
+    if (selectSearchAfterOpenRef.current) {
+      searchInputRef.current?.select();
+      selectSearchAfterOpenRef.current = false;
+    }
+  }, [compactSearchOpen, sidebarOpen]);
 
   const handleSectionClick = (to: SettingsPath) => {
     void navigate({
@@ -263,9 +304,12 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     <nav
       {...navArea}
       role="navigation"
+      aria-label={gt("Settings sections")}
       className={cn(
-        "flex w-60 shrink-0 flex-col border-e bg-sidebar text-sidebar-foreground max-md:w-14",
-        compactSearchOpen &&
+        "flex flex-col bg-sidebar text-sidebar-foreground",
+        hostedInSidebar ? "w-full min-h-0 flex-1" : "w-60 shrink-0 border-e max-md:w-14",
+        !hostedInSidebar &&
+          compactSearchOpen &&
           "max-md:absolute max-md:inset-y-0 max-md:start-0 max-md:z-10 max-md:w-full",
       )}
     >
@@ -442,6 +486,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
         <Suspense fallback={null}>
           <T3ConnectSidebarAvatar />
         </Suspense>
+        {hostedInSidebar ? <ContextSidebarNotices /> : null}
       </SidebarFooter>
     </nav>
   );

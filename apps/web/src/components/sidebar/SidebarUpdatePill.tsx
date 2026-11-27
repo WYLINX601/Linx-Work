@@ -202,11 +202,17 @@ export async function installLocalUpdate(
   }
 }
 
-export function SidebarUpdatePill() {
-  return <SidebarUpdateControl />;
+export function SidebarUpdatePill({
+  placement = "sidebar-footer",
+}: {
+  placement?: "sidebar-footer" | "rail";
+}) {
+  return <SidebarUpdateControl placement={placement} />;
 }
 
-function SidebarUpdateControl() {
+function SidebarUpdateControl({ placement }: { placement: "sidebar-footer" | "rail" }) {
+  const isRail = placement === "rail";
+  const Container = isRail ? "div" : SidebarMenuItem;
   const state = useDesktopUpdateState();
   const gt = useGT();
   const messages = useMessages();
@@ -458,8 +464,15 @@ function SidebarUpdateControl() {
           ? { status: "downloading", percent: state.downloadPercent }
           : { status: "waiting" };
     return (
-      <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
+      <Container
+        className={
+          isRail
+            ? "grid size-9 shrink-0 place-items-center"
+            : "@container/sidebar-update ml-auto flex min-w-8 flex-1"
+        }
+      >
         <SidebarUpdateCapsule
+          placement={placement}
           run={run}
           current={everything.machines}
           local={local}
@@ -482,7 +495,7 @@ function SidebarUpdateControl() {
             : {})}
         />
         {confirmDialog}
-      </SidebarMenuItem>
+      </Container>
     );
   }
 
@@ -496,7 +509,8 @@ function SidebarUpdateControl() {
       }
       aria-disabled={isInteractionDisabled || undefined}
       className={cn(
-        "inline-flex size-8 items-center justify-center rounded-full outline-hidden ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+        "inline-flex items-center justify-center outline-hidden ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-inset",
+        isRail ? "size-9 rounded-lg" : "size-8 rounded-full",
         isInteractionDisabled ? "cursor-not-allowed" : "cursor-pointer",
         showUpdateIconState
           ? cn(
@@ -538,7 +552,7 @@ function SidebarUpdateControl() {
   );
 
   return (
-    <SidebarMenuItem className="ml-auto shrink-0">
+    <Container className={isRail ? "grid size-9 shrink-0 place-items-center" : "ml-auto shrink-0"}>
       <Popover
         handle={releaseNotesPopoverHandle}
         open={releaseNotesOpen && showReleaseNotesPopover}
@@ -554,6 +568,7 @@ function SidebarUpdateControl() {
       >
         <Tooltip disabled={showReleaseNotesPopover}>
           <TooltipTrigger
+            delay={isRail ? 150 : undefined}
             id={releaseNotesTriggerId}
             render={
               <PopoverTrigger
@@ -574,8 +589,9 @@ function SidebarUpdateControl() {
           />
           {!showReleaseNotesPopover ? (
             <TooltipPopup
-              align="center"
-              side="top"
+              align={isRail ? "end" : "center"}
+              side={isRail ? "right" : "top"}
+              sideOffset={isRail ? 8 : 4}
               variant={showUpdateDetails ? "glass" : "default"}
             >
               {idleTooltip?.detail ? (
@@ -591,7 +607,7 @@ function SidebarUpdateControl() {
         </Tooltip>
         {showReleaseNotesPopover && state ? (
           <PopoverPopup
-            align="center"
+            align={isRail ? "end" : "center"}
             aria-label={gt("Update release notes")}
             initialFocus={false}
             onKeyDownCapture={(event) => {
@@ -603,7 +619,8 @@ function SidebarUpdateControl() {
               }
             }}
             ref={releaseNotesPopupRef}
-            side="top"
+            side={isRail ? "right" : "top"}
+            {...(isRail ? { sideOffset: 8 } : {})}
             tooltipStyle
           >
             <SidebarUpdateReleaseNotes
@@ -615,6 +632,6 @@ function SidebarUpdateControl() {
         ) : null}
       </Popover>
       {confirmDialog}
-    </SidebarMenuItem>
+    </Container>
   );
 }

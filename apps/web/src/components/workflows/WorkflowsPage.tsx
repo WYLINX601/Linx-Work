@@ -133,7 +133,7 @@ export function WorkflowsPage() {
     select({ ...env, run: runId, ...toggleWorkflowPaneTab(pane, tab) });
 
   return (
-    <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
+    <SidebarInset className="h-full min-h-0 overflow-hidden overscroll-y-none">
       <div className="flex min-h-0 min-w-0 flex-1">
         {/* Below md there is room for one thing, and an open pane is that thing. */}
         <div

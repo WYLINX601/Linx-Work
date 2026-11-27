@@ -1,3 +1,4 @@
+import { useContextualThreadLocation } from "~/lib/contextualThreadLocation";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
 import { WorkLogDetails, WorkLogRow } from "./WorkLog";
 import {
@@ -139,10 +140,13 @@ export function ThreadReadLabel({
   environmentId: EnvironmentId;
   linked: boolean;
 }) {
+  const threadLocation = useContextualThreadLocation();
   const title = linked ? (
     <Link
-      to="/$environmentId/$threadId"
-      params={{ environmentId, threadId: label.threadId }}
+      {...threadLocation({
+        kind: "server",
+        threadRef: { environmentId, threadId: label.threadId },
+      })}
       className="min-w-0 truncate rounded-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-ring"
       onClick={stopRowToggle}
       onKeyDown={stopRowToggle}

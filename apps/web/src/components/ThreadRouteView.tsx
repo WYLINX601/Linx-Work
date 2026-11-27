@@ -8,8 +8,14 @@ import { Link, Navigate, useNavigate } from "@tanstack/react-router";
 import { T } from "gt-react";
 import { useEffect, useState } from "react";
 
+import { cn } from "~/lib/utils";
+
 import ChatView from "./ChatView";
-import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import {
+  BackgroundThreadContext,
+  HiddenThreadContext,
+  ThreadProjectKeyContext,
+} from "./chat/backgroundThread";
 import { Button } from "./ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "./ui/empty";
 import { SidebarInset } from "./ui/sidebar";
@@ -25,7 +31,8 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
 import {
-  buildThreadRouteParams,
+  buildDomainFallbackLocation,
+  buildThreadRouteLocation,
   isThreadRouteSnapshotAuthoritative,
   resolveThreadRouteRenderState,
   type ThreadRouteTarget,
@@ -58,9 +65,11 @@ export function useOpenThreadFamily(threadRef: ScopedThreadRef | null, missing: 
 export function ThreadRouteView({
   target,
   background = false,
+  projectKey = null,
 }: {
   target: ThreadRouteTarget;
   background?: boolean;
+  projectKey?: string | null;
 }) {
   const navigate = useNavigate();
   const draftId = target.kind === "draft" ? target.draftId : null;
@@ -156,11 +165,19 @@ export function ThreadRouteView({
     if (renderState === "missing") {
       const { clearPendingFileDropsForThread } = useSidebarPendingFileDropStore.getState();
       clearPendingFileDropsForThread(target.threadRef);
-      if (environmentHasAnyThreads && !background) {
-        void navigate({ to: "/", replace: true });
+      if ((environmentHasAnyThreads || projectKey !== null) && !background) {
+        void navigate({ ...buildDomainFallbackLocation(projectKey), replace: true });
       }
     }
-  }, [background, bootstrapComplete, environmentHasAnyThreads, navigate, renderState, target]);
+  }, [
+    background,
+    bootstrapComplete,
+    environmentHasAnyThreads,
+    navigate,
+    projectKey,
+    renderState,
+    target,
+  ]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -172,7 +189,7 @@ export function ThreadRouteView({
       )
     ) {
       // A draft whose thread is already live and hidden (mid-promotion): never mount it.
-      redirect = <Navigate to="/" replace />;
+      redirect = <Navigate {...buildDomainFallbackLocation(projectKey)} replace />;
     } else if (draftSession) {
       view = (
         <ChatView
@@ -186,13 +203,12 @@ export function ThreadRouteView({
       );
     } else if (draftRedirect && hiddenKeys.has(threadKey(draftRedirect))) {
       // Back to a promoted draft whose thread is now hidden: never mount it.
-      redirect = <Navigate to="/" replace />;
+      redirect = <Navigate {...buildDomainFallbackLocation(projectKey)} replace />;
     } else if (draftRedirect && hidingAnywhere && draftRedirectShell === null) {
       // While hiding, a thread outside the live list is judged by the server route, unmounted here.
       redirect = (
         <Navigate
-          to="/$environmentId/$threadId"
-          params={buildThreadRouteParams(draftRedirect)}
+          {...buildThreadRouteLocation({ kind: "server", threadRef: draftRedirect }, projectKey)}
           replace
         />
       );
@@ -208,21 +224,21 @@ export function ThreadRouteView({
       );
       redirect = (
         <Navigate
-          to="/$environmentId/$threadId"
-          params={buildThreadRouteParams(draftRedirect)}
+          {...buildThreadRouteLocation({ kind: "server", threadRef: draftRedirect }, projectKey)}
           replace
         />
       );
     } else {
-      redirect = <Navigate to="/" replace />;
+      redirect = <Navigate {...buildDomainFallbackLocation(projectKey)} replace />;
     }
   } else if (renderState === "unreachable") {
     view = <UnreachableEnvironmentState />;
   } else if (hiddenByTagFilter) {
-    redirect = <Navigate to="/" replace />;
+    redirect = <Navigate {...buildDomainFallbackLocation(projectKey)} replace />;
   } else if (offShellBlocked) {
     // Before the shell bootstraps, a listed visible thread can still look off-shell.
-    if (bootstrapComplete && unlistedThread !== null) redirect = <Navigate to="/" replace />;
+    if (bootstrapComplete && unlistedThread !== null)
+      redirect = <Navigate {...buildDomainFallbackLocation(projectKey)} replace />;
   } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {
     view = (
       <ChatView
@@ -236,11 +252,16 @@ export function ThreadRouteView({
 
   return (
     <SidebarInset
-      className="h-svh min-h-0 overflow-hidden overscroll-y-none md:h-dvh"
+      className={cn(
+        "isolate z-0 h-full min-h-0 overflow-hidden overscroll-y-none",
+        background && "invisible pointer-events-none",
+      )}
       inert={background}
     >
       <BackgroundThreadContext value={background}>
-        <HiddenThreadContext value={background}>{view}</HiddenThreadContext>
+        <HiddenThreadContext value={background}>
+          <ThreadProjectKeyContext value={projectKey}>{view}</ThreadProjectKeyContext>
+        </HiddenThreadContext>
       </BackgroundThreadContext>
       {background ? null : redirect}
     </SidebarInset>

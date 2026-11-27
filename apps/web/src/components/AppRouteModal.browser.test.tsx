@@ -1,15 +1,22 @@
+import { useRef, type ReactNode } from "react";
 import { redirect, useLocation } from "@tanstack/react-router";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../test/render";
 import { useCommitOnBlur } from "../hooks/useCommitOnBlur";
-import { AppRouteModal } from "./AppRouteModal";
+import { AppRouteModal, useBlurFocusedInputOnRouteLeave } from "./AppRouteModal";
 
 vi.mock("./chat/GlobalVoiceInputIndicator", () => ({ GlobalVoiceInputIndicator: () => null }));
 
 function CommitOnBlurField({ onCommit }: { onCommit: (next: string) => void }) {
   return <input aria-label="Instructions" {...useCommitOnBlur("", onCommit)} />;
+}
+
+function InlineSettings({ children }: { children: ReactNode }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  useBlurFocusedInputOnRouteLeave(containerRef);
+  return <div ref={containerRef}>{children}</div>;
 }
 
 describe("AppRouteModal", () => {
@@ -29,31 +36,36 @@ describe("AppRouteModal", () => {
   });
 
   // regression: #42075. Navigation: Back (mod+[) leaves the Settings route without closing the dialog.
-  it("commits a focused field when the route goes back", async () => {
-    const onCommit = vi.fn();
-    function SettingsRoute() {
-      const pathname = useLocation({ select: (location) => location.pathname });
-      return pathname.startsWith("/settings") ? (
-        <AppRouteModal label="Settings">
-          <CommitOnBlurField onCommit={onCommit} />
-        </AppRouteModal>
-      ) : null;
-    }
-    await using screen = await render(<SettingsRoute />, { router: "/" });
-    // The app redirects /settings, and the router skips onBeforeNavigate after a redirect.
-    screen.router!.routeTree.update({
-      beforeLoad: ({ location }: { location: { pathname: string } }) => {
-        if (location.pathname === "/settings") throw redirect({ to: "/settings/general" });
-      },
-    });
-    await screen.router!.navigate({ to: "/settings" });
+  it.each([AppRouteModal, InlineSettings])(
+    "commits a focused field when the route goes back from %s",
+    async (SettingsSurface) => {
+      const onCommit = vi.fn();
+      function SettingsRoute() {
+        const pathname = useLocation({ select: (location) => location.pathname });
+        return pathname.startsWith("/settings") ? (
+          <SettingsSurface label="Settings">
+            <CommitOnBlurField onCommit={onCommit} />
+          </SettingsSurface>
+        ) : null;
+      }
+      await using screen = await render(<SettingsRoute />, { router: "/" });
+      // The app redirects /settings, and the router skips onBeforeNavigate after a redirect.
+      screen.router!.routeTree.update({
+        beforeLoad: ({ location }: { location: { pathname: string } }) => {
+          if (location.pathname === "/settings") throw redirect({ to: "/settings/general" });
+        },
+      });
+      await screen.router!.navigate({ to: "/settings" });
 
-    await page.getByRole("textbox", { name: "Instructions" }).fill("Keep titles short");
-    screen.router!.history.back();
+      await page.getByRole("textbox", { name: "Instructions" }).fill("Keep titles short");
+      screen.router!.history.back();
 
-    await expect.element(page.getByRole("dialog", { name: "Settings" })).not.toBeInTheDocument();
-    expect(onCommit).toHaveBeenCalledWith("Keep titles short");
-  });
+      await expect
+        .element(page.getByRole("textbox", { name: "Instructions" }))
+        .not.toBeInTheDocument();
+      expect(onCommit).toHaveBeenCalledWith("Keep titles short");
+    },
+  );
 
   it("returns focus to the opener when Esc closes it", async () => {
     const opener = <button type="button">Open usage</button>;

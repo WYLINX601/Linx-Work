@@ -55,11 +55,14 @@ const state = vi.hoisted(() => ({
 }));
 
 vi.mock("react", () => ({
+  createContext: (defaultValue: unknown) => defaultValue,
+  use: (context: unknown) => context,
   useCallback: (callback: unknown) => callback,
   useMemo: (factory: () => unknown) => factory(),
   useRef: (current: unknown) => ({ current }),
 }));
 vi.mock("@tanstack/react-router", () => ({
+  useParams: () => null,
   useRouter: () => ({
     state: { location: { href: "/" }, matches: [] },
     history: { subscribe: () => () => {} },
@@ -180,7 +183,9 @@ vi.mock("../localApi", () => ({
 }));
 vi.mock("../threadRoutes", () => ({
   resolveThreadRouteRef: () => null,
+  readRouteProjectKey: () => null,
   buildThreadRouteParams: (ref: ScopedThreadRef) => ref,
+  buildContextualThreadLocation: (target: unknown) => ({ to: "/", params: target }),
 }));
 vi.mock("../components/ui/toast", () => ({
   stackedThreadToast: (toast: unknown) => toast,

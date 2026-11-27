@@ -121,6 +121,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --glass-saturation: 1.14;
   --desktop-window-right-resize-inset: 0px;
   --workspace-topbar-height: 52px;
+  --window-titlebar-height: 40px;
+  --shell-top-offset: 0px;
+  --global-nav-rail-width: 0px;
+  --mainstage-controls-top: var(--workspace-controls-top);
+  --mainstage-controls-right: var(--workspace-controls-right);
   --workspace-controls-top: 0px;
   --workspace-controls-left: calc(env(safe-area-inset-left) + 0.75rem);
   --workspace-controls-right: calc(env(safe-area-inset-right) + 0.75rem);
@@ -164,6 +169,49 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --workspace-native-controls-inset: calc(
     100vw - env(titlebar-area-width, 100vw) - env(titlebar-area-x, 0px) + 0.75rem
   );
+}
+
+/* Root scope also supplies the shell geometry to portaled controls. */
+:root:has([data-shell-chrome="workspace"]) {
+  @variant md {
+    --shell-top-offset: var(--window-titlebar-height);
+    --global-nav-rail-width: 48px;
+    --mainstage-controls-top: 0px;
+    --mainstage-controls-right: calc(env(safe-area-inset-right) + 0.75rem);
+  }
+}
+
+:root.wco:has([data-shell-chrome="workspace"]) {
+  @variant md {
+    --shell-top-offset: max(var(--window-titlebar-height), env(titlebar-area-height, 40px));
+  }
+}
+
+[data-shell-chrome="none"] {
+  --shell-top-offset: 0px;
+  --global-nav-rail-width: 0px;
+  --mainstage-controls-top: var(--workspace-controls-top);
+  --mainstage-controls-right: var(--workspace-controls-right);
+}
+
+[data-shell-chrome="workspace"] {
+  background-color: var(--sidebar);
+
+  @variant md {
+    & [data-slot="sidebar-container"][data-app-sidebar] {
+      border-top: 1px solid color-mix(in srgb, var(--sidebar-border) 80%, transparent);
+      border-left: 1px solid color-mix(in srgb, var(--sidebar-border) 80%, transparent);
+      border-top-left-radius: var(--radius-xl);
+    }
+
+    & [data-slot="sidebar-container"][data-app-sidebar] > [data-slot="sidebar-inner"] {
+      border-top-left-radius: inherit;
+    }
+  }
+}
+
+.pinned-project-favicon {
+  border-radius: 5px;
 }
 
 /* The font tokens are declared outside the inline theme so utilities reference
@@ -1879,6 +1927,29 @@ code {
 .drag-region select,
 .drag-region a {
   -webkit-app-region: no-drag;
+}
+
+@variant max-md {
+  .drag-region-mobile {
+    -webkit-app-region: drag;
+  }
+
+  .drag-region-mobile button,
+  .drag-region-mobile input,
+  .drag-region-mobile textarea,
+  .drag-region-mobile select,
+  .drag-region-mobile a,
+  .drag-region-mobile [role="button"] {
+    -webkit-app-region: no-drag;
+  }
+}
+
+@layer base {
+  @variant max-md {
+    .drag-region-mobile > * {
+      -webkit-app-region: initial;
+    }
+  }
 }
 
 /* Keep parent scrollbar styles off iframe owners to avoid WebKit resize loops: https://webkit.org/b/324485 */

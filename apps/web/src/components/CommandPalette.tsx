@@ -61,6 +61,7 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
+  BotIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -70,9 +71,11 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  FoldersIcon,
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
+  PackageIcon,
   PaletteIcon,
   RotateCcwIcon,
   SettingsIcon,
@@ -83,6 +86,7 @@ import {
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
+  UsersRoundIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
@@ -1679,6 +1683,60 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(themeEditorItem);
 
+  actionItems.push({
+    kind: "action",
+    value: "action:projects",
+    searchTerms: ["projects", "repositories", "workspaces", "folders"],
+    title: gt("Open projects"),
+    icon: <FoldersIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      await navigate({ to: "/projects" });
+    },
+  });
+
+  actionItems.push(
+    {
+      kind: "action",
+      value: "action:studio:experts",
+      searchTerms: ["ai studio", "studio", "experts", "linx experts", "persona", "snapshot"],
+      title: gt("Open AI Studio: Experts"),
+      icon: <BotIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/studio/experts" });
+      },
+    },
+    {
+      kind: "action",
+      value: "action:studio:suites",
+      searchTerms: ["ai studio", "studio", "suites", "lead", "team", "delegation"],
+      title: gt("Open AI Studio: Suites"),
+      icon: <UsersRoundIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/studio/suites" });
+      },
+    },
+    {
+      kind: "action",
+      value: "action:studio:skills",
+      searchTerms: ["ai studio", "studio", "skills", "skill packages", "linx-skill.json"],
+      title: gt("Open AI Studio: Skills"),
+      icon: <PackageIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/studio/skills" });
+      },
+    },
+    {
+      kind: "action",
+      value: "action:studio:mcp",
+      searchTerms: ["ai studio", "studio", "mcp", "mcp connections", "tools", "endpoints"],
+      title: gt("Open AI Studio: MCP connections"),
+      icon: <PlugIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/studio/mcp" });
+      },
+    },
+  );
+
   if (environments.some((environment) => environment.serverConfig !== null)) {
     actionItems.push({
       kind: "action",
@@ -1853,8 +1911,12 @@ function OpenCommandPaletteDialog(props: {
       icon: <FolderIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         await navigate({
-          to: "/projects/$projectKey",
-          params: { projectKey: contextualProjectGroup.projectKey },
+          to: "/settings/projects",
+          search: {
+            project: contextualProjectGroup.projectKey,
+            machine: undefined,
+            checkout: undefined,
+          },
         });
       },
     });

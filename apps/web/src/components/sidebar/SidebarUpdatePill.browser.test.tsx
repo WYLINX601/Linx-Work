@@ -6,6 +6,7 @@ import "~/index.css";
 import { act, render } from "../../../test/render";
 import { APP_BASE_NAME } from "../../branding";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
+import { SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
 import type { UpdateEverythingRow } from "./updateEverything.logic";
 
 const mocks = vi.hoisted(() => {
@@ -94,15 +95,33 @@ function publish(update: DesktopUpdateState | null) {
 const releaseNotes = () => document.querySelector('[aria-label="Update release notes"]');
 
 describe("SidebarUpdatePill release notes", () => {
-  it("closes when the release notes stop applying", async () => {
-    setup(nightlyUpdate(RELEASE_NOTES));
-    await using _screen = await render(<SidebarUpdatePill />);
-    await userEvent.tab();
-    await vi.waitFor(() => expect(releaseNotes()).not.toBeNull());
+  it.each(["sidebar-footer", "rail"] as const)(
+    "closes %s release notes when they stop applying",
+    async (placement) => {
+      setup(nightlyUpdate(RELEASE_NOTES));
+      await using screen = await render(
+        <div className="fixed bottom-2 left-1.5">
+          <SidebarUpdatePill placement={placement} />
+        </div>,
+      );
+      await userEvent.tab();
+      await vi.waitFor(() => expect(releaseNotes()).not.toBeNull());
+      if (placement === "rail") {
+        const trigger = screen.container.querySelector("button")!;
+        expect(screen.container.querySelector("li")).toBeNull();
+        expect(trigger.getBoundingClientRect().width).toBe(36);
+        expect(trigger.getBoundingClientRect().height).toBe(36);
+        await vi.waitFor(() =>
+          expect(releaseNotes()!.getBoundingClientRect().left).toBeGreaterThan(
+            trigger.getBoundingClientRect().right,
+          ),
+        );
+      }
 
-    await publish(nightlyUpdate([]));
-    await vi.waitFor(() => expect(releaseNotes()).toBeNull());
-  });
+      await publish(nightlyUpdate([]));
+      await vi.waitFor(() => expect(releaseNotes()).toBeNull());
+    },
+  );
 
   it("opens when release notes arrive while the trigger has keyboard focus", async () => {
     setup(nightlyUpdate([]));
@@ -140,16 +159,19 @@ describe("SidebarUpdatePill update everything", () => {
     expect(document.activeElement).not.toBe(button.element());
   });
 
-  it("returns focus to the update button after Escape", async () => {
-    setup(null, { hasUpdates: true });
-    await using screen = await render(<SidebarUpdatePill />);
-    const button = screen.getByRole("button", { name: "Update everything" });
-    await userEvent.click(button);
-    await expect.element(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+  it.each(["sidebar-footer", "rail"] as const)(
+    "returns focus to the %s update button after Escape",
+    async (placement) => {
+      setup(null, { hasUpdates: true });
+      await using screen = await render(<SidebarUpdatePill placement={placement} />);
+      const button = screen.getByRole("button", { name: "Update everything" });
+      await userEvent.click(button);
+      await expect.element(page.getByRole("button", { name: "Cancel" })).toBeVisible();
 
-    await userEvent.keyboard("{Escape}");
-    await vi.waitFor(() => expect(document.activeElement).toBe(button.element()));
-  });
+      await userEvent.keyboard("{Escape}");
+      await vi.waitFor(() => expect(document.activeElement).toBe(button.element()));
+    },
+  );
 
   it("exposes the machines as a table with each value in its column", async () => {
     const label = "DESKTOP-WORKSTATION-UPSTAIRS";
@@ -168,6 +190,36 @@ describe("SidebarUpdatePill update everything", () => {
     await expect.element(row.getByRole("cell", { name: label, exact: true })).toBeVisible();
     await expect.element(row.getByRole("cell", { name: "Claude", exact: true })).toBeVisible();
   });
+});
+
+it("keeps the rail countdown compact and exposes Later to its right", async () => {
+  setup(null);
+  const now = 1_800_000_000_000;
+  using _now = vi.spyOn(Date, "now").mockReturnValue(now);
+  await using screen = await render(
+    <div className="fixed bottom-2 left-1.5">
+      <SidebarUpdateCapsule
+        placement="rail"
+        run={{ localVersion: "0.1.23", phase: "countdown", restartAt: now + 15_000, machines: [] }}
+        current={[]}
+        local={{ status: "waiting" }}
+        icon={null}
+      />
+    </div>,
+  );
+  const trigger = screen.getByRole("button", { name: "Restart in 15s" });
+  expect(trigger.element().getBoundingClientRect().width).toBe(36);
+  expect(trigger.element().getBoundingClientRect().height).toBe(36);
+  await userEvent.click(trigger);
+  const later = page.getByRole("button", { name: "Later", exact: true });
+  await expect.element(later).toBeVisible();
+  await vi.waitFor(() =>
+    expect(later.element().getBoundingClientRect().left).toBeGreaterThan(
+      trigger.element().getBoundingClientRect().right,
+    ),
+  );
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(document.activeElement).toBe(trigger.element()));
 });
 
 describe("SidebarUpdatePill manual updates", () => {

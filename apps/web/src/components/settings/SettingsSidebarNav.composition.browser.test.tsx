@@ -3,7 +3,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { AppRouteModal } from "../AppRouteModal";
-import { SidebarProvider } from "../ui/sidebar";
+import { Sidebar, SidebarProvider, SidebarTrigger } from "../ui/sidebar";
 import { SettingsSidebarNav } from "./SettingsSidebarNav";
 import { settingsNavGroups, SETTINGS_SECTION_LABELS } from "./settingsSearch";
 
@@ -14,6 +14,7 @@ vi.mock("./useAvailableSettingsSearchItems", () => ({
   useHasSecretProvidersEnvironment: () => false,
 }));
 vi.mock("../chat/GlobalVoiceInputIndicator", () => ({ GlobalVoiceInputIndicator: () => null }));
+vi.mock("../shell/ContextSidebarNoticeFooter", () => ({ ContextSidebarNotices: () => null }));
 
 it("ignores composing keys in the search", async () => {
   await using screen = await render(
@@ -148,4 +149,37 @@ it.each([1280, 390])("names each group by a heading outside it at %ipx wide", as
     expect(heading?.tagName, `the group starting at ${first} has no heading`).toBe("H3");
   }
   expect(page.getByRole("tree").query()).toBeNull();
+});
+
+it.each([
+  { key: "/", code: "Slash" },
+  { key: "f", code: "KeyF", ctrlKey: true },
+])("expands the hosted sidebar before focusing search with $key", async (shortcut) => {
+  await page.viewport(1280, 800);
+  await using _screen = await render(
+    <SidebarProvider defaultOpen={false}>
+      <SidebarTrigger />
+      <Sidebar collapsible="offcanvas">
+        <SettingsSidebarNav pathname="/settings/general" hostedInSidebar />
+      </Sidebar>
+    </SidebarProvider>,
+    { router: "/settings/general" },
+  );
+  const search = page.getByRole("combobox", { name: "Search settings" });
+  const openSearch = () =>
+    act(() =>
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { ...shortcut, bubbles: true, cancelable: true }),
+      ),
+    );
+  await openSearch();
+  await expect.element(search).toHaveFocus();
+  await search.fill("theme");
+  await userEvent.click(page.getByRole("button", { name: "Toggle Sidebar" }));
+  await expect.element(search).not.toHaveFocus();
+  await openSearch();
+  await expect.element(search).toHaveFocus();
+  expect((search.element() as HTMLInputElement).selectionStart).toBe(0);
+  expect((search.element() as HTMLInputElement).selectionEnd).toBe(5);
+  expect(document.querySelector('[data-workspace-area="settings-nav"]')).toBeNull();
 });

@@ -1,5 +1,7 @@
 import { T } from "gt-react";
-import { type ReactNode } from "react";
+import { type ReactNode, use } from "react";
+
+import { HiddenThreadContext } from "./chat/backgroundThread";
 
 import { Sheet, SheetHeader, SheetPopup, SheetTitle } from "./ui/sheet";
 
@@ -9,21 +11,22 @@ export function RightPanelSheet(props: {
   open: boolean;
   onClose: () => void;
 }) {
+  const hidden = use(HiddenThreadContext);
   return (
     <Sheet
-      open={props.open}
+      open={props.open && !hidden}
       onOpenChange={(open) => {
-        if (!open) {
+        if (!open && !hidden) {
           props.onClose();
         }
       }}
     >
       <SheetPopup
-        transitionDurationMs={props.animationDurationMs}
+        transitionDurationMs={hidden ? 0 : props.animationDurationMs}
         side="right"
         showCloseButton={false}
         keepMounted
-        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 wco:mt-(--workspace-topbar-height) wco:h-[calc(100%-var(--workspace-topbar-height))] wco:max-h-[calc(100%-var(--workspace-topbar-height))]"
+        className="w-[min(42vw,28rem)] min-w-80 max-w-[28rem] max-[760px]:w-[min(88vw,24rem)] max-[760px]:min-w-0 md:mt-(--shell-top-offset) md:h-[calc(100%-var(--shell-top-offset))] md:max-h-[calc(100%-var(--shell-top-offset))] max-md:wco:mt-(--workspace-topbar-height) max-md:wco:h-[calc(100%-var(--workspace-topbar-height))] max-md:wco:max-h-[calc(100%-var(--workspace-topbar-height))]"
       >
         <SheetHeader className="sr-only">
           <SheetTitle>

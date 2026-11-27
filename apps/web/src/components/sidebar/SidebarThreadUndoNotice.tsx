@@ -21,8 +21,7 @@ const SHORT_SUMMARY = {
   Discarded: msg("{count, plural, =1 {Discarded,} other {Discarded {count},}}"),
 };
 
-/** Fills the free space in the sidebar footer's utility row, so it never moves or covers the list. */
-export function SidebarThreadUndoNotice() {
+export function SidebarThreadUndoNotice({ asMenuItem = true }: { asMenuItem?: boolean }) {
   const notice = useThreadUndoNotice((state) => state.notice);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const m = useMessages();
@@ -34,13 +33,10 @@ export function SidebarThreadUndoNotice() {
   if (summary && summary !== shownSummary) setShownSummary(summary);
   const text = summary ?? shownSummary;
   if (!text) return null;
+  const Container = asMenuItem ? SidebarMenuItem : "div";
 
   return (
-    <SidebarMenuItem
-      className="@container flex min-w-0 flex-1"
-      aria-hidden={!summary}
-      inert={!summary}
-    >
+    <Container className="@container flex min-w-0 flex-1" aria-hidden={!summary} inert={!summary}>
       <div
         onTransitionEnd={(event) => {
           if (!summary && event.target === event.currentTarget) setShownSummary(null);
@@ -63,6 +59,6 @@ export function SidebarThreadUndoNotice() {
         </InlineButton>
         <span>{text}</span>
       </div>
-    </SidebarMenuItem>
+    </Container>
   );
 }

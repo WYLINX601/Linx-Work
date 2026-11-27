@@ -1,24 +1,21 @@
-import { createFileRoute } from "@tanstack/react-router";
-import { useGT } from "gt-react";
-
-import { LinxExpertsSettings } from "../components/settings/LinxExpertsSettings";
-import { useSettingsScope } from "../components/settings/SettingsScopeContext";
-
-function SettingsExpertsRoute() {
-  const { environment, scope } = useSettingsScope();
-  const gt = useGT();
-  if (!environment) {
-    return (
-      <p className="p-8 text-sm text-muted-foreground">
-        {scope.kind === "environment"
-          ? gt("Reconnect {label} to manage its Linx experts.", { label: scope.label })
-          : gt("Connect an environment to manage Linx experts.")}
-      </p>
-    );
-  }
-  return <LinxExpertsSettings environmentId={environment.environmentId} />;
-}
+import { EnvironmentId } from "@t3tools/contracts";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/_chat/settings/experts")({
-  component: SettingsExpertsRoute,
+  validateSearch: (raw: Record<string, unknown>): { readonly environmentId?: EnvironmentId } =>
+    typeof raw.environmentId === "string" && raw.environmentId.trim().length > 0
+      ? { environmentId: EnvironmentId.make(raw.environmentId.trim()) }
+      : {},
+  beforeLoad: ({ search }) => {
+    const environment =
+      search.environmentId ??
+      (typeof search.machine === "string" && search.machine.trim().length > 0
+        ? search.machine.trim()
+        : undefined);
+    throw redirect({
+      to: "/studio/experts",
+      search: environment ? { environment } : {},
+      replace: true,
+    });
+  },
 });

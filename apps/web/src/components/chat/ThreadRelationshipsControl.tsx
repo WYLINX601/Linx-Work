@@ -62,7 +62,7 @@ import { useRef, useState, type ReactNode } from "react";
 import type { MessageResolver } from "~/i18n/messages";
 
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
-import { buildThreadRouteParams } from "../../threadRoutes";
+import { useContextualThreadLocation } from "../../lib/contextualThreadLocation";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import { useLinkedThreadOpener } from "../../state/linkedThreadView";
 import {
@@ -390,6 +390,7 @@ function DelegatedFromRow(props: {
 }) {
   const gt = useGT();
   const navigate = useNavigate();
+  const threadLocation = useContextualThreadLocation();
   const router = useRouter();
   const { delegatedFrom } = props;
   const environment = useEnvironment(delegatedFrom.environmentId);
@@ -422,10 +423,7 @@ function DelegatedFromRow(props: {
       toastManager.add({ type: "info", title: gt("The parent thread was deleted") });
       return;
     }
-    void navigate({
-      to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(parentRef),
-    });
+    void navigate(threadLocation({ kind: "server", threadRef: parentRef }));
   };
   return (
     <li className="group relative flex h-8 items-center rounded-lg">
@@ -522,6 +520,7 @@ export function ThreadRelationshipsPanel(props: {
       : null;
   const parentProjection = useQuietThreadProjection(parentRef)?.projection;
   const navigate = useNavigate();
+  const threadLocation = useContextualThreadLocation();
   const trigger = useSideThreadTrigger();
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack);
   const stopSession = useAtomCommand(threadEnvironment.stopSession);
@@ -701,10 +700,7 @@ export function ThreadRelationshipsPanel(props: {
       graph.nodes.get(threadId)?.thread ?? null,
     );
     if (routeRef.threadId === ref.threadId) return;
-    void navigate({
-      to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(routeRef),
-    });
+    void navigate(threadLocation({ kind: "server", threadRef: routeRef }));
   };
 
   // A subagent or side chat of this thread opens beside it or in its place, as the click asks.
@@ -714,10 +710,7 @@ export function ThreadRelationshipsPanel(props: {
       panelRef: ref,
       intent,
       navigate: (threadRef) =>
-        void navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(threadRef),
-        }),
+        void navigate(threadLocation({ kind: "server", threadRef: threadRef })),
     });
   };
 

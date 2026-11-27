@@ -49,7 +49,11 @@ import { peekT3ProjectFile, readT3ProjectFile } from "../lib/t3ProjectFileDefaul
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
-import { resolveThreadRouteTarget } from "../threadRoutes";
+import {
+  buildThreadRouteLocation,
+  readRouteProjectKey,
+  resolveThreadRouteTarget,
+} from "../threadRoutes";
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { getClientSettings, useClientSettings } from "./useSettings";
 import { getLocalStorageItem, useLocalStorage } from "./useLocalStorage";
@@ -141,6 +145,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       envMode?: DraftThreadEnvMode;
       startFromOrigin?: boolean;
       replace?: boolean;
+      routeProjectKey?: string | null;
       /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
       prompt?: string;
     },
@@ -309,6 +314,21 @@ export function createNewThreadHandler(router: AnyRouter) {
     const logicalProjectKey = project
       ? deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings)
       : scopedProjectKey(projectRef);
+    const activeRouteProjectKey =
+      options?.routeProjectKey === undefined
+        ? readRouteProjectKey(router.state.matches.at(-1)?.params ?? {})
+        : options.routeProjectKey;
+    const groupedProjectKey = project
+      ? deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings, {
+          groupScratchProjects: true,
+        })
+      : logicalProjectKey;
+    const routeProjectKey =
+      activeRouteProjectKey === logicalProjectKey || activeRouteProjectKey === groupedProjectKey
+        ? activeRouteProjectKey
+        : null;
+    const draftLocation = (draftId: DraftId) =>
+      buildThreadRouteLocation({ kind: "draft", draftId }, routeProjectKey);
     const hasBranchOption = options?.branch !== undefined;
     const hasWorktreePathOption = options?.worktreePath !== undefined;
     const hasEnvModeOption = options?.envMode !== undefined;
@@ -399,13 +419,13 @@ export function createNewThreadHandler(router: AnyRouter) {
         const routeTargetAfterWrites = getCurrentRouteTarget();
         if (
           routeTargetAfterWrites?.kind === "draft" &&
-          routeTargetAfterWrites.draftId === emptyStoredDraftThread.draftId
+          routeTargetAfterWrites.draftId === emptyStoredDraftThread.draftId &&
+          readRouteProjectKey(router.state.matches.at(-1)?.params ?? {}) === routeProjectKey
         ) {
           return opened;
         }
         await router.navigate({
-          to: "/draft/$draftId",
-          params: { draftId: emptyStoredDraftThread.draftId },
+          ...draftLocation(emptyStoredDraftThread.draftId),
           replace: options?.replace ?? false,
         });
         return opened;
@@ -435,10 +455,16 @@ export function createNewThreadHandler(router: AnyRouter) {
         ...pickExplicitWorkspaceOptions(options),
       });
       seedPrompt(currentRouteTarget.draftId);
-      return Promise.resolve({
+      const opened = {
         draftId: currentRouteTarget.draftId,
         threadId: latestActiveDraftThread.threadId,
-      });
+      };
+      if (readRouteProjectKey(router.state.matches.at(-1)?.params ?? {}) !== routeProjectKey) {
+        return router
+          .navigate({ ...draftLocation(opened.draftId), replace: options?.replace ?? false })
+          .then(() => opened);
+      }
+      return Promise.resolve(opened);
     }
 
     const draftId = newDraftId();
@@ -465,8 +491,7 @@ export function createNewThreadHandler(router: AnyRouter) {
       seedPrompt(draftId);
       defaultEnvMode?.applyProjectFile(draftId);
       await router.navigate({
-        to: "/draft/$draftId",
-        params: { draftId },
+        ...draftLocation(draftId),
         replace: options?.replace ?? false,
       });
       return { draftId, threadId };

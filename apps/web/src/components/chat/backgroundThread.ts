@@ -8,3 +8,6 @@ export const BackgroundThreadContext = createContext(false);
 
 /** True only for a thread kept mounted out of sight under Settings or Usage. */
 export const HiddenThreadContext = createContext(false);
+
+/** The project route owning this chat, including while a system page is in front. */
+export const ThreadProjectKeyContext = createContext<string | null>(null);

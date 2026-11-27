@@ -28,7 +28,7 @@ const testState = vi.hoisted(() => {
   const router = {
     state: {
       location: { href: "/" },
-      matches: [{ params: {} }],
+      matches: [{ params: {} as Record<string, string> }],
     },
     navigate: vi.fn(async (request: { readonly params: { readonly draftId: string } }) => {
       router.state.location.href = `/draft/${request.params.draftId}`;
@@ -72,6 +72,7 @@ const testState = vi.hoisted(() => {
       draftSession = { ...draftSession, branch, environmentSelection: "manual" };
     },
     draftStore,
+    groupedProjectKey: "remote-project",
     get projectFileRead() {
       return projectFileRead;
     },
@@ -113,6 +114,7 @@ const testState = vi.hoisted(() => {
         defaultRuntimeMode: "full-access",
       };
       router.state.location.href = "/";
+      router.state.matches = [{ params: {} }];
       router.navigate.mockClear();
       draftStore.setDraftThreadContext.mockClear();
       draftStore.setLogicalProjectDraftThreadId.mockClear();
@@ -223,7 +225,11 @@ vi.mock("../lib/utils", () => ({
   newThreadId: () => "thread-delayed",
 }));
 vi.mock("@t3tools/client-runtime/state/project-grouping", () => ({
-  deriveLogicalProjectKeyFromSettings: () => "remote-project",
+  deriveLogicalProjectKeyFromSettings: (
+    _project: unknown,
+    _settings: unknown,
+    options?: { groupScratchProjects?: boolean },
+  ) => (options?.groupScratchProjects ? testState.groupedProjectKey : "remote-project"),
   getProjectOrderKey: () => "remote-project",
   selectProjectGroupingSettings: () => ({}),
 }));
@@ -252,7 +258,8 @@ vi.mock("../state/server", () => ({
   environmentServerConfigsAtom: {},
   primaryServerSettingsAtom: "primary-settings",
 }));
-vi.mock("../threadRoutes", () => ({
+vi.mock("../threadRoutes", async (original) => ({
+  ...(await original<typeof import("../threadRoutes")>()),
   resolveThreadRouteTarget: () => testState.openDraftRoute,
 }));
 vi.mock("../uiStateStore", () => ({
@@ -345,6 +352,28 @@ describe.each([
     expect(testState.draftStore.setDraftThreadContext).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { current: "remote-project", override: undefined, expected: "remote-project" },
+    { current: "another-project", override: undefined, expected: null },
+    { current: "another-project", override: "remote-project", expected: "remote-project" },
+    { current: "remote-project", override: null, expected: null },
+  ])(
+    "keeps the target project boundary for $current / $override",
+    async ({ current, override, expected }) => {
+      testState.reset(draft);
+      testState.router.state.matches = [{ params: { projectKey: current } }];
+      const opened = await useNewThreadHandler()(
+        { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        override === undefined ? {} : { routeProjectKey: override },
+      );
+      expect(testState.router.navigate).toHaveBeenCalledWith({
+        to: expected ? "/projects/$projectKey/draft/$draftId" : "/draft/$draftId",
+        params: { draftId: opened?.draftId, ...(expected ? { projectKey: expected } : {}) },
+        replace: false,
+      });
+    },
+  );
+
   it("sets the prompt before the draft shows", async () => {
     testState.reset(draft);
     const opened = await useNewThreadHandler()(
@@ -363,6 +392,51 @@ describe.each([
 });
 
 describe("useNewThreadHandler", () => {
+  it.each([true, false])(
+    "reuses the open empty draft while changing its route prefix (stored=%s)",
+    async (isStored) => {
+      testState.reset(
+        isStored
+          ? {
+              draftId: "draft-open",
+              threadId: "thread-open",
+              environmentId: "environment-ssh",
+              promotedTo: null,
+            }
+          : null,
+      );
+      testState.openEmptyDraft("draft-open");
+      await useNewThreadHandler()(
+        { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        { routeProjectKey: "remote-project" },
+      );
+      expect(testState.router.navigate).toHaveBeenCalledWith({
+        to: "/projects/$projectKey/draft/$draftId",
+        params: { projectKey: "remote-project", draftId: "draft-open" },
+        replace: false,
+      });
+    },
+  );
+
+  it("keeps the grouped Scratch route when its physical draft key differs", async () => {
+    testState.reset(null);
+    testState.groupedProjectKey = "scratch-group";
+    try {
+      testState.router.state.matches = [{ params: { projectKey: "scratch-group" } }];
+      const opened = await useNewThreadHandler()({
+        environmentId: "environment-ssh",
+        projectId: "project-remote",
+      } as never);
+      expect(testState.router.navigate).toHaveBeenCalledWith({
+        to: "/projects/$projectKey/draft/$draftId",
+        params: { projectKey: "scratch-group", draftId: opened?.draftId },
+        replace: false,
+      });
+    } finally {
+      testState.groupedProjectKey = "remote-project";
+    }
+  });
+
   it("seeds the prompt into the empty draft that is already open", async () => {
     testState.reset(null);
     testState.openEmptyDraft("draft-open");

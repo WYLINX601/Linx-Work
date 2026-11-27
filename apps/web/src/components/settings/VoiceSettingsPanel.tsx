@@ -483,7 +483,9 @@ function DictionaryEditor(props: {
                       event.stopPropagation();
                       // Unmounting the focused input lets the dialog move focus to a control whose
                       // tooltip would swallow the next Esc; the surface keeps Esc closing Settings.
-                      event.currentTarget.closest<HTMLElement>("[data-app-modal]")?.focus();
+                      event.currentTarget
+                        .closest<HTMLElement>("[data-app-modal], [data-workspace-area]")
+                        ?.focus();
                       setAliasDraft(null);
                     }
                     if (event.key !== "Enter") return;

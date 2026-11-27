@@ -81,6 +81,7 @@ export function SidebarUpdateCapsule({
   local,
   icon,
   onRestart,
+  placement = "sidebar-footer",
 }: {
   readonly run: UpdateEverythingRun;
   /** Every server as it is now, to rebuild the retry of a row restored after a relaunch. */
@@ -88,7 +89,9 @@ export function SidebarUpdateCapsule({
   readonly local: UpdateRunLocalState;
   readonly icon: ReactNode;
   readonly onRestart?: () => Promise<void>;
+  readonly placement?: "sidebar-footer" | "rail";
 }) {
+  const isRail = placement === "rail";
   const machines = useUpdateRunMachineViews(run, current);
   const hasActiveMachine = machines.some(
     ({ status }) => status !== "done" && status !== "failed" && status !== "waiting",
@@ -126,10 +129,15 @@ export function SidebarUpdateCapsule({
     <Popover>
       <div
         className={cn(
-          "relative ml-auto flex h-8 w-8 shrink-0 items-center justify-end rounded-full bg-sidebar-control-surface text-sidebar-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none",
-          restartSeconds === null
-            ? "@min-[5rem]/sidebar-update:w-full"
-            : "@min-[12rem]/sidebar-update:w-full",
+          "relative flex shrink-0 items-center bg-sidebar-control-surface text-sidebar-foreground",
+          isRail
+            ? "size-9 justify-center rounded-lg"
+            : cn(
+                "ml-auto h-8 w-8 justify-end rounded-full transition-[width] duration-200 ease-out motion-reduce:transition-none",
+                restartSeconds === null
+                  ? "@min-[5rem]/sidebar-update:w-full"
+                  : "@min-[12rem]/sidebar-update:w-full",
+              ),
           view.tone === "slow" && "ring-1 ring-warning/40 ring-inset",
           view.tone === "failed" && "ring-1 ring-destructive/40 ring-inset",
         )}
@@ -141,14 +149,17 @@ export function SidebarUpdateCapsule({
               aria-label={
                 view.slow ? `${view.label} ${view.slow.status} ${view.slow.elapsed}` : view.label
               }
-              className="absolute inset-0 cursor-pointer rounded-full outline-hidden ring-ring hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset"
+              className={cn(
+                "absolute inset-0 cursor-pointer outline-hidden ring-ring hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset",
+                isRail ? "rounded-lg" : "rounded-full",
+              )}
             />
           }
         />
         <span
           className={cn(
             "pointer-events-none relative hidden min-w-0 flex-1 truncate pl-3 text-xs transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none",
-            expandedControlClassName,
+            !isRail && expandedControlClassName,
           )}
         >
           <span className={cn(view.tone === "failed" && "text-destructive")}>{view.label}</span>
@@ -156,7 +167,7 @@ export function SidebarUpdateCapsule({
             <span className="text-warning tabular-nums"> {view.slow.elapsed}</span>
           ) : null}
         </span>
-        {view.action !== null ? (
+        {!isRail && view.action !== null ? (
           <button
             type="button"
             className={cn(
@@ -170,19 +181,30 @@ export function SidebarUpdateCapsule({
         ) : null}
         <span
           className={cn(
-            "pointer-events-none relative grid size-8 shrink-0 place-items-center",
-            view.action !== null &&
+            "pointer-events-none relative grid shrink-0 place-items-center",
+            isRail ? "size-9" : "size-8",
+            !isRail &&
+              view.action !== null &&
               (restartSeconds === null
                 ? "@min-[5rem]/sidebar-update:hidden"
                 : "@min-[12rem]/sidebar-update:hidden"),
             restartSeconds !== null &&
-              "rounded-full text-xs font-medium tabular-nums ring-1 ring-current/22 ring-inset",
+              cn(
+                "font-medium tabular-nums ring-1 ring-current/22 ring-inset",
+                isRail ? "rounded-lg text-3xs" : "rounded-full text-xs",
+              ),
           )}
         >
           {restartSeconds !== null ? m(msg("{seconds}s", { seconds: restartSeconds })) : icon}
         </span>
       </div>
-      <PopoverPopup side="top" align="end" padding="compact" width="sm">
+      <PopoverPopup
+        side={isRail ? "right" : "top"}
+        align="end"
+        {...(isRail ? { sideOffset: 8 } : {})}
+        padding="compact"
+        width="sm"
+      >
         <div className="flex flex-col gap-1 text-xs">
           {run.localVersion !== null ? (
             <div className="flex items-center justify-between gap-3">

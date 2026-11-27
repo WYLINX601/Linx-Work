@@ -1,3 +1,4 @@
+import { getClientSettings } from "../../hooks/useSettings";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -26,7 +27,11 @@ import type { buildMessageContext } from "../../lib/composerContextRecords";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { threadEnvironment } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
-import { buildThreadRouteParams } from "../../threadRoutes";
+import { useContextualThreadLocation } from "../../lib/contextualThreadLocation";
+import {
+  deriveLogicalProjectKeyFromSettings,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
 import { DEFAULT_INTERACTION_MODE } from "../../types";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
@@ -81,6 +86,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     setThreadError,
   } = input;
   const navigate = useNavigate();
+  const threadLocation = useContextualThreadLocation();
   const startThreadTurn = useOrchestrationCommand(threadEnvironment.startTurn, {
     reportFailure: false,
   });
@@ -121,6 +127,11 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
     readonly isCurrentSend: () => boolean;
     readonly draftChangedDuringPreparation: () => boolean;
   }) => {
+    const targetProjectKey = deriveLogicalProjectKeyFromSettings(
+      project,
+      selectProjectGroupingSettings(getClientSettings()),
+      { groupScratchProjects: true },
+    );
     const { attachments: attachmentsSnapshot, messageText } = sendSnapshot;
     const failedSelections: ModelSelection[] = [];
     let clearedDraft = false;
@@ -215,8 +226,10 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
             },
             openThread: (threadId) =>
               void navigate({
-                to: "/$environmentId/$threadId",
-                params: buildThreadRouteParams(scopeThreadRef(environmentId, threadId)),
+                ...threadLocation(
+                  { kind: "server", threadRef: scopeThreadRef(environmentId, threadId) },
+                  targetProjectKey,
+                ),
               }),
           });
           if (started) startedCount += 1;
@@ -301,7 +314,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                   return;
                 }
                 restoreFailedDraft();
-                void navigate({ to: "/draft/$draftId", params: { draftId } });
+                void navigate(threadLocation({ kind: "draft", draftId }, targetProjectKey));
                 toastManager.close(recoveryToastId);
               },
             },

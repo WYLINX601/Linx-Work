@@ -6,7 +6,11 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { canSnooze, threadWokeAt } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  canSnooze,
+  effectiveSnoozed,
+  threadWokeAt,
+} from "@t3tools/client-runtime/state/thread-settled";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import {
   AuthOrchestrationOperateScope,
@@ -46,6 +50,7 @@ import {
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentThreadRefs,
   readProject,
+  readProjects,
   readThreadShell,
   readThreadShells,
 } from "../state/entities";
@@ -55,10 +60,22 @@ import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
-import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
+import {
+  buildDomainFallbackLocation,
+  buildThreadRouteLocation,
+  readRouteProjectKey,
+  resolveThreadRouteRef,
+} from "../threadRoutes";
+import { contextualThreadLocation } from "../lib/contextualThreadLocation";
+import {
+  deriveLogicalProjectKeyFromSettings,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
+import { sortThreads } from "@t3tools/client-runtime/state/thread-sort";
+import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
-import { useClientSettings } from "./useSettings";
+import { getClientSettings, useClientSettings } from "./useSettings";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { showThreadUndoNotice } from "./showThreadUndoNotice";
 import { useAtomCommand } from "../state/use-atom-command";
@@ -386,7 +403,51 @@ export function useThreadActions() {
     return resolveThreadRouteRef(currentRouteParams);
   };
 
-  const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
+  const getCurrentRouteProjectKey = () =>
+    readRouteProjectKey(router.state.matches.at(-1)?.params ?? {});
+  const projectFallback = (
+    projectKey: string,
+    target: ScopedThreadRef,
+    deletedThreadKeys?: ReadonlySet<string>,
+  ) => {
+    const settings = selectProjectGroupingSettings(getClientSettings());
+    const members = readProjects().filter(
+      (project) =>
+        deriveLogicalProjectKeyFromSettings(project, settings, { groupScratchProjects: true }) ===
+        projectKey,
+    );
+    const now = new Date().toISOString();
+    const delegatedUnderParent = readDelegatedUnderParent();
+    const candidates = readThreadShells().filter((thread) => {
+      const ref = scopeThreadRef(thread.environmentId, thread.id);
+      return (
+        members.some(
+          (project) =>
+            project.environmentId === thread.environmentId && project.id === thread.projectId,
+        ) &&
+        scopedThreadKey(ref) !== scopedThreadKey(target) &&
+        !deletedThreadKeys?.has(scopedThreadKey(ref)) &&
+        thread.archivedAt == null &&
+        thread.settledOverride !== "settled" &&
+        !effectiveSnoozed(thread, { now }) &&
+        !isShownUnderParent(ref, thread.lineage, delegatedUnderParent) &&
+        !(
+          thread.environmentId === target.environmentId &&
+          thread.lineage.sideChat === true &&
+          thread.lineage.parentThreadId === target.threadId
+        )
+      );
+    });
+    const next = sortThreads(candidates, sidebarThreadSortOrder)[0];
+    return next ? scopeThreadRef(next.environmentId, next.id) : null;
+  };
+
+  const unarchiveThread = async (
+    target: ScopedThreadRef,
+    opts: { navigate?: boolean; routeProjectKey?: string | null } = {},
+  ) => {
+    const routeProjectKey =
+      opts.routeProjectKey === undefined ? getCurrentRouteProjectKey() : opts.routeProjectKey;
     ThreadUndo.invalidate("archive", scopedThreadKey(target));
     const result = await unarchiveThreadMutation({
       environmentId: target.environmentId,
@@ -399,8 +460,7 @@ export function useThreadActions() {
     if (opts.navigate) {
       return settlePromise(() =>
         router.navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(target),
+          ...contextualThreadLocation({ kind: "server", threadRef: target }, routeProjectKey),
         }),
       );
     }
@@ -423,6 +483,7 @@ export function useThreadActions() {
     }
 
     const requestingRouteHref = router.state.location.href;
+    const routeProjectKey = getCurrentRouteProjectKey();
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToDraft =
       currentRouteThreadRef?.threadId === threadRef.threadId &&
@@ -446,14 +507,23 @@ export function useThreadActions() {
     showThreadUndoNotice({
       action: "Archived",
       claim: action,
-      undo: () => unarchiveThread(threadRef, { navigate: shouldNavigateToDraft }),
+      undo: () => unarchiveThread(threadRef, { navigate: shouldNavigateToDraft, routeProjectKey }),
       failureTitle: m(msg("Failed to undo archive")),
     });
 
     if (shouldNavigateToDraft && router.state.location.href === requestingRouteHref) {
-      const navigationResult = await settlePromise(() =>
-        handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId)),
-      );
+      const navigationResult = await settlePromise(async () => {
+        if (routeProjectKey) {
+          const fallback = projectFallback(routeProjectKey, threadRef);
+          await router.navigate(
+            fallback
+              ? buildThreadRouteLocation({ kind: "server", threadRef: fallback }, routeProjectKey)
+              : buildDomainFallbackLocation(routeProjectKey),
+          );
+        } else {
+          await handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId));
+        }
+      });
       if (navigationResult._tag === "Failure") {
         return navigationResult;
       }
@@ -608,6 +678,10 @@ export function useThreadActions() {
       });
     }
 
+    const routeProjectKey = getCurrentRouteProjectKey();
+    const projectFallbackRef = routeProjectKey
+      ? projectFallback(routeProjectKey, threadRef, opts.deletedThreadKeys)
+      : null;
     const deletedThreadIds = deletedIds ?? new Set<ThreadId>();
     const currentRouteThreadRef = getCurrentRouteThreadRef();
     const shouldNavigateToFallback =
@@ -655,19 +729,25 @@ export function useThreadActions() {
     clearDeletedThreadPanelState(threadRef);
 
     if (shouldNavigateToFallback && !navigatedDuringDelete) {
-      const fallbackThread = fallbackThreadId
-        ? readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId))
-        : null;
+      const fallbackRef = routeProjectKey
+        ? projectFallbackRef
+        : fallbackThreadId
+          ? scopeThreadRef(threadRef.environmentId, fallbackThreadId)
+          : null;
+      const fallbackThread = fallbackRef ? readThreadShell(fallbackRef) : null;
       await navigateAfterThreadDeletion(() =>
         fallbackThread
           ? router.navigate({
-              to: "/$environmentId/$threadId",
-              params: buildThreadRouteParams(
-                scopeThreadRef(fallbackThread.environmentId, fallbackThread.id),
+              ...buildThreadRouteLocation(
+                {
+                  kind: "server",
+                  threadRef: scopeThreadRef(fallbackThread.environmentId, fallbackThread.id),
+                },
+                routeProjectKey,
               ),
               replace: true,
             })
-          : router.navigate({ to: "/", replace: true }),
+          : router.navigate({ ...buildDomainFallbackLocation(routeProjectKey), replace: true }),
       );
     }
 

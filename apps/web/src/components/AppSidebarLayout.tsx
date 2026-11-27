@@ -41,17 +41,18 @@ import {
 } from "../panelAnimations";
 import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
-import ThreadSidebar from "./Sidebar";
-import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
+import { ContextSidebarHost } from "./shell/ContextSidebarHost";
+import { GlobalNavigationRail } from "./shell/GlobalNavigationRail";
+import { WindowTitlebar } from "./shell/WindowTitlebar";
+import { resolveContextSidebarMode } from "./shell/domainNavigation";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
-import type { SidebarRouteReveal } from "./sidebar/routeReveal";
 import { useSidebarStageBackdropVariant } from "./SidebarStageBackdrop";
 import {
   clampThreadSidebarWidth,
   resolveInitialThreadSidebarWidth,
   resolveThreadSidebarMaximumWidth,
-  resolveThreadSidebarMinimumWidth,
   THREAD_MAIN_CONTENT_MIN_WIDTH,
+  THREAD_SIDEBAR_MIN_WIDTH,
   THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
 } from "./threadSidebarWidth";
 import {
@@ -200,28 +201,6 @@ function registerWorkspaceFocusCommands(router: AnyRouter): () => void {
   };
 }
 
-// Escape leaves the pull requests page when no scope (a selection, a dialog,
-// a drag) claimed it, so it observes after every other scope.
-function registerPullRequestsEscapeCommand(router: AnyRouter): () => void {
-  return registerCommands(
-    {},
-    {
-      observe: (event, consumed) => {
-        if (consumed || event.repeat || event.isComposing || event.key !== "Escape") return;
-        if (router.state.location.pathname !== "/pull-requests") return;
-        event.preventDefault();
-        const activeElement = document.activeElement;
-        if (activeElement instanceof HTMLElement) activeElement.blur();
-        if (router.state.location.state.__TSR_index !== 0) {
-          window.history.back();
-          return;
-        }
-        void router.navigate({ to: "/" });
-      },
-    },
-  );
-}
-
 const MODIFIER_KEYS = new Set(["Alt", "Control", "Meta", "Shift"]);
 
 // A held key undoes once. Module state: undoing an archive navigates, and the
@@ -303,7 +282,6 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): () 
     registerThreadUndoCommands(router, readSidebarVisible),
     registerNavigationHistoryCommands(router),
     registerWorkspaceFocusCommands(router),
-    registerPullRequestsEscapeCommand(router),
     registerMenuAction("open-settings", () => {
       if (!/^\/settings(\/|$)/.test(router.state.location.pathname))
         void router.navigate({ to: "/settings" });
@@ -314,26 +292,18 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): () 
   };
 }
 
-function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
-  const gt = useGT();
+function AppShellCommandHost({ showSidebar }: { readonly showSidebar: boolean }) {
   const router = useRouter();
   const usagePageOpen = useLocation({ select: (location) => location.pathname === "/usage" });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const { toggleSidebar } = useSidebar();
-  const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
-  const isSidebarVisible = useSidebarVisibility();
-  const environmentIdentificationMode = useEnvironmentIdentificationMode();
-  const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
-  const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.toggle", {
-    context: { usagePageOpen },
-  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener that toggles the sidebar on its shortcut
   useEffect(() => {
     // A hidden sidebar would still save the toggle, so the shortcut does nothing without one.
     if (!showSidebar) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || usagePageOpen) return;
       if (
         event.target instanceof HTMLElement &&
         event.target.closest("[data-keybinding-capture]")
@@ -368,7 +338,7 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
 
     window.addEventListener("keydown", onKeyDown, true);
     const unsubscribe = window.desktopBridge?.onMenuAction((action) => {
-      if (action === "sidebar.toggle") toggleSidebar();
+      if (action === "sidebar.toggle" && !usagePageOpen) toggleSidebar();
     });
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
@@ -379,41 +349,137 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
   // The control lives as long as the shell, so it carries the shell's commands. Created
   // once so re-renders never re-register them.
   const [appShellCommandsRef] = useState(
-    () => (node: HTMLDivElement | null) =>
+    () => (node: HTMLSpanElement | null) =>
       node === null ? undefined : registerAppShellCommands(router, node),
   );
 
+  return <span hidden ref={appShellCommandsRef} />;
+}
+
+function MobileSidebarTriggerOverlay() {
+  const gt = useGT();
+  const usagePageOpen = useLocation({ select: (location) => location.pathname === "/usage" });
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
+  const isSidebarVisible = useSidebarVisibility();
+  const environmentIdentificationMode = useEnvironmentIdentificationMode();
+  const stageBackdropVariant = useSidebarStageBackdropVariant(environmentIdentificationMode);
+  const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.toggle", {
+    context: { usagePageOpen },
+  });
+
   return (
     <div
-      ref={appShellCommandsRef}
       className={cn(
-        "pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 ml-px flex h-[var(--workspace-topbar-height)] items-center",
+        "pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 ml-px flex h-[var(--workspace-topbar-height)] items-center md:hidden",
         mobileSidebarSheetMounted && "hidden",
       )}
       data-sidebar-control=""
     >
-      {showSidebar ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <SidebarTrigger
-                variant={isSidebarVisible && stageBackdropVariant ? "media-navigation" : "ghost"}
-                className={cn(
-                  "pointer-events-auto",
-                  isSidebarVisible && stageBackdropVariant && "relative top-auto translate-y-0",
-                )}
-                aria-label={gt("Toggle main sidebar")}
-              />
-            }
-          />
-          <TooltipPopup side="bottom">
-            {shortcutLabel
-              ? gt("Toggle main sidebar ({shortcut})", { shortcut: shortcutLabel })
-              : gt("Toggle main sidebar")}
-          </TooltipPopup>
-        </Tooltip>
-      ) : null}
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <SidebarTrigger
+              variant={isSidebarVisible && stageBackdropVariant ? "media-navigation" : "ghost"}
+              className={cn(
+                "pointer-events-auto",
+                isSidebarVisible && stageBackdropVariant && "relative top-auto translate-y-0",
+              )}
+              aria-label={gt("Toggle main sidebar")}
+            />
+          }
+        />
+        <TooltipPopup side="bottom">
+          {shortcutLabel
+            ? gt("Toggle main sidebar ({shortcut})", { shortcut: shortcutLabel })
+            : gt("Toggle main sidebar")}
+        </TooltipPopup>
+      </Tooltip>
     </div>
+  );
+}
+
+function ShellBody({
+  children,
+  pathname,
+  sidebarMaximumWidth,
+  setSidebarWidth,
+  resetSidebarWidth,
+  windowControlsInsetStyle,
+  isMacosDesktop,
+  isWindowFullscreen,
+}: {
+  children: ReactNode;
+  pathname: string;
+  sidebarMaximumWidth: number;
+  setSidebarWidth: (width: number) => void;
+  resetSidebarWidth: () => void;
+  windowControlsInsetStyle: CSSProperties;
+  isMacosDesktop: boolean;
+  isWindowFullscreen: boolean;
+}) {
+  const gt = useGT();
+  const { isMobile, open } = useSidebar();
+  const mode = resolveContextSidebarMode(pathname);
+  const hideSidebar = !isMobile && mode.kind === "none";
+  const sidebarLabel = isMobile
+    ? gt("Threads")
+    : mode.kind === "projects-list"
+      ? gt("Projects")
+      : mode.kind === "tasks"
+        ? gt("Tasks")
+        : mode.kind === "studio"
+          ? gt("AI Studio")
+          : mode.kind === "settings"
+            ? gt("Settings")
+            : gt("Threads");
+
+  return (
+    <>
+      {isMobile ? (
+        <MobileSidebarTriggerOverlay />
+      ) : (
+        <WindowTitlebar
+          isMacosDesktop={isMacosDesktop}
+          isWindowFullscreen={isWindowFullscreen}
+          sidebarUnavailable={hideSidebar}
+        />
+      )}
+      <div className="relative flex min-h-0 w-full flex-1">
+        {isMobile ? null : <GlobalNavigationRail />}
+        <Sidebar
+          side="left"
+          collapsible="offcanvas"
+          transientlyHidden={hideSidebar}
+          desktopRail={<SidebarRail onDoubleClick={resetSidebarWidth} />}
+          data-app-sidebar=""
+          {...workspaceAreaProps("sidebar", 0)}
+          role="navigation"
+          aria-label={sidebarLabel}
+          resizable={{
+            maxWidth: sidebarMaximumWidth,
+            minWidth: THREAD_SIDEBAR_MIN_WIDTH,
+            shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
+              nextWidth <= currentWidth ||
+              wrapper.clientWidth - 48 - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
+            storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
+            onResize: setSidebarWidth,
+          }}
+          style={windowControlsInsetStyle}
+        >
+          <ContextSidebarHost mode={mode} isMobile={isMobile} />
+        </Sidebar>
+        <div
+          data-slot="main-stage"
+          className={cn(
+            "relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background md:border-t md:border-sidebar-border/80",
+            (!open || hideSidebar) && "md:rounded-tl-xl md:border-l",
+          )}
+        >
+          {children}
+        </div>
+      </div>
+    </>
   );
 }
 
@@ -424,12 +490,6 @@ export function AppSidebarLayout({
   children: ReactNode;
   showSidebar?: boolean;
 }) {
-  const gt = useGT();
-  const sidebarArea = workspaceAreaProps("sidebar", 0, gt("Threads"));
-  const [sidebarRouteReveal] = useState<SidebarRouteReveal>(() => ({
-    observedKey: null,
-    pendingKey: null,
-  }));
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -439,9 +499,7 @@ export function AppSidebarLayout({
   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
   // A clamped drag may not change width, so viewport changes need a separate subscription.
   const viewportWidth = useSyncExternalStore(subscribeToViewportWidth, readViewportWidth);
-  const [brandWidth, setBrandWidth] = useState(0);
-  const sidebarMinimumWidth = resolveThreadSidebarMinimumWidth(brandWidth);
-  const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth, sidebarMinimumWidth);
+  const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth);
   const resetSidebarWidth = () => {
     try {
       removeLocalStorageItem(THREAD_SIDEBAR_WIDTH_STORAGE_KEY);
@@ -460,7 +518,7 @@ export function AppSidebarLayout({
       : {}
   ) as CSSProperties;
   const sidebarProviderStyle = {
-    "--sidebar-width": `${clampThreadSidebarWidth(sidebarWidth, sidebarMinimumWidth, sidebarMaximumWidth)}px`,
+    "--sidebar-width": `${clampThreadSidebarWidth(sidebarWidth, THREAD_SIDEBAR_MIN_WIDTH, sidebarMaximumWidth)}px`,
     "--panel-animation-duration": `${panelAnimationDurationMs}ms`,
     ...windowControlsInsetStyle,
   } as CSSProperties;
@@ -468,40 +526,29 @@ export function AppSidebarLayout({
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
       <SidebarProvider
-        className="h-dvh! min-h-0!"
+        className="h-dvh! min-h-0! flex-col"
         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
+        data-shell-chrome={showSidebar ? "workspace" : "none"}
         storageKey="chat_thread_sidebar_open"
         style={sidebarProviderStyle}
       >
+        <AppShellCommandHost showSidebar={showSidebar} />
         {showSidebar ? (
-          <>
-            <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
-            <Sidebar
-              side="left"
-              collapsible="offcanvas"
-              data-app-sidebar=""
-              {...sidebarArea}
-              role="navigation"
-              aria-label={gt("Threads")}
-              resizable={{
-                maxWidth: sidebarMaximumWidth,
-                minWidth: sidebarMinimumWidth,
-                shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
-                  nextWidth <= currentWidth ||
-                  wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-                storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-                onResize: setSidebarWidth,
-              }}
-              style={windowControlsInsetStyle}
-            >
-              <ThreadSidebar routeReveal={sidebarRouteReveal} />
-              <SidebarRail onDoubleClick={resetSidebarWidth} />
-            </Sidebar>
-          </>
-        ) : null}
-        {children}
+          <ShellBody
+            pathname={pathname}
+            sidebarMaximumWidth={sidebarMaximumWidth}
+            setSidebarWidth={setSidebarWidth}
+            resetSidebarWidth={resetSidebarWidth}
+            windowControlsInsetStyle={windowControlsInsetStyle}
+            isMacosDesktop={isMacosDesktop}
+            isWindowFullscreen={isWindowFullscreen}
+          >
+            {children}
+          </ShellBody>
+        ) : (
+          children
+        )}
         <BackgroundThreadAnnouncer />
-        <SidebarControl showSidebar={showSidebar} />
         {isElectron ? <HistorySwipeNavigation /> : null}
       </SidebarProvider>
     </PanelAnimationSuppressionProvider>

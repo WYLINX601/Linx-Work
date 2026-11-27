@@ -2,7 +2,11 @@ import { useNavigate, useRouter, type AnyRouter } from "@tanstack/react-router";
 
 import { GUEST_PAGE_PATH } from "../../guestPage";
 import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
-import { resolveThreadRouteTarget, type ThreadRouteTarget } from "../../threadRoutes";
+import {
+  readRouteProjectKey,
+  resolveThreadRouteTarget,
+  type ThreadRouteTarget,
+} from "../../threadRoutes";
 
 /** Settings and Usage open as modals over the last main-app view. */
 export function isAppModalPage(pathname: string) {
@@ -10,12 +14,7 @@ export function isAppModalPage(pathname: string) {
 }
 
 export function isSidebarUtilityPage(pathname: string) {
-  return (
-    pathname.startsWith("/projects/") ||
-    pathname === "/pull-requests" ||
-    pathname === "/issues" ||
-    pathname === "/workflows"
-  );
+  return pathname === "/pull-requests" || pathname === "/issues" || pathname === "/workflows";
 }
 
 // Pages the root route always renders without the app shell, so they are never
@@ -27,6 +26,7 @@ let mainAppHref: string | null = null;
 let appModalReturnHref: string | null = null;
 let appModalReturnHistoryIndex: number | null = null;
 let appModalReturnThreadTarget: ThreadRouteTarget | null = null;
+let appModalReturnProjectKey: string | null = null;
 let initialHistoryIndex = 0;
 
 /** Remembers where Settings, Usage, and the utility pages lead back to. */
@@ -40,9 +40,9 @@ export function startMainAppLocationTracking(router: AnyRouter): () => void {
     // Only an entry that is exactly the return location can be stepped back to.
     appModalReturnHistoryIndex =
       href === router.state.location.href ? router.state.location.state.__TSR_index : null;
-    appModalReturnThreadTarget = resolveThreadRouteTarget(
-      router.state.matches.at(-1)?.params ?? {},
-    );
+    const params = router.state.matches.at(-1)?.params ?? {};
+    appModalReturnThreadTarget = resolveThreadRouteTarget(params);
+    appModalReturnProjectKey = readRouteProjectKey(params);
     if (!isSidebarUtilityPage(pathname)) mainAppHref = href;
   };
   record();
@@ -52,6 +52,10 @@ export function startMainAppLocationTracking(router: AnyRouter): () => void {
 /** The thread Settings or Usage opened over, for views mounted while the modal is open. */
 export function getAppModalReturnThreadTarget() {
   return appModalReturnThreadTarget;
+}
+
+export function getAppModalReturnProjectKey() {
+  return appModalReturnProjectKey;
 }
 
 export function useNavigateToMainApp() {

@@ -66,6 +66,8 @@ import {
 } from "../ui/menu";
 import { ScrollArea } from "../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
+import { useSidebar } from "../ui/sidebar";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { Skeleton } from "../ui/skeleton";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
@@ -175,6 +177,7 @@ function UsageModelDialogHost({
 }
 
 export function UsagePage() {
+  const { isMobile } = useSidebar();
   const [preferences, setPreferences] = useState(readUsagePagePreferences);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const hour12 = usePrimarySettings((settings) => resolveHour12(settings.timestampFormat));
@@ -511,12 +514,12 @@ export function UsagePage() {
     </div>
   );
 
-  return (
-    <AppRouteModal label={gt("Usage")}>
+  const content = (
+    <>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <header className="@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b ps-5 pe-2">
           {topbarContent}
-          <AppRouteModalClose />
+          {isMobile ? <AppRouteModalClose /> : null}
         </header>
 
         <ScrollArea className="min-h-0 flex-1" observeContent>
@@ -597,7 +600,18 @@ export function UsagePage() {
           }}
         />
       ) : null}
-    </AppRouteModal>
+    </>
+  );
+
+  return isMobile ? (
+    <AppRouteModal label={gt("Usage")}>{content}</AppRouteModal>
+  ) : (
+    <main
+      {...workspaceAreaProps("usage", 1, gt("Usage"))}
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-background"
+    >
+      {content}
+    </main>
   );
 }
 
