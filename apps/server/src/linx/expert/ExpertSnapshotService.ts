@@ -13,6 +13,7 @@ import {
   LinxSnapshotIntegrityError,
   LinxStorageError,
 } from "../persistence/Errors.ts";
+import { parseStoredIcon } from "../persistence/IdentityIcon.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 
 export interface LinxSnapshotReference {
@@ -102,6 +103,7 @@ interface SnapshotRow {
   readonly content_hash: string;
   readonly created_at: string;
   readonly title?: string;
+  readonly icon_json?: string | null;
 }
 
 const toSnapshot = (row: SnapshotRow): LinxExpertSnapshot => ({
@@ -233,7 +235,8 @@ export const layer = Layer.effect(
       const rows = yield* sql<SnapshotRow>`
         SELECT snapshot.snapshot_id, snapshot.expert_id, snapshot.revision,
                snapshot.content_json, snapshot.content_hash, snapshot.created_at,
-               COALESCE(definition.title, snapshot.expert_id) AS title
+               COALESCE(definition.title, snapshot.expert_id) AS title,
+               definition.icon_json
         FROM expert_snapshots AS snapshot
         INNER JOIN (
           SELECT expert_id AS expert, MAX(revision) AS latest
@@ -255,6 +258,7 @@ export const layer = Layer.effect(
           revision,
           contentHash,
           personaPreview: persona.slice(0, 160),
+          icon: parseStoredIcon(row.icon_json ?? null),
         });
       }
       return summaries;

@@ -422,6 +422,30 @@ describe("AI Studio domain", () => {
     }
   });
 
+  it("saves an Expert identity icon with the next revision", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    fixture.command.mockResolvedValue({ _tag: "Success", value: { expertId: "exp-1" } });
+    const router = createStudioRouter("/studio/experts");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await expect.element(screen.getByRole("heading", { name: "Security Auditor" })).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "Change icon" }));
+    await userEvent.click(screen.getByRole("button", { name: "Emoji" }));
+    await userEvent.click(screen.getByRole("button", { name: "Idea" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save icon" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save revision" }));
+    await vi.waitFor(() => expect(fixture.command).toHaveBeenCalled());
+    expect(fixture.command.mock.calls[0]?.[0]).toMatchObject({
+      environmentId: ENV_1,
+      input: {
+        expertId: "exp-1",
+        expectedRevision: 2,
+        icon: { kind: "emoji", emoji: "💡" },
+      },
+    });
+  });
+
   it("keeps Experts skill selection free of Archive skill actions while Skills owns archival", async () => {
     using _state = setupShellState();
     await page.viewport(1280, 800);

@@ -5,8 +5,63 @@ import { ModelSelection } from "./modelSelection.ts";
 import { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "./orchestrationV2.ts";
 import { ProviderInteractionMode } from "./providerPolicy.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
+import { ProjectIconColor, ProjectMonogramText } from "./project.ts";
 
 const Sha256Hex = Schema.String.pipe(Schema.check(Schema.isPattern(/^[0-9a-f]{64}$/)));
+
+export const LINX_AVATAR_MAX_BYTES = 512 * 1024;
+const LINX_AVATAR_MAX_BASE64_LENGTH = Math.ceil((LINX_AVATAR_MAX_BYTES * 4) / 3) + 4;
+
+/** Content-addressed avatar file written by `LinxResourceStore.put`. */
+export const LinxAvatarAssetPath = TrimmedNonEmptyString.pipe(
+  Schema.check(Schema.isPattern(/^avatars\/[0-9a-f]{2}\/[0-9a-f]{64}\.(?:png|jpg|webp)$/)),
+);
+export type LinxAvatarAssetPath = typeof LinxAvatarAssetPath.Type;
+
+export const LinxIdentityIconImage = Schema.Struct({
+  kind: Schema.Literal("image"),
+  assetPath: LinxAvatarAssetPath,
+});
+
+export const LinxIdentityIconLucide = Schema.Struct({
+  kind: Schema.Literal("lucide"),
+  name: TrimmedNonEmptyString.pipe(Schema.check(Schema.isMaxLength(64))),
+  color: ProjectIconColor,
+});
+
+export const LinxIdentityIconEmoji = Schema.Struct({
+  kind: Schema.Literal("emoji"),
+  emoji: TrimmedNonEmptyString.pipe(Schema.check(Schema.isMaxLength(32))),
+});
+
+export const LinxIdentityIconMonogram = Schema.Struct({
+  kind: Schema.Literal("monogram"),
+  text: ProjectMonogramText,
+  color: ProjectIconColor,
+});
+
+export const LinxIdentityIcon = Schema.Union([
+  LinxIdentityIconImage,
+  LinxIdentityIconLucide,
+  LinxIdentityIconEmoji,
+  LinxIdentityIconMonogram,
+]);
+export type LinxIdentityIcon = typeof LinxIdentityIcon.Type;
+
+export const LinxUploadAvatarInput = Schema.Struct({
+  base64: TrimmedNonEmptyString.pipe(
+    Schema.check(Schema.isMaxLength(LINX_AVATAR_MAX_BASE64_LENGTH)),
+  ),
+});
+export type LinxUploadAvatarInput = typeof LinxUploadAvatarInput.Type;
+
+export const LinxUploadAvatarResult = Schema.Struct({
+  assetPath: LinxAvatarAssetPath,
+  sha256: Sha256Hex,
+  mimeType: Schema.Literals(["image/png", "image/jpeg", "image/webp"]),
+  bytes: NonNegativeInt,
+});
+export type LinxUploadAvatarResult = typeof LinxUploadAvatarResult.Type;
 
 export const LinxSnapshotReference = Schema.Struct({
   name: TrimmedNonEmptyString,
@@ -61,6 +116,7 @@ export const LinxExpertSummary = Schema.Struct({
   revision: LinxExpertSnapshot.fields.revision,
   contentHash: LinxExpertSnapshot.fields.contentHash,
   personaPreview: Schema.String,
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxExpertSummary = typeof LinxExpertSummary.Type;
 
@@ -72,6 +128,7 @@ export const LinxExpertDefinitionSummary = Schema.Struct({
   contentHash: Sha256Hex,
   archived: Schema.Boolean,
   updatedAt: TrimmedNonEmptyString,
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxExpertDefinitionSummary = typeof LinxExpertDefinitionSummary.Type;
 
@@ -93,6 +150,7 @@ export const LinxSaveExpertInput = Schema.Struct({
   references: Schema.Array(LinxSnapshotReference),
   skillSelection: Schema.Array(LinxSnapshotSkillSelection),
   mcpGrants: Schema.Array(LinxSnapshotMcpGrant),
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxSaveExpertInput = typeof LinxSaveExpertInput.Type;
 
@@ -232,6 +290,7 @@ export const LinxSaveSuiteInput = Schema.Struct({
   leadExpertRevision: NonNegativeInt,
   members: Schema.Array(LinxSuiteMemberInput),
   policy: LinxSuitePolicy,
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxSaveSuiteInput = typeof LinxSaveSuiteInput.Type;
 
@@ -250,6 +309,7 @@ export const LinxSuiteMember = Schema.Struct({
   modelSelection: Schema.optionalKey(ModelSelection),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxSuiteMember = typeof LinxSuiteMember.Type;
 
@@ -261,6 +321,7 @@ export const LinxSuiteSummary = Schema.Struct({
   memberCount: NonNegativeInt,
   archived: Schema.Boolean,
   updatedAt: TrimmedNonEmptyString,
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxSuiteSummary = typeof LinxSuiteSummary.Type;
 
@@ -349,12 +410,15 @@ export const LinxThreadBinding = Schema.Struct({
   projectId: ProjectId,
   contentHash: Sha256Hex,
   expertTitle: Schema.optionalKey(TrimmedNonEmptyString),
+  expertIcon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
   suite: Schema.optionalKey(
     Schema.Struct({
+      suiteId: Schema.optionalKey(TrimmedNonEmptyString),
       name: TrimmedNonEmptyString,
       revision: NonNegativeInt,
       role: Schema.Literals(["lead", "member"]),
       memberTitle: Schema.optionalKey(TrimmedNonEmptyString),
+      icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
     }),
   ),
   createdAt: TrimmedNonEmptyString,

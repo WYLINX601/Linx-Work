@@ -36,6 +36,9 @@ it.effect("creates only Linx tables under the Linx migration ledger", () => {
     assert.notInclude(names, "orchestration_events");
     assert.notInclude(names, "effect_sql_migrations");
     assert.notInclude(names, "orchestration_v2_threads");
+    // Icon metadata is definition-level on both entities.
+    yield* sql`SELECT icon_json FROM expert_definitions`;
+    yield* sql`SELECT icon_json FROM suite_definitions`;
   }).pipe(Effect.provide(layer));
 });
 
@@ -48,7 +51,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 6);
+    assert.equal(rows[0]?.count, 7);
   }).pipe(Effect.provide(layer));
 });
 

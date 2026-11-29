@@ -9,6 +9,7 @@ import {
 import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
 import { EnvironmentThemeId } from "./server.ts";
+import { LinxAvatarAssetPath } from "./linx.ts";
 
 const ASSET_PATH_MAX_LENGTH = 1024;
 
@@ -60,6 +61,9 @@ export const AssetResource = Schema.Union([
     cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     // Cache-key hint only; the project projection supplies the authoritative path.
     path: Schema.optional(ProjectFaviconPath),
+  }),
+  Schema.TaggedStruct("linx-avatar", {
+    assetPath: LinxAvatarAssetPath,
   }),
   Schema.TaggedStruct("native-app-icon", {
     app: NativeAppIconReference,

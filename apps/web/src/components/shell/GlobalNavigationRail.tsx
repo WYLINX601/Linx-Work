@@ -1,7 +1,6 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useRouter, useRouterState } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
@@ -14,7 +13,6 @@ import {
 } from "lucide-react";
 import { useEffect, useId, type MouseEvent, type ReactNode } from "react";
 import { APP_BASE_NAME } from "../../branding";
-import { useComposerDraftStore, type DraftId } from "../../composerDraftStore";
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useProjectPin } from "../../hooks/useProjectGroupUpdate";
@@ -22,7 +20,6 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { useSidebarProjectGroups } from "../../hooks/useSidebarProjectGroups";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { formatShortcutLabel } from "../../keybindings";
-import { readThreadTargetProjectKey } from "../../lib/contextualThreadLocation";
 import { cn } from "../../lib/utils";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { readLocalApi } from "../../localApi";
@@ -32,13 +29,13 @@ import {
   type SidebarProjectSnapshot,
 } from "../../sidebarProjectGrouping";
 import {
-  useConnectedEnvironmentIds,
   useEnvironments,
   useIssuesSupported,
   usePullRequestsSupported,
 } from "../../state/environments";
-import { readThreadShell, useProjects, useQuietThreadShells } from "../../state/entities";
+import { useQuietThreadShells, useProjects } from "../../state/entities";
 import { LinxMark } from "../brand/LinxMark";
+import { useEnterProjectInteraction } from "../projects/projectDomain";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { resolveSidebarFolderDot, resolveSidebarThreadStatus } from "../Sidebar.logic";
 import { SidebarUpdatePill } from "../sidebar/SidebarUpdatePill";
@@ -54,7 +51,7 @@ import {
   resolveRailItemClick,
   startDomainRouteMemoryTracking,
 } from "./domainRouteMemory";
-import { resolveAliveDomainHref } from "./domainRouteLiveness";
+import { useResolveAliveHref } from "./useResolveAliveHref";
 
 const DOT_CLASS = { attention: "bg-warning", failed: "bg-error", working: "bg-info" } as const;
 
@@ -145,11 +142,12 @@ export function GlobalNavigationRail() {
   const groupingSettings = useClientSettings(selectProjectGroupingSettings);
   const threads = useQuietThreadShells();
   const { isReady: environmentsReady, environments } = useEnvironments();
-  const connectedIds = useConnectedEnvironmentIds();
   const pullRequestsSupported = usePullRequestsSupported();
   const issuesSupported = useIssuesSupported();
   const handleNewThread = useNewThreadHandler();
   const { canPinProjectGroup, setProjectGroupPinned } = useProjectPin();
+  const resolveAliveHref = useResolveAliveHref();
+  const enterProject = useEnterProjectInteraction(resolveAliveHref);
   const pinned = groups.filter((group) => group.pinned && !group.archived);
   const pinnedProjectKeys = new Set(pinned.map((group) => group.projectKey));
   const getPinnedProjectKeys = useStableCallback(() => pinnedProjectKeys);
@@ -158,53 +156,6 @@ export function GlobalNavigationRail() {
     () => startDomainRouteMemoryTracking(router, domainRouteMemory, getPinnedProjectKeys),
     [router, getPinnedProjectKeys],
   );
-  const resolveAliveHref = (href: string) =>
-    resolveAliveDomainHref(href, {
-      environmentsReady,
-      environmentIds: new Set(environments.map((environment) => environment.environmentId)),
-      projectExists: (key) => groups.some((group) => group.projectKey === key && !group.archived),
-      threadExists: (ref, projectKey) => {
-        if (!connectedIds.includes(ref.environmentId as EnvironmentId)) return false;
-        const thread = readThreadShell(
-          scopeThreadRef(ref.environmentId as EnvironmentId, ref.threadId as ThreadId),
-        );
-        return (
-          thread !== null &&
-          thread.deletedAt === null &&
-          thread.archivedAt === null &&
-          (projectKey === null ||
-            groups.some(
-              (group) =>
-                group.projectKey === projectKey &&
-                group.memberProjectRefs.some(
-                  (member) =>
-                    member.environmentId === thread.environmentId &&
-                    member.projectId === thread.projectId,
-                ),
-            ))
-        );
-      },
-      draft: (id) => {
-        const draft = useComposerDraftStore.getState().getDraftSession(id as DraftId);
-        return draft
-          ? {
-              projectKey:
-                readThreadTargetProjectKey({ kind: "draft", draftId: id as DraftId }) ??
-                draft.logicalProjectKey,
-              promotedTo: draft.promotedTo ?? null,
-            }
-          : null;
-      },
-      promotedDraft: (id) =>
-        useComposerDraftStore.getState().getPromotedDraftRedirect(id as DraftId),
-      isRegisteredPath: (path) => {
-        const routeMatches = router.matchRoutes(path);
-        return (
-          routeMatches.length > 1 &&
-          !routeMatches.some((match) => match.globalNotFound || match.status === "notFound")
-        );
-      },
-    });
   const derived = resolveActiveRailItem(pathname, pinnedProjectKeys);
   const threadMatch = matches.find((match) => match.routeId === "/_chat/$environmentId/$threadId");
   const active: ActiveRailItem =
@@ -238,6 +189,11 @@ export function GlobalNavigationRail() {
           : resolveAliveHref(href),
     });
     if (action.kind === "expand-sidebar") setOpen(true);
+    if (action.kind === "enter-project-interaction") {
+      if (action.expandSidebar) setOpen(true);
+      const group = pinned.find((candidate) => candidate.projectKey === action.projectKey);
+      if (group) enterProject(group);
+    }
     if (action.kind === "navigate") {
       if (action.expandSidebar) setOpen(true);
       void router.navigate({ href: action.href });

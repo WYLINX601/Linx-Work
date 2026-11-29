@@ -11,6 +11,7 @@ import type * as SqlError from "effect/sql/SqlError";
 import type {
   LinxExpertDefinition,
   LinxExpertDefinitionSummary,
+  LinxIdentityIcon,
   LinxSaveExpertInput,
 } from "@t3tools/contracts";
 
@@ -25,6 +26,11 @@ import {
   LinxSnapshotIntegrityError,
   LinxStorageError,
 } from "../persistence/Errors.ts";
+import {
+  encodeStoredIcon,
+  parseStoredIcon,
+  validateIconForSave,
+} from "../persistence/IdentityIcon.ts";
 import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
@@ -36,6 +42,7 @@ interface DefinitionRow {
   readonly archived_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly icon_json: string | null;
 }
 
 interface RevisionRow {
@@ -131,6 +138,13 @@ export class ExpertDefinitionService extends Context.Service<
       | LinxStorageError
       | SqlError.SqlError
     >;
+    /** Display metadata only; unlike `get`, it never reads the current revision's snapshot. */
+    readonly identity: (
+      expertId: string,
+    ) => Effect.Effect<
+      { readonly title: string; readonly icon: LinxIdentityIcon | null } | null,
+      LinxStorageError | SqlError.SqlError
+    >;
     readonly assertSelectable: (
       expertId: string,
     ) => Effect.Effect<
@@ -153,7 +167,7 @@ export const layer = Layer.effect(
 
     const selectDefinition = (expertId: string) =>
       sql<DefinitionRow>`
-        SELECT expert_id, current_revision, title, archived_at, created_at, updated_at
+        SELECT expert_id, current_revision, title, archived_at, created_at, updated_at, icon_json
         FROM expert_definitions WHERE expert_id = ${expertId}
       `;
 
@@ -207,6 +221,7 @@ export const layer = Layer.effect(
       skillSelection: snapshot.skillSelection,
       mcpGrants: snapshot.mcpGrants,
       createdAt: row.created_at,
+      icon: parseStoredIcon(row.icon_json),
     });
 
     const readDefinition = Effect.fn("ExpertDefinitionService.read")(function* (expertId: string) {
@@ -241,15 +256,18 @@ export const layer = Layer.effect(
       yield* validateContent(input);
 
       if (input.expertId === undefined) {
+        yield* validateIconForSave(input.icon, resources);
         const expertId = newExpertId();
+        const iconJson = input.icon == null ? null : encodeStoredIcon(input.icon);
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
               const now = DateTime.formatIso(yield* DateTime.now);
               yield* sql`
                 INSERT INTO expert_definitions
-                  (expert_id, current_revision, title, archived_at, created_at, updated_at)
-                VALUES (${expertId}, 1, ${title}, NULL, ${now}, ${now})
+                  (expert_id, current_revision, title, archived_at, created_at, updated_at,
+                   icon_json)
+                VALUES (${expertId}, 1, ${title}, NULL, ${now}, ${now}, ${iconJson})
               `;
               const snapshot = yield* snapshots.create({
                 ...content,
@@ -300,6 +318,18 @@ export const layer = Layer.effect(
             }
             const nextRevision = row.current_revision + 1;
             const now = DateTime.formatIso(yield* DateTime.now);
+            // An absent icon keeps whatever the definition had; only an explicit null clears it.
+            const iconJson =
+              input.icon === undefined
+                ? row.icon_json
+                : input.icon === null
+                  ? null
+                  : encodeStoredIcon(input.icon);
+            // A save that leaves the stored icon alone must not fail because its file vanished;
+            // only a newly chosen image is checked.
+            if (iconJson !== row.icon_json && input.icon != null) {
+              yield* validateIconForSave(input.icon, resources);
+            }
             const snapshot = yield* snapshots.create({
               ...content,
               expertId,
@@ -311,7 +341,8 @@ export const layer = Layer.effect(
             `;
             const updated = yield* sql<{ readonly revision: number }>`
               UPDATE expert_definitions
-              SET current_revision = ${nextRevision}, title = ${title}, updated_at = ${now}
+              SET current_revision = ${nextRevision}, title = ${title}, updated_at = ${now},
+                  icon_json = ${iconJson}
               WHERE expert_id = ${expertId} AND current_revision = ${row.current_revision}
               RETURNING current_revision AS revision
             `;
@@ -345,7 +376,7 @@ export const layer = Layer.effect(
         DefinitionRow & { readonly snapshot_id: string; readonly content_hash: string }
       >`
         SELECT d.expert_id, d.current_revision, d.title, d.archived_at, d.created_at, d.updated_at,
-               r.snapshot_id, s.content_hash
+               d.icon_json, r.snapshot_id, s.content_hash
         FROM expert_definitions AS d
         INNER JOIN expert_revisions AS r
           ON r.expert_id = d.expert_id AND r.revision = d.current_revision
@@ -360,6 +391,7 @@ export const layer = Layer.effect(
         contentHash: row.content_hash,
         archived: row.archived_at !== null,
         updatedAt: row.updated_at,
+        icon: parseStoredIcon(row.icon_json),
       }));
     });
 
@@ -401,7 +433,16 @@ export const layer = Layer.effect(
         contentHash: current.contentHash,
         archived: current.archived,
         updatedAt: current.updatedAt,
+        icon: current.icon ?? null,
       };
+    });
+
+    const identity = Effect.fn("ExpertDefinitionService.identity")(function* (expertId: string) {
+      const rows = yield* sql<{ readonly title: string; readonly icon_json: string | null }>`
+        SELECT title, icon_json FROM expert_definitions WHERE expert_id = ${expertId}
+      `;
+      const row = rows[0];
+      return row === undefined ? null : { title: row.title, icon: parseStoredIcon(row.icon_json) };
     });
 
     const assertSelectable = Effect.fn("ExpertDefinitionService.assertSelectable")(function* (
@@ -420,6 +461,7 @@ export const layer = Layer.effect(
       get,
       list,
       archive,
+      identity,
       assertSelectable,
     });
   }),

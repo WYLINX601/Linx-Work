@@ -26,6 +26,22 @@ export function parseProjectRouteKey(pathname: string): string | null {
   }
 }
 
+/** A route that opens one concrete conversation, not the project's overview page. */
+export function isProjectSessionHref(href: string, projectKey: string): boolean {
+  let parts: string[];
+  try {
+    const url = new URL(href, "https://navigation.invalid");
+    parts = url.pathname.replace(/\/$/, "").split("/").map(decodeURIComponent);
+  } catch {
+    return false;
+  }
+  if (parts[1] !== "projects" || parts[2] !== projectKey) return false;
+  return (
+    (parts[3] === "threads" && parts.length === 6 && Boolean(parts[4]) && Boolean(parts[5])) ||
+    (parts[3] === "draft" && parts.length === 5 && Boolean(parts[4]))
+  );
+}
+
 export function resolveActiveRailItem(
   pathname: string,
   pinnedProjectKeys: ReadonlySet<string>,

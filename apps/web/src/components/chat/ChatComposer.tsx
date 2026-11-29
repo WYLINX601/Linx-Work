@@ -375,8 +375,7 @@ export interface ChatComposerHandle {
 export interface ChatComposerProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
-  expertPicker?: React.ReactNode;
-  suitePicker?: React.ReactNode;
+  rolePicker?: React.ReactNode;
   canOperateThread: boolean;
   attachmentUploadsCapabilityKnown: boolean;
   supportsAttachmentUploads: boolean;
@@ -1284,8 +1283,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
   const showComposerTopDrawer = pendingUserInputs.length > 0;
   const showCollapsedMobilePromptRow = isComposerCollapsedMobile;
+  const attachActionDisabled = attachmentsBlockedReason !== undefined;
   const showComposerAttachAction =
-    attachmentsBlockedReason === undefined &&
     fileStagingLimit !== null &&
     (!activePendingProgress ||
       (supportsQuestionAttachments &&
@@ -3628,7 +3627,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       />
     ) : null;
   const composerAttachButton = showComposerAttachAction ? (
-    <ComposerAttachButton onOpenPicker={() => composerAttachInputRef.current?.click()} />
+    <ComposerAttachButton
+      onOpenPicker={() => composerAttachInputRef.current?.click()}
+      {...(attachActionDisabled
+        ? { disabled: true, disabledReason: attachmentsBlockedReason }
+        : {})}
+    />
   ) : null;
   return (
     <form
@@ -3729,7 +3733,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onToggleMenu={toggleStashMenuStable}
         />
       </ComposerBanner.Dock>
-      {showComposerAttachAction ? (
+      {showComposerAttachAction && !attachActionDisabled ? (
         <ComposerAttachInput
           ref={composerAttachInputRef}
           addComposerAttachments={addComposerAttachments}
@@ -4061,6 +4065,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 {composerAttachButton && !dictationTakesFooter ? (
                   <div className="me-2">{composerAttachButton}</div>
                 ) : null}
+                {props.rolePicker && !dictationTakesFooter ? (
+                  <div className="me-1 flex shrink-0 items-center">{props.rolePicker}</div>
+                ) : null}
                 <div
                   data-chat-composer-actions="right"
                   data-chat-composer-transition-actions="true"
@@ -4078,8 +4085,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       dictationTakesFooter && "hidden",
                     )}
                   >
-                    {props.suitePicker}
-                    {props.expertPicker}
                     {composerControls}
                   </div>
                   <ComposerFooterPrimaryActions
@@ -4185,8 +4190,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       !restingControlsVisible && "invisible",
                     )}
                   >
-                    {props.suitePicker}
-                    {props.expertPicker}
+                    {props.rolePicker}
                     {composerControls}
                   </div>
                 </div>

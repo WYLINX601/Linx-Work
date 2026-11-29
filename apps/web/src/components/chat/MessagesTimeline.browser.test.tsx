@@ -379,6 +379,54 @@ describe("MessagesTimeline work rows", () => {
     await vi.waitFor(() => expect(distanceFromEnd()).toBeLessThan(2));
   });
 
+  it("shows the bound Expert once on the work fold, and on replies that have no fold", async () => {
+    const runId = RunId.make("linx-bound-run");
+    const speaker = {
+      environmentId: ENVIRONMENT_ID,
+      entityId: "reviewer",
+      name: "Reviewer",
+      icon: null,
+    };
+    await using screen = await renderTimeline(
+      [
+        message("Do the work", {}, "ask"),
+        message("Progress", { role: "assistant", runId }, "progress"),
+        message("Done", { role: "assistant", runId }, "done"),
+      ],
+      { linxSpeaker: speaker },
+    );
+    await expect.element(screen.getByRole("button", { name: /^Worked/ })).toBeVisible();
+    // The fold owns the identity for its run, but the replies still read as the Expert.
+    expect(screen.container.querySelectorAll("[data-linx-identity-avatar]")).toHaveLength(1);
+    expect(
+      [...screen.container.querySelectorAll("h3")].filter(
+        (heading) => heading.textContent === "Reviewer",
+      ),
+    ).toHaveLength(1);
+
+    await screen.rerender(
+      <MessagesTimeline
+        {...baseProps()}
+        linxSpeaker={speaker}
+        timelineEntries={[message("Direct reply", { role: "assistant" }, "direct")]}
+      />,
+    );
+    await vi.waitFor(() =>
+      expect(screen.container.querySelectorAll("[data-linx-identity-avatar]")).toHaveLength(1),
+    );
+
+    await screen.rerender(
+      <MessagesTimeline
+        {...baseProps()}
+        linxSpeaker={null}
+        timelineEntries={[message("Plain reply", { role: "assistant" }, "plain")]}
+      />,
+    );
+    await vi.waitFor(() => expect(screen.text()).toContain("Plain reply"));
+    expect(screen.text()).not.toContain("Reviewer");
+    expect(screen.container.querySelector("[data-linx-identity-avatar]")).toBeNull();
+  });
+
   it.each(["delegated", "legacy", "missing"] as const)(
     "uses the reported task for %s completion notifications",
     async (source) => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  isProjectSessionHref,
   parseProjectRouteKey,
   resolveActiveRailItem,
   resolveContextSidebarMode,
@@ -87,7 +88,11 @@ describe("domain navigation", () => {
       resolveRailItemClick(
         pinnedItem,
         memory,
-        context({ activeItem: pinnedItem, sidebarOpen: false }),
+        context({
+          activeItem: pinnedItem,
+          currentPathname: `${projectPath}/threads/env/live`,
+          sidebarOpen: false,
+        }),
       ),
     ).toEqual({ kind: "expand-sidebar" });
   });
@@ -170,6 +175,73 @@ describe("domain navigation", () => {
         threadExists: () => false,
       }),
     ).toBeNull();
+  });
+
+  it("keeps an earlier conversation when the project overview is visited afterwards", () => {
+    const memory = createDomainRouteMemory();
+    const sessionHref = `${projectPath}/threads/env/live`;
+    memory.record(sessionHref, sessionHref, pinned);
+    memory.record(projectPath, `${projectPath}?tab=threads`, pinned);
+    expect(memory.getPinnedProjectHref(projectKey)).toBe(sessionHref);
+  });
+
+  it("enters a pinned project from its own overview page", () => {
+    const memory = createDomainRouteMemory();
+    expect(
+      resolveRailItemClick(
+        pinnedItem,
+        memory,
+        context({ activeItem: pinnedItem, currentPathname: projectPath }),
+      ),
+    ).toEqual({ kind: "enter-project-interaction", projectKey });
+    expect(
+      resolveRailItemClick(
+        pinnedItem,
+        memory,
+        context({
+          activeItem: pinnedItem,
+          currentPathname: projectPath,
+          sidebarOpen: false,
+        }),
+      ),
+    ).toEqual({ kind: "enter-project-interaction", projectKey, expandSidebar: true });
+  });
+
+  it("treats only concrete project conversations as restorable session memory", () => {
+    expect(isProjectSessionHref(`${projectPath}/threads/env/live`, projectKey)).toBe(true);
+    expect(isProjectSessionHref(`${projectPath}/draft/draft?q=1`, projectKey)).toBe(true);
+    expect(isProjectSessionHref(projectPath, projectKey)).toBe(false);
+    expect(isProjectSessionHref(`${projectPath}?q=1`, projectKey)).toBe(false);
+    expect(
+      isProjectSessionHref(
+        `/projects/${encodeURIComponent("other.example/repo")}/threads/env/live`,
+        projectKey,
+      ),
+    ).toBe(false);
+  });
+
+  it("enters a pinned project's interaction when its memory is missing, overview-only, or stale", () => {
+    const memory = createDomainRouteMemory();
+    expect(resolveRailItemClick(pinnedItem, memory, context())).toEqual({
+      kind: "enter-project-interaction",
+      projectKey,
+    });
+    memory.record(projectPath, projectPath, pinned);
+    expect(resolveRailItemClick(pinnedItem, memory, context())).toEqual({
+      kind: "enter-project-interaction",
+      projectKey,
+    });
+    memory.clear();
+    memory.record(`${projectPath}/threads/env/gone`, `${projectPath}/threads/env/gone`, pinned);
+    expect(
+      resolveRailItemClick(
+        pinnedItem,
+        memory,
+        context({
+          resolveAliveHref: (href) => resolveAliveDomainHref(href, resources),
+        }),
+      ),
+    ).toEqual({ kind: "enter-project-interaction", projectKey });
   });
 
   it("drops stale resources and unknown pseudo-thread routes, but clears only invalid Studio environment queries", () => {

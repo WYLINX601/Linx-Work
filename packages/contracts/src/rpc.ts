@@ -75,6 +75,8 @@ import {
   LinxSkillPackageDetail,
   LinxSkillPackageSummary,
   LinxThreadBinding,
+  LinxUploadAvatarInput,
+  LinxUploadAvatarResult,
 } from "./linx.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
@@ -773,6 +775,7 @@ export const WS_METHODS = {
   linxExpertsGetDefinition: "linx.experts.getDefinition",
   linxExpertsSave: "linx.experts.save",
   linxExpertsArchive: "linx.experts.archive",
+  linxAvatarsUpload: "linx.avatars.upload",
   linxSkillsImport: "linx.skills.import",
   linxSkillsList: "linx.skills.list",
   linxSkillsGet: "linx.skills.get",
@@ -2540,6 +2543,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
   Rpc.make(WS_METHODS.linxExpertsArchive, {
     payload: LinxArchiveExpertInput,
     success: LinxExpertDefinitionSummary,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxAvatarsUpload, {
+    payload: LinxUploadAvatarInput,
+    success: LinxUploadAvatarResult,
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxSkillsImport, {

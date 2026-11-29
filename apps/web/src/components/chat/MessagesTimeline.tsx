@@ -109,6 +109,7 @@ import { TimelineSystemDivider } from "./TimelineSystemDivider";
 import { forwardWheelToTimeline } from "./timelineMinimapWheel";
 import { TimelineMinimap } from "./TimelineMinimap";
 import {
+  type LinxTimelineSpeaker,
   type TimelineRowSharedState,
   type TimelineRowActivityState,
   TimelineRowCtx,
@@ -117,6 +118,7 @@ import {
   type TimelineRow,
 } from "./timelineRowContext";
 import { TimelineRowTimestamp, ActivityShimmerOverlay } from "./TimelineRowParts";
+import { LinxSpeakerHeading } from "./LinxSpeakerHeading";
 import {
   WorkGroupSection,
   WorkingTimelineRow,
@@ -311,6 +313,8 @@ interface MessagesTimelineProps {
   onFileOpen?: (attachment: ChatFileAttachment) => void;
   onFileDownload?: (attachment: ChatFileAttachment) => void;
   activeThreadEnvironmentId: EnvironmentId;
+  /** Who answers in a Linx-bound thread; null keeps the native author treatment. */
+  linxSpeaker?: LinxTimelineSpeaker | null;
   markdownCwd: string | undefined;
   resolvedTheme: "light" | "dark";
   timestampFormat: TimestampFormat;
@@ -414,6 +418,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onFileOpen = NOOP_OPEN_ATTACHMENT,
   onFileDownload = NOOP_OPEN_ATTACHMENT,
   activeThreadEnvironmentId,
+  linxSpeaker = null,
   markdownCwd,
   resolvedTheme,
   timestampFormat,
@@ -771,6 +776,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
     revealedMessageId,
   });
   const rows = useStableRows(rawRows, listIdentityKey);
+  const linxSpeakerRowIds = new Set<string>();
+  if (linxSpeaker !== null) {
+    const foldedRunIds = new Set<RunId>();
+    for (const row of rows) {
+      if (row.kind === "turn-fold") foldedRunIds.add(row.runId);
+    }
+    const announcedRunIds = new Set<RunId>();
+    for (const row of rows) {
+      if (row.kind !== "message" || row.message.role !== "assistant") continue;
+      const runId = row.message.runId;
+      if (runId !== null) {
+        if (foldedRunIds.has(runId) || announcedRunIds.has(runId)) continue;
+        announcedRunIds.add(runId);
+      }
+      linxSpeakerRowIds.add(row.id);
+    }
+  }
   const matchedApprovalRequestIds = new Set<string>();
   for (const row of pendingApprovalRequestIds.size > 0 ? rows : []) {
     const entries =
@@ -1130,6 +1152,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     skills,
     runs,
     activeThreadEnvironmentId,
+    linxSpeaker,
+    linxSpeakerRowIds,
     onRevertToTurnCount,
     onRunShellCommand,
     findActive,
@@ -1888,10 +1912,13 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
   const { loading, error, toggle } = useDeferredWorkLoading(row, () =>
     ctx.onToggleTurnFold(row.runId),
   );
+  // A steer keeps the same speaker; its continued segment must not repeat the identity.
+  const speaker = String(row.runId).includes(":steer:") ? null : ctx.linxSpeaker;
 
   return (
     <div className="group/timeline-row border-b border-border/60 pb-2 pe-0.5 pt-1">
-      <div className="relative flex items-center gap-1">
+      <div className={cn("relative flex items-center gap-1", speaker && "gap-3")}>
+        {speaker ? <LinxSpeakerHeading speaker={speaker} /> : null}
         <button
           type="button"
           aria-expanded={row.expanded}

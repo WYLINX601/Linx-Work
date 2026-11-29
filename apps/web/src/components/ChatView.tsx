@@ -70,6 +70,7 @@ import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Schema from "effect/Schema";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
   AuthTerminalOperateScope,
@@ -264,7 +265,8 @@ import { type TerminalContextDraft } from "../lib/terminalContext";
 import { collectInlineContextIds } from "../lib/composerContextReferences";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
-import { useEnvironmentQueryRefresh } from "../state/query";
+import { useEnvironmentQuery, useEnvironmentQueryRefresh } from "../state/query";
+import { linxThreadBinding } from "../state/linx";
 import { revisionedQuery } from "../state/revisionedQuery";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
@@ -355,9 +357,10 @@ import { useProactivePanels } from "../hooks/useProactivePanels";
 import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEntries";
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
-import { LinxExpertPicker } from "./chat/LinxExpertPicker";
+import { LinxRolePicker } from "./chat/LinxRolePicker";
+import { readIdentityTitle } from "./linx/linxIdentityName";
 import { LinxThreadBindingBadge } from "./chat/LinxThreadBindingBadge";
-import { LinxSuitePicker } from "./chat/LinxSuitePicker";
+import type { LinxTimelineSpeaker } from "./chat/timelineRowContext";
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { resolveThreadSyncPhase } from "../threadSync";
@@ -1061,13 +1064,38 @@ export default function ChatView(props: ChatViewProps) {
     (isServerThread ? activeThread?.runtimeMode : undefined) ??
     defaultRuntimeMode;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
-  const linxExpertSelected = useComposerDraftStore(
-    (store) =>
-      isLocalDraftThread &&
-      store.getComposerDraft(composerDraftTarget)?.linxLaunch?.environmentId === environmentId,
-  );
+  const linxRoleSelected = useComposerDraftStore((store) => {
+    if (!isLocalDraftThread) return false;
+    const draft = store.getComposerDraft(composerDraftTarget);
+    return (
+      draft?.linxLaunch?.environmentId === environmentId ||
+      draft?.linxSuiteLaunch?.environmentId === environmentId
+    );
+  });
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
+  const canReadLinxBinding = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const linxBindingQuery = useEnvironmentQuery(
+    isServerThread && canReadLinxBinding && activeThreadId !== null
+      ? linxThreadBinding({ environmentId, input: { threadId: activeThreadId } })
+      : null,
+  );
+  const linxBinding = linxBindingQuery.data ?? null;
+  const linxSpeaker: LinxTimelineSpeaker | null =
+    linxBinding === null
+      ? null
+      : {
+          environmentId,
+          entityId: linxBinding.expertId,
+          name:
+            readIdentityTitle(
+              linxBinding.suite?.role === "member"
+                ? (linxBinding.suite.memberTitle ?? linxBinding.expertTitle)
+                : linxBinding.expertTitle,
+              linxBinding.expertId,
+            ) ?? gt("Untitled Expert"),
+          icon: linxBinding.expertIcon ?? null,
+        };
   // Turn items can lag projection hydration; keep the environment locked through that gap.
   const activeMessageCount = isServerThread
     ? Math.max(committedServerMessageIds.size, serverProjection?.messages.length ?? 0)
@@ -3664,6 +3692,7 @@ export default function ChatView(props: ChatViewProps) {
                   entriesInput={timelineEntriesInput}
                   draftEntries={isServerThread ? null : draftTimelineEntries}
                   activeThreadKey={activeThreadKey}
+                  linxSpeaker={linxSpeaker}
                   syncing={threadSyncPhase !== null}
                   detailLoading={threadDetailLoading}
                   citationRequest={citationRequest}
@@ -3868,17 +3897,9 @@ export default function ChatView(props: ChatViewProps) {
                                 composerRef={composerRef}
                                 composerDraftTarget={composerDraftTarget}
                                 environmentId={environmentId}
-                                expertPicker={
+                                rolePicker={
                                   isLocalDraftThread ? (
-                                    <LinxExpertPicker
-                                      environmentId={environmentId}
-                                      draftTarget={composerDraftTarget}
-                                    />
-                                  ) : null
-                                }
-                                suitePicker={
-                                  isLocalDraftThread ? (
-                                    <LinxSuitePicker
+                                    <LinxRolePicker
                                       environmentId={environmentId}
                                       draftTarget={composerDraftTarget}
                                     />
@@ -3888,9 +3909,9 @@ export default function ChatView(props: ChatViewProps) {
                                 supportsAttachmentUploads={supportsAttachmentUploads}
                                 supportsQuestionAttachments={supportsQuestionAttachments}
                                 attachmentsBlockedReason={
-                                  linxExpertSelected
+                                  linxRoleSelected
                                     ? gt(
-                                        "Attachments are unavailable when starting an Expert thread.",
+                                        "Attachments are unavailable when starting with an Expert or Suite.",
                                       )
                                     : undefined
                                 }

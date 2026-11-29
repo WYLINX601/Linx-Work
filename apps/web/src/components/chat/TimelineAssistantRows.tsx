@@ -23,7 +23,12 @@ import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../times
 import { readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
-import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
+import {
+  MESSAGE_HEADING_LEVEL,
+  MessageAuthorHeading,
+  TimelineRowTimestamp,
+} from "./TimelineRowParts";
+import { LinxSpeakerHeading } from "./LinxSpeakerHeading";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
@@ -36,11 +41,25 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   const text = liveText ?? row.message.text;
   const messageText =
     text || (row.message.streaming || row.suppressEmptyResponse ? "" : gt("(empty response)"));
+  // The visible header belongs to the row that owns it; otherwise the fold already showed it.
+  const speaker =
+    ctx.linxSpeaker !== null && ctx.linxSpeakerRowIds.has(row.id) ? ctx.linxSpeaker : null;
 
   return (
     <>
       <div className="relative min-w-0 px-1 py-0.5">
-        <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+        <MessageAuthorHeading>{ctx.linxSpeaker?.name ?? "T3 Code"}</MessageAuthorHeading>
+        {speaker !== null ? (
+          <div className="mb-1 flex items-center gap-3">
+            <LinxSpeakerHeading speaker={speaker} />
+            <TimelineRowTimestamp
+              createdAt={row.createdAt}
+              timestampFormat={ctx.timestampFormat}
+              className="ms-auto"
+              alwaysVisible
+            />
+          </div>
+        ) : null}
         <div data-thread-find-text="true">
           <AssistantCitationSource
             messageId={row.message.id}

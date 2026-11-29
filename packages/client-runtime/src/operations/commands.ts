@@ -15,6 +15,7 @@ import {
   type LinxImportSkillInput,
   type LinxLaunchThreadInput,
   type LinxSaveExpertInput,
+  type LinxUploadAvatarInput,
   type LinxLaunchSuiteInput,
   type LinxSaveSuiteInput,
   type LinxArchiveSuiteInput,
@@ -803,6 +804,12 @@ export const archiveLinxExpert = Effect.fn("EnvironmentCommands.archiveLinxExper
   input: LinxArchiveExpertInput,
 ) {
   return yield* request(WS_METHODS.linxExpertsArchive, input);
+});
+
+export const uploadLinxAvatar = Effect.fn("EnvironmentCommands.uploadLinxAvatar")(function* (
+  input: LinxUploadAvatarInput,
+) {
+  return yield* request(WS_METHODS.linxAvatarsUpload, input);
 });
 
 export const importLinxSkill = Effect.fn("EnvironmentCommands.importLinxSkill")(function* (

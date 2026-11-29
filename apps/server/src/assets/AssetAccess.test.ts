@@ -2,6 +2,9 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeFSP from "node:fs/promises";
 import {
   AssetAccessError,
@@ -15,6 +18,7 @@ import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon"
 import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -22,7 +26,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClientRequest, HttpClientResponse, HttpServerResponse } from "effect/http";
+import { HttpClientRequest, HttpClientResponse, HttpRouter, HttpServerResponse } from "effect/http";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./AssetSigner.ts";
@@ -34,9 +38,13 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { assetFileResponse } from "../http.ts";
+import { assetFileResponse, layerAssetRoute } from "../http.ts";
 import { ASSET_ROUTE_PREFIX, issueAssetUrl, readMcpAppHtml, resolveAsset } from "./AssetAccess.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
+import {
+  LinxResourceStore,
+  layer as linxResourcesLayer,
+} from "../linx/persistence/LinxResourceStore.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { fakeSourceControlDriverInstance } from "@t3tools/source-control-testing/fakeSourceControlDriver";
@@ -240,6 +248,112 @@ describe("AssetAccess", () => {
       expect(yield* resolveAsset(token, suffix.slice(separator + 1))).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+
+  it.effect("keeps avatar assets not found when the Linx resource store is absent", () =>
+    Effect.gen(function* () {
+      const error = yield* issueAssetUrl({
+        resource: { _tag: "linx-avatar", assetPath: `avatars/aa/${"a".repeat(64)}.png` },
+      }).pipe(Effect.flip);
+      expect(error._tag).toBe("AssetWorkspaceAssetNotFoundError");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("serves a Linx avatar from the resource store by content-addressed path", () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-linx-avatar-"));
+    const layer = Layer.merge(layerTest, linxResourcesLayer(directory)).pipe(
+      Layer.provide(NodeServices.layer),
+    );
+    return Effect.gen(function* () {
+      const resources = yield* LinxResourceStore;
+      const stored = yield* resources.put({
+        kind: "avatars",
+        bytes: screenshotPng,
+        extension: "png",
+      });
+      const result = yield* issueAssetUrl({
+        resource: { _tag: "linx-avatar", assetPath: stored.relativePath },
+      });
+      const suffix = result.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+      const separator = suffix.indexOf("/");
+      expect(suffix.slice(separator + 1)).toBe("avatar.png");
+      expect(yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1))).toEqual({
+        kind: "bytes",
+        mimeType: "image/png",
+        bytes: Buffer.from(screenshotPng),
+      });
+      expect(yield* resolveAsset(suffix.slice(0, separator), "other.png")).toBeNull();
+      const missing = yield* issueAssetUrl({
+        resource: { _tag: "linx-avatar", assetPath: `avatars/aa/${"a".repeat(64)}.png` },
+      }).pipe(Effect.flip);
+      expect(missing._tag).toBe("AssetWorkspaceAssetNotFoundError");
+    }).pipe(
+      Effect.provide(layer),
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+      ),
+    );
+  });
+
+  it.effect("serves a minted avatar through the real asset route", () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-linx-avatar-route-"));
+    // Route handlers resolve services from the request context, which only carries the app
+    // layer's outputs; the server merges LinxServices for the same reason. Minting through a
+    // second route keeps both requests in one layer build, sharing signing keys and the store.
+    const services = Layer.mergeAll(
+      layerTest,
+      linxResourcesLayer(directory).pipe(Layer.provide(NodeServices.layer)),
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: () => Effect.succeed(null),
+      }),
+      Layer.succeed(BuiltInDrivers.SourceControlDrivers, []),
+    );
+    const mintRoute = HttpRouter.add(
+      "POST",
+      "/mint-avatar",
+      Effect.gen(function* () {
+        const resources = yield* LinxResourceStore;
+        const stored = yield* resources.put({
+          kind: "avatars",
+          bytes: screenshotPng,
+          extension: "png",
+        });
+        const issued = yield* issueAssetUrl({
+          resource: { _tag: "linx-avatar", assetPath: stored.relativePath },
+        });
+        return HttpServerResponse.text(issued.relativeUrl);
+      }),
+    );
+    const app = Layer.merge(layerAssetRoute, mintRoute).pipe(Layer.provideMerge(services));
+    return Effect.gen(function* () {
+      const { handler, dispose } = HttpRouter.toWebHandler(app, { disableLogger: true });
+      try {
+        const minted = yield* Effect.promise(() =>
+          handler(
+            new Request("https://environment.test/mint-avatar", { method: "POST" }),
+            Context.empty(),
+          ),
+        );
+        expect(minted.status).toBe(200);
+        const relativeUrl = yield* Effect.promise(() => minted.text());
+        expect(relativeUrl.startsWith("/api/assets/")).toBe(true);
+
+        const response = yield* Effect.promise(() =>
+          handler(new Request(`https://environment.test${relativeUrl}`), Context.empty()),
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe("image/png");
+        expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+        const bytes = new Uint8Array(yield* Effect.promise(() => response.arrayBuffer()));
+        expect(Array.from(bytes)).toEqual(Array.from(screenshotPng));
+      } finally {
+        yield* Effect.promise(dispose);
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => NodeFS.rmSync(directory, { recursive: true, force: true })),
+      ),
+    );
+  });
 
   it.effect("issues exact URLs for media and browser documents outside the workspace", () =>
     Effect.gen(function* () {

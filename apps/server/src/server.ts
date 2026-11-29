@@ -970,7 +970,9 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(layerCommandReadiness),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
-  Layer.provide(LinxServices.layer),
+  // Merged, not just provided: route handlers resolve services from the request context,
+  // which carries the served app layer's outputs (the asset route reads LinxResourceStore).
+  Layer.provideMerge(LinxServices.layer),
 );
 
 const layerMakeServer = Layer.unwrap(

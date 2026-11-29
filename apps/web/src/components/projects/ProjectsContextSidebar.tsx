@@ -8,7 +8,7 @@ import {
   SquarePenIcon,
   XIcon,
 } from "lucide-react";
-import { useState, type MouseEvent } from "react";
+import { useState, type KeyboardEvent, type MouseEvent } from "react";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { contextMenuSourceOf, openContextMenuFromKeyboard } from "../../contextMenuSource";
 import { useEnvironmentMachines, usePrimaryEnvironmentId } from "../../state/environments";
@@ -16,17 +16,24 @@ import { cn } from "../../lib/utils";
 import { ProjectEnvironmentBadge } from "../ProjectEnvironmentBadge";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { ContextSidebarNoticeFooter } from "../shell/ContextSidebarNoticeFooter";
+import { useResolveAliveHref } from "../shell/useResolveAliveHref";
 import { SidebarFolderDrop } from "../sidebar/SidebarFolderDrop";
 import { Button } from "../ui/button";
 import { CollapsibleSectionHeader } from "../ui/collapsible-section-header";
 import { SidebarInput } from "../ui/sidebar";
-import { useProjectDomainActions, useProjectDomainData } from "./projectDomain";
+import {
+  useEnterProjectInteraction,
+  useProjectDomainActions,
+  useProjectDomainData,
+} from "./projectDomain";
 
 export function ProjectsContextSidebar() {
   const gt = useGT();
   const { projectKey } = useParams({ strict: false });
   const { groups, threads, ready } = useProjectDomainData();
   const actions = useProjectDomainActions();
+  const resolveAliveHref = useResolveAliveHref();
+  const enterProjectInteraction = useEnterProjectInteraction(resolveAliveHref);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const machineByEnvironmentId = useEnvironmentMachines();
   const [query, setQuery] = useState("");
@@ -76,7 +83,22 @@ export function ProjectsContextSidebar() {
       </>
     );
     const rowEventProps = {
-      onKeyDown: openContextMenuFromKeyboard,
+      onKeyDown: (event: KeyboardEvent<HTMLAnchorElement>) => {
+        if (!group.archived && event.shiftKey && event.key === "Enter") {
+          event.preventDefault();
+          enterProjectInteraction(group);
+          return;
+        }
+        openContextMenuFromKeyboard(event);
+      },
+      ...(!group.archived
+        ? {
+            onDoubleClick: (event: MouseEvent<HTMLAnchorElement>) => {
+              event.preventDefault();
+              enterProjectInteraction(group);
+            },
+          }
+        : {}),
       onContextMenu: (event: MouseEvent<HTMLAnchorElement>) => {
         event.preventDefault();
         void actions.showMenu(
@@ -112,13 +134,20 @@ export function ProjectsContextSidebar() {
             {rowContent}
           </Link>
         )}
-        <div className="absolute inset-y-0 right-1 flex items-center rounded-md bg-sidebar invisible group-hover/project:visible group-focus-within/project:visible pointer-coarse:visible">
+        <div
+          className="absolute inset-y-0 right-1 flex items-center rounded-md bg-sidebar invisible group-hover/project:visible group-focus-within/project:visible pointer-coarse:visible"
+          onDoubleClick={(event) => event.stopPropagation()}
+        >
           {!group.archived ? (
             <Button
               variant="ghost-muted"
               size="icon-xs"
               aria-label={gt("New thread in {project}", { project: group.displayName })}
-              onClick={() => actions.newThread(group)}
+              onClick={(event) => {
+                // The second click of a double click already found its new thread.
+                if (event.detail > 1) return;
+                actions.newThread(group);
+              }}
             >
               <SquarePenIcon className="size-3.5" />
             </Button>

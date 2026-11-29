@@ -10,35 +10,51 @@ import {
   saveLinxConnection,
   saveLinxExpert,
   testLinxConnection,
+  uploadLinxAvatar,
 } from "@t3tools/client-runtime/operations";
 import {
   createEnvironmentCommand,
   createEnvironmentRpcQueryAtomFamily,
 } from "@t3tools/client-runtime/state/runtime";
 import { WS_METHODS } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+
+// Bumped after a definition save or archive, so already-open threads pick up the new
+// name or icon instead of keeping whatever they first read.
+const linxIdentityRevision = Atom.make(0);
+const refreshOnIdentityChange = () => linxIdentityRevision;
+
+export function refreshLinxIdentityCaches(): void {
+  appAtomRegistry.set(linxIdentityRevision, appAtomRegistry.get(linxIdentityRevision) + 1);
+}
 
 export const linxExperts = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:experts",
+  refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxExpertsList,
   staleTimeMs: 0,
 });
 
 export const linxThreadBinding = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:binding",
+  refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxThreadsGetBinding,
   staleTimeMs: 0,
 });
 
 export const linxExpertDefinitions = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:expert-definitions",
+  refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxExpertsListDefinitions,
   staleTimeMs: 0,
 });
 
 export const linxExpertDefinition = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:expert-definition",
+  refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxExpertsGetDefinition,
   staleTimeMs: 0,
 });
@@ -51,12 +67,14 @@ export const linxSkillPackages = createEnvironmentRpcQueryAtomFamily(connectionA
 
 export const linxSuites = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:suites",
+  refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxSuitesList,
   staleTimeMs: 0,
 });
 
 export const linxSuiteDetail = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:suite",
+  refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxSuitesGet,
   staleTimeMs: 0,
 });
@@ -101,6 +119,11 @@ export const saveExpert = createEnvironmentCommand(connectionAtomRuntime, {
 export const archiveExpert = createEnvironmentCommand(connectionAtomRuntime, {
   label: "web:linx:archive-expert",
   execute: archiveLinxExpert,
+});
+
+export const uploadAvatar = createEnvironmentCommand(connectionAtomRuntime, {
+  label: "web:linx:upload-avatar",
+  execute: uploadLinxAvatar,
 });
 
 export const importSkill = createEnvironmentCommand(connectionAtomRuntime, {

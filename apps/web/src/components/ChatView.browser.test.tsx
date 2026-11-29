@@ -267,6 +267,50 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
     .toBeVisible();
 });
 
+it("shows the bound expert's current name in the header and the message stream", async () => {
+  const thread = threadWithHistory("thread-linx-bound", 1);
+  using _environment = installFakeEnvironment([thread]);
+  using _binding = answerRpc(WS_METHODS.linxThreadsGetBinding, ({ threadId }) =>
+    Effect.succeed(
+      threadId === thread.id
+        ? {
+            threadId: thread.id,
+            snapshotId: "snap-reviewer",
+            expertId: "expert-reviewer",
+            revision: 3,
+            projectId: PROJECT_ID,
+            contentHash: "a".repeat(64),
+            expertTitle: "Reviewer",
+            expertIcon: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+          }
+        : null,
+    ),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+
+  await vi.waitFor(() => {
+    expect(document.querySelector("[data-linx-binding-slot]")?.textContent).toContain("Reviewer");
+  });
+  // Header badge and the work fold both carry the identity from the single binding read.
+  await vi.waitFor(() => {
+    expect(document.querySelectorAll("[data-linx-identity-avatar]").length).toBeGreaterThanOrEqual(
+      2,
+    );
+  });
+  expect(document.body.textContent).not.toContain("v3");
+  expect(document.body.textContent).not.toContain("aaaaaaaa");
+});
+
 it("a machine chip stashed in one thread restores with its machine in another", async () => {
   const other = threadWithHistory("thread-stash-restore", 1);
   const asking = threadWithQuestion("thread-stash-question", "Which file should change?");

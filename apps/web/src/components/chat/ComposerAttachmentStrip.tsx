@@ -762,27 +762,35 @@ export function ComposerAttachInput({
   );
 }
 
-export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: () => void }) {
+export function ComposerAttachButton({
+  onOpenPicker,
+  disabled = false,
+  disabledReason,
+}: {
+  readonly onOpenPicker: () => void;
+  readonly disabled?: boolean;
+  readonly disabledReason?: string | undefined;
+}) {
   const gt = useGT();
   return (
     <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={onOpenPicker}
-            aria-label={gt("Attach files")}
-          />
-        }
-      >
-        {/* The clip's weight sits in its upper loop; 1px down reads as centered on the row. */}
-        <PaperclipIcon className="translate-y-px" />
+      {/* A disabled button fires no pointer events, so the wrapper owns the tooltip. */}
+      <TooltipTrigger render={<span className="inline-flex" />}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={disabled}
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={onOpenPicker}
+          aria-label={gt("Attach files")}
+        >
+          {/* The clip's weight sits in its upper loop; 1px down reads as centered on the row. */}
+          <PaperclipIcon className="translate-y-px" />
+        </Button>
       </TooltipTrigger>
       <TooltipPopup>
-        <T>Attach files</T>
+        {disabled && disabledReason !== undefined ? disabledReason : <T>Attach files</T>}
       </TooltipPopup>
     </Tooltip>
   );

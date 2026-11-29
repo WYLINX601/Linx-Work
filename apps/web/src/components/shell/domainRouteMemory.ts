@@ -1,6 +1,7 @@
 import { stringifySearchWith, type AnyRouter } from "@tanstack/react-router";
 import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
 import {
+  isProjectSessionHref,
   parseProjectRouteKey,
   resolveActiveRailItem,
   resolveDomainDefaultLocation,
@@ -22,7 +23,11 @@ export function createDomainRouteMemory(): DomainRouteMemory {
     record(pathname, href, pinnedProjectKeys) {
       const cleanHref = withoutAssistantCitationHash(href);
       const projectKey = parseProjectRouteKey(pathname);
-      if (projectKey !== null) byPinnedProject.set(projectKey, cleanHref);
+      // Only a conversation replaces a project's remembered session; browsing its overview
+      // page must not erase where the user left off.
+      if (projectKey !== null && isProjectSessionHref(pathname, projectKey)) {
+        byPinnedProject.set(projectKey, cleanHref);
+      }
       const active = resolveActiveRailItem(pathname, pinnedProjectKeys);
       if (active.kind === "domain") byDomain.set(active.domain, cleanHref);
     },
@@ -69,7 +74,12 @@ export interface RailClickResolutionContext {
 export type RailClickAction =
   | { readonly kind: "noop" }
   | { readonly kind: "expand-sidebar" }
-  | { readonly kind: "navigate"; readonly href: string; readonly expandSidebar?: boolean };
+  | { readonly kind: "navigate"; readonly href: string; readonly expandSidebar?: boolean }
+  | {
+      readonly kind: "enter-project-interaction";
+      readonly projectKey: string;
+      readonly expandSidebar?: boolean;
+    };
 
 function sameItem(left: ActiveRailItem, right: ActiveRailItem): boolean {
   return left.kind === "domain" && right.kind === "domain"
@@ -84,10 +94,23 @@ export function resolveRailItemClick(
   memory: Pick<DomainRouteMemory, "getDomainHref" | "getPinnedProjectHref">,
   ctx: RailClickResolutionContext,
 ): RailClickAction {
-  if (sameItem(clicked, ctx.activeItem))
+  if (sameItem(clicked, ctx.activeItem)) {
+    // The overview page already highlights this project, but clicking its icon still asks
+    // to enter a conversation; only a click from inside one is a repeated click.
+    if (
+      clicked.kind === "pinned-project" &&
+      !isProjectSessionHref(ctx.currentPathname, clicked.projectKey)
+    ) {
+      return {
+        kind: "enter-project-interaction",
+        projectKey: clicked.projectKey,
+        ...(ctx.sidebarOpen ? {} : { expandSidebar: true }),
+      };
+    }
     return ctx.hasContextSidebar && !ctx.sidebarOpen
       ? { kind: "expand-sidebar" }
       : { kind: "noop" };
+  }
   if (
     clicked.kind === "domain" &&
     clicked.domain === "projects" &&
@@ -107,12 +130,15 @@ export function resolveRailItemClick(
   const alive = remembered === null ? null : ctx.resolveAliveHref(remembered);
   if (alive !== null) {
     const target = resolveActiveRailItem(alive.split(/[?#]/)[0]!, ctx.pinnedProjectKeys);
-    if (sameItem(clicked, target)) return { kind: "navigate", href: alive };
+    if (
+      sameItem(clicked, target) &&
+      (clicked.kind === "domain" || isProjectSessionHref(alive, clicked.projectKey))
+    )
+      return { kind: "navigate", href: alive };
   }
-  if (clicked.kind === "pinned-project") {
-    const href = `/projects/${encodeURIComponent(clicked.projectKey)}`;
-    return { kind: "navigate", href: ctx.resolveAliveHref(href) ?? "/projects" };
-  }
+  // A pinned project opens into a conversation, never its overview page.
+  if (clicked.kind === "pinned-project")
+    return { kind: "enter-project-interaction", projectKey: clicked.projectKey };
   const location = resolveDomainDefaultLocation(clicked.domain, ctx);
   return {
     kind: "navigate",

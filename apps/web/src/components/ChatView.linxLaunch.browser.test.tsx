@@ -4,6 +4,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ThreadId,
   WS_METHODS,
+  type LinxLaunchSuiteInput,
   type LinxLaunchThreadInput,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -53,11 +54,12 @@ it("keeps the Expert launch request on retry and returns to native launch when d
     Effect.succeed([
       {
         expertId: "reviewer",
-        title: "reviewer",
+        title: "Reviewer",
         snapshotId: "snap-frozen-reviewer",
         revision: 3,
         contentHash: "a".repeat(64),
         personaPreview: "Review",
+        icon: null,
       },
     ]),
   );
@@ -71,28 +73,28 @@ it("keeps the Expert launch request on retry and returns to native launch when d
   const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
   await router.load();
   await using _app = await render(<AppRoot router={router} />, { router: false });
-  const picker = page.getByRole("button", { name: "Choose Expert" });
+  const picker = page.getByRole("button", { name: /choose an Expert or Suite/i });
   const editor = page.getByTestId("composer-editor");
   const attach = page.getByRole("button", { name: "Attach files" });
   await expect.element(attach).toBeVisible();
   await expect.element(picker).toBeVisible();
-  const expertButton = picker.element();
-  const modelButton = expertButton
+  const modelButton = picker
+    .element()
     .closest("[data-chat-composer-footer]")
     ?.querySelector("[data-chat-provider-model-picker]");
-  if (!modelButton) throw new Error("The Expert and model pickers must share the Composer footer.");
+  if (!modelButton) throw new Error("The role picker and model picker must share the footer.");
   expect(modelButton.getBoundingClientRect().width).toBeGreaterThan(0);
-
-  expect(expertButton.getBoundingClientRect().right).toBeLessThanOrEqual(
+  expect(picker.element().getBoundingClientRect().right).toBeLessThanOrEqual(
     modelButton.getBoundingClientRect().left,
   );
-  expect(
-    Math.abs(expertButton.getBoundingClientRect().top - modelButton.getBoundingClientRect().top),
-  ).toBeLessThan(4);
+
   await picker.click();
-  await page.getByRole("menuitemradio", { name: "reviewer · v3 · aaaaaaaa" }).click();
-  await expect.element(picker).toHaveTextContent("reviewer");
-  await expect.element(attach).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Experts" }).click();
+  await page.getByRole("button", { name: "Reviewer" }).click();
+  await vi.waitFor(() => expect(picker.element().textContent).toContain("Reviewer"));
+  // The slot stays so the footer does not jump; only the action is disabled.
+  await expect.element(attach).toBeVisible();
+  await expect.element(attach).toBeDisabled();
   await userEvent.click(editor);
   await cdp().send("Input.insertText", { text: "Review the frozen input" });
   await userEvent.keyboard("{Enter}");
@@ -105,21 +107,91 @@ it("keeps the Expert launch request on retry and returns to native launch when d
     initialMessage: { text: "Review the frozen input" },
   });
   await expect.element(editor).toHaveTextContent("Review the frozen input");
+  // Reselecting the same frozen expert must keep the first attempt's request id.
+  await picker.click();
+  await page.getByRole("button", { name: "Experts" }).click();
+  await page.getByRole("button", { name: "Reviewer" }).click();
+  await userEvent.click(editor);
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(expertCalls).toHaveLength(2));
   expect(expertCalls[1]).toEqual(expertCalls[0]);
   expect(nativeLaunch).not.toHaveBeenCalled();
-  await picker.click();
-  await expect
-    .element(page.getByRole("menuitemradio", { name: "reviewer · v3 · aaaaaaaa" }))
-    .toBeVisible();
-  await expect
-    .element(page.getByText("Attachments are unavailable when starting an Expert thread."))
-    .not.toBeInTheDocument();
-  await page.getByRole("menuitemradio", { name: "No Expert" }).click();
-  await expect.element(attach).toBeVisible();
+
+  await page.getByRole("button", { name: "Clear selection" }).first().click();
+  await expect.element(attach).toBeEnabled();
   await userEvent.click(editor);
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(nativeLaunch).toHaveBeenCalledOnce());
   expect(expertCalls).toHaveLength(2);
+});
+
+it("gates attachments for a Suite and keeps its launch idempotent across reselection", async () => {
+  await page.viewport(1280, 800);
+  using _environment = installFakeEnvironment([]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-linx-suite-launch");
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    threadId: ThreadId.make("reserved-linx-suite-draft"),
+  });
+  using _draft = { [Symbol.dispose]: () => store.clearDraftThread(draftId) };
+  using _suites = answerRpc(WS_METHODS.linxSuitesList, () =>
+    Effect.succeed([
+      {
+        suiteId: "suite-review",
+        name: "Review team",
+        currentRevision: 2,
+        leadExpertId: "reviewer",
+        memberCount: 2,
+        archived: false,
+        updatedAt: "2026-11-26T00:00:00.000Z",
+        icon: null,
+      },
+    ]),
+  );
+  const suiteCalls: LinxLaunchSuiteInput[] = [];
+  using _suiteLaunch = answerRpc(WS_METHODS.linxSuitesLaunch, (input: LinxLaunchSuiteInput) => {
+    suiteCalls.push(input);
+    return Effect.fail({ code: "launch_failed", message: "Suite launcher is unavailable." });
+  });
+  const nativeLaunch = vi.fn(() => Effect.never);
+  using _nativeLaunch = answerRpc(ORCHESTRATION_V2_WS_METHODS.launchThread, nativeLaunch);
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const picker = page.getByRole("button", { name: /choose an Expert or Suite/i });
+  const editor = page.getByTestId("composer-editor");
+  const attach = page.getByRole("button", { name: "Attach files" });
+
+  await picker.click();
+  await page.getByRole("button", { name: /Suites/ }).click();
+  await page.getByRole("button", { name: /Review team \d+ members/ }).click();
+  await expect.element(picker).toBeVisible();
+  await expect.element(attach).toBeVisible();
+  await expect.element(attach).toBeDisabled();
+  await userEvent.click(editor);
+  await cdp().send("Input.insertText", { text: "Review with the team" });
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("Suite launcher is unavailable.")).toBeVisible();
+  expect(suiteCalls).toHaveLength(1);
+  expect(suiteCalls[0]).toMatchObject({
+    clientRequestId: expect.any(String),
+    suiteId: "suite-review",
+    initialMessage: { text: "Review with the team" },
+  });
+
+  await picker.click();
+  await page.getByRole("button", { name: /Suites/ }).click();
+  await page.getByRole("button", { name: /Review team \d+ members/ }).click();
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(suiteCalls).toHaveLength(2));
+  expect(suiteCalls[1]?.clientRequestId).toBe(suiteCalls[0]?.clientRequestId);
+  expect(nativeLaunch).not.toHaveBeenCalled();
+
+  await page.getByRole("button", { name: "Clear selection" }).first().click();
+  await expect.element(attach).toBeEnabled();
 });

@@ -18,6 +18,7 @@ import {
   NativeAppIconReference,
   TurnItemId,
   EnvironmentThemeId,
+  LinxAvatarAssetPath,
 } from "@t3tools/contracts";
 import {
   hostPreviewMimeTypeFromExtension,
@@ -61,6 +62,8 @@ import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
+import { avatarFormatForExtension } from "../linx/persistence/IdentityIcon.ts";
+import { LinxResourceStore } from "../linx/persistence/LinxResourceStore.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { extractIcnsPng } from "./icns.ts";
 import {
@@ -180,6 +183,12 @@ const AssetClaimsSchema = Schema.Union([
   }),
   Schema.Struct({
     version: Schema.Literal(1),
+    kind: Schema.Literal("linx-avatar"),
+    assetPath: LinxAvatarAssetPath,
+    expiresAt: Schema.Number,
+  }),
+  Schema.Struct({
+    version: Schema.Literal(1),
     kind: Schema.Literal("native-app-icon"),
     app: NativeAppIconReference,
     expiresAt: Schema.Number,
@@ -281,6 +290,13 @@ const readToolOutputImage = Effect.fn("AssetAccess.readToolOutputImage")(functio
   return image?.data === undefined || image.data.length > MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH
     ? null
     : { mimeType: image.mimeType, bytes: Buffer.from(image.data, "base64") };
+});
+
+/** Avatars live in the Linx resource store, which standalone asset layers may not provide. */
+const readLinxAvatar = Effect.fn("AssetAccess.readLinxAvatar")(function* (assetPath: string) {
+  const resources = yield* Effect.serviceOption(LinxResourceStore);
+  if (Option.isNone(resources)) return null;
+  return yield* resources.value.read(assetPath).pipe(Effect.orElseSucceed(() => null));
 });
 
 // Browsers cannot draw .icns; serve its embedded PNG.
@@ -880,6 +896,21 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       }
       break;
     }
+    case "linx-avatar": {
+      const format = avatarFormatForExtension(path.extname(input.resource.assetPath).slice(1));
+      const avatarBytes = format === null ? null : yield* readLinxAvatar(input.resource.assetPath);
+      if (format === null || avatarBytes === null) {
+        return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+      }
+      claims = {
+        version: 1,
+        kind: "linx-avatar",
+        assetPath: input.resource.assetPath,
+        expiresAt,
+      };
+      fileName = `avatar.${format.extension}`;
+      break;
+    }
     case "tool-output-image": {
       const image = yield* readToolOutputImage(input.resource).pipe(
         Effect.mapError(
@@ -940,7 +971,11 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
     }
   }
 
-  if (claims.kind === "project-favicon" || claims.kind === "project-favicon-external") {
+  if (
+    claims.kind === "project-favicon" ||
+    claims.kind === "project-favicon-external" ||
+    claims.kind === "linx-avatar"
+  ) {
     const issuedAt = yield* Clock.currentTimeMillis;
     expiresAt =
       (Math.floor(issuedAt / PROJECT_FAVICON_TOKEN_BUCKET_MS) + 2) *
@@ -1082,6 +1117,17 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
     const nativeAppIconResolver = yield* NativeAppIconResolver.NativeAppIconResolver;
     const iconPath = yield* nativeAppIconResolver.resolve(claims.app);
     return iconPath ? ({ kind: "file", path: iconPath } satisfies ResolvedAsset) : null;
+  }
+
+  if (claims.kind === "linx-avatar") {
+    const decoded = decodeRelativePath(relativePath);
+    const path = yield* Path.Path;
+    const format = avatarFormatForExtension(path.extname(claims.assetPath).slice(1));
+    if (format === null || decoded !== `avatar.${format.extension}`) return null;
+    const bytes = yield* readLinxAvatar(claims.assetPath);
+    return bytes === null
+      ? null
+      : ({ kind: "bytes", bytes, mimeType: format.mimeType } satisfies ResolvedAsset);
   }
 
   const decodedPath = decodeRelativePath(relativePath);

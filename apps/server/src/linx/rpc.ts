@@ -1,9 +1,16 @@
-import { LinxWsRpcGroup, ProjectId, WS_METHODS, type LinxFailure } from "@t3tools/contracts";
+import {
+  LINX_AVATAR_MAX_BYTES,
+  LinxWsRpcGroup,
+  ProjectId,
+  WS_METHODS,
+  type LinxFailure,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { ExpertDefinitionService } from "./expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
+import { sniffAvatarImage } from "./persistence/IdentityIcon.ts";
 import { LinxResourceStore } from "./persistence/LinxResourceStore.ts";
 import { SkillPackageService } from "./skill/SkillPackageService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
@@ -106,6 +113,29 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxExpertsSave]: (input) => mapped(definitions.save(input)),
       [WS_METHODS.linxExpertsArchive]: ({ expertId, expectedRevision }) =>
         mapped(definitions.archive(expertId, expectedRevision)),
+      [WS_METHODS.linxAvatarsUpload]: Effect.fn("LinxRpc.uploadAvatar")(function* ({ base64 }) {
+        const bytes = new Uint8Array(Buffer.from(base64, "base64"));
+        if (bytes.byteLength > LINX_AVATAR_MAX_BYTES) {
+          return yield* Effect.fail(
+            failure("limit_exceeded", "The avatar image is larger than 512 KiB."),
+          );
+        }
+        const format = sniffAvatarImage(bytes);
+        if (format === null) {
+          return yield* Effect.fail(
+            failure("invalid_request", "The avatar is not a PNG, JPEG, or WebP image."),
+          );
+        }
+        const stored = yield* resources
+          .put({ kind: "avatars", bytes, extension: format.extension })
+          .pipe(Effect.mapError(() => failure("launch_failed", "The avatar could not be stored.")));
+        return {
+          assetPath: stored.relativePath,
+          sha256: stored.sha256,
+          mimeType: format.mimeType,
+          bytes: bytes.byteLength,
+        };
+      }),
       [WS_METHODS.linxSkillsImport]: ({ path }) => mapped(skills.importDirectory(path)),
       [WS_METHODS.linxSkillsList]: () => mapped(skills.list()),
       [WS_METHODS.linxSkillsGet]: ({ packageId, revision }) =>
@@ -166,6 +196,13 @@ export const layer = LinxWsRpcGroup.toLayer(
             failure("snapshot_integrity", "The bound suite could not be verified."),
           );
         }
+        // Names and icons are current definition metadata, so a rename or new avatar shows
+        // immediately; the frozen snapshot still decides what the expert may do. Read the
+        // definition row only, so a damaged current revision cannot hide an older binding.
+        const identity = yield* mapped(definitions.identity(snapshot.expertId));
+        const expertTitle = member?.title ?? identity?.title ?? snapshot.expertId;
+        const suiteIcon =
+          suite === null ? null : yield* mapped(suites.getIcon(suite.content.suiteId));
         return {
           threadId,
           projectId: ProjectId.make(binding.projectId),
@@ -173,15 +210,18 @@ export const layer = LinxWsRpcGroup.toLayer(
           expertId: snapshot.expertId,
           revision: snapshot.revision,
           contentHash: snapshot.contentHash,
-          ...(member === undefined ? {} : { expertTitle: member.title }),
+          expertTitle,
+          expertIcon: identity?.icon ?? null,
           ...(suite === null
             ? {}
             : {
                 suite: {
+                  suiteId: suite.content.suiteId,
                   name: suite.content.name ?? suite.content.suiteId,
                   revision: suite.content.suiteRevision,
                   role: binding.memberKey === null ? ("lead" as const) : ("member" as const),
                   ...(member === undefined ? {} : { memberTitle: member.title }),
+                  icon: suiteIcon,
                 },
               }),
           createdAt: binding.createdAt,

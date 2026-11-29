@@ -50,7 +50,7 @@ export const layerWithSecrets = (
       const migrated = Layer.effectDiscard(runLinxMigrations).pipe(Layer.provideMerge(sqlite));
       const resources = resourcesLayer(config.linxResourceDir);
       const skills = skillPackageLayer.pipe(Layer.provide(resources));
-      const suites = suiteLayer.pipe(Layer.provide(expertSnapshotLayer));
+      const suites = suiteLayer.pipe(Layer.provide(expertSnapshotLayer), Layer.provide(resources));
       const suiteDelegations = suiteDelegationLayer.pipe(
         Layer.provide(suites),
         Layer.provide(threadBindingLayer),

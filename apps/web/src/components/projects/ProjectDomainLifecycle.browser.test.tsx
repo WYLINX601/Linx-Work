@@ -15,11 +15,14 @@ import "~/index.css";
 
 import { render } from "../../../test/render";
 import { openCommandPalette } from "../../commandPaletteBus";
+import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import { useNewThreadHandler, type NewThreadHandler } from "../../hooks/useHandleNewThread";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { Route as ProjectKeyIndexRoute } from "../../routes/_chat.projects.$projectKey.index";
 import { Route as ProjectsIndexRoute } from "../../routes/_chat.projects.index";
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
 import {
+  readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
   useProjects,
@@ -39,6 +42,7 @@ import { domainRouteMemory } from "../shell/domainRouteMemory";
 
 vi.mock("../../state/entities", { spy: true });
 vi.mock("../../state/environments", { spy: true });
+vi.mock("../../hooks/useHandleNewThread", { spy: true });
 vi.mock(import("../../state/projects"), async (original) => {
   const actual = await original();
   const { Atom } = await import("effect/reactivity");
@@ -65,6 +69,7 @@ vi.mock("../../commandPaletteBus", () => ({
 }));
 
 const ENV_LOCAL = EnvironmentId.make("local");
+const handleNewThreadMock = vi.fn<NewThreadHandler>(async () => null);
 
 function makeProject(
   id: string,
@@ -94,9 +99,17 @@ function setupShellState() {
   localStorage.removeItem(keys[1]!);
   domainRouteMemory.clear();
   vi.mocked(openCommandPalette).mockClear();
+  handleNewThreadMock.mockReset();
+  handleNewThreadMock.mockResolvedValue(null);
+  vi.mocked(useNewThreadHandler).mockReturnValue(handleNewThreadMock);
+  useComposerDraftStore.setState({
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
   vi.mocked(usePrimaryEnvironmentId).mockReturnValue(ENV_LOCAL);
   vi.mocked(useConnectedEnvironmentIds).mockReturnValue([ENV_LOCAL]);
   vi.mocked(useAllEnvironmentProjectSnapshotsReady).mockReturnValue(true);
+  vi.mocked(readThreadShell).mockReturnValue(null);
   vi.mocked(useDelegatedUnderParent).mockReturnValue(new Set());
   vi.mocked(usePullRequestsSupported).mockReturnValue(true);
   vi.mocked(useIssuesSupported).mockReturnValue(true);
@@ -148,6 +161,11 @@ function createProjectDomainRouter(initialEntry: string) {
     path: "threads/$environmentId/$threadId",
     component: () => <main data-testid="thread-canvas">Project thread canvas</main>,
   });
+  const projectDraft = createRoute({
+    getParentRoute: () => projectKey,
+    path: "draft/$draftId",
+    component: () => <main data-testid="draft-canvas">Project draft canvas</main>,
+  });
   const settingsProjects = createRoute({
     getParentRoute: () => chat,
     path: "settings/projects",
@@ -171,7 +189,7 @@ function createProjectDomainRouter(initialEntry: string) {
       chat.addChildren([
         projects.addChildren([
           projectsIndex,
-          projectKey.addChildren([projectKeyIndex, projectThread]),
+          projectKey.addChildren([projectKeyIndex, projectThread, projectDraft]),
         ]),
         settingsProjects,
         pullRequests,
@@ -296,6 +314,173 @@ describe("Projects and Tasks domains", () => {
       });
     });
     expect(scopeProjectRef(beta.environmentId, beta.id).projectId).toBe(beta.id);
+  });
+
+  it("double-clicks a project row into its unsent draft and reuses it on repeat entry", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const alpha = makeProject("alpha");
+    const beta = makeProject("beta", { pinned: true });
+    vi.mocked(useProjects).mockReturnValue([alpha, beta]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [alpha, beta],
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: ENV_LOCAL,
+      resolveEnvironmentLabel: () => null,
+    });
+    const alphaKey = snapshots.find((group) => group.id === alpha.id)!.projectKey;
+    const betaKey = snapshots.find((group) => group.id === beta.id)!.projectKey;
+    const draftId = DraftId.make("draft-beta");
+    useComposerDraftStore
+      .getState()
+      .setLogicalProjectDraftThreadId(
+        betaKey,
+        scopeProjectRef(beta.environmentId, beta.id),
+        draftId,
+        {
+          threadId: ThreadId.make("draft-thread-beta"),
+          createdAt: "2026-11-26T00:00:00.000Z",
+        },
+      );
+
+    const router = createProjectDomainRouter("/projects");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/projects/${encodeURIComponent(betaKey)}`);
+    });
+
+    await userEvent.dblClick(screen.getByRole("link", { name: "beta" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(
+        `/projects/${encodeURIComponent(betaKey)}/draft/${draftId}`,
+      );
+    });
+    expect(handleNewThreadMock).not.toHaveBeenCalled();
+    expect(Object.keys(useComposerDraftStore.getState().draftThreadsByThreadKey)).toEqual([
+      draftId,
+    ]);
+
+    // Entering the same project again reuses that draft instead of creating another.
+    await router.navigate({ to: "/projects/$projectKey", params: { projectKey: betaKey } });
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/projects/${encodeURIComponent(betaKey)}`);
+    });
+    await userEvent.dblClick(screen.getByRole("link", { name: "beta" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(
+        `/projects/${encodeURIComponent(betaKey)}/draft/${draftId}`,
+      );
+    });
+    expect(Object.keys(useComposerDraftStore.getState().draftThreadsByThreadKey)).toEqual([
+      draftId,
+    ]);
+
+    // A project with no draft starts one through the shared new-thread handler.
+    await router.navigate({ to: "/projects/$projectKey", params: { projectKey: betaKey } });
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/projects/${encodeURIComponent(betaKey)}`);
+    });
+    await userEvent.dblClick(screen.getByRole("link", { name: "alpha" }));
+    expect(handleNewThreadMock).toHaveBeenCalledTimes(1);
+    expect(handleNewThreadMock.mock.calls[0]?.[1]).toEqual({ routeProjectKey: alphaKey });
+  });
+
+  it("enters a project from the keyboard and ignores double clicks on its hover actions", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const alpha = makeProject("alpha");
+    const beta = makeProject("beta", { pinned: true });
+    vi.mocked(useProjects).mockReturnValue([alpha, beta]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [alpha, beta],
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: ENV_LOCAL,
+      resolveEnvironmentLabel: () => null,
+    });
+    const alphaKey = snapshots.find((group) => group.id === alpha.id)!.projectKey;
+    const betaKey = snapshots.find((group) => group.id === beta.id)!.projectKey;
+
+    const router = createProjectDomainRouter("/projects");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/projects/${encodeURIComponent(betaKey)}`);
+    });
+
+    const alphaLink = screen.getByRole("link", { name: "alpha" });
+    alphaLink.element().focus();
+    await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
+    expect(handleNewThreadMock).toHaveBeenCalledTimes(1);
+    expect(handleNewThreadMock.mock.calls[0]?.[1]).toEqual({ routeProjectKey: alphaKey });
+
+    const newThreadButton = screen.getByRole("button", { name: "New thread in alpha" });
+    handleNewThreadMock.mockClear();
+    await userEvent.dblClick(newThreadButton);
+    // A double click must not start two drafts; only its first click counts.
+    expect(handleNewThreadMock).toHaveBeenCalledTimes(1);
+    expect(router.state.location.pathname).toBe(`/projects/${encodeURIComponent(betaKey)}`);
+  });
+
+  it("keeps the last conversation when visiting the overview and enters it from the rail", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const beta = makeProject("beta", { pinned: true });
+    const betaThread = makeThreadFixture({
+      environmentId: ENV_LOCAL,
+      id: ThreadId.make("beta-thread"),
+      projectId: beta.id,
+      title: "Beta feature work",
+    });
+    vi.mocked(useProjects).mockReturnValue([beta]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([betaThread]);
+    const snapshots = buildSidebarProjectSnapshots({
+      projects: [beta],
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: ENV_LOCAL,
+      resolveEnvironmentLabel: () => null,
+    });
+    const betaKey = snapshots.find((group) => group.id === beta.id)!.projectKey;
+    const projectPath = `/projects/${encodeURIComponent(betaKey)}`;
+    const threadPath = `${projectPath}/threads/${ENV_LOCAL}/${betaThread.id}`;
+    const draftId = DraftId.make("draft-beta");
+    useComposerDraftStore
+      .getState()
+      .setLogicalProjectDraftThreadId(
+        betaKey,
+        scopeProjectRef(beta.environmentId, beta.id),
+        draftId,
+        {
+          threadId: ThreadId.make("draft-thread-beta"),
+          createdAt: "2026-11-26T00:00:00.000Z",
+        },
+      );
+
+    vi.mocked(readThreadShell).mockReturnValue({
+      environmentId: betaThread.environmentId,
+      projectId: betaThread.projectId,
+      deletedAt: null,
+      archivedAt: null,
+    } as never);
+
+    const router = createProjectDomainRouter(threadPath);
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await vi.waitFor(() => {
+      expect(domainRouteMemory.getPinnedProjectHref(betaKey)).toBe(threadPath);
+    });
+
+    // Browsing the overview must not overwrite where the conversation was left.
+    await router.navigate({ to: "/projects/$projectKey", params: { projectKey: betaKey } });
+    await vi.waitFor(() => expect(router.state.location.pathname).toBe(projectPath));
+    expect(domainRouteMemory.getPinnedProjectHref(betaKey)).toBe(threadPath);
+
+    // Clicking the already highlighted pinned icon still enters the conversation.
+    await userEvent.click(screen.getByRole("button", { name: "beta" }));
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(threadPath);
+    });
   });
 
   it("renders TasksContextSidebar with both entries and Unavailable indicators when unsupported", async () => {

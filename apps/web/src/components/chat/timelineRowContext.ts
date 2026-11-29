@@ -9,6 +9,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   type EnvironmentId,
+  type LinxIdentityIcon,
   type MessageId,
   type OrchestrationV2TurnItem,
   type RunAttemptId,
@@ -46,6 +47,14 @@ export interface TurnItemSource {
   }) => Atom.Atom<AsyncResult.AsyncResult<CommandOutputView, unknown>>;
 }
 
+/** Who answers in a Linx-bound thread: the frozen expert, under its current name and icon. */
+export interface LinxTimelineSpeaker {
+  readonly environmentId: EnvironmentId;
+  readonly entityId: string;
+  readonly name: string;
+  readonly icon: LinxIdentityIcon | null;
+}
+
 export interface TimelineRowSharedState {
   pendingApprovals: ReadonlyMap<RuntimeRequestId, PendingApproval>;
   respondingRequestIds: ReadonlyArray<RuntimeRequestId>;
@@ -66,6 +75,13 @@ export interface TimelineRowSharedState {
   skills: ReadonlyArray<ServerProviderSkill>;
   runs: ReadonlyArray<HandoffTimelineRun>;
   activeThreadEnvironmentId: EnvironmentId;
+  /** Null in ordinary T3 threads, which keep their native author treatment. */
+  linxSpeaker: LinxTimelineSpeaker | null;
+  /**
+   * Assistant rows that own the visible speaker header: the first reply of a run without a
+   * work fold. Folded runs carry the identity on their fold instead.
+   */
+  linxSpeakerRowIds: ReadonlySet<string>;
   onRevertToTurnCount: (targetTurnCount: number, messageId: MessageId) => void;
   onUseArtifactTemplate: (template: CodexArtifactTemplate) => void;
   onSendAppMessage: ((text: string) => Promise<void>) | undefined;

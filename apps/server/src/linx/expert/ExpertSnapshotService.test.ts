@@ -123,6 +123,7 @@ it.effect("lists the highest revision per expert, ordered by expert id", () =>
         snapshotId: latest.snapshotId,
         contentHash: latest.contentHash,
         personaPreview: "Latest",
+        icon: null,
       });
     }),
   ),

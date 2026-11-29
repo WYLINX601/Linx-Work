@@ -13,6 +13,7 @@ import { LinxSuitePolicy } from "@t3tools/contracts";
 
 import type {
   ModelSelection,
+  LinxIdentityIcon,
   LinxSaveSuiteInput,
   LinxSuiteDetail,
   LinxSuiteMember,
@@ -28,6 +29,12 @@ import {
   LinxSnapshotIntegrityError,
   LinxStorageError,
 } from "../persistence/Errors.ts";
+import {
+  encodeStoredIcon,
+  parseStoredIcon,
+  validateIconForSave,
+} from "../persistence/IdentityIcon.ts";
+import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 
@@ -73,6 +80,7 @@ interface DefinitionRow {
   readonly archived_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
+  readonly icon_json: string | null;
 }
 
 interface RevisionRow {
@@ -191,6 +199,9 @@ export class SuiteService extends Context.Service<
       LinxSuiteDetail | null,
       LinxDependencyMissingError | LinxSnapshotIntegrityError | LinxStorageError | SqlError.SqlError
     >;
+    readonly getIcon: (
+      suiteId: string,
+    ) => Effect.Effect<LinxIdentityIcon | null, LinxStorageError | SqlError.SqlError>;
     readonly archive: (
       suiteId: string,
       expectedRevision: number,
@@ -226,10 +237,11 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const sql = yield* LinxSqlClient;
     const snapshots = yield* ExpertSnapshotService;
+    const resources = yield* LinxResourceStore;
 
     const selectDefinition = (suiteId: string) =>
       sql<DefinitionRow>`
-        SELECT suite_id, name, current_revision, archived_at, created_at, updated_at
+        SELECT suite_id, name, current_revision, archived_at, created_at, updated_at, icon_json
         FROM suite_definitions WHERE suite_id = ${suiteId}
       `;
     const selectRevision = (suiteId: string, revision: number) =>
@@ -243,6 +255,14 @@ export const layer = Layer.effect(
         SELECT suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at
         FROM suite_snapshots WHERE suite_snapshot_id = ${suiteSnapshotId}
       `;
+
+    // Member icons are current definition metadata, never part of the frozen suite hash.
+    const readExpertIcon = Effect.fn("SuiteService.readExpertIcon")(function* (expertId: string) {
+      const rows = yield* sql<{ readonly icon_json: string | null }>`
+        SELECT icon_json FROM expert_definitions WHERE expert_id = ${expertId}
+      `;
+      return parseStoredIcon(rows[0]?.icon_json ?? null);
+    });
 
     const resolveMember = Effect.fn("SuiteService.resolveMember")(function* (
       member: LinxSuiteMemberInput,
@@ -288,7 +308,7 @@ export const layer = Layer.effect(
       const members: LinxSuiteMember[] = [];
       for (const member of parseMembers(revision)) {
         const resolved = yield* resolveMember(member);
-        members.push(resolved);
+        members.push({ ...resolved, icon: yield* readExpertIcon(resolved.expertId) });
       }
       return {
         suiteId: definition.suite_id,
@@ -302,6 +322,7 @@ export const layer = Layer.effect(
         updatedAt: definition.updated_at,
         members,
         policy: parsePolicy(revision),
+        icon: parseStoredIcon(definition.icon_json),
       } satisfies LinxSuiteDetail;
     });
 
@@ -333,15 +354,17 @@ export const layer = Layer.effect(
       const name = input.name.trim();
 
       if (input.suiteId === undefined) {
+        yield* validateIconForSave(input.icon, resources);
         const suiteId = `suite_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+        const iconJson = input.icon == null ? null : encodeStoredIcon(input.icon);
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
               const now = DateTime.formatIso(yield* DateTime.now);
               yield* sql`
                 INSERT INTO suite_definitions
-                  (suite_id, name, current_revision, archived_at, created_at, updated_at)
-                VALUES (${suiteId}, ${name}, 1, NULL, ${now}, ${now})
+                  (suite_id, name, current_revision, archived_at, created_at, updated_at, icon_json)
+                VALUES (${suiteId}, ${name}, 1, NULL, ${now}, ${now}, ${iconJson})
               `;
               yield* sql`
                 INSERT INTO suite_revisions
@@ -394,6 +417,18 @@ export const layer = Layer.effect(
           }
           const nextRevision = definition.current_revision + 1;
           const now = DateTime.formatIso(yield* DateTime.now);
+          // An absent icon keeps whatever the definition had; only an explicit null clears it.
+          const iconJson =
+            input.icon === undefined
+              ? definition.icon_json
+              : input.icon === null
+                ? null
+                : encodeStoredIcon(input.icon);
+          // A save that leaves the stored icon alone must not fail because its file vanished;
+          // only a newly chosen image is checked.
+          if (iconJson !== definition.icon_json && input.icon != null) {
+            yield* validateIconForSave(input.icon, resources);
+          }
           yield* sql`
             INSERT INTO suite_revisions
               (suite_id, revision, lead_expert_id, lead_expert_revision, members_json,
@@ -403,7 +438,8 @@ export const layer = Layer.effect(
           `;
           const updated = yield* sql<{ readonly revision: number }>`
             UPDATE suite_definitions
-            SET name = ${name}, current_revision = ${nextRevision}, updated_at = ${now}
+            SET name = ${name}, current_revision = ${nextRevision}, updated_at = ${now},
+                icon_json = ${iconJson}
             WHERE suite_id = ${suiteId} AND current_revision = ${definition.current_revision}
             RETURNING current_revision AS revision
           `;
@@ -433,7 +469,7 @@ export const layer = Layer.effect(
         DefinitionRow & { readonly members_json: string; readonly lead_expert_id: string }
       >`
         SELECT d.suite_id, d.name, d.current_revision, d.archived_at, d.created_at,
-               d.updated_at, r.members_json, r.lead_expert_id
+               d.updated_at, d.icon_json, r.members_json, r.lead_expert_id
         FROM suite_definitions AS d
         INNER JOIN suite_revisions AS r
           ON r.suite_id = d.suite_id AND r.revision = d.current_revision
@@ -447,6 +483,7 @@ export const layer = Layer.effect(
         memberCount: (JSON.parse(row.members_json) as ReadonlyArray<unknown>).length,
         archived: row.archived_at !== null,
         updatedAt: row.updated_at,
+        icon: parseStoredIcon(row.icon_json),
       }));
     });
 
@@ -462,6 +499,11 @@ export const layer = Layer.effect(
         });
       }
       return yield* detailFrom(definition, revision);
+    });
+
+    const getIcon = Effect.fn("SuiteService.getIcon")(function* (suiteId: string) {
+      const definition = (yield* selectDefinition(suiteId))[0];
+      return definition === undefined ? null : parseStoredIcon(definition.icon_json);
     });
 
     const archive = Effect.fn("SuiteService.archive")(function* (
@@ -503,6 +545,7 @@ export const layer = Layer.effect(
         memberCount: parseMembers(revision).length,
         archived: definition.archived_at !== null,
         updatedAt: definition.updated_at,
+        icon: parseStoredIcon(definition.icon_json),
       };
     });
 
@@ -606,6 +649,6 @@ export const layer = Layer.effect(
       } satisfies LinxSuiteSnapshot;
     });
 
-    return SuiteService.of({ save, list, get, archive, freeze, getSnapshot });
+    return SuiteService.of({ save, list, get, getIcon, archive, freeze, getSnapshot });
   }),
 );

@@ -10,7 +10,7 @@ import * as Layer from "effect/Layer";
 
 import { ExpertSnapshotService, layer as expertSnapshotLayer } from "./ExpertSnapshotService.ts";
 import { ExpertDefinitionService, layer as definitionLayer } from "./ExpertDefinitionService.ts";
-import { layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
+import { layer as linxSqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import { LinxResourceStore, layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { SkillPackageService, layer as skillPackageLayer } from "../skill/SkillPackageService.ts";
@@ -32,7 +32,11 @@ const withServices = <A, E>(
   run: () => Effect.Effect<
     A,
     E,
-    ExpertDefinitionService | ExpertSnapshotService | SkillPackageService | LinxResourceStore
+    | ExpertDefinitionService
+    | ExpertSnapshotService
+    | SkillPackageService
+    | LinxResourceStore
+    | LinxSqlClient
   >,
 ) => {
   const resourceDir = NodePath.join(directory, "resources");
@@ -171,6 +175,131 @@ it.effect("stores references only when the resource hash resolves", () => {
         }),
       );
       assert.equal(error._tag, "LinxDependencyMissingError");
+    }),
+  );
+});
+
+it.effect("stores icons outside snapshot hashes and applies omitted/null save semantics", () => {
+  const directory = makeTempDir();
+  return withServices(directory, () =>
+    Effect.gen(function* () {
+      const resources = yield* LinxResourceStore;
+      const definitions = yield* ExpertDefinitionService;
+      const stored = yield* resources.put({
+        kind: "avatars",
+        bytes: new TextEncoder().encode("avatar bytes"),
+        extension: "png",
+      });
+      const icon = { kind: "image" as const, assetPath: stored.relativePath };
+
+      const first = yield* definitions.save({ ...baseInput, icon });
+      assert.deepEqual(first.icon, icon);
+
+      // Re-saving without `icon` keeps it and leaves the frozen snapshot content untouched.
+      const second = yield* definitions.save({
+        ...baseInput,
+        expertId: first.expertId,
+        expectedRevision: 1,
+        persona: first.persona,
+      });
+      assert.deepEqual(second.icon, icon);
+      assert.equal(second.contentHash, first.contentHash);
+      assert.notEqual(second.snapshotId, first.snapshotId);
+
+      const cleared = yield* definitions.save({
+        ...baseInput,
+        expertId: first.expertId,
+        expectedRevision: 2,
+        icon: null,
+      });
+      assert.equal(cleared.icon, null);
+
+      const dangling = yield* Effect.flip(
+        definitions.save({
+          ...baseInput,
+          expertId: first.expertId,
+          expectedRevision: 3,
+          icon: { kind: "image", assetPath: `avatars/aa/${"a".repeat(64)}.png` },
+        }),
+      );
+      assert.equal(dangling._tag, "LinxDependencyMissingError");
+      assert.equal(
+        dangling._tag === "LinxDependencyMissingError" ? dangling.category : null,
+        "avatar-missing",
+      );
+    }),
+  );
+});
+
+it.effect("reads a corrupted stored icon as unset instead of failing the definition", () => {
+  const directory = makeTempDir();
+  return withServices(directory, () =>
+    Effect.gen(function* () {
+      const sql = yield* LinxSqlClient;
+      const definitions = yield* ExpertDefinitionService;
+      const saved = yield* definitions.save(baseInput);
+      yield* sql`
+        UPDATE expert_definitions SET icon_json = '{"kind":"from-the-future"}'
+        WHERE expert_id = ${saved.expertId}
+      `;
+      const read = yield* definitions.get(saved.expertId);
+      assert.equal(read?.icon, null);
+      assert.equal((yield* definitions.list())[0]?.icon, null);
+    }),
+  );
+});
+
+it.effect("still saves other fields when the stored avatar file is gone", () => {
+  const directory = makeTempDir();
+  return withServices(directory, () =>
+    Effect.gen(function* () {
+      const resources = yield* LinxResourceStore;
+      const definitions = yield* ExpertDefinitionService;
+      const stored = yield* resources.put({
+        kind: "avatars",
+        bytes: new TextEncoder().encode("avatar bytes"),
+        extension: "png",
+      });
+      const icon = { kind: "image" as const, assetPath: stored.relativePath };
+      const first = yield* definitions.save({ ...baseInput, icon });
+
+      NodeFS.rmSync(NodePath.join(directory, "resources", stored.relativePath));
+      const renamed = yield* definitions.save({
+        ...baseInput,
+        expertId: first.expertId,
+        expectedRevision: 1,
+        title: "Renamed",
+        icon,
+      });
+      assert.equal(renamed.title, "Renamed");
+
+      // Choosing a different missing image is still rejected.
+      const rejected = yield* Effect.flip(
+        definitions.save({
+          ...baseInput,
+          expertId: first.expertId,
+          expectedRevision: 2,
+          icon: { kind: "image", assetPath: `avatars/bb/${"b".repeat(64)}.png` },
+        }),
+      );
+      assert.equal(rejected._tag, "LinxDependencyMissingError");
+    }),
+  );
+});
+
+it.effect("reads identity metadata without the current revision snapshot", () => {
+  const directory = makeTempDir();
+  return withServices(directory, () =>
+    Effect.gen(function* () {
+      const sql = yield* LinxSqlClient;
+      const definitions = yield* ExpertDefinitionService;
+      const saved = yield* definitions.save(baseInput);
+      yield* sql`DELETE FROM expert_revisions WHERE expert_id = ${saved.expertId}`;
+
+      const identity = yield* definitions.identity(saved.expertId);
+      assert.equal(identity?.title, baseInput.title);
+      const broken = yield* Effect.flip(definitions.get(saved.expertId));
+      assert.equal(broken._tag, "LinxStorageError");
     }),
   );
 });

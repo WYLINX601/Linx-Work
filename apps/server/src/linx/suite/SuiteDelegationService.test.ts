@@ -25,6 +25,7 @@ import * as Projections from "../../orchestration-v2/ProjectionStore.ts";
 import * as T3Sqlite from "../../persistence/Sqlite.ts";
 
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
+import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { layer as linxSqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import Migration001 from "../persistence/Migrations/001_Initial.ts";
@@ -52,7 +53,10 @@ const snapshot = (expertId: string) => ({
   connectionRevisions: {},
 });
 
-const suites = suiteLayer.pipe(Layer.provide(expertLayer));
+const suites = suiteLayer.pipe(
+  Layer.provide(expertLayer),
+  Layer.provide(resourcesLayer("linx-test-resources")),
+);
 const nativeStore = Layer.mergeAll(Receipts.layer, Projections.layer).pipe(
   Layer.provide(T3Sqlite.layerMemory),
 );

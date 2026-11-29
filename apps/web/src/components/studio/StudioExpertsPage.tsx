@@ -1,6 +1,7 @@
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
+  type LinxIdentityIcon,
   type LinxMcpConnectionSummary,
 } from "@t3tools/contracts";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -18,6 +19,7 @@ import {
   linxMcpConnection,
   linxMcpConnections,
   linxSkillPackages,
+  refreshLinxIdentityCaches,
   saveExpert,
 } from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
@@ -30,6 +32,9 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "..
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
+import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
+import { LinxIdentityIconButton } from "../linx/LinxIdentityIconButton";
+import { LinxIdentityIconDialog } from "../linx/LinxIdentityIconDialog";
 import {
   StudioIndexItem,
   StudioMasterDetailLayout,
@@ -55,6 +60,7 @@ interface ExpertEditorForm {
   readonly persona: string;
   readonly skills: ReadonlyArray<SkillChoice>;
   readonly grants: ReadonlyArray<GrantChoice>;
+  readonly icon: LinxIdentityIcon | null;
 }
 
 const EMPTY_FORM: ExpertEditorForm = {
@@ -62,6 +68,7 @@ const EMPTY_FORM: ExpertEditorForm = {
   persona: "",
   skills: [],
   grants: [],
+  icon: null,
 };
 
 export function StudioExpertsPage({
@@ -88,6 +95,7 @@ export function StudioExpertsPage({
   } | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [iconDialogOpen, setIconDialogOpen] = useState(false);
 
   const runSave = useAtomCommand(saveExpert, { reportFailure: false });
   const runArchive = useAtomCommand(archiveExpert, { reportFailure: false });
@@ -135,6 +143,7 @@ export function StudioExpertsPage({
             persona: loaded.persona,
             skills: loaded.skillSelection,
             grants: loaded.mcpGrants,
+            icon: loaded.icon ?? null,
           };
 
   const updateForm = (update: (current: ExpertEditorForm) => ExpertEditorForm) => {
@@ -197,6 +206,7 @@ export function StudioExpertsPage({
       references: loaded?.references ?? [],
       skillSelection: form.skills,
       mcpGrants: form.grants,
+      icon: form.icon,
     };
     const result = await runSave({
       environmentId,
@@ -220,6 +230,7 @@ export function StudioExpertsPage({
     if (result._tag === "Success") {
       setSelectedId(result.value.expertId);
     }
+    refreshLinxIdentityCaches();
     definitions.refresh();
     detail.refresh();
   };
@@ -238,6 +249,7 @@ export function StudioExpertsPage({
       setError(failure);
       return;
     }
+    refreshLinxIdentityCaches();
     definitions.refresh();
     detail.refresh();
   };
@@ -306,6 +318,14 @@ export function StudioExpertsPage({
                 {creating ? (
                   <li className="list-none">
                     <StudioIndexItem selected draft onClick={startNew}>
+                      <LinxIdentityAvatar
+                        environmentId={environmentId}
+                        icon={form.icon}
+                        name={form.title}
+                        entityId={loaded?.expertId}
+                        kind="expert"
+                        className="size-6"
+                      />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">
                           {form.title.trim() || gt("Untitled expert")}
@@ -326,6 +346,14 @@ export function StudioExpertsPage({
                       selected={!creating && effectiveSelectedId === expert.expertId}
                       onClick={() => selectExpert(expert.expertId)}
                     >
+                      <LinxIdentityAvatar
+                        environmentId={environmentId}
+                        icon={expert.icon ?? null}
+                        name={expert.title}
+                        entityId={expert.expertId}
+                        kind="expert"
+                        className="size-6"
+                      />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">{expert.title}</span>
                         <span className="block truncate font-mono text-xs text-muted-foreground">
@@ -397,18 +425,29 @@ export function StudioExpertsPage({
                       ) : null
                     }
                   >
-                    <label className="block space-y-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        {gt("Title")}
-                      </span>
-                      <Input
-                        value={form.title}
+                    <div className="flex items-start gap-3">
+                      <LinxIdentityIconButton
+                        environmentId={environmentId}
+                        icon={form.icon}
+                        name={form.title}
+                        entityId={loaded?.expertId}
+                        kind="expert"
                         disabled={!canManage || archived || pending !== null}
-                        onChange={(event) =>
-                          updateForm((current) => ({ ...current, title: event.target.value }))
-                        }
+                        onClick={() => setIconDialogOpen(true)}
                       />
-                    </label>
+                      <label className="block min-w-0 flex-1 space-y-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          {gt("Title")}
+                        </span>
+                        <Input
+                          value={form.title}
+                          disabled={!canManage || archived || pending !== null}
+                          onChange={(event) =>
+                            updateForm((current) => ({ ...current, title: event.target.value }))
+                          }
+                        />
+                      </label>
+                    </div>
                     <label className="block space-y-1.5">
                       <span className="text-xs font-medium text-muted-foreground">
                         {gt("Persona")}
@@ -598,6 +637,16 @@ export function StudioExpertsPage({
             </>
           )
         }
+      />
+      <LinxIdentityIconDialog
+        environmentId={environmentId}
+        kind="expert"
+        name={form.title.trim() || gt("Expert")}
+        entityId={loaded?.expertId}
+        current={form.icon}
+        open={iconDialogOpen}
+        onOpenChange={setIconDialogOpen}
+        onSelect={(icon) => updateForm((current) => ({ ...current, icon }))}
       />
     </div>
   );

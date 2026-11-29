@@ -2,6 +2,7 @@ import {
   AuthProvidersManageScope,
   type EnvironmentId,
   type LinxExpertDefinitionSummary,
+  type LinxIdentityIcon,
   type LinxSuiteDetail,
   type LinxSuiteMemberInput,
   type LinxSuiteSummary,
@@ -18,6 +19,7 @@ import {
   linxExpertDefinitions,
   linxSuiteDetail,
   linxSuites,
+  refreshLinxIdentityCaches,
   saveSuite,
 } from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
@@ -30,6 +32,9 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "..
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
+import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
+import { LinxIdentityIconButton } from "../linx/LinxIdentityIconButton";
+import { LinxIdentityIconDialog } from "../linx/LinxIdentityIconDialog";
 import {
   StudioIndexItem,
   StudioMasterDetailLayout,
@@ -97,6 +102,7 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
       setArchiveError(failure);
       return;
     }
+    refreshLinxIdentityCaches();
     suites.refresh();
     detail.refresh();
   };
@@ -170,6 +176,13 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
                 {creating ? (
                   <li className="list-none">
                     <StudioIndexItem selected draft onClick={() => setCreating(true)}>
+                      <LinxIdentityAvatar
+                        environmentId={environmentId}
+                        icon={null}
+                        name={gt("New suite")}
+                        kind="suite"
+                        className="size-6"
+                      />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">
                           {gt("New suite")}
@@ -194,6 +207,14 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
                         setArchiveError(null);
                       }}
                     >
+                      <LinxIdentityAvatar
+                        environmentId={environmentId}
+                        icon={suite.icon ?? null}
+                        name={suite.name}
+                        entityId={suite.suiteId}
+                        kind="suite"
+                        className="size-6"
+                      />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">{suite.name}</span>
                         <span className="block truncate font-mono text-xs text-muted-foreground">
@@ -333,6 +354,8 @@ function StudioSuiteEditor({
   });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [icon, setIcon] = useState<LinxIdentityIcon | null>(initial?.icon ?? null);
+  const [iconDialogOpen, setIconDialogOpen] = useState(false);
   const runSave = useAtomCommand(saveSuite, { reportFailure: false });
 
   const archived = initial?.archived ?? false;
@@ -394,6 +417,7 @@ function StudioSuiteEditor({
         leadExpertRevision: leadRevision,
         members,
         policy: { maxActiveDelegations: initial?.policy.maxActiveDelegations ?? 4, ...policy },
+        icon,
       },
     });
     setPending(false);
@@ -401,6 +425,7 @@ function StudioSuiteEditor({
       setError(thrownErrorMessage(result.cause, mf) ?? mf(m("The suite could not be saved.")));
       return;
     }
+    refreshLinxIdentityCaches();
     onSaved(result.value.suiteId);
   };
 
@@ -428,14 +453,25 @@ function StudioSuiteEditor({
               ) : null
             }
           >
-            <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">{gt("Name")}</span>
-              <Input
-                value={name}
+            <div className="flex items-start gap-3">
+              <LinxIdentityIconButton
+                environmentId={environmentId}
+                icon={icon}
+                name={name}
+                entityId={initial?.suiteId}
+                kind="suite"
                 disabled={readOnly}
-                onChange={(event) => setName(event.target.value)}
+                onClick={() => setIconDialogOpen(true)}
               />
-            </label>
+              <label className="block min-w-0 flex-1 space-y-1.5">
+                <span className="text-xs font-medium text-muted-foreground">{gt("Name")}</span>
+                <Input
+                  value={name}
+                  disabled={readOnly}
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </label>
+            </div>
             <div className="space-y-1.5">
               <span className="text-xs font-medium text-muted-foreground">{gt("Lead expert")}</span>
               <div className="flex flex-wrap items-center gap-2">
@@ -511,6 +547,14 @@ function StudioSuiteEditor({
                         checked={selected.length > 0}
                         disabled={readOnly}
                         onCheckedChange={(checked) => toggleMember(expert, checked === true)}
+                      />
+                      <LinxIdentityAvatar
+                        environmentId={environmentId}
+                        icon={expert.icon ?? null}
+                        name={expert.title}
+                        entityId={expert.expertId}
+                        kind="expert"
+                        size="sm"
                       />
                       <span className="min-w-0 flex-1 truncate font-medium">{expert.title}</span>
                       {Array.from(revisions, (revision) => (
@@ -674,6 +718,16 @@ function StudioSuiteEditor({
           </div>
         </div>
       </div>
+      <LinxIdentityIconDialog
+        environmentId={environmentId}
+        kind="suite"
+        name={name.trim() || gt("Suite")}
+        entityId={initial?.suiteId}
+        current={icon}
+        open={iconDialogOpen}
+        onOpenChange={setIconDialogOpen}
+        onSelect={setIcon}
+      />
     </>
   );
 }

@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
+import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import { SuiteService, layer as suiteLayer } from "./SuiteService.ts";
@@ -27,6 +28,7 @@ const withServices = <A, E>(run: () => Effect.Effect<A, E, SuiteService | Expert
       suiteLayer.pipe(
         Layer.provideMerge(expertLayer),
         Layer.provideMerge(linxSqliteLayer(":memory:")),
+        Layer.provide(resourcesLayer("linx-test-resources")),
         Layer.provide(NodeServices.layer),
       ),
     ),
