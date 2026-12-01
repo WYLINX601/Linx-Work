@@ -1,0 +1,356 @@
+import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
+import type {
+  AppState,
+  BinaryFileData,
+  BinaryFiles,
+  ExcalidrawImperativeAPI,
+} from "@excalidraw/excalidraw/types";
+import { msg } from "gt-react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+
+import { changeFileSaveSession, useFileSaveSession } from "~/components/files/fileSaveSessions";
+import { Button } from "~/components/ui/button";
+import { useStableCallback } from "~/hooks/useStableCallback";
+import { m } from "~/i18n/messages";
+
+import type { LinxDocPreviewProps } from "../types";
+import { useCanvasExternalOpen } from "./canvasExternalOpen";
+import {
+  createSceneChangeGuard,
+  exportExcalidrawPngBlob,
+  parseExcalidrawFile,
+  readSceneFromApi,
+  serializeExcalidrawScene,
+  type ExcalidrawParseFailureReason,
+} from "./excalidrawAdapter";
+import { installExcalidrawAssetPath } from "./excalidrawAssets";
+import {
+  deliverExcalidrawSnapshot,
+  readCanvasDocumentRevision,
+  type CanvasSnapshotFailure,
+} from "./excalidrawSnapshot";
+
+const LazyExcalidraw = lazy(async () => {
+  // The asset path must exist before the editor module starts resolving fonts and locales.
+  installExcalidrawAssetPath(window, import.meta.env.BASE_URL);
+  const [editor] = await Promise.all([
+    import("@excalidraw/excalidraw"),
+    import("@excalidraw/excalidraw/index.css"),
+  ]);
+  return { default: editor.Excalidraw };
+});
+
+const RAW_PREVIEW_LIMIT = 200_000;
+
+export interface LinxExcalidrawSurfaceProps extends LinxDocPreviewProps {
+  /** Hosts that need the editor instance (tests, future toolbars) can observe it here. */
+  readonly onApiReady?: (api: ExcalidrawImperativeAPI) => void;
+}
+
+type SnapshotStatus =
+  | { readonly kind: "idle" }
+  | { readonly kind: "sending" }
+  | { readonly kind: "sent" }
+  | {
+      readonly kind: "failed";
+      readonly reason:
+        | CanvasSnapshotFailure
+        | "missing_revision"
+        | "export_failed"
+        | "unsaved_changes";
+    };
+
+function snapshotFailureMessage(reason: Extract<SnapshotStatus, { kind: "failed" }>["reason"]) {
+  switch (reason) {
+    case "missing_revision":
+      return m(
+        msg("Save this canvas once before sending a snapshot so the image records its revision."),
+      );
+    case "unsaved_changes":
+      return m(
+        msg(
+          "Wait for the canvas to finish saving before sending a snapshot, so the image matches the revision it records.",
+        ),
+      );
+    case "too_large":
+      return m(msg("The exported PNG is larger than the 10 MiB attachment limit."));
+    case "upload_failed":
+      return m(msg("The snapshot could not be uploaded. Check the connection and try again."));
+    case "draft_unavailable":
+      return m(msg("The snapshot could not be added to the composer."));
+    case "export_failed":
+      return m(msg("The canvas could not be exported as a PNG."));
+  }
+}
+
+function errorCardCopy(reason: ExcalidrawParseFailureReason): {
+  readonly title: string;
+  readonly description: string;
+} {
+  switch (reason) {
+    case "too_large":
+      return {
+        title: m(msg("This canvas is too large to open")),
+        description: m(
+          msg(
+            "Linx opens Excalidraw files up to 10 MiB. Open this file in an external app; the file on disk is untouched.",
+          ),
+        ),
+      };
+    case "invalid_json":
+      return {
+        title: m(msg("This canvas is not valid JSON")),
+        description: m(
+          msg(
+            "The file could not be parsed, so Linx did not mount an editor and will not overwrite it. Inspect the raw contents or open the file in an external app.",
+          ),
+        ),
+      };
+    case "unsupported_document":
+      return {
+        title: m(msg("This is not an Excalidraw document")),
+        description: m(
+          msg(
+            "The file does not have the Excalidraw scene shape. Inspect the raw contents or open it in an external app.",
+          ),
+        ),
+      };
+  }
+}
+
+function CanvasErrorCard({
+  reason,
+  contents,
+  environmentId,
+  cwd,
+  relativePath,
+}: {
+  readonly reason: ExcalidrawParseFailureReason;
+  readonly contents: string;
+  readonly environmentId: LinxDocPreviewProps["environmentId"];
+  readonly cwd: string;
+  readonly relativePath: string;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  const externalOpen = useCanvasExternalOpen(environmentId, cwd, relativePath);
+  const copy = errorCardCopy(reason);
+  const canShowRaw = reason !== "too_large";
+
+  return (
+    <div
+      role="alert"
+      data-linx-canvas-error={reason}
+      className="scrollbar-gutter-both flex h-full flex-col items-center justify-center gap-3 overflow-auto p-8 text-center"
+    >
+      <h2 className="text-sm font-medium text-foreground">{copy.title}</h2>
+      <p className="max-w-md text-sm text-muted-foreground">{copy.description}</p>
+      <div className="flex flex-wrap items-center justify-center gap-2">
+        {canShowRaw ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            aria-expanded={showRaw}
+            onClick={() => setShowRaw((visible) => !visible)}
+          >
+            {showRaw ? m(msg("Hide raw JSON")) : m(msg("View raw JSON"))}
+          </Button>
+        ) : null}
+        {externalOpen.canOpen ? (
+          <Button type="button" size="sm" variant="outline" onClick={externalOpen.open}>
+            {m(msg("Open in external app"))}
+          </Button>
+        ) : null}
+      </div>
+      {canShowRaw && showRaw ? (
+        <pre
+          data-linx-canvas-raw
+          className="max-h-80 w-full max-w-2xl overflow-auto rounded-md border border-border bg-muted/40 p-3 text-left text-xs whitespace-pre-wrap"
+        >
+          {contents.length > RAW_PREVIEW_LIMIT
+            ? `${contents.slice(0, RAW_PREVIEW_LIMIT)}\n…`
+            : contents}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Lazy host for the official Excalidraw editor. Coordinates the semantic change guard, the
+ * required-revision save session and PNG snapshots; the editor bundle loads only after a valid
+ * `.excalidraw` file is opened.
+ */
+export function LinxExcalidrawSurface({
+  environmentId,
+  cwd,
+  relativePath,
+  threadRef,
+  contents,
+  canWriteFiles,
+  onPendingChange,
+  onApiReady,
+}: LinxExcalidrawSurfaceProps) {
+  const [guard] = useState(createSceneChangeGuard);
+  const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
+  const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>({ kind: "idle" });
+  const [pendingChanges, setPendingChanges] = useState(false);
+  const parsed = parseExcalidrawFile(contents);
+
+  const handleApiReady = useStableCallback((ready: ExcalidrawImperativeAPI) => {
+    setApi(ready);
+    onApiReady?.(ready);
+  });
+
+  const pendingRef = useRef(false);
+  const handlePendingChange = useStableCallback((changedPath: string, pending: boolean) => {
+    pendingRef.current = pending;
+    setPendingChanges(pending);
+    onPendingChange(changedPath, pending);
+  });
+
+  useFileSaveSession({ environmentId, cwd, relativePath }, handlePendingChange, {
+    revisionPolicy: "required",
+    debounceMs: 1500,
+  });
+
+  const handleChange = (
+    elements: readonly ExcalidrawElement[],
+    appState: AppState,
+    files: BinaryFiles,
+  ) => {
+    const decision = guard.evaluate({ elements, files, appState });
+    if (!decision.changed) return;
+    changeFileSaveSession(
+      { environmentId, cwd, relativePath },
+      serializeExcalidrawScene({ elements, files, appState }),
+    );
+  };
+
+  // The host hands over the server revision after an external clean update. Never replace the
+  // scene while a local draft is unsaved: the save session owns conflict resolution.
+  const lastContentsRef = useRef(contents);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes an external clean disk revision into the mounted Excalidraw instance, which owns its scene outside React.
+  useEffect(() => {
+    if (contents === lastContentsRef.current) return;
+    lastContentsRef.current = contents;
+    if (api === null || pendingRef.current) return;
+    const external = parseExcalidrawFile(contents);
+    if (!external.ok) return;
+    guard.reset();
+    const externalFiles = Object.values(external.scene.files);
+    if (externalFiles.length > 0) {
+      api.addFiles(externalFiles as unknown as BinaryFileData[]);
+    }
+    api.updateScene({
+      elements: external.scene.elements as readonly ExcalidrawElement[],
+      appState: {
+        viewBackgroundColor: external.scene.appState.viewBackgroundColor ?? "#ffffff",
+        gridSize: external.scene.appState.gridSize ?? 20,
+      },
+      // The disk revision replaces the scene; it must not enter the local undo stack.
+      captureUpdate: "NEVER",
+    });
+  }, [contents, api, guard]);
+
+  const handleSnapshot = async () => {
+    if (api === null || snapshotStatus.kind === "sending") return;
+    if (pendingRef.current) {
+      setSnapshotStatus({ kind: "failed", reason: "unsaved_changes" });
+      return;
+    }
+    setSnapshotStatus({ kind: "sending" });
+    try {
+      const png = await exportExcalidrawPngBlob(readSceneFromApi(api));
+      const documentRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
+      if (documentRevision === null) {
+        setSnapshotStatus({ kind: "failed", reason: "missing_revision" });
+        return;
+      }
+      const result = await deliverExcalidrawSnapshot({
+        environmentId,
+        threadRef,
+        relativePath,
+        documentRevision,
+        png,
+      });
+      setSnapshotStatus(result.ok ? { kind: "sent" } : { kind: "failed", reason: result.reason });
+    } catch {
+      setSnapshotStatus({ kind: "failed", reason: "export_failed" });
+    }
+  };
+
+  if (!parsed.ok) {
+    return (
+      <CanvasErrorCard
+        reason={parsed.reason}
+        contents={contents}
+        environmentId={environmentId}
+        cwd={cwd}
+        relativePath={relativePath}
+      />
+    );
+  }
+
+  const initialData = {
+    elements: parsed.scene.elements as readonly ExcalidrawElement[],
+    appState: {
+      viewBackgroundColor: parsed.scene.appState.viewBackgroundColor ?? "#ffffff",
+      gridSize: parsed.scene.appState.gridSize ?? 20,
+    },
+    files: parsed.scene.files as unknown as BinaryFiles,
+    scrollToContent: false,
+  };
+
+  return (
+    <div className="flex h-full w-full flex-col">
+      <div className="flex min-h-9 flex-wrap items-center justify-end gap-2 border-b border-border px-3 py-1.5">
+        {snapshotStatus.kind === "sent" ? (
+          <span
+            role="status"
+            data-linx-snapshot-status="sent"
+            className="text-xs text-muted-foreground"
+          >
+            {m(msg("Snapshot added to the composer"))}
+          </span>
+        ) : null}
+        {snapshotStatus.kind === "failed" ? (
+          <span
+            role="status"
+            data-linx-snapshot-status={snapshotStatus.reason}
+            className="max-w-64 text-xs text-destructive"
+          >
+            {snapshotFailureMessage(snapshotStatus.reason)}
+          </span>
+        ) : null}
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={api === null || snapshotStatus.kind === "sending" || pendingChanges}
+          onClick={() => void handleSnapshot()}
+        >
+          {snapshotStatus.kind === "sending"
+            ? m(msg("Sending snapshot…"))
+            : m(msg("Send PNG snapshot to composer"))}
+        </Button>
+      </div>
+      <div className="relative min-h-0 flex-1">
+        <Suspense
+          fallback={
+            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+              {m(msg("Opening canvas…"))}
+            </div>
+          }
+        >
+          <LazyExcalidraw
+            initialData={initialData}
+            viewModeEnabled={!canWriteFiles}
+            excalidrawAPI={handleApiReady}
+            onChange={handleChange}
+          />
+        </Suspense>
+      </div>
+    </div>
+  );
+}

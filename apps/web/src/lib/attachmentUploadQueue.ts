@@ -191,7 +191,7 @@ export interface PendingAttachmentUploadInput {
  * Mints a pending attachment slot and sends the bytes, for callers outside a composer draft.
  * Interrupting it aborts the transfer and deletes the fresh mint.
  */
-function uploadPendingAttachment(
+export function uploadPendingAttachment(
   input: PendingAttachmentUploadInput,
 ): Effect.Effect<AttachmentUploadCycleResult> {
   return runAttachmentUploadCycle({
