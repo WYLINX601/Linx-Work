@@ -967,8 +967,9 @@ export const make = Effect.gen(function* () {
     }
 
     if (typeof input.expectedSha256 === "string") {
+      const expectedSha256 = input.expectedSha256;
       const written = yield* attempt(() =>
-        casWriteFile(writeTarget, input.contents, input.expectedSha256),
+        casWriteFile(writeTarget, input.contents, expectedSha256),
       );
       return { relativePath: target.relativePath, ...written };
     }
