@@ -306,6 +306,9 @@ peerDependencyRules:
     "@react-navigation/native-stack>react-native-screens": "*"
     # ws 7 (React Native dev tooling) only calls isValidUTF8, unchanged in v6.
     "ws@7>utf-8-validate": "6"
+    # @excalidraw/excalidraw@0.18.1 supports React 19, but its transitive @radix-ui/* 1.0/1.1 peers still declare <=18.
+    "@radix-ui/*>react": "19"
+    "@radix-ui/*>react-dom": "19"
 
 # pnpm 12 links agent skills that dependencies ship into .claude/skills once
 # approved. We curate our own skills, so deny these to keep installs quiet.

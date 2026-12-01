@@ -872,6 +872,28 @@
       "name": "iobuffer",
       "license": "MIT",
       "sourceUrl": "https://github.com/image-js/iobuffer"
+    },
+    {
+      "repositoryUrl": "https://github.com/radix-ui/primitives",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/radix-ui/primitives",
+      "generatedNotices": [
+        {
+          "licenseId": "MIT",
+          "copyrights": ["Copyright (c) 2022 WorkOS"]
+        }
+      ]
+    },
+    {
+      "repositoryUrl": "https://github.com/excalidraw/excalidraw",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/excalidraw/excalidraw",
+      "generatedNotices": [
+        {
+          "licenseId": "MIT",
+          "copyrights": ["Copyright (c) 2020 Excalidraw"]
+        }
+      ]
     }
   ]
 }
