@@ -101,6 +101,7 @@ import { waitForDraftHeroTransition } from "./components/chat/draftHeroTransitio
 import { insertInlineContextReference } from "./lib/composerContextReferences";
 import {
   buildMessageContext,
+  documentSelectionContextRecord,
   environmentContextRecord,
   terminalContextReference,
 } from "./lib/composerContextRecords";
@@ -2644,6 +2645,79 @@ describe("composerDraftStore inline context references", () => {
     expect(draft?.prompt).toContain(annotationLink);
     expect(draft?.reviewComments).toEqual([reviewComment]);
     expect(draft?.previewAnnotations).toEqual([annotation]);
+  });
+});
+
+describe("composerDraftStore document selections", () => {
+  const threadId = ThreadId.make("thread-with-selection");
+  const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);
+  const selection = {
+    id: "sel-1",
+    filePath: "docs/plan.md",
+    headingPath: ["Plan"],
+    startOffset: 10,
+    endOffset: 40,
+    rangeLabel: "L1 to L3",
+    contentSnapshot: "## Scope\n\nShip it.",
+    documentRevision: "a".repeat(64),
+  };
+  const selectionRecord = documentSelectionContextRecord(selection);
+  const selectionLink = `[plan.md L1 to L3](t3-context://v1/document-selection/${selectionRecord.contextId})`;
+
+  beforeEach(resetComposerDraftStore);
+
+  it("attaches once per selection, appends one chip, and survives persistence", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Explain");
+    store.addDocumentSelection(threadRef, selectionRecord);
+    store.addDocumentSelection(threadRef, { ...selectionRecord, label: "renamed" });
+
+    const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
+    expect(draft?.documentSelections).toEqual([{ ...selectionRecord, label: "renamed" }]);
+    expect(draft?.prompt).toBe(`Explain ${selectionLink} `);
+
+    const merge = useComposerDraftStore.persist.getOptions().merge!;
+    const hydrated = merge(
+      JSON.parse(
+        JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+      ),
+      useComposerDraftStore.getInitialState(),
+    );
+    const restored = hydrated.draftsByThreadKey[scopedThreadKey(threadRef)];
+    expect(restored?.documentSelections).toEqual([{ ...selectionRecord, label: "renamed" }]);
+    expect(restored?.prompt).toBe(draft?.prompt);
+  });
+
+  it("strips the chip and record on removal", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Explain");
+    store.addDocumentSelection(threadRef, selectionRecord);
+    store.removeDocumentSelection(threadRef, selectionRecord.contextId);
+
+    const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
+    expect(draft?.documentSelections).toEqual([]);
+    expect(draft?.prompt).toBe("Explain");
+  });
+
+  it("keeps bulk-set selections and their inline references in sync", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Explain");
+    store.setDocumentSelections(threadRef, [selectionRecord]);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe(`Explain ${selectionLink} `);
+
+    store.setDocumentSelections(threadRef, []);
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe("Explain");
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.documentSelections).toEqual([]);
+  });
+
+  it("keeps selection chips and snapshots when clearing text and attachments", () => {
+    const store = useComposerDraftStore.getState();
+    store.addDocumentSelection(threadRef, selectionRecord);
+    store.clearComposerPromptAndImages(threadRef);
+
+    const draft = draftFor(threadId, TEST_ENVIRONMENT_ID);
+    expect(draft?.prompt).toContain(selectionLink);
+    expect(draft?.documentSelections).toEqual([selectionRecord]);
   });
 });
 

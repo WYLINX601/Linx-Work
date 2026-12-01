@@ -4,6 +4,7 @@ import { ReadOnlySourcePreview } from "./files/AttachmentFilePreview";
 import type {
   ChatAttachment,
   ComposerContextId,
+  DocumentSelectionContextRecord,
   EnvironmentContextRecord,
   EnvironmentId,
   PreviewAnnotationPayload,
@@ -11,7 +12,7 @@ import type {
 } from "@t3tools/contracts";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { videoMimeType } from "@t3tools/shared/video";
-import { MessageCircleIcon, MousePointerClickIcon } from "lucide-react";
+import { FileTextIcon, MessageCircleIcon, MousePointerClickIcon } from "lucide-react";
 import { createContext, type ReactElement, type ReactNode, use } from "react";
 import { msg, T, useGT, useMessages } from "gt-react";
 import type { MessageResolver } from "../i18n/messages";
@@ -72,6 +73,7 @@ export interface ComposerImageContextAttachment extends Omit<ComposerImageAttach
 export type ComposerDraftContextRecord =
   | { kind: "terminal"; record: TerminalContextDraft }
   | { kind: "review-comment"; record: ReviewCommentContext }
+  | { kind: "document-selection"; record: DocumentSelectionContextRecord }
   | {
       kind: "preview-annotation";
       record: PreviewAnnotationPayload;
@@ -114,6 +116,7 @@ export function composerContextRecordsFromDraft(input: {
   terminalContexts: ReadonlyArray<TerminalContextDraft>;
   reviewComments?: ReadonlyArray<ReviewCommentContext>;
   previewAnnotations?: ReadonlyArray<PreviewAnnotationPayload>;
+  documentSelections?: ReadonlyArray<DocumentSelectionContextRecord>;
   threadContexts?: ReadonlyArray<ThreadContextRecord>;
   environmentContexts?: ReadonlyArray<EnvironmentContextRecord>;
   images?: ReadonlyArray<ComposerImageAttachment>;
@@ -175,6 +178,9 @@ export function composerContextRecordsFromDraft(input: {
   }
   for (const record of input.reviewComments ?? []) {
     records.set(reviewCommentContextId(record.id), { kind: "review-comment", record });
+  }
+  for (const record of input.documentSelections ?? []) {
+    records.set(record.contextId, { kind: "document-selection", record });
   }
   const imagesById = new Map((input.images ?? []).map((image) => [image.id, image]));
   for (const record of input.previewAnnotations ?? []) {
@@ -489,6 +495,45 @@ function ComposerPreviewAnnotationDetails({
   );
 }
 
+function ComposerDocumentSelectionDetails({ record }: { record: DocumentSelectionContextRecord }) {
+  const fileName = record.filePath.split(/[\\/]/).at(-1) ?? record.filePath;
+  return (
+    <div className="max-w-full space-y-2 overflow-hidden rounded-lg border border-border/70 bg-background/70 p-3">
+      <div className="space-y-1">
+        <div className="truncate text-xs font-medium text-foreground">{record.filePath}</div>
+        <div className="text-secondary-label text-2xs">
+          {record.headingPath.length > 0 ? `${record.headingPath.join(" > ")} · ` : ""}
+          {record.rangeLabel}
+        </div>
+      </div>
+      <div className="text-secondary-label text-2xs">
+        <T>Snapshot frozen at send time</T>
+      </div>
+      {record.contentSnapshot.trim() ? (
+        <div className="flex h-64 min-h-0 flex-col overflow-hidden rounded-md border border-border">
+          <ReadOnlySourcePreview name={fileName} text={record.contentSnapshot} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function DocumentSelectionContextChip(props: {
+  record: DocumentSelectionContextRecord;
+  detailsMode: ContextPresentationCapability["details"];
+}) {
+  return (
+    <ContextChip
+      icon={<FileTextIcon />}
+      label={props.record.label}
+      kindLabel={msg("Document selection")}
+      details={<ComposerDocumentSelectionDetails record={props.record} />}
+      detailsMode={props.detailsMode}
+      kind="document-selection"
+    />
+  );
+}
+
 function ComposerThreadContextChip(props: { record: ThreadContextRecord }) {
   const { environmentId } = use(ComposerContextActionsContext);
   const linkedEnvironments = useLinkedEnvironments(environmentId);
@@ -529,6 +574,7 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
     "terminal",
     "review-comment",
     "preview-annotation",
+    "document-selection",
     "thread",
     "environment",
   ],
@@ -601,6 +647,19 @@ const composerContextPresentationRegistry = createContextPresentationRegistry<
           <PreviewAnnotationContextChip
             annotation={entry.record}
             screenshot={entry.screenshot}
+            detailsMode={definition.capabilities.details}
+          />
+        ) : (
+          <UnresolvedContextChip label={context.label} />
+        ),
+    },
+    {
+      kind: "document-selection",
+      canRender: (entry) => entry.kind === "document-selection",
+      render: (entry, context, definition) =>
+        entry.kind === "document-selection" ? (
+          <DocumentSelectionContextChip
+            record={entry.record}
             detailsMode={definition.capabilities.details}
           />
         ) : (

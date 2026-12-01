@@ -41,6 +41,7 @@ import {
   type ScopedThreadRef,
   type ThreadContextRecord,
   type EnvironmentContextRecord,
+  type DocumentSelectionContextRecord,
   type ResponseContextRecord,
   type ThreadId,
   type ThreadLinkedPullRequest,
@@ -1379,6 +1380,7 @@ export interface ComposerSendContents {
   readonly sendableTerminalContexts: ReadonlyArray<TerminalContextDraft>;
   readonly previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
   readonly reviewComments: ReadonlyArray<ReviewCommentContext>;
+  readonly documentSelections?: ReadonlyArray<DocumentSelectionContextRecord>;
   readonly threadContexts: ReadonlyArray<ThreadContextRecord>;
   readonly environmentContexts: ReadonlyArray<EnvironmentContextRecord>;
   /** The response the message replies to. `prompt` already leads with its reference. */
@@ -1386,7 +1388,7 @@ export interface ComposerSendContents {
 }
 
 /**
- * Copies the composer contents a send dispatches, so a failed send can put the
+ * Copies and freezes the composer contents a send dispatches, so a failed send can put the
  * same draft back. Terminal contexts that lost their text are dropped from both
  * the contexts and the prompt's inline references.
  */
@@ -1409,6 +1411,13 @@ export function snapshotComposerSend(contents: ComposerSendContents) {
     terminalContexts,
     previewAnnotations: [...contents.previewAnnotations],
     reviewComments: [...contents.reviewComments],
+    // A sent selection is history: later draft edits must not rewrite its snapshot.
+    documentSelections: (contents.documentSelections ?? []).map((record) =>
+      Object.freeze({
+        ...record,
+        headingPath: Object.freeze([...record.headingPath]),
+      } as DocumentSelectionContextRecord),
+    ),
     threadContexts: [...contents.threadContexts],
     environmentContexts: [...contents.environmentContexts],
     replyTo: contents.replyTo,

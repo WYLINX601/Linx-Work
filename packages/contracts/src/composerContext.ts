@@ -8,8 +8,10 @@ import {
   ForwardCompatibleArray,
   GuestMessageId,
   GuestShareId,
+  IsoDateTime,
   NonNegativeInt,
   PositiveInt,
+  Sha256Hex,
   ThreadId,
   TrimmedNonEmptyString,
   TurnItemId,
@@ -30,6 +32,7 @@ export const COMPOSER_CONTEXT_KINDS = [
   "thread",
   "environment",
   "response",
+  "document-selection",
 ] as const;
 export type KnownComposerContextKind = (typeof COMPOSER_CONTEXT_KINDS)[number];
 
@@ -45,6 +48,7 @@ const COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS = 8_000;
 export const COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS = 16_000;
 export const COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS = 32_000;
 export const COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS = 8_000;
+export const COMPOSER_CONTEXT_DOCUMENT_SNAPSHOT_MAX_CHARS = 32_000;
 
 export const ComposerContextId = TrimmedNonEmptyString.check(
   Schema.isMaxLength(CONTEXT_ID_MAX_CHARS),
@@ -97,11 +101,25 @@ const attachmentBinding = {
   sizeBytes: NonNegativeInt,
 } as const;
 
+/**
+ * A PNG snapshot exported from a workspace document (an Excalidraw canvas today). The revision
+ * pins the drawing the bytes came from so the agent can locate the source file.
+ */
+export const WorkspaceDocumentSnapshotSource = Schema.Struct({
+  kind: Schema.Literal("workspace-document-snapshot"),
+  relativePath: TrimmedNonEmptyString.check(Schema.isMaxLength(2_048)),
+  documentRevision: Sha256Hex,
+  exportFormat: Schema.Literal("excalidraw-png"),
+  capturedAt: IsoDateTime,
+});
+export type WorkspaceDocumentSnapshotSource = typeof WorkspaceDocumentSnapshotSource.Type;
+
 export const ImageContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("image"),
   ...attachmentBinding,
   source: Schema.optional(SnapShotSource),
+  documentSource: Schema.optionalKey(WorkspaceDocumentSnapshotSource),
 });
 export type ImageContextRecord = typeof ImageContextRecord.Type;
 
@@ -195,6 +213,24 @@ export const ReviewCommentContextRecord = Schema.Struct({
 }).check(Schema.makeFilter((record) => record.endIndex >= record.startIndex));
 export type ReviewCommentContextRecord = typeof ReviewCommentContextRecord.Type;
 
+/**
+ * A frozen excerpt of a workspace document selected in the composer. `contentSnapshot` is what
+ * the agent reads; the workspace file may have changed since the message was sent.
+ */
+export const DocumentSelectionContextRecord = Schema.Struct({
+  ...recordBase,
+  kind: Schema.Literal("document-selection"),
+  filePath: TrimmedNonEmptyString.check(Schema.isMaxLength(2_048)),
+  headingPath: Schema.Array(ShortString).check(Schema.isMaxLength(32)),
+  /** UTF-16 code units, matching markdown source offsets. */
+  startOffset: NonNegativeInt,
+  endOffset: NonNegativeInt,
+  rangeLabel: ShortString,
+  contentSnapshot: BoundedString(COMPOSER_CONTEXT_DOCUMENT_SNAPSHOT_MAX_CHARS),
+  documentRevision: Sha256Hex,
+}).check(Schema.makeFilter((record) => record.endOffset >= record.startOffset));
+export type DocumentSelectionContextRecord = typeof DocumentSelectionContextRecord.Type;
+
 export const MentionContextRecord = Schema.Struct({
   ...recordBase,
   kind: Schema.Literal("mention"),
@@ -286,6 +322,7 @@ export const KnownComposerContextRecord = Schema.Union([
   ThreadContextRecord,
   EnvironmentContextRecord,
   ResponseContextRecord,
+  DocumentSelectionContextRecord,
 ]);
 export type KnownComposerContextRecord = typeof KnownComposerContextRecord.Type;
 

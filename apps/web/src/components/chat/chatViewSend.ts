@@ -329,6 +329,14 @@ export function restoreComposerDraft(
     draftTarget,
     withRestored(current?.reviewComments, snapshot.reviewComments, (comment) => comment.id),
   );
+  store.setDocumentSelections(
+    draftTarget,
+    withRestored(
+      current?.documentSelections,
+      snapshot.documentSelections,
+      (record) => record.contextId,
+    ),
+  );
   store.setThreadContexts(
     draftTarget,
     withRestored(current?.threadContexts, snapshot.threadContexts, (record) => record.contextId),

@@ -29,6 +29,8 @@ import {
   RuntimeMode,
   ThreadContextRecord,
   EnvironmentContextRecord,
+  DocumentSelectionContextRecord,
+  WorkspaceDocumentSnapshotSource,
   type ServerProvider,
   type ScopedProjectRef,
   type ScopedThreadRef,
@@ -87,6 +89,7 @@ import {
   removeInlineContextReference,
 } from "./lib/composerContextReferences";
 import {
+  documentSelectionContextReference,
   fileContextReference,
   previewAnnotationContextId,
   previewAnnotationContextReference,
@@ -117,8 +120,10 @@ const isReviewCommentContext = Schema.is(ReviewCommentContextSchema);
 const isThreadContextRecord = Schema.is(ThreadContextRecord);
 const isEnvironmentContextRecord = Schema.is(EnvironmentContextRecord);
 const isSnapShotSource = Schema.is(SnapShotSource);
+const isWorkspaceDocumentSnapshotSource = Schema.is(WorkspaceDocumentSnapshotSource);
 const isPreviewAnnotationPayload = Schema.is(PreviewAnnotationPayloadSchema);
 const isResponseContextRecord = Schema.is(ResponseContextRecord);
+const isDocumentSelectionContextRecord = Schema.is(DocumentSelectionContextRecord);
 
 export const COMPOSER_DRAFT_STORAGE_KEY = "t3code:composer-drafts:v1";
 const COMPOSER_DRAFT_STORAGE_VERSION = 9;
@@ -261,6 +266,7 @@ export const PersistedComposerImageAttachment = Schema.Struct({
   mimeType: Schema.String,
   sizeBytes: Schema.Number,
   source: Schema.optional(SnapShotSource),
+  documentSource: Schema.optionalKey(WorkspaceDocumentSnapshotSource),
   dataUrl: Schema.String,
 });
 export type PersistedComposerImageAttachment = typeof PersistedComposerImageAttachment.Type;
@@ -268,6 +274,8 @@ export type PersistedComposerImageAttachment = typeof PersistedComposerImageAtta
 export interface ComposerImageAttachment extends Omit<ChatImageAttachment, "previewUrl"> {
   previewUrl: string;
   file: File;
+  /** Set when the bytes were exported from a workspace document rather than picked directly. */
+  documentSource?: WorkspaceDocumentSnapshotSource;
 }
 
 export interface ComposerFileAttachment extends Omit<ChatFileAttachment, "previewUrl"> {
@@ -347,6 +355,7 @@ const PersistedComposerThreadDraftState = Schema.Struct({
   terminalContexts: Schema.optionalKey(Schema.Array(PersistedTerminalContextDraft)),
   previewAnnotations: Schema.optionalKey(Schema.Array(PreviewAnnotationPayloadSchema)),
   reviewComments: Schema.optionalKey(Schema.Array(ReviewCommentContextSchema)),
+  documentSelections: Schema.optionalKey(Schema.Array(DocumentSelectionContextRecord)),
   threadContexts: Schema.optionalKey(Schema.Array(ThreadContextRecord)),
   environmentContexts: Schema.optionalKey(Schema.Array(EnvironmentContextRecord)),
   replyTo: Schema.optionalKey(ResponseContextRecord),
@@ -488,6 +497,7 @@ export interface ComposerThreadDraftState {
   terminalContexts: TerminalContextDraft[];
   previewAnnotations: PreviewAnnotationPayload[];
   reviewComments: ReviewCommentContext[];
+  documentSelections: DocumentSelectionContextRecord[];
   threadContexts: ThreadContextRecord[];
   environmentContexts: EnvironmentContextRecord[];
   /** The response this message replies to. It becomes a context record when the message is sent. */
@@ -516,6 +526,7 @@ export function composerDraftHasUserContent(
     draft.terminalContexts.length > 0 ||
     draft.previewAnnotations.length > 0 ||
     draft.reviewComments.length > 0 ||
+    draft.documentSelections.length > 0 ||
     draft.threadContexts.length > 0 ||
     draft.environmentContexts.length > 0 ||
     draft.replyTo !== null
@@ -756,6 +767,17 @@ interface ComposerDraftStoreState {
     comment: ReviewCommentContext,
     options?: ComposerContextAddOptions,
   ) => void;
+  /** Attaches one frozen document selection; the same contextId replaces its record. */
+  addDocumentSelection: (
+    threadRef: ComposerThreadTarget,
+    selection: DocumentSelectionContextRecord,
+    options?: ComposerContextAddOptions,
+  ) => void;
+  setDocumentSelections: (
+    threadRef: ComposerThreadTarget,
+    records: ReadonlyArray<DocumentSelectionContextRecord>,
+  ) => void;
+  removeDocumentSelection: (threadRef: ComposerThreadTarget, contextId: string) => void;
   setContextInsertionHandler: (
     threadRef: ComposerThreadTarget,
     handler: ComposerContextInsertionHandler | null,
@@ -898,6 +920,7 @@ const EMPTY_PERSISTED_ATTACHMENTS: PersistedComposerImageAttachment[] = [];
 const EMPTY_TERMINAL_CONTEXTS: TerminalContextDraft[] = [];
 const EMPTY_PREVIEW_ANNOTATIONS: PreviewAnnotationPayload[] = [];
 const EMPTY_REVIEW_COMMENTS: ReviewCommentContext[] = [];
+const EMPTY_DOCUMENT_SELECTIONS: DocumentSelectionContextRecord[] = [];
 const EMPTY_THREAD_CONTEXTS: ThreadContextRecord[] = [];
 const EMPTY_ENVIRONMENT_CONTEXTS: EnvironmentContextRecord[] = [];
 Object.freeze(EMPTY_IMAGES);
@@ -906,6 +929,7 @@ Object.freeze(EMPTY_IDS);
 Object.freeze(EMPTY_PERSISTED_ATTACHMENTS);
 Object.freeze(EMPTY_PREVIEW_ANNOTATIONS);
 Object.freeze(EMPTY_REVIEW_COMMENTS);
+Object.freeze(EMPTY_DOCUMENT_SELECTIONS);
 Object.freeze(EMPTY_THREAD_CONTEXTS);
 Object.freeze(EMPTY_ENVIRONMENT_CONTEXTS);
 const EMPTY_MODEL_SELECTION_BY_PROVIDER: Partial<Record<ProviderDriverKind, ModelSelection>> =
@@ -925,6 +949,7 @@ const EMPTY_THREAD_DRAFT = Object.freeze<ComposerThreadDraftState>({
   terminalContexts: EMPTY_TERMINAL_CONTEXTS,
   previewAnnotations: EMPTY_PREVIEW_ANNOTATIONS,
   reviewComments: EMPTY_REVIEW_COMMENTS,
+  documentSelections: EMPTY_DOCUMENT_SELECTIONS,
   threadContexts: EMPTY_THREAD_CONTEXTS,
   environmentContexts: EMPTY_ENVIRONMENT_CONTEXTS,
   replyTo: null,
@@ -944,6 +969,7 @@ function createEmptyThreadDraft(): ComposerThreadDraftState {
     terminalContexts: [],
     previewAnnotations: [],
     reviewComments: [],
+    documentSelections: [],
     threadContexts: [],
     environmentContexts: [],
     replyTo: null,
@@ -1058,6 +1084,7 @@ function shouldRemoveDraft(draft: ComposerThreadDraftState): boolean {
     draft.terminalContexts.length === 0 &&
     draft.previewAnnotations.length === 0 &&
     draft.reviewComments.length === 0 &&
+    draft.documentSelections.length === 0 &&
     draft.threadContexts.length === 0 &&
     draft.environmentContexts.length === 0 &&
     draft.replyTo === null &&
@@ -1522,6 +1549,9 @@ function normalizePersistedAttachment(value: unknown): PersistedComposerImageAtt
     sizeBytes,
     dataUrl,
     ...(isSnapShotSource(candidate.source) ? { source: candidate.source } : {}),
+    ...(isWorkspaceDocumentSnapshotSource(candidate.documentSource)
+      ? { documentSource: candidate.documentSource }
+      : {}),
   };
 }
 
@@ -2196,6 +2226,9 @@ function normalizePersistedDraftsByThreadId(
     const reviewComments = Array.isArray(draftCandidate.reviewComments)
       ? draftCandidate.reviewComments.filter(isReviewCommentContext)
       : [];
+    const documentSelections = Array.isArray(draftCandidate.documentSelections)
+      ? draftCandidate.documentSelections.filter(isDocumentSelectionContextRecord)
+      : [];
     const threadContexts = Array.isArray(draftCandidate.threadContexts)
       ? draftCandidate.threadContexts.filter(isThreadContextRecord)
       : [];
@@ -2318,6 +2351,7 @@ function normalizePersistedDraftsByThreadId(
       terminalContexts.length === 0 &&
       previewAnnotations.length === 0 &&
       reviewComments.length === 0 &&
+      documentSelections.length === 0 &&
       threadContexts.length === 0 &&
       environmentContexts.length === 0 &&
       replyTo === null &&
@@ -2346,6 +2380,11 @@ function normalizePersistedDraftsByThreadId(
       ...(terminalContexts.length > 0 ? { terminalContexts } : {}),
       ...(previewAnnotations.length > 0 ? { previewAnnotations } : {}),
       ...(reviewComments.length > 0 ? { reviewComments } : {}),
+      ...(documentSelections.length > 0
+        ? {
+            documentSelections: documentSelections as DeepMutable<DocumentSelectionContextRecord[]>,
+          }
+        : {}),
       ...(threadContexts.length > 0 ? { threadContexts } : {}),
       ...(environmentContexts.length > 0 ? { environmentContexts } : {}),
       ...(replyTo ? { replyTo: replyTo as DeepMutable<ResponseContextRecord> } : {}),
@@ -2372,6 +2411,7 @@ function persistedComposerDraftHasUserContent(draft: PersistedComposerThreadDraf
     (draft.terminalContexts?.length ?? 0) > 0 ||
     (draft.previewAnnotations?.length ?? 0) > 0 ||
     (draft.reviewComments?.length ?? 0) > 0 ||
+    (draft.documentSelections?.length ?? 0) > 0 ||
     (draft.threadContexts?.length ?? 0) > 0 ||
     (draft.environmentContexts?.length ?? 0) > 0 ||
     draft.replyTo !== undefined
@@ -2452,6 +2492,7 @@ export function partializeComposerDraftStoreState(
       draft.terminalContexts.length === 0 &&
       draft.previewAnnotations.length === 0 &&
       draft.reviewComments.length === 0 &&
+      draft.documentSelections.length === 0 &&
       draft.threadContexts.length === 0 &&
       draft.environmentContexts.length === 0 &&
       draft.replyTo === null &&
@@ -2505,6 +2546,17 @@ export function partializeComposerDraftStoreState(
       ...(draft.reviewComments.length > 0
         ? {
             reviewComments: draft.reviewComments.map((comment) => ({ ...comment })),
+          }
+        : {}),
+      ...(draft.documentSelections.length > 0
+        ? {
+            documentSelections: draft.documentSelections.map(
+              (record) =>
+                ({
+                  ...record,
+                  headingPath: [...record.headingPath],
+                }) as DeepMutable<DocumentSelectionContextRecord>,
+            ),
           }
         : {}),
       ...(draft.threadContexts.length > 0
@@ -2752,6 +2804,7 @@ export function hydrateImagesFromPersisted(
         previewUrl: attachment.dataUrl,
         file,
         ...(attachment.source ? { source: attachment.source } : {}),
+        ...(attachment.documentSource ? { documentSource: attachment.documentSource } : {}),
       } satisfies ComposerImageAttachment,
     ];
   });
@@ -2780,6 +2833,7 @@ function toHydratedThreadDraft(
   return {
     prompt: ensureInlineContextReferences(persistedDraft.prompt, [
       ...(persistedDraft.reviewComments ?? []).map(reviewCommentContextReference),
+      ...(persistedDraft.documentSelections ?? []).map(documentSelectionContextReference),
       ...(persistedDraft.previewAnnotations ?? []).map(previewAnnotationContextReference),
       ...(persistedDraft.threadContexts ?? []).map(threadContextReference),
       ...(persistedDraft.environmentContexts ?? []).map(environmentContextReference),
@@ -2797,6 +2851,11 @@ function toHydratedThreadDraft(
     previewAnnotations:
       persistedDraft.previewAnnotations?.map((annotation) => ({ ...annotation })) ?? [],
     reviewComments: persistedDraft.reviewComments?.map((comment) => ({ ...comment })) ?? [],
+    documentSelections:
+      persistedDraft.documentSelections?.map((record) => ({
+        ...record,
+        headingPath: [...record.headingPath],
+      })) ?? [],
     threadContexts: persistedDraft.threadContexts?.map((record) => ({ ...record })) ?? [],
     environmentContexts: persistedDraft.environmentContexts?.map((record) => ({ ...record })) ?? [],
     replyTo: persistedDraft.replyTo ?? null,
@@ -4265,6 +4324,105 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
         },
+        addDocumentSelection: (threadRef, selection, options) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey || !isDocumentSelectionContextRecord(selection)) return;
+          const reference = documentSelectionContextReference(selection);
+          const current = get().draftsByThreadKey[threadKey];
+          const alreadyPresent =
+            current?.documentSelections.some((entry) => entry.contextId === selection.contextId) ??
+            false;
+          const shouldPlaceReference =
+            options?.appendReference !== false &&
+            (!alreadyPresent || options?.allowDuplicateReference === true);
+          // Editor insertion must finish before this update reads the draft it extends.
+          const placedAtCaret =
+            shouldPlaceReference &&
+            options?.insertAtCaret !== false &&
+            (contextInsertionHandlers.get(threadKey)?.([reference]) ?? false);
+          set((state) => {
+            const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            const documentSelections = existing.documentSelections.filter(
+              (entry) => entry.contextId !== selection.contextId,
+            );
+            return {
+              draftsByThreadKey: {
+                ...state.draftsByThreadKey,
+                [threadKey]: {
+                  ...existing,
+                  prompt:
+                    !shouldPlaceReference || placedAtCaret
+                      ? existing.prompt
+                      : appendInlineContextReference(existing.prompt, reference),
+                  documentSelections: [
+                    ...documentSelections,
+                    {
+                      ...selection,
+                      headingPath: [...selection.headingPath],
+                    } as DocumentSelectionContextRecord,
+                  ],
+                },
+              },
+            };
+          });
+        },
+        setDocumentSelections: (threadRef, records) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey) return;
+          const documentSelections = [
+            ...new Map(
+              records.filter(isDocumentSelectionContextRecord).map(
+                (record) =>
+                  [
+                    record.contextId,
+                    {
+                      ...record,
+                      headingPath: [...record.headingPath],
+                    } as DocumentSelectionContextRecord,
+                  ] as const,
+              ),
+            ).values(),
+          ];
+          set((state) => {
+            const existing = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+            const retainedIds = new Set(documentSelections.map((record) => record.contextId));
+            let prompt = existing.prompt;
+            for (const previous of existing.documentSelections) {
+              if (retainedIds.has(previous.contextId)) continue;
+              prompt = removeInlineContextReference(prompt, previous.contextId).prompt;
+            }
+            prompt = ensureInlineContextReferences(
+              prompt,
+              documentSelections.map(documentSelectionContextReference),
+            );
+            const nextDraft = { ...existing, prompt, documentSelections };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) delete nextDraftsByThreadKey[threadKey];
+            else nextDraftsByThreadKey[threadKey] = nextDraft;
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+        },
+        removeDocumentSelection: (threadRef, contextId) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef);
+          if (!threadKey || !contextId) return;
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            if (!current) return state;
+            const documentSelections = current.documentSelections.filter(
+              (entry) => entry.contextId !== contextId,
+            );
+            if (documentSelections.length === current.documentSelections.length) return state;
+            const nextDraft = {
+              ...current,
+              prompt: removeInlineContextReference(current.prompt, contextId).prompt,
+              documentSelections,
+            };
+            const nextDraftsByThreadKey = { ...state.draftsByThreadKey };
+            if (shouldRemoveDraft(nextDraft)) delete nextDraftsByThreadKey[threadKey];
+            else nextDraftsByThreadKey[threadKey] = nextDraft;
+            return { draftsByThreadKey: nextDraftsByThreadKey };
+          });
+        },
         addThreadContexts: (threadRef, records, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef);
           if (!threadKey) return;
@@ -4532,6 +4690,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               prompt: ensureInlineContextReferences("", [
                 ...current.terminalContexts.map(terminalContextReference),
                 ...current.reviewComments.map(reviewCommentContextReference),
+                ...current.documentSelections.map(documentSelectionContextReference),
                 ...current.threadContexts.map(threadContextReference),
                 ...current.environmentContexts.map(environmentContextReference),
                 ...current.previewAnnotations.map(previewAnnotationContextReference),

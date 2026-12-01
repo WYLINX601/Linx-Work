@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { ComposerContextId, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { describe, expect, it } from "vite-plus/test";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
@@ -37,6 +37,7 @@ it("detects draft edits during upload preparation without treating upload metada
     terminalContexts: [],
     previewAnnotations: [],
     reviewComments: [],
+    documentSelections: [],
     threadContexts: [],
     environmentContexts: [],
     replyTo: null,
@@ -56,6 +57,26 @@ it("detects draft edits during upload preparation without treating upload metada
   expect(composerDraftContentChanged(draft, { ...draft, threadContexts: [localThread] })).toBe(
     true,
   );
+  expect(
+    composerDraftContentChanged(draft, {
+      ...draft,
+      documentSelections: [
+        {
+          version: 1,
+          contextId: ComposerContextId.make("document-selection_sel-1"),
+          kind: "document-selection",
+          label: "plan.md L1",
+          filePath: "docs/plan.md",
+          headingPath: [],
+          startOffset: 0,
+          endOffset: 1,
+          rangeLabel: "L1",
+          contentSnapshot: "a",
+          documentRevision: "a".repeat(64),
+        },
+      ],
+    }),
+  ).toBe(true);
 });
 
 describe("referencedThreadContexts", () => {

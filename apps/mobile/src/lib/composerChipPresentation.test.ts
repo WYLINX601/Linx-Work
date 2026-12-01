@@ -19,6 +19,7 @@ const CHIP_ACCENTS = [
         "terminal",
         "element",
         "review-comment",
+        "document-selection",
         "pull-request",
         "skill",
         "thread",
@@ -112,5 +113,10 @@ describe("contextChipAccent", () => {
 describe("contextChipPresentation", () => {
   it("draws a mentioned machine as a machine, not the generic file chip", () => {
     expect(contextChipPresentation("environment")).toEqual({ accent: "#3f9a4f", icon: "server" });
+  });
+
+  it("reads a document selection as a document, not an unavailable chip", () => {
+    expect(contextChipPresentation("document-selection")).toMatchObject({ icon: null });
+    expect(contextChipPresentation("document-selection").accent).toBeDefined();
   });
 });

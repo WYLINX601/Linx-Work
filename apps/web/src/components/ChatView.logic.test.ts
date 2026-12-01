@@ -25,7 +25,12 @@ import {
   rememberCheckoutIsRepo,
   resolveThreadErrorBanner,
 } from "./ChatView.logic";
-import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  type ComposerContextId,
+  type DocumentSelectionContextRecord,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import { ensureInlineContextReferences } from "../lib/composerContextReferences";
 import {
@@ -1290,6 +1295,43 @@ describe("snapshotComposerSend", () => {
     expect(snapshot.messageText).toContain(`t3-context://v1/response/${replyTo.contextId}`);
     expect(snapshot.draftText).toBe("why there?");
     expect(snapshot.replyTo).toBe(replyTo);
+  });
+
+  it("deep-copies and freezes document selections so later edits cannot reach the send", () => {
+    const selection: DocumentSelectionContextRecord = {
+      version: 1,
+      contextId: "document-selection_doc-1" as ComposerContextId,
+      kind: "document-selection",
+      label: "plan.md L4 to L8",
+      filePath: "docs/plan.md",
+      headingPath: ["Plan", "Scope"],
+      startOffset: 120,
+      endOffset: 260,
+      rangeLabel: "L4 to L8",
+      contentSnapshot: "## Scope\n\nShip it.",
+      documentRevision: "a".repeat(64),
+    };
+    const snapshot = snapshotComposerSend({
+      prompt: "",
+      images: [],
+      files: [],
+      terminalContexts: [],
+      sendableTerminalContexts: [],
+      previewAnnotations: [],
+      reviewComments: [],
+      threadContexts: [],
+      environmentContexts: [],
+      documentSelections: [selection],
+      replyTo: null,
+    });
+
+    expect(snapshot.documentSelections).toEqual([selection]);
+    expect(snapshot.documentSelections[0]).not.toBe(selection);
+    expect(Object.isFrozen(snapshot.documentSelections[0])).toBe(true);
+    expect(Object.isFrozen(snapshot.documentSelections[0]!.headingPath)).toBe(true);
+    (selection.headingPath as string[]).push("Later");
+    expect(snapshot.documentSelections[0]!.headingPath).toEqual(["Plan", "Scope"]);
+    expect(snapshot.documentSelections[0]!.contentSnapshot).toBe("## Scope\n\nShip it.");
   });
 });
 

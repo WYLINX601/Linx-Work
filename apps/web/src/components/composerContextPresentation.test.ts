@@ -145,4 +145,29 @@ describe("composerContextRecordsFromDraft", () => {
       attachmentId: fileId,
     });
   });
+
+  it("resolves a document selection by its wire context id", () => {
+    const record = {
+      version: 1 as const,
+      contextId: ComposerContextId.make("document-selection_sel-1"),
+      kind: "document-selection" as const,
+      label: "plan.md L4 to L8",
+      filePath: "docs/plan.md",
+      headingPath: ["Plan"],
+      startOffset: 120,
+      endOffset: 260,
+      rangeLabel: "L4 to L8",
+      contentSnapshot: "## Scope",
+      documentRevision: "a".repeat(64),
+    };
+    const draftRecords = composerContextRecordsFromDraft({
+      terminalContexts: [],
+      documentSelections: [record],
+    });
+
+    expect(draftRecords.get(record.contextId)).toEqual({
+      kind: "document-selection",
+      record,
+    });
+  });
 });

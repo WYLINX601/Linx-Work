@@ -29,7 +29,12 @@ import ChatMarkdown from "../ChatMarkdown";
 import { EnvironmentContextChip } from "../EnvironmentContextChip";
 import { ThreadContextChip } from "../ThreadContextChip";
 import { ResponseReplyCard } from "./AssistantCitationChip";
-import { MessageCircleIcon, MousePointerClickIcon, PaintbrushIcon } from "lucide-react";
+import {
+  MessageCircleIcon,
+  FileTextIcon,
+  MousePointerClickIcon,
+  PaintbrushIcon,
+} from "lucide-react";
 import type { ComposerContextId, KnownComposerContextRecord } from "@t3tools/contracts";
 import { buildExpandedImagePreview } from "./ExpandedImagePreview";
 import { WorkspaceEntryIcon, WorkspaceEntryTooltip } from "./WorkspaceEntryIcon";
@@ -275,6 +280,35 @@ function UserMessageElementDetails({
           </div>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+function UserMessageDocumentSelectionDetails({
+  record,
+}: {
+  record: Extract<KnownComposerContextRecord, { kind: "document-selection" }>;
+}) {
+  const fileName = record.filePath.split(/[\\/]/).at(-1) ?? record.filePath;
+  return (
+    <div className="max-w-full space-y-2 overflow-hidden rounded-lg border border-border/70 bg-background/70 p-3">
+      <div className="space-y-1">
+        <div className="truncate text-message-foreground text-xs font-medium">
+          {record.filePath}
+        </div>
+        <div className="text-2xs text-muted-foreground">
+          {record.headingPath.length > 0 ? `${record.headingPath.join(" > ")} · ` : ""}
+          {record.rangeLabel}
+        </div>
+      </div>
+      <div className="text-2xs text-muted-foreground">
+        <T>Snapshot frozen at send time</T>
+      </div>
+      {record.contentSnapshot.trim() ? (
+        <div className="flex h-64 min-h-0 flex-col overflow-hidden rounded-md border border-border">
+          <ReadOnlySourcePreview name={fileName} text={record.contentSnapshot} />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -548,6 +582,24 @@ const userMessageContextPresentationRegistry = createContextPresentationRegistry
             label={record.label}
           >
             <UserMessagePreviewAnnotationDetails record={record} image={context.annotationImage} />
+          </UserMessageContextPopover>
+        ) : (
+          <UnavailableUserMessageContextChip {...context} />
+        ),
+    },
+    {
+      kind: "document-selection",
+      canRender: (record) => record.kind === "document-selection",
+      render: (record, context) =>
+        record.kind === "document-selection" ? (
+          <UserMessageContextPopover
+            copyMarkdown={context.copyMarkdown}
+            accessibleLabel={context.m(msg("Document selection, {label}", { label: record.label }))}
+            kind="document-selection"
+            icon={<FileTextIcon />}
+            label={record.label}
+          >
+            <UserMessageDocumentSelectionDetails record={record} />
           </UserMessageContextPopover>
         ) : (
           <UnavailableUserMessageContextChip {...context} />

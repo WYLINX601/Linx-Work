@@ -139,6 +139,18 @@ const knownRecords: Record<(typeof COMPOSER_CONTEXT_KINDS)[number], Record<strin
       { threadId: "thread-3", title: "review pr 413", environmentId: "environment-2" },
     ],
   },
+  "document-selection": {
+    ...base,
+    kind: "document-selection",
+    label: "plan.md L4 to L8",
+    filePath: "docs/plan.md",
+    headingPath: ["Plan", "Scope"],
+    startOffset: 120,
+    endOffset: 260,
+    rangeLabel: "L4 to L8",
+    contentSnapshot: "## Scope\n\nShip the composer context pipeline.",
+    documentRevision: "a".repeat(64),
+  },
 };
 
 describe("ComposerContextRecord", () => {
@@ -176,6 +188,94 @@ describe("ComposerContextRecord", () => {
         ],
       }).records,
     ).toEqual([{ ...knownRecords.skill, contextId: "ctx_skill" }]);
+  });
+});
+
+describe("document-selection records", () => {
+  it("keeps a frozen selection snapshot with its document revision", () => {
+    const decoded = Option.getOrThrow(decodeRecord(knownRecords["document-selection"]));
+    expect(decoded).toEqual(knownRecords["document-selection"]);
+    expect(
+      decodeContext({
+        version: 1,
+        records: [knownRecords["document-selection"]],
+      }).records,
+    ).toEqual([knownRecords["document-selection"]]);
+  });
+
+  it("rejects an inverted selection range", () => {
+    expect(
+      Option.isNone(
+        decodeRecord({ ...knownRecords["document-selection"], startOffset: 260, endOffset: 120 }),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isSome(
+        decodeRecord({ ...knownRecords["document-selection"], startOffset: 120, endOffset: 120 }),
+      ),
+    ).toBe(true);
+  });
+
+  it("bounds heading segments, offsets and the snapshot", () => {
+    const selection = knownRecords["document-selection"];
+    expect(
+      Option.isSome(
+        decodeRecord({
+          ...selection,
+          headingPath: Array.from({ length: 32 }, (_unused, index) => `Heading ${index}`),
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      Option.isNone(
+        decodeRecord({
+          ...selection,
+          headingPath: Array.from({ length: 33 }, (_unused, index) => `Heading ${index}`),
+        }),
+      ),
+    ).toBe(true);
+    expect(Option.isSome(decodeRecord({ ...selection, contentSnapshot: "x".repeat(32_000) }))).toBe(
+      true,
+    );
+    expect(Option.isNone(decodeRecord({ ...selection, contentSnapshot: "x".repeat(32_001) }))).toBe(
+      true,
+    );
+    expect(Option.isNone(decodeRecord({ ...selection, documentRevision: "not-a-sha" }))).toBe(true);
+    expect(Option.isNone(decodeRecord({ ...selection, startOffset: -1 }))).toBe(true);
+  });
+
+  it("keeps an image's existing source and adds an optional documentSnapshot source", () => {
+    const documentSource = {
+      kind: "workspace-document-snapshot",
+      relativePath: "docs/diagram.excalidraw",
+      documentRevision: "b".repeat(64),
+      exportFormat: "excalidraw-png",
+      capturedAt: "2026-12-01T09:30:00.000Z",
+    };
+    const source = {
+      kind: "snap-shot",
+      capturedAt: "2026-12-01T09:29:00.000Z",
+      appName: "Figma",
+      windowTitle: "Checkout",
+    };
+    expect(
+      Option.getOrThrow(decodeRecord({ ...knownRecords.image, source, documentSource })),
+    ).toMatchObject({ source, documentSource });
+    // Records written before documentSource existed keep decoding.
+    expect(Option.getOrThrow(decodeRecord({ ...knownRecords.image, source }))).toMatchObject({
+      source,
+    });
+    expect(Option.getOrThrow(decodeRecord(knownRecords.image))).not.toHaveProperty(
+      "documentSource",
+    );
+    expect(
+      Option.isNone(
+        decodeRecord({
+          ...knownRecords.image,
+          documentSource: { ...documentSource, exportFormat: "excalidraw-svg" },
+        }),
+      ),
+    ).toBe(true);
   });
 });
 

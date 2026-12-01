@@ -291,13 +291,23 @@ function formatElementDetails(element: ElementContextDetails): string[] {
 function formatComposerContextProviderPayload(record: KnownComposerContextRecord): string {
   switch (record.kind) {
     case "image":
-    case "file":
-      return [
+    case "file": {
+      const lines = [
         `name: ${record.name}`,
         `mimeType: ${record.mimeType}`,
         `sizeBytes: ${record.sizeBytes}`,
         `attachmentId: ${record.attachmentId}`,
-      ].join("\n");
+      ];
+      if (record.kind === "image" && record.documentSource !== undefined) {
+        lines.push(
+          `documentSourcePath: ${record.documentSource.relativePath}`,
+          `documentRevision: ${record.documentSource.documentRevision}`,
+          `exportFormat: ${record.documentSource.exportFormat}`,
+          `capturedAt: ${record.documentSource.capturedAt}`,
+        );
+      }
+      return lines.join("\n");
+    }
     case "terminal": {
       const lineCount = Math.max(0, record.lineEnd - record.lineStart + 1);
       const lines = record.text
@@ -324,6 +334,19 @@ function formatComposerContextProviderPayload(record: KnownComposerContextRecord
       if (record.screenshotContextId) lines.push(`screenshot: ref=${record.screenshotContextId}`);
       for (const [index, element] of (record.elements ?? []).entries()) {
         lines.push(`element ${index + 1}:`, indent(formatElementDetails(element).join("\n")));
+      }
+      return lines.join("\n");
+    }
+    case "document-selection": {
+      const lines = [
+        `file: ${record.filePath}`,
+        ...(record.headingPath.length > 0 ? [`heading: ${record.headingPath.join(" > ")}`] : []),
+        `range: ${record.rangeLabel} (utf16:${record.startOffset}-${record.endOffset})`,
+        `documentRevision: ${record.documentRevision}`,
+        "note: Snapshot frozen at send time; current workspace file may have changed.",
+      ];
+      if (record.contentSnapshot.trim()) {
+        lines.push("snapshot:", indent(record.contentSnapshot));
       }
       return lines.join("\n");
     }

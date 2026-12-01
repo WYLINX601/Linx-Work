@@ -298,6 +298,85 @@ describe("provider projection", () => {
     expect(projected).not.toContain(" | ");
   });
 
+  it("projects a frozen document selection with its range, revision and snapshot", () => {
+    const selection: ComposerContextRecord = {
+      version: 1,
+      contextId: ctx("ctx_d"),
+      kind: "document-selection",
+      label: "plan.md L4 to L8",
+      filePath: "docs/plan.md",
+      headingPath: ["Plan", "Scope"],
+      startOffset: 120,
+      endOffset: 260,
+      rangeLabel: "L4 to L8",
+      contentSnapshot: "## Scope\n\nShip the composer context pipeline.",
+      documentRevision: "a".repeat(64),
+    };
+    const projected = projectComposerContextForProvider({
+      text: "[plan.md L4 to L8](t3-context://v1/document-selection/ctx_d)",
+      records: [selection],
+    });
+    expect(projected).toContain("[Document selection: plan.md L4 to L8; ref=ctx_d]");
+    expect(projected).toContain('<context kind="document-selection" id="ctx_d">');
+    expect(projected).toContain("file: docs/plan.md");
+    expect(projected).toContain("heading: Plan > Scope");
+    expect(projected).toContain("range: L4 to L8 (utf16:120-260)");
+    expect(projected).toContain(`documentRevision: ${"a".repeat(64)}`);
+    expect(projected).toContain(
+      "note: Snapshot frozen at send time; current workspace file may have changed.",
+    );
+    expect(projected).toContain("snapshot:\n  ## Scope\n  \n  Ship the composer context pipeline.");
+  });
+
+  it("omits the heading line and empty snapshot for a plain selection", () => {
+    const projected = projectComposerContextForProvider({
+      text: "[notes](t3-context://v1/document-selection/ctx_d)",
+      records: [
+        {
+          version: 1,
+          contextId: ctx("ctx_d"),
+          kind: "document-selection",
+          label: "notes",
+          filePath: "notes.md",
+          headingPath: [],
+          startOffset: 0,
+          endOffset: 0,
+          rangeLabel: "0-0",
+          contentSnapshot: "   ",
+          documentRevision: "b".repeat(64),
+        },
+      ],
+    });
+    expect(projected).not.toContain("heading:");
+    expect(projected).not.toContain("snapshot:");
+    expect(projected).toContain("range: 0-0 (utf16:0-0)");
+  });
+
+  it("points an image at the workspace document its snapshot came from", () => {
+    const documentSource = {
+      kind: "workspace-document-snapshot" as const,
+      relativePath: "docs/diagram.excalidraw",
+      documentRevision: "c".repeat(64),
+      exportFormat: "excalidraw-png" as const,
+      capturedAt: "2026-12-01T09:30:00.000Z",
+    };
+    const projected = projectComposerContextForProvider({
+      text: "![diagram.png](t3-context://v1/image/ctx_i)",
+      records: [{ ...image, documentSource }],
+    });
+    expect(projected).toContain("attachmentId: att_1");
+    expect(projected).toContain("documentSourcePath: docs/diagram.excalidraw");
+    expect(projected).toContain(`documentRevision: ${"c".repeat(64)}`);
+    expect(projected).toContain("exportFormat: excalidraw-png");
+    expect(projected).toContain("capturedAt: 2026-12-01T09:30:00.000Z");
+
+    const withoutSource = projectComposerContextForProvider({
+      text: "![shot.png](t3-context://v1/image/ctx_i)",
+      records: [image],
+    });
+    expect(withoutSource).not.toContain("documentSourcePath:");
+  });
+
   it("emits every marker in place and each payload once, escaped, in first-reference order", () => {
     const text = [
       "Look at ![shot.png](t3-context://v1/image/ctx_i) and [T1](t3-context://v1/terminal/ctx_t).",

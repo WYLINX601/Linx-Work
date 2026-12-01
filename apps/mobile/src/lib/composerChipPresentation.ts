@@ -34,6 +34,7 @@ const CONTEXT_CHIP_PRESENTATIONS = {
     icon: "mouse-pointer-click",
   },
   "review-comment": { accent: "#8a70dd", icon: "message-circle" },
+  "document-selection": { accent: "#0b7f8f", icon: null },
   citation: { accent: "#8a70dd", icon: "message-circle" },
   "pull-request": {
     accent: "#7079e4",
@@ -161,6 +162,9 @@ export function contextChipIcon(
 
 export function contextRecordFileName(record?: object): string {
   if (record && "path" in record && typeof record.path === "string") return record.path;
+  if (record && "filePath" in record && typeof record.filePath === "string") {
+    return record.filePath;
+  }
   if (record && "name" in record && typeof record.name === "string") return record.name;
   return "";
 }

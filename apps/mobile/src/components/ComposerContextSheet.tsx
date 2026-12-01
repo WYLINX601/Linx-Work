@@ -358,6 +358,43 @@ export function ComposerContextSheet(props: {
                 />
               </>
             ) : null}
+            {record.kind === "document-selection" ? (
+              <>
+                <ContextField
+                  label={gt("File", { $context: "noun" })}
+                  value={record.filePath}
+                  code
+                />
+                {record.headingPath.length > 0 ? (
+                  <ContextField
+                    label={gt("Heading", { $context: "document heading path" })}
+                    value={record.headingPath.join(" > ")}
+                  />
+                ) : null}
+                <ContextField
+                  label={gt("Range", { $context: "selected range" })}
+                  value={record.rangeLabel}
+                />
+                <ContextField label={gt("Revision")} value={record.documentRevision} code />
+                <View className="gap-1">
+                  <Text className="text-xs text-foreground-muted">
+                    <T>Snapshot frozen at send time</T>
+                  </Text>
+                  {record.contentSnapshot.trim() ? (
+                    <View
+                      className="overflow-hidden rounded-xl border border-border"
+                      style={{ height: 260 }}
+                    >
+                      <SourceFileSurface
+                        embedded
+                        contents={record.contentSnapshot}
+                        path={record.filePath.split(/[\\/]/).at(-1) ?? record.filePath}
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              </>
+            ) : null}
             {record.kind === "image" ? (
               <ContextField
                 label={gt("File", { $context: "noun" })}

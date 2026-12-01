@@ -575,6 +575,7 @@ export function useComposerSend(input: ComposerSendInput) {
           terminalContexts: draftAfterHold.terminalContexts,
           previewAnnotations: draftAfterHold.previewAnnotations,
           reviewComments: draftAfterHold.reviewComments,
+          documentSelections: draftAfterHold.documentSelections,
           threadContexts: draftAfterHold.threadContexts,
           environmentContexts: draftAfterHold.environmentContexts,
         };
@@ -638,6 +639,7 @@ export function useComposerSend(input: ComposerSendInput) {
           (replyTo === null ? 0 : 1) +
           sendCtx.previewAnnotations.length +
           sendCtx.reviewComments.length +
+          sendCtx.documentSelections.length +
           sendCtx.threadContexts.length +
           sendCtx.environmentContexts.length,
       });
@@ -650,6 +652,7 @@ export function useComposerSend(input: ComposerSendInput) {
           sendableTerminalContexts.length > 0 ||
           sendCtx.previewAnnotations.length > 0 ||
           sendCtx.reviewComments.length > 0 ||
+          sendCtx.documentSelections.length > 0 ||
           sendCtx.threadContexts.length > 0 ||
           sendCtx.environmentContexts.length > 0)
       ) {
@@ -811,6 +814,7 @@ export function useComposerSend(input: ComposerSendInput) {
       terminalContexts: composerTerminalContexts,
       previewAnnotations: sendContextPreviewAnnotations,
       reviewComments: composerReviewComments,
+      documentSelections: composerDocumentSelections,
       threadContexts: composerThreadContexts,
       environmentContexts: composerEnvironmentContexts,
       selectedProvider: ctxSelectedProvider,
@@ -862,6 +866,7 @@ export function useComposerSend(input: ComposerSendInput) {
           terminalContexts: composerTerminalContexts,
           reviewComments: composerReviewComments,
           previewAnnotations: composerPreviewAnnotations,
+          documentSelections: composerDocumentSelections,
           threadContexts: composerThreadContexts,
           environmentContexts: composerEnvironmentContexts,
           replyTo,
@@ -883,6 +888,7 @@ export function useComposerSend(input: ComposerSendInput) {
       elementContextCount:
         composerPreviewAnnotations.length +
         composerReviewComments.length +
+        composerDocumentSelections.length +
         composerThreadContexts.length +
         composerEnvironmentContexts.length,
     });
@@ -893,6 +899,7 @@ export function useComposerSend(input: ComposerSendInput) {
       sendableComposerTerminalContexts.length === 0 &&
       composerPreviewAnnotations.length === 0 &&
       composerReviewComments.length === 0 &&
+      composerDocumentSelections.length === 0 &&
       composerThreadContexts.length === 0 &&
       composerEnvironmentContexts.length === 0
         ? parseCodexFeedbackCommand(trimmed)
@@ -954,6 +961,7 @@ export function useComposerSend(input: ComposerSendInput) {
       sendableComposerTerminalContexts.length === 0 &&
       composerPreviewAnnotations.length === 0 &&
       composerReviewComments.length === 0 &&
+      composerDocumentSelections.length === 0 &&
       composerThreadContexts.length === 0 &&
       composerEnvironmentContexts.length === 0 &&
       replyTo === null;
@@ -1008,6 +1016,7 @@ export function useComposerSend(input: ComposerSendInput) {
       sendableTerminalContexts: sendableComposerTerminalContexts,
       previewAnnotations: composerPreviewAnnotations,
       reviewComments: composerReviewComments,
+      documentSelections: composerDocumentSelections,
       threadContexts: composerThreadContexts,
       environmentContexts: composerEnvironmentContexts,
       replyTo,
@@ -1018,6 +1027,7 @@ export function useComposerSend(input: ComposerSendInput) {
       terminalContexts: composerTerminalContextsSnapshot,
       previewAnnotations: composerPreviewAnnotationsSnapshot,
       reviewComments: composerReviewCommentsSnapshot,
+      documentSelections: composerDocumentSelectionsSnapshot,
       threadContexts: composerThreadContextsSnapshot,
       environmentContexts: composerEnvironmentContextsSnapshot,
       messageText: messageTextForSend,
@@ -1060,6 +1070,7 @@ export function useComposerSend(input: ComposerSendInput) {
         terminalContexts: composerTerminalContextsSnapshot,
         reviewComments: composerReviewCommentsSnapshot,
         previewAnnotations: composerPreviewAnnotationsSnapshot,
+        documentSelections: composerDocumentSelectionsSnapshot,
         threadContexts: composerThreadContextsSnapshot,
         environmentContexts: composerEnvironmentContextsSnapshot,
         replyTo,

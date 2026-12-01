@@ -3,6 +3,7 @@ import {
   sourceControlClients,
 } from "@t3tools/client-runtime/source-control-clients";
 import {
+  COMPOSER_CONTEXT_DOCUMENT_SNAPSHOT_MAX_CHARS,
   COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS,
   COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS,
   COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS,
@@ -13,6 +14,7 @@ import type {
   ChatImageAttachment,
   ComposerContextId,
   ComposerContextRecord,
+  DocumentSelectionContextRecord,
   EnvironmentContextRecord,
   EnvironmentId,
   FileContextRecord,
@@ -24,6 +26,7 @@ import type {
   PreviewAnnotationPayload,
   ResponseContextRecord,
   ReviewCommentContextRecord,
+  Sha256Hex,
   TerminalContextRecord,
   ThreadContextRecord,
   ThreadId,
@@ -421,6 +424,55 @@ export function reviewCommentContextRecord(
   };
 }
 
+/** A document selection as the composer holds it; the record freezes it at send time. */
+export interface ComposerDocumentSelection {
+  readonly id: string;
+  readonly filePath: string;
+  readonly headingPath: ReadonlyArray<string>;
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly rangeLabel: string;
+  /** The excerpt exactly as it was selected; the workspace file may change later. */
+  readonly contentSnapshot: string;
+  readonly documentRevision: Sha256Hex;
+}
+
+function documentSelectionContextId(selectionId: string): ComposerContextId {
+  return toKindScopedComposerContextId("document-selection", selectionId);
+}
+
+export function documentSelectionContextReference(
+  record: Pick<DocumentSelectionContextRecord, "contextId" | "label">,
+): ComposerContextReference {
+  return { kind: "document-selection", contextId: record.contextId, label: record.label };
+}
+
+export function documentSelectionContextRecord(
+  selection: ComposerDocumentSelection,
+): DocumentSelectionContextRecord {
+  const startOffset = Math.max(0, Math.floor(selection.startOffset));
+  const endOffset = Math.max(startOffset, Math.floor(selection.endOffset));
+  const label = selection.rangeLabel.trim()
+    ? `${basename(selection.filePath)} ${selection.rangeLabel.trim()}`
+    : basename(selection.filePath);
+  return {
+    version: 1,
+    contextId: documentSelectionContextId(selection.id),
+    kind: "document-selection",
+    label: sanitizeComposerContextLabel(label, "document-selection"),
+    filePath: selection.filePath.slice(0, 2_048),
+    headingPath: selection.headingPath.slice(0, 32).map((heading) => heading.slice(0, 2_048)),
+    startOffset,
+    endOffset,
+    rangeLabel: clampContextText(selection.rangeLabel, 2_048),
+    contentSnapshot: clampContextText(
+      selection.contentSnapshot,
+      COMPOSER_CONTEXT_DOCUMENT_SNAPSHOT_MAX_CHARS,
+    ),
+    documentRevision: selection.documentRevision,
+  };
+}
+
 // Stored in the record and read by the agent, so it stays English.
 function previewAnnotationTargetSummary(annotation: PreviewAnnotationPayload): string {
   const parts: string[] = [];
@@ -541,6 +593,9 @@ export function attachmentContextRecord(
         ...base,
         kind: "image",
         ...(attachment.source !== undefined ? { source: attachment.source } : {}),
+        ...("documentSource" in attachment && attachment.documentSource !== undefined
+          ? { documentSource: attachment.documentSource }
+          : {}),
       }
     : { ...base, kind: "file" };
 }
@@ -551,6 +606,8 @@ export function buildMessageContext(input: {
   previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
   threadContexts?: ReadonlyArray<ThreadContextRecord>;
   environmentContexts?: ReadonlyArray<EnvironmentContextRecord>;
+  /** Already frozen by the draft store; sending must not rebuild them. */
+  documentSelections?: ReadonlyArray<DocumentSelectionContextRecord> | undefined;
   replyTo?: ResponseContextRecord | null;
   attachments?: ReadonlyArray<BoundComposerAttachment>;
 }): OrchestrationMessageContext | undefined {
@@ -562,6 +619,7 @@ export function buildMessageContext(input: {
   const records: ComposerContextRecord[] = [
     ...input.terminalContexts.map(terminalContextRecord),
     ...input.reviewComments.map(reviewCommentContextRecord),
+    ...(input.documentSelections ?? []),
     ...(input.threadContexts ?? []),
     ...(input.environmentContexts ?? []),
     ...(input.replyTo ? [input.replyTo] : []),

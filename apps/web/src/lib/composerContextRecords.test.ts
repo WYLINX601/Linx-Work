@@ -18,8 +18,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   asKnownContextRecord,
+  attachmentContextRecord,
   buildMessageContext,
   composerContextImportLookupIds,
+  documentSelectionContextRecord,
+  documentSelectionContextReference,
   isSameComposerContextPayload,
   previewAnnotationContextRecord,
   previewAnnotationFromRecord,
@@ -509,5 +512,82 @@ describe("selectedMessageContextFragment", () => {
 
     expect(fragment).toContain(review.contextId);
     expect(fragment).not.toContain(terminal.contextId);
+  });
+});
+
+describe("document selection context records", () => {
+  const selection = {
+    id: "sel-1",
+    filePath: "docs/plan.md",
+    headingPath: ["Plan", "Scope"],
+    startOffset: 120,
+    endOffset: 260,
+    rangeLabel: "L4 to L8",
+    contentSnapshot: "## Scope\n\nShip it.",
+    documentRevision: "a".repeat(64),
+  };
+
+  it("builds a wire record that keeps the snapshot and revision verbatim", () => {
+    const record = documentSelectionContextRecord(selection);
+
+    expect(record).toMatchObject({
+      version: 1,
+      kind: "document-selection",
+      label: "plan.md L4 to L8",
+      filePath: "docs/plan.md",
+      headingPath: ["Plan", "Scope"],
+      startOffset: 120,
+      endOffset: 260,
+      rangeLabel: "L4 to L8",
+      contentSnapshot: "## Scope\n\nShip it.",
+      documentRevision: "a".repeat(64),
+    });
+    expect(documentSelectionContextReference(record)).toEqual({
+      kind: "document-selection",
+      contextId: record.contextId,
+      label: "plan.md L4 to L8",
+    });
+    const context = buildMessageContext({
+      terminalContexts: [],
+      reviewComments: [],
+      previewAnnotations: [],
+      documentSelections: [record],
+    });
+    expect(decodeMessageContext(context!).records).toEqual([record]);
+  });
+
+  it("truncates an oversized snapshot before the wire can reject the send", () => {
+    const record = documentSelectionContextRecord({
+      ...selection,
+      contentSnapshot: "x".repeat(32_001),
+    });
+    expect(record.contentSnapshot.length).toBeLessThanOrEqual(32_000);
+    expect(record.contentSnapshot.endsWith("… truncated …")).toBe(true);
+    expect(decodeMessageContext({ version: 1, records: [record] })).toBeDefined();
+  });
+
+  it("carries an image's workspace document source beside its attachment binding", () => {
+    const documentSource = {
+      kind: "workspace-document-snapshot" as const,
+      relativePath: "docs/diagram.excalidraw",
+      documentRevision: "b".repeat(64),
+      exportFormat: "excalidraw-png" as const,
+      capturedAt: "2026-12-01T09:30:00.000Z",
+    };
+    const record = attachmentContextRecord({
+      attachment: {
+        type: "image",
+        id: "img-1",
+        name: "diagram.png",
+        mimeType: "image/png",
+        sizeBytes: 1,
+        file: new File(["x"], "diagram.png"),
+        previewUrl: "blob:diagram",
+        documentSource,
+      },
+      attachmentId: "att_1",
+    });
+    expect(record).toMatchObject({ kind: "image", documentSource });
+    expect(decodeMessageContext({ version: 1, records: [record] })?.records).toEqual([record]);
   });
 });

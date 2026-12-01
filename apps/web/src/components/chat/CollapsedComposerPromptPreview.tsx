@@ -5,6 +5,7 @@ import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 import { fileDisplayName } from "@t3tools/shared/path";
 import {
   CircleDashedIcon,
+  FileTextIcon,
   ImageIcon,
   MessageCircleIcon,
   MessagesSquareIcon,
@@ -38,6 +39,7 @@ const CONTEXT_REFERENCE_ICONS: Record<
   terminal: () => <TerminalIcon />,
   "preview-annotation": () => <MousePointerClickIcon />,
   "review-comment": () => <MessageCircleIcon />,
+  "document-selection": () => <FileTextIcon />,
   thread: () => <MessagesSquareIcon />,
   environment: () => <MonitorIcon />,
 };

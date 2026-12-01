@@ -34,6 +34,7 @@ import type {
   PreviewAnnotationPayload,
   ThreadContextRecord,
   EnvironmentContextRecord,
+  DocumentSelectionContextRecord,
   ResolvedKeybindingsConfig,
   RuntimeMode,
   RuntimeRequestId,
@@ -357,6 +358,7 @@ export interface ChatComposerHandle {
     terminalContexts: TerminalContextDraft[];
     previewAnnotations: PreviewAnnotationPayload[];
     reviewComments: ReviewCommentContext[];
+    documentSelections: DocumentSelectionContextRecord[];
     threadContexts: ThreadContextRecord[];
     environmentContexts: EnvironmentContextRecord[];
     selectedPromptEffort: string | null;
@@ -748,6 +750,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerTerminalContexts = composerDraft.terminalContexts;
   const composerPreviewAnnotations = composerDraft.previewAnnotations;
   const composerReviewComments = composerDraft.reviewComments;
+  const composerDocumentSelections = composerDraft.documentSelections;
   const composerThreadContexts = attachmentDraft.threadContexts;
   const composerEnvironmentContexts = composerDraft.environmentContexts;
   const {
@@ -838,6 +841,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     terminalContexts: composerTerminalContexts,
     reviewComments: composerReviewComments,
     previewAnnotations: composerPreviewAnnotations,
+    documentSelections: composerDocumentSelections,
     threadContexts: composerThreadContexts,
     environmentContexts: composerEnvironmentContexts,
     images: composerImages,
@@ -1395,6 +1399,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
 
   const addComposerDraftReviewComment = useComposerDraftStore((store) => store.addReviewComment);
+  const removeComposerDraftDocumentSelection = useComposerDraftStore(
+    (store) => store.removeDocumentSelection,
+  );
+  const addComposerDraftDocumentSelection = useComposerDraftStore(
+    (store) => store.addDocumentSelection,
+  );
   const addComposerDraftPreviewAnnotation = useComposerDraftStore(
     (store) => store.addPreviewAnnotation,
   );
@@ -1821,6 +1831,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const comment = retained.reviewComments.get(contextId);
       if (comment) {
         addComposerDraftReviewComment(composerDraftTarget, comment, { appendReference: false });
+      }
+    }
+
+    for (const selection of composerDocumentSelections) {
+      if (!referenced.has(selection.contextId)) {
+        retained.documentSelections.set(selection.contextId, selection);
+        removeComposerDraftDocumentSelection(composerDraftTarget, selection.contextId);
+      }
+    }
+    const liveDocumentSelectionIds = new Set<string>(
+      composerDocumentSelections.map((record) => record.contextId),
+    );
+    for (const contextId of referenced) {
+      if (liveDocumentSelectionIds.has(contextId)) continue;
+      const selection = retained.documentSelections.get(contextId);
+      if (selection) {
+        addComposerDraftDocumentSelection(composerDraftTarget, selection, {
+          appendReference: false,
+        });
       }
     }
 
@@ -2360,6 +2389,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       terminalContexts: latestDraft.terminalContexts,
                       previewAnnotations: latestDraft.previewAnnotations,
                       reviewComments: latestDraft.reviewComments,
+                      documentSelections: latestDraft.documentSelections,
                       threadContexts: latestDraft.threadContexts,
                       environmentContexts: latestDraft.environmentContexts,
                     }
@@ -3496,6 +3526,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         terminalContexts: composerTerminalContextsRef.current,
         previewAnnotations: composerPreviewAnnotations,
         reviewComments: composerReviewComments,
+        documentSelections: composerDocumentSelections,
         threadContexts: composerThreadContexts,
         environmentContexts: composerEnvironmentContexts,
         selectedPromptEffort,
