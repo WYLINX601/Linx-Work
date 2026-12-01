@@ -701,6 +701,8 @@ function projectFileFailureContext(
   readonly resolvedWorkspaceRoot?: string;
   readonly operation?: ProjectFileOperation;
   readonly operationPath?: string;
+  readonly expectedSha256?: ProjectWriteFileError["expectedSha256"];
+  readonly actualSha256?: ProjectWriteFileError["actualSha256"];
 } {
   switch (error._tag) {
     case "WorkspacePathOutsideRootError":
@@ -723,6 +725,16 @@ function projectFileFailureContext(
       return { failure: "path_not_file", resolvedPath: error.resolvedPath };
     case "WorkspaceBinaryFileError":
       return { failure: "binary_file", resolvedPath: error.resolvedPath };
+    case "WorkspaceFileRevisionConflictError":
+      return {
+        failure: "revision_conflict",
+        expectedSha256: error.expectedSha256 as ProjectWriteFileError["expectedSha256"],
+        actualSha256: error.actualSha256 as ProjectWriteFileError["actualSha256"],
+      };
+    case "WorkspaceFileAlreadyExistsError":
+      return { failure: "operation_failed", resolvedPath: error.resolvedPath };
+    case "WorkspaceFileExtensionMismatchError":
+      return { failure: "operation_failed" };
     default:
       return unexpectedCompatibilityError(error);
   }

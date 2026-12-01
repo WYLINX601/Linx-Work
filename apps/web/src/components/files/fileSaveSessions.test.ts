@@ -21,9 +21,19 @@ function setup() {
     writable: true,
     unsaved: null as string | null,
     onWritable: [] as Array<() => void>,
+    server: { contents: "base", sha256: "sha-base", exists: true } as {
+      contents: string;
+      sha256: string | null;
+      exists: boolean;
+    } | null,
+    conflict: null as { expectedSha256: string | null; actualSha256: string | null } | null,
   };
-  const persist = vi.fn<FileSaveSessionDeps["persist"]>(async () => AsyncResult.success(undefined));
-  const confirm = vi.fn((_target: FileSaveTarget, _contents: string) => true);
+  const persist = vi.fn<FileSaveSessionDeps["persist"]>(async () =>
+    AsyncResult.success({ sha256: "sha-1" }),
+  );
+  const confirm = vi.fn<FileSaveSessionDeps["confirm"]>(() => true);
+  const discardUnsaved = vi.fn();
+  const saveCopy = vi.fn<FileSaveSessionDeps["saveCopy"]>(async () => AsyncResult.success({}));
   const onPendingChange = vi.fn();
   const sessions = createFileSaveSessions({
     debounceMs: 500,
@@ -37,13 +47,23 @@ function setup() {
     persist,
     confirm,
     readUnsaved: () => state.unsaved,
+    readServerRevision: () => state.server,
+    discardUnsaved,
+    isRevisionConflict: (result) =>
+      result._tag === "Failure" && state.conflict !== null ? state.conflict : null,
+    saveCopy,
   });
-  const writes = () => persist.mock.calls.map(([written, contents]) => [written, contents]);
+  const writes = () =>
+    persist.mock.calls.map(([written, contents, expectedSha256]) =>
+      expectedSha256 === undefined ? [written, contents] : [written, contents, expectedSha256],
+    );
   return {
     state,
     sessions,
     persist,
     confirm,
+    discardUnsaved,
+    saveCopy,
     onPendingChange,
     writes,
     [Symbol.dispose]: () => vi.useRealTimers(),
@@ -107,7 +127,7 @@ describe("file save sessions", () => {
     h.persist.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          finishWrite = () => resolve(AsyncResult.success(undefined));
+          finishWrite = () => resolve(AsyncResult.success({ sha256: "sha-1" }));
         }),
     );
     const release = h.sessions.acquire(target, h.onPendingChange);
@@ -127,7 +147,7 @@ describe("file save sessions", () => {
     h.persist.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          finishWrite = () => resolve(AsyncResult.success(undefined));
+          finishWrite = () => resolve(AsyncResult.success({ sha256: "sha-1" }));
         }),
     );
     const release = h.sessions.acquire(target, h.onPendingChange);
@@ -173,7 +193,7 @@ describe("file save sessions", () => {
     h.persist.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          finishWrite = () => resolve(AsyncResult.success(undefined));
+          finishWrite = () => resolve(AsyncResult.success({ sha256: "sha-1" }));
         }),
     );
     const release = h.sessions.acquire(target, h.onPendingChange);
@@ -257,5 +277,134 @@ describe("file save sessions", () => {
     expect(h.state.onWritable).toEqual([]);
     await vi.runAllTimersAsync();
     expect(h.persist).not.toHaveBeenCalled();
+  });
+
+  it("anchors required saves on the server-confirmed revision", async () => {
+    using h = setup();
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "edited");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.writes()).toEqual([[target, "edited", "sha-base"]]);
+  });
+
+  it("refuses to save a required file until the server provides a digest", async () => {
+    using h = setup();
+    h.state.server = { contents: "base", sha256: null, exists: true };
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "edited");
+    await vi.runAllTimersAsync();
+    expect(h.persist).not.toHaveBeenCalled();
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+  });
+
+  it("honours a per-session debounce override", async () => {
+    using h = setup();
+    h.sessions.acquire(target, h.onPendingChange, { debounceMs: 1500 });
+    h.sessions.change(target, "canvas");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.persist).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.writes()).toEqual([[target, "canvas"]]);
+  });
+
+  it("pauses on a revision conflict and ignores reconnects until resolved", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.persist).toHaveBeenCalledOnce();
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+
+    h.state.unsaved = "local edit";
+    for (const onWritable of h.state.onWritable) onWritable();
+    await vi.runAllTimersAsync();
+    expect(h.persist).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the local contents by rewriting over the observed disk revision", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("conflict"))))
+      .mockResolvedValue(AsyncResult.success({ sha256: "sha-mine" }));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    await expect(h.sessions.resolveConflict(target, "keep_local")).resolves.toBe(true);
+    expect(h.writes().at(-1)).toEqual([target, "local edit", "sha-disk"]);
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(false);
+  });
+
+  it("adopts the disk revision on reload and drops the local draft", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    h.state.server = { contents: "disk edit", sha256: "sha-disk-2", exists: true };
+    await expect(h.sessions.resolveConflict(target, "reload_disk")).resolves.toBe(true);
+    expect(h.discardUnsaved).toHaveBeenCalledWith(target);
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(false);
+
+    h.sessions.change(target, "next edit");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.writes().at(-1)).toEqual([target, "next edit", "sha-disk-2"]);
+  });
+
+  it("writes a conflicted draft to a create-only copy", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    await expect(
+      h.sessions.resolveConflict(target, "save_copy", "file (conflict).txt"),
+    ).resolves.toBe(true);
+    expect(h.saveCopy).toHaveBeenCalledWith(target, "file (conflict).txt", "local edit");
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+  });
+
+  it("adopts an external clean revision but never overwrites a dirty draft", async () => {
+    using h = setup();
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.syncExternalCleanRevision(target, {
+      contents: "external",
+      sha256: "sha-external",
+    });
+    h.sessions.change(target, "edited");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.writes().at(-1)).toEqual([target, "edited", "sha-external"]);
+
+    h.sessions.change(target, "dirty again");
+    h.sessions.syncExternalCleanRevision(target, {
+      contents: "moved on disk",
+      sha256: "sha-moved",
+    });
+    expect(h.writes().at(-1)).toEqual([target, "edited", "sha-external"]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.writes().at(-1)).toEqual([target, "dirty again", "sha-1"]);
+  });
+
+  it("flushes every session and reports pending or conflicted files", async () => {
+    using h = setup();
+    const other = { ...target, relativePath: "other.txt" };
+    h.sessions.acquire(target, h.onPendingChange);
+    h.sessions.acquire(other, h.onPendingChange);
+    h.sessions.change(target, "one");
+    h.sessions.change(other, "two");
+    expect(h.sessions.hasPendingOrConflict()).toBe(true);
+    await expect(h.sessions.flushAll()).resolves.toEqual(["saved", "saved"]);
+    expect(h.writes()).toEqual([
+      [target, "one"],
+      [other, "two"],
+    ]);
+    expect(h.sessions.hasPendingOrConflict()).toBe(false);
   });
 });

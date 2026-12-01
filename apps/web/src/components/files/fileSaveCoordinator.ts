@@ -1,12 +1,15 @@
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 
+export type FileSaveFlushOutcome = "saved" | "paused" | "unavailable";
+
 export interface FileSaveCoordinatorOptions<A, E> {
   readonly debounceMs: number;
   readonly canPersist?: () => boolean;
   readonly persist: (contents: string) => Promise<AtomCommandResult<A, E>>;
   readonly onPendingChange: (pending: boolean) => void;
   /** Return false when another editor has newer unsaved contents. */
-  readonly onConfirmed: (contents: string) => boolean | void;
+  readonly onConfirmed: (contents: string, result: A) => boolean | void;
+  readonly onFailure?: (result: AtomCommandResult<A, E>, contents: string) => void;
   /** Called when a write pass ends with nothing further scheduled. */
   readonly onSettled?: () => void;
 }
@@ -20,6 +23,8 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
   private saving = false;
   private disposed = false;
   private flushing = false;
+  private pausedReason: string | null = null;
+  private flushWaiters: Array<(outcome: FileSaveFlushOutcome) => void> = [];
 
   constructor(private readonly options: FileSaveCoordinatorOptions<A, E>) {}
 
@@ -29,7 +34,7 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     this.latestRevision += 1;
     this.lastChangeAt = Date.now();
     this.options.onPendingChange(true);
-    this.schedule(this.options.debounceMs);
+    if (this.pausedReason === null) this.schedule(this.options.debounceMs);
   }
 
   /** The newest contents not yet written, which is the last write this coordinator will make. */
@@ -37,11 +42,46 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     return this.latestRevision === this.confirmedRevision ? null : this.latestContents;
   }
 
-  /** Writes the newest draft now instead of after the debounce, then any draft queued behind it. */
-  flush(): void {
+  get isSaving(): boolean {
+    return this.saving;
+  }
+
+  /** Stops autosave; a conflict pauses here so a retry cannot overwrite the disk revision. */
+  pause(reason: string): void {
+    if (this.disposed) return;
+    this.pausedReason = reason;
     this.clearTimer();
+    if (!this.saving) this.settle();
+  }
+
+  resume(): void {
+    if (this.disposed || this.pausedReason === null) return;
+    this.pausedReason = null;
+    if (this.unconfirmedContents !== null && !this.saving) {
+      this.schedule(this.options.debounceMs);
+    }
+  }
+
+  /** Drops the pending draft without writing, for an explicit reload from disk. */
+  discard(): void {
+    this.confirmedRevision = this.latestRevision;
+    this.options.onPendingChange(false);
+    this.settle();
+  }
+
+  /**
+   * Writes the newest draft now instead of after the debounce, then any draft queued behind it,
+   * and resolves once the coordinator settles or pauses.
+   */
+  flush(): Promise<FileSaveFlushOutcome> {
+    if (this.disposed) return Promise.resolve(this.outcome());
+    this.clearTimer();
+    const settled = new Promise<FileSaveFlushOutcome>((resolve) => {
+      this.flushWaiters.push(resolve);
+    });
     this.flushing = true;
     void this.persistLatest();
+    return settled;
   }
 
   dispose(): void {
@@ -64,9 +104,18 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     this.timer = null;
   }
 
+  private outcome(): FileSaveFlushOutcome {
+    if (this.pausedReason !== null) return "paused";
+    return this.unconfirmedContents === null ? "saved" : "unavailable";
+  }
+
   private async persistLatest(): Promise<void> {
     if (this.saving) return;
-    if (this.latestRevision === this.confirmedRevision || this.options.canPersist?.() === false) {
+    if (
+      this.pausedReason !== null ||
+      this.latestRevision === this.confirmedRevision ||
+      this.options.canPersist?.() === false
+    ) {
       this.settle();
       return;
     }
@@ -75,11 +124,12 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     const contents = this.latestContents;
     const revision = this.latestRevision;
     const result = await this.options.persist(contents);
-    const succeeded = result._tag === "Success";
     let confirmed = false;
-    if (succeeded) {
+    if (result._tag === "Success") {
       this.confirmedRevision = revision;
-      confirmed = this.options.onConfirmed(contents) !== false;
+      confirmed = this.options.onConfirmed(contents, result.value) !== false;
+    } else {
+      this.options.onFailure?.(result, contents);
     }
 
     this.saving = false;
@@ -95,13 +145,19 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     );
     if (this.disposed || this.flushing) {
       void this.persistLatest();
-    } else {
+    } else if (this.pausedReason === null) {
       this.schedule(remainingDebounce);
+    } else {
+      this.settle();
     }
   }
 
   private settle(): void {
     this.flushing = false;
     this.options.onSettled?.();
+    const waiters = this.flushWaiters;
+    this.flushWaiters = [];
+    const outcome = this.outcome();
+    for (const resolve of waiters) resolve(outcome);
   }
 }

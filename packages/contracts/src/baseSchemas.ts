@@ -65,6 +65,10 @@ export const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))
 export const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 export const PortSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 65535 }));
 
+/** SHA-256 of raw file bytes, lowercase hexadecimal, as every revision fingerprint travels. */
+export const Sha256Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export type Sha256Hex = typeof Sha256Hex.Type;
+
 export const DpopFailureReason = Schema.Literals([
   "time_window",
   "key_mismatch",

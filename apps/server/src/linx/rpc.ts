@@ -4,9 +4,11 @@ import {
   ProjectId,
   WS_METHODS,
   type LinxFailure,
+  type LinxWorkspaceImportAttachmentFailure,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
+import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
 import { ExpertDefinitionService } from "./expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
@@ -54,6 +56,24 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
 const mapped = <A, E extends { readonly _tag: string }>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError(mapError));
 
+const importFailureCode = (failure: LinxWorkspaceImportAttachmentFailure): LinxFailure["code"] => {
+  switch (failure) {
+    case "attachment_not_found":
+    case "attachment_not_pending":
+      return "not_found";
+    case "attachment_too_large":
+    case "unsupported_mime_type":
+      return "invalid_request";
+    case "workspace_path_outside_root":
+    case "resolved_path_outside_root":
+      return "forbidden";
+    case "file_exists":
+      return "revision_conflict";
+    default:
+      return "launch_failed";
+  }
+};
+
 export const layer = LinxWsRpcGroup.toLayer(
   Effect.gen(function* () {
     const snapshots = yield* ExpertSnapshotService;
@@ -65,6 +85,7 @@ export const layer = LinxWsRpcGroup.toLayer(
     const suiteLaunches = yield* SuiteLaunchService;
     const connections = yield* McpConnectionService;
     const launches = yield* LinxLaunchService;
+    const assetImports = yield* WorkspaceAssetImport;
 
     return LinxWsRpcGroup.of({
       [WS_METHODS.linxExpertsCreateSnapshot]: Effect.fn("LinxRpc.createSnapshot")(
@@ -137,6 +158,12 @@ export const layer = LinxWsRpcGroup.toLayer(
         };
       }),
       [WS_METHODS.linxSkillsImport]: ({ path }) => mapped(skills.importDirectory(path)),
+      [WS_METHODS.linxWorkspaceImportAttachment]: (input) =>
+        assetImports
+          .importAttachment(input)
+          .pipe(
+            Effect.mapError((error) => failure(importFailureCode(error.failure), error.message)),
+          ),
       [WS_METHODS.linxSkillsList]: () => mapped(skills.list()),
       [WS_METHODS.linxSkillsGet]: ({ packageId, revision }) =>
         mapped(skills.get(packageId, revision)),

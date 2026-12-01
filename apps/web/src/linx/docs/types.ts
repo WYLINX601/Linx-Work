@@ -1,0 +1,24 @@
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { ReactNode } from "react";
+
+/** Everything a Linx document surface needs from the file preview host. */
+export interface LinxDocPreviewProps {
+  readonly environmentId: EnvironmentId;
+  readonly cwd: string;
+  readonly relativePath: string;
+  readonly threadRef: ScopedThreadRef;
+  readonly contents: string;
+  readonly workspaceMutationId: string | null;
+  /**
+   * Write access can flicker when the WebSocket reconnects. A mounted editor stays mounted and
+   * switches to read-only instead of losing its undo stack and draft.
+   */
+  readonly canWriteFiles: boolean;
+  readonly onPendingChange: (relativePath: string, pending: boolean) => void;
+}
+
+export interface LinxDocViewDefinition {
+  readonly id: string;
+  readonly match: (relativePath: string) => boolean;
+  readonly render: (props: LinxDocPreviewProps) => ReactNode;
+}

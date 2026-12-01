@@ -1,14 +1,22 @@
-import { AuthFilesystemWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  ProjectWriteFileError,
+  type EnvironmentId,
+} from "@t3tools/contracts";
 import { type AtomCommandResult, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import * as Cause from "effect/Cause";
+import * as Schema from "effect/Schema";
 import { useEffect } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "~/state/session";
 
-import { FileSaveCoordinator } from "./fileSaveCoordinator";
+import { FileSaveCoordinator, type FileSaveFlushOutcome } from "./fileSaveCoordinator";
 import {
+  clearProjectFileQueryData,
   confirmProjectFileQueryData,
+  getServerConfirmedProjectFileQueryData,
   getUnsavedProjectFileQueryData,
 } from "./projectFilesQueryState";
 
@@ -20,6 +28,40 @@ export interface FileSaveTarget {
 
 export type FilePendingListener = (relativePath: string, pending: boolean) => void;
 
+export type FileSaveRevisionPolicy = "legacy" | "required";
+
+export interface FileSaveSessionOptions {
+  readonly revisionPolicy?: FileSaveRevisionPolicy;
+  /** Excalidraw saves pass 1500; ordinary documents keep the default 500. */
+  readonly debounceMs?: number;
+}
+
+export interface FileRevisionConflict {
+  readonly expectedSha256: string | null;
+  readonly actualSha256: string | null;
+  readonly localContents: string;
+}
+
+export interface FileRevisionState {
+  readonly baseContents: string;
+  readonly expectedSha256: string | null;
+  readonly conflict: FileRevisionConflict | null;
+}
+
+/** The server's own revision of a file, never an optimistic draft. */
+export interface FileServerRevision {
+  readonly contents: string;
+  readonly sha256: string | null;
+  readonly exists: boolean;
+}
+
+export interface FileSaveWriteResult {
+  readonly sha256?: string | undefined;
+  readonly mtimeMs?: number | undefined;
+}
+
+export type FileConflictResolution = "reload_disk" | "keep_local" | "save_copy";
+
 export interface FileSaveSessionDeps {
   readonly debounceMs: number;
   readonly canPersist: (target: FileSaveTarget) => boolean;
@@ -28,19 +70,58 @@ export interface FileSaveSessionDeps {
   readonly persist: (
     target: FileSaveTarget,
     contents: string,
-  ) => Promise<AtomCommandResult<unknown, unknown>>;
-  readonly confirm: (target: FileSaveTarget, contents: string) => boolean;
+    expectedSha256?: string | null,
+  ) => Promise<AtomCommandResult<FileSaveWriteResult, unknown>>;
+  readonly confirm: (
+    target: FileSaveTarget,
+    contents: string,
+    result: FileSaveWriteResult,
+  ) => boolean;
   readonly readUnsaved: (target: FileSaveTarget) => string | null;
+  readonly readServerRevision: (target: FileSaveTarget) => FileServerRevision | null;
+  readonly discardUnsaved: (target: FileSaveTarget) => void;
+  readonly isRevisionConflict: (
+    result: AtomCommandResult<FileSaveWriteResult, unknown>,
+  ) => { readonly expectedSha256: string | null; readonly actualSha256: string | null } | null;
+  readonly saveCopy: (
+    target: FileSaveTarget,
+    relativePath: string,
+    contents: string,
+  ) => Promise<AtomCommandResult<unknown, unknown>>;
 }
 
 interface FileSaveSession {
-  readonly coordinator: FileSaveCoordinator;
+  readonly coordinator: FileSaveCoordinator<FileSaveWriteResult, unknown>;
   /** Lease count per listener; surfaces may share one listener. */
   readonly listeners: Map<FilePendingListener, number>;
   readonly unsubscribeWritable: () => void;
+  revisionPolicy: FileSaveRevisionPolicy;
+  revision: FileRevisionState;
+  /** False until a digest anchors a required save; an older server cannot provide one. */
+  revisionKnown: boolean;
   leases: number;
   /** The last release flushed, and the session stays open until that settles. */
   flushingOnRelease: boolean;
+}
+
+function revisionFromServer(server: FileServerRevision | null): {
+  readonly revision: FileRevisionState;
+  readonly known: boolean;
+} {
+  if (server === null) {
+    return {
+      revision: { baseContents: "", expectedSha256: null, conflict: null },
+      known: false,
+    };
+  }
+  return {
+    revision: {
+      baseContents: server.contents,
+      expectedSha256: server.exists ? server.sha256 : null,
+      conflict: null,
+    },
+    known: !server.exists || server.sha256 !== null,
+  };
 }
 
 /**
@@ -52,24 +133,59 @@ interface FileSaveSession {
 export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   const sessions = new Map<string, FileSaveSession>();
 
-  const recover = (target: FileSaveTarget, coordinator: FileSaveCoordinator) => {
-    if (!deps.canPersist(target)) return;
+  const canPersistNow = (target: FileSaveTarget, session: FileSaveSession) =>
+    deps.canPersist(target) && (session.revisionPolicy !== "required" || session.revisionKnown);
+
+  const recover = (target: FileSaveTarget, session: FileSaveSession) => {
+    // A conflict is only resolved by the user, never by a reconnection.
+    if (session.revision.conflict !== null) return;
+    if (!canPersistNow(target, session)) return;
     const unsaved = deps.readUnsaved(target);
-    if (unsaved !== null) coordinator.change(unsaved);
+    if (unsaved !== null) session.coordinator.change(unsaved);
   };
 
-  const create = (key: string, target: FileSaveTarget): FileSaveSession => {
+  const create = (
+    key: string,
+    target: FileSaveTarget,
+    options: FileSaveSessionOptions,
+  ): FileSaveSession => {
     const listeners = new Map<FilePendingListener, number>();
-    const coordinator: FileSaveCoordinator = new FileSaveCoordinator({
-      debounceMs: deps.debounceMs,
-      canPersist: () => deps.canPersist(target),
+    const server = revisionFromServer(deps.readServerRevision(target));
+    let session!: FileSaveSession;
+    const coordinator = new FileSaveCoordinator<FileSaveWriteResult, unknown>({
+      debounceMs: options.debounceMs ?? deps.debounceMs,
+      canPersist: () => canPersistNow(target, session),
       // The last surface's listeners outlive it: a flush that settles after
       // the session is released still has to clear the pending marker.
       onPendingChange: (pending) => {
         for (const listener of listeners.keys()) listener(target.relativePath, pending);
       },
-      persist: (contents) => deps.persist(target, contents),
-      onConfirmed: (contents) => deps.confirm(target, contents),
+      persist: (contents) =>
+        deps.persist(
+          target,
+          contents,
+          session.revisionPolicy === "required" ? session.revision.expectedSha256 : undefined,
+        ),
+      onConfirmed: (contents, result) => {
+        const sha256 = result?.sha256;
+        session.revision = {
+          baseContents: contents,
+          expectedSha256: sha256 ?? null,
+          conflict: null,
+        };
+        // Without a digest from the server, a required session degrades until it reloads.
+        session.revisionKnown = sha256 !== undefined;
+        return deps.confirm(target, contents, result);
+      },
+      onFailure: (result, contents) => {
+        const conflict = deps.isRevisionConflict(result);
+        if (conflict === null) return;
+        session.revision = {
+          ...session.revision,
+          conflict: { ...conflict, localContents: contents },
+        };
+        coordinator.pause("revision_conflict");
+      },
       onSettled: () => {
         if (!session.flushingOnRelease) return;
         session.flushingOnRelease = false;
@@ -78,29 +194,44 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
           session.unsubscribeWritable();
         } else if (coordinator.unconfirmedContents !== null) {
           // A surface rejoined while the release flush failed; retry it once.
-          recover(target, coordinator);
+          recover(target, session);
         }
       },
     });
-    const unsubscribeWritable = deps.subscribeWritable(target, () => recover(target, coordinator));
-    const session: FileSaveSession = {
+    const unsubscribeWritable = deps.subscribeWritable(target, () => recover(target, session));
+    session = {
       coordinator,
       listeners,
       unsubscribeWritable,
+      revisionPolicy: options.revisionPolicy ?? "legacy",
+      revision: server.revision,
+      revisionKnown: server.known,
       leases: 0,
       flushingOnRelease: false,
     };
     return session;
   };
 
-  const acquire = (target: FileSaveTarget, onPendingChange: FilePendingListener): (() => void) => {
+  const acquire = (
+    target: FileSaveTarget,
+    onPendingChange: FilePendingListener,
+    options: FileSaveSessionOptions = {},
+  ): (() => void) => {
     const key = fileSaveKey(target);
     const existing = sessions.get(key);
-    const session = existing ?? create(key, target);
+    const session = existing ?? create(key, target, options);
     sessions.set(key, session);
+    if (existing && options.revisionPolicy === "required" && !session.revisionKnown) {
+      session.revisionPolicy = "required";
+      const server = revisionFromServer(deps.readServerRevision(target));
+      session.revision = server.revision;
+      session.revisionKnown = server.known;
+    } else if (existing && options.revisionPolicy === "required") {
+      session.revisionPolicy = "required";
+    }
     session.leases += 1;
     session.listeners.set(onPendingChange, (session.listeners.get(onPendingChange) ?? 0) + 1);
-    if (!existing) recover(target, session.coordinator);
+    if (!existing) recover(target, session);
     else if (session.coordinator.unconfirmedContents !== null) {
       onPendingChange(target.relativePath, true);
     }
@@ -121,6 +252,46 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     };
   };
 
+  const resolveConflict = (
+    target: FileSaveTarget,
+    resolution: FileConflictResolution,
+    copyPath?: string,
+  ): Promise<boolean> => {
+    const session = sessions.get(fileSaveKey(target));
+    const conflict = session?.revision.conflict;
+    if (session === undefined || conflict === null || conflict === undefined) {
+      return Promise.resolve(false);
+    }
+    switch (resolution) {
+      case "reload_disk": {
+        const server = revisionFromServer(deps.readServerRevision(target));
+        deps.discardUnsaved(target);
+        session.revision = server.revision;
+        session.revisionKnown = server.known;
+        session.coordinator.discard();
+        session.coordinator.resume();
+        return Promise.resolve(true);
+      }
+      case "keep_local": {
+        // The disk revision the user chose to replace anchors the next write.
+        session.revision = {
+          baseContents: session.revision.baseContents,
+          expectedSha256: conflict.actualSha256,
+          conflict: null,
+        };
+        session.revisionKnown = true;
+        session.coordinator.resume();
+        return session.coordinator.flush().then((outcome) => outcome !== "paused");
+      }
+      case "save_copy": {
+        if (copyPath === undefined) return Promise.resolve(false);
+        return deps
+          .saveCopy(target, copyPath, conflict.localContents)
+          .then((result) => result._tag === "Success");
+      }
+    }
+  };
+
   return {
     /** Holds the file's session open until the returned release runs. */
     acquire,
@@ -129,12 +300,50 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       const session = sessions.get(fileSaveKey(target));
       if (session && session.leases > 0) session.coordinator.change(contents);
     },
+    /** Adopts an external revision only while the file is clean, dirty drafts never. */
+    syncExternalCleanRevision(
+      target: FileSaveTarget,
+      external: { readonly contents: string; readonly sha256: string },
+    ): void {
+      const session = sessions.get(fileSaveKey(target));
+      if (session === undefined) return;
+      if (
+        session.coordinator.isSaving ||
+        session.coordinator.unconfirmedContents !== null ||
+        session.revision.conflict !== null
+      ) {
+        return;
+      }
+      session.revision = {
+        baseContents: external.contents,
+        expectedSha256: external.sha256,
+        conflict: null,
+      };
+      session.revisionKnown = true;
+    },
+    flush(target: FileSaveTarget): Promise<FileSaveFlushOutcome> {
+      const session = sessions.get(fileSaveKey(target));
+      return session === undefined ? Promise.resolve("saved") : session.coordinator.flush();
+    },
+    flushAll(): Promise<ReadonlyArray<FileSaveFlushOutcome>> {
+      return Promise.all([...sessions.values()].map((session) => session.coordinator.flush()));
+    },
+    hasPendingOrConflict(target?: FileSaveTarget): boolean {
+      const check = (session: FileSaveSession) =>
+        session.coordinator.unconfirmedContents !== null || session.revision.conflict !== null;
+      if (target === undefined) return [...sessions.values()].some(check);
+      const session = sessions.get(fileSaveKey(target));
+      return session !== undefined && check(session);
+    },
+    resolveConflict,
   };
 }
 
 function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): string {
   return `${environmentId}\u0000${cwd}\u0000${relativePath}`;
 }
+
+const isProjectWriteFileError = Schema.is(ProjectWriteFileError);
 
 const fileSaveSessions = createFileSaveSessions({
   debounceMs: 500,
@@ -150,26 +359,63 @@ const fileSaveSessions = createFileSaveSessions({
       },
     );
   },
-  persist: ({ environmentId, cwd, relativePath }, contents) =>
+  persist: ({ environmentId, cwd, relativePath }, contents, expectedSha256) =>
     runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
       environmentId,
-      input: { cwd, relativePath, contents },
+      input: {
+        cwd,
+        relativePath,
+        contents,
+        ...(expectedSha256 === undefined ? {} : { expectedSha256 }),
+      },
     }),
   confirm: ({ environmentId, cwd, relativePath }, contents) =>
     confirmProjectFileQueryData(environmentId, cwd, relativePath, contents),
   readUnsaved: ({ environmentId, cwd, relativePath }) =>
     getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? null,
+  readServerRevision: ({ environmentId, cwd, relativePath }) => {
+    const data = getServerConfirmedProjectFileQueryData(environmentId, cwd, relativePath);
+    if (data === null) return null;
+    return {
+      contents: data.exists === false ? "" : data.contents,
+      sha256: data.sha256 ?? null,
+      exists: data.exists !== false,
+    };
+  },
+  discardUnsaved: ({ environmentId, cwd, relativePath }) =>
+    clearProjectFileQueryData(environmentId, cwd, relativePath),
+  isRevisionConflict: (result) => {
+    if (result._tag !== "Failure") return null;
+    const cause = Cause.squash(result.cause);
+    if (!isProjectWriteFileError(cause) || cause.failure !== "revision_conflict") return null;
+    return {
+      expectedSha256: cause.expectedSha256 ?? null,
+      actualSha256: cause.actualSha256 ?? null,
+    };
+  },
+  saveCopy: ({ environmentId, cwd }, relativePath, contents) =>
+    runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
+      environmentId,
+      input: { cwd, relativePath, contents, expectedSha256: null },
+    }),
 });
 
 /** Holds the file's save session while the surface is mounted; the last surface to leave flushes. */
 export function useFileSaveSession(
   { environmentId, cwd, relativePath }: FileSaveTarget,
   onPendingChange: FilePendingListener,
+  options?: FileSaveSessionOptions,
 ): void {
+  const revisionPolicy = options?.revisionPolicy;
+  const debounceMs = options?.debounceMs;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the lease is a mount-scoped external resource; React runs every unmount cleanup before mount setups, so a surface switch flushes before the next surface recovers.
   useEffect(
-    () => fileSaveSessions.acquire({ environmentId, cwd, relativePath }, onPendingChange),
-    [environmentId, cwd, relativePath, onPendingChange],
+    () =>
+      fileSaveSessions.acquire({ environmentId, cwd, relativePath }, onPendingChange, {
+        ...(revisionPolicy === undefined ? {} : { revisionPolicy }),
+        ...(debounceMs === undefined ? {} : { debounceMs }),
+      }),
+    [environmentId, cwd, relativePath, onPendingChange, revisionPolicy, debounceMs],
   );
 }
 

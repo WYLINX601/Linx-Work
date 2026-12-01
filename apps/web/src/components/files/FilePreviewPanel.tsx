@@ -76,6 +76,8 @@ import { resolveDiffThemeName } from "~/lib/diffRendering";
 import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 import { cn, isMacPlatform } from "~/lib/utils";
 import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
+import { LinxDocPreviewDispatch } from "~/linx/docs/LinxDocPreviewDispatch";
+import { resolveLinxDocView } from "~/linx/docs/viewRegistry";
 import type { ChatFileAttachment } from "~/types";
 import { isHostPath } from "@t3tools/shared/path";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
@@ -1385,6 +1387,10 @@ export default function FilePreviewPanel({
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile &&
     !isDocument;
+  const linxDocView =
+    previewPath !== null && attachment === undefined && file.data !== null
+      ? resolveLinxDocView(previewPath)
+      : null;
   const mayOpenEditor =
     previewPath !== null &&
     !isHostFile &&
@@ -1722,7 +1728,18 @@ export default function FilePreviewPanel({
               onFocus={() => queueMicrotask(focusEditorFromContent)}
             />
           ) : null}
-          {isFolder ? null : relativePath && attachment ? (
+          {relativePath && linxDocView ? (
+            <LinxDocPreviewDispatch
+              environmentId={environmentId}
+              cwd={cwd}
+              relativePath={relativePath}
+              threadRef={threadRef}
+              contents={file.data?.contents ?? ""}
+              workspaceMutationId={workspaceMutationId}
+              canWriteFiles={canWriteFiles}
+              onPendingChange={onPendingChange}
+            />
+          ) : isFolder ? null : relativePath && attachment ? (
             <AttachmentFilePreview
               key={`${environmentId}:${attachment.id}`}
               name={attachment.name}

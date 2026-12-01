@@ -293,6 +293,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.linxSuitesGetBinding]: "linx",
   [WS_METHODS.linxThreadsLaunch]: "linx",
   [WS_METHODS.linxThreadsGetBinding]: "linx",
+  [WS_METHODS.linxWorkspaceImportAttachment]: "workspace",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 
 const RPC_SPAN_PREFIX = "ws.rpc";

@@ -91,6 +91,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesGetBinding]: AuthOrchestrationReadScope,
   [WS_METHODS.linxThreadsLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxThreadsGetBinding]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxWorkspaceImportAttachment]: AuthFilesystemWriteScope,
   [WS_METHODS.projectsMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverProbe]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetConfig]: AuthOrchestrationReadScope,

@@ -17,6 +17,7 @@ import {
   deletePendingAttachmentUpload,
   runAttachmentUploadCycle,
   verifyPersistedAttachmentUpload,
+  type AttachmentUploadCycleResult,
   type PersistedAttachmentVerification,
 } from "@t3tools/client-runtime/state/attachments";
 import { create } from "zustand";
@@ -177,6 +178,53 @@ function uploadBytes(input: {
 const canOperate = (environmentId: EnvironmentId) =>
   readEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
 
+export interface PendingAttachmentUploadInput {
+  readonly environmentId: EnvironmentId;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly file: File;
+  readonly type?: "file";
+  readonly onProgress?: (progress: number) => void;
+}
+
+/**
+ * Mints a pending attachment slot and sends the bytes, for callers outside a composer draft.
+ * Interrupting it aborts the transfer and deletes the fresh mint.
+ */
+function uploadPendingAttachment(
+  input: PendingAttachmentUploadInput,
+): Effect.Effect<AttachmentUploadCycleResult> {
+  return runAttachmentUploadCycle({
+    registry: appAtomRegistry,
+    createUploadUrl: attachmentEnvironment.createUploadUrl,
+    remove: attachmentEnvironment.remove,
+    environmentId: input.environmentId,
+    upload: {
+      ...(input.type === "file" ? { type: "file" as const } : {}),
+      name: input.name,
+      mimeType: input.mimeType,
+      sizeBytes: input.file.size,
+    },
+    resolveUploadUrl: (relativeUrl) => {
+      if (!canOperate(input.environmentId)) return null;
+      const connection = readPreparedConnection(input.environmentId);
+      return connection ? resolveAssetUrl(connection.httpBaseUrl, relativeUrl) : null;
+    },
+    transport: (url) =>
+      Effect.tryPromise({
+        try: (signal) =>
+          uploadBytes({
+            url,
+            file: input.file,
+            mimeType: input.mimeType,
+            signal,
+            onProgress: input.onProgress ?? (() => undefined),
+          }),
+        catch: attachmentUploadError,
+      }),
+  });
+}
+
 const uploadFailureReason = (reasonMessage: string) => ({
   reason: m(reasonMessage),
   reasonMessage,
@@ -259,44 +307,23 @@ const uploadJob = Effect.fn("WebAttachmentUploads.upload")(function* (job: Uploa
   }
 
   let lastStep = -1;
-  const result = yield* runAttachmentUploadCycle({
-    registry: appAtomRegistry,
-    createUploadUrl: attachmentEnvironment.createUploadUrl,
-    remove: attachmentEnvironment.remove,
+  const result = yield* uploadPendingAttachment({
     environmentId: job.environmentId,
-    upload: {
-      ...(job.image.type === "file" ? { type: "file" as const } : {}),
-      name: job.image.name,
-      mimeType,
-      sizeBytes: file.size,
+    name: job.image.name,
+    mimeType,
+    file,
+    ...(job.image.type === "file" ? { type: "file" as const } : {}),
+    onProgress: (progress) => {
+      const step = Math.floor(progress * 20);
+      if (step === lastStep) return;
+      lastStep = step;
+      setUploadState(job.image.id, {
+        status: "uploading",
+        environmentId: job.environmentId,
+        progress,
+        ...(job.previous ? { previous: job.previous } : {}),
+      });
     },
-    resolveUploadUrl: (relativeUrl) => {
-      if (!canOperate(job.environmentId)) return null;
-      const connection = readPreparedConnection(job.environmentId);
-      return connection ? resolveAssetUrl(connection.httpBaseUrl, relativeUrl) : null;
-    },
-    transport: (url) =>
-      Effect.tryPromise({
-        try: (signal) =>
-          uploadBytes({
-            url,
-            file,
-            mimeType,
-            signal,
-            onProgress: (progress) => {
-              const step = Math.floor(progress * 20);
-              if (step === lastStep || signal.aborted) return;
-              lastStep = step;
-              setUploadState(job.image.id, {
-                status: "uploading",
-                environmentId: job.environmentId,
-                progress,
-                ...(job.previous ? { previous: job.previous } : {}),
-              });
-            },
-          }),
-        catch: attachmentUploadError,
-      }),
   });
   if (result.status === "uploaded") {
     setUploadState(job.image.id, {

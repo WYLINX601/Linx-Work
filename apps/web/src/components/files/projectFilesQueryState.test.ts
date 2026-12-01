@@ -25,7 +25,10 @@ import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
   clearProjectFileQueryData,
   confirmProjectFileQueryData,
+  defaultProjectFileReadMaxBytes,
+  EXCALIDRAW_READ_FILE_MAX_BYTES,
   getOptimisticProjectFileQueryData,
+  getServerConfirmedProjectFileQueryData,
   getUnsavedProjectFileQueryData,
   resolveProjectFileQueryData,
   setProjectFileQueryData,
@@ -52,6 +55,28 @@ describe("project files queries", () => {
     drainRegistryTasks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it("derives the excalidraw read ceiling without callers passing one", () => {
+    expect(EXCALIDRAW_READ_FILE_MAX_BYTES).toBe(10 * 1024 * 1024);
+    expect(defaultProjectFileReadMaxBytes("canvas/flow.excalidraw")).toBe(
+      EXCALIDRAW_READ_FILE_MAX_BYTES,
+    );
+    expect(defaultProjectFileReadMaxBytes("CANVAS/FLOW.EXCALIDRAW")).toBe(
+      EXCALIDRAW_READ_FILE_MAX_BYTES,
+    );
+    expect(defaultProjectFileReadMaxBytes("notes.md")).toBeUndefined();
+    expect(defaultProjectFileReadMaxBytes(null)).toBeUndefined();
+  });
+
+  it("keeps server-confirmed data separate from the optimistic draft", () => {
+    setProjectFileQueryData(environmentId, "/repo", "convex.json", "local draft");
+    expect(getOptimisticProjectFileQueryData(environmentId, "/repo", "convex.json")?.contents).toBe(
+      "local draft",
+    );
+    expect(
+      getServerConfirmedProjectFileQueryData(environmentId, "/repo", "convex.json"),
+    ).toBeNull();
   });
 
   it("resumes an unsaved draft after closing the preview and restoring write access", async () => {

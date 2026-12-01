@@ -1,6 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics globalTimers:off - the Windows rename retry runs outside any Effect runtime.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 
 import type {
   FilesystemEntryMetadata,
@@ -30,6 +33,23 @@ import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
+// Caps a JSON-RPC frame before escaping doubles it, and matches the provider image ceiling.
+const WORKSPACE_READ_FILE_HARD_MAX_BYTES = 10 * 1024 * 1024;
+
+export const WORKSPACE_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+export type WorkspaceImageMimeType = (typeof WORKSPACE_IMAGE_MIME_TYPES)[number];
+
+const WORKSPACE_IMAGE_EXTENSIONS: Readonly<Record<WorkspaceImageMimeType, readonly string[]>> = {
+  "image/png": [".png"],
+  "image/jpeg": [".jpg", ".jpeg"],
+  "image/webp": [".webp"],
+  "image/gif": [".gif"],
+};
 
 // NTFS reaches .git through trailing dots/spaces, stream suffixes and GIT~1; compare uppercased names.
 const isGitMetadataName = (segment: string) => {
@@ -102,13 +122,64 @@ export class WorkspaceBinaryFileError extends Schema.TaggedError<WorkspaceBinary
   }
 }
 
+export class WorkspaceFileRevisionConflictError extends Schema.TaggedError<WorkspaceFileRevisionConflictError>()(
+  "WorkspaceFileRevisionConflictError",
+  {
+    workspaceRoot: Schema.String,
+    relativePath: Schema.String,
+    expectedSha256: Schema.NullOr(Schema.String),
+    actualSha256: Schema.NullOr(Schema.String),
+  },
+) {
+  override get message(): string {
+    return `Workspace file '${this.relativePath}' in '${this.workspaceRoot}' changed since revision '${this.expectedSha256 ?? "missing"}'.`;
+  }
+}
+
+export class WorkspaceFileAlreadyExistsError extends Schema.TaggedError<WorkspaceFileAlreadyExistsError>()(
+  "WorkspaceFileAlreadyExistsError",
+  {
+    workspaceRoot: Schema.String,
+    relativePath: Schema.String,
+    resolvedPath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Workspace file '${this.relativePath}' in '${this.workspaceRoot}' already exists: ${this.resolvedPath}`;
+  }
+}
+
+export class WorkspaceFileExtensionMismatchError extends Schema.TaggedError<WorkspaceFileExtensionMismatchError>()(
+  "WorkspaceFileExtensionMismatchError",
+  {
+    workspaceRoot: Schema.String,
+    relativePath: Schema.String,
+    mimeType: Schema.String,
+    extension: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Workspace file '${this.relativePath}' has extension '${this.extension}', which cannot hold '${this.mimeType}'.`;
+  }
+}
+
 export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceFileSystemOperationError,
   WorkspaceFilePathEscapeError,
   WorkspacePathNotFileError,
   WorkspaceBinaryFileError,
+  WorkspaceFileRevisionConflictError,
+  WorkspaceFileAlreadyExistsError,
+  WorkspaceFileExtensionMismatchError,
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
+
+export interface WorkspaceWriteBytesInput {
+  readonly cwd: string;
+  readonly relativePath: string;
+  readonly bytes: Uint8Array;
+  readonly mimeType: WorkspaceImageMimeType;
+}
 
 export class WorkspaceFileSystem extends Context.Service<
   WorkspaceFileSystem,
@@ -126,6 +197,15 @@ export class WorkspaceFileSystem extends Context.Service<
     /** Writes inside a known workspace only. */
     readonly writeFile: (
       input: ProjectWriteFileInput,
+    ) => Effect.Effect<
+      ProjectWriteFileResult,
+      | WorkspaceFileSystemError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | KnownWorkspaces.UnknownWorkspaceError
+    >;
+    /** Image bytes for server-internal imports; every write is create-only. */
+    readonly writeBytes: (
+      input: WorkspaceWriteBytesInput,
     ) => Effect.Effect<
       ProjectWriteFileResult,
       | WorkspaceFileSystemError
@@ -154,6 +234,255 @@ async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
   } finally {
     await handle.close();
   }
+}
+
+const UTF8_BOM_BYTES = Buffer.from([0xef, 0xbb, 0xbf]);
+const RENAME_RETRY_DELAYS_MS = [20, 50, 100] as const;
+
+const sha256Hex = (bytes: Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+const hasUtf8BomBytes = (bytes: Uint8Array) =>
+  bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+interface WriteTarget {
+  readonly cwd: string;
+  readonly relativePath: string;
+  readonly realTargetPath: string;
+}
+
+interface ExistingRevision {
+  readonly sha256: string;
+  readonly mode: number;
+  readonly hasUtf8Bom: boolean;
+}
+
+const writeOperationError = (
+  target: WriteTarget,
+  operation: WorkspaceFileSystemOperationError["operation"],
+  cause: unknown,
+  operationPath = target.realTargetPath,
+) =>
+  new WorkspaceFileSystemOperationError({
+    workspaceRoot: target.cwd,
+    relativePath: target.relativePath,
+    resolvedPath: target.realTargetPath,
+    operationPath,
+    operation,
+    cause,
+  });
+
+const revisionConflict = (
+  target: WriteTarget,
+  expectedSha256: string | null,
+  actualSha256: string | null,
+) =>
+  new WorkspaceFileRevisionConflictError({
+    workspaceRoot: target.cwd,
+    relativePath: target.relativePath,
+    expectedSha256,
+    actualSha256,
+  });
+
+/**
+ * Serializes revision-checked writes to one path inside this process. Create-only needs no
+ * lock, because `O_EXCL` is atomic for every process; updates read-check-write, so two local
+ * savers must not both observe the same base revision. Entries disappear when the queue drains.
+ */
+const pathLocks = new Map<string, { tail: Promise<void>; refs: number }>();
+
+async function withPathLock<T>(target: string, run: () => Promise<T>): Promise<T> {
+  let entry = pathLocks.get(target);
+  if (entry === undefined) {
+    entry = { tail: Promise.resolve(), refs: 0 };
+    pathLocks.set(target, entry);
+  }
+  entry.refs += 1;
+  const waitFor = entry.tail;
+  let release!: () => void;
+  entry.tail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    await waitFor;
+    return await run();
+  } finally {
+    release();
+    entry.refs -= 1;
+    if (entry.refs === 0 && pathLocks.get(target) === entry) pathLocks.delete(target);
+  }
+}
+
+async function renameWithWindowsRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await NodeFSP.rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        HostProcess.Platform.defaultValue() !== "win32" ||
+        (code !== "EBUSY" && code !== "EPERM") ||
+        attempt >= RENAME_RETRY_DELAYS_MS.length
+      ) {
+        throw error;
+      }
+      const delay = RENAME_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined) throw error;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
+/** Reads digest, mode and BOM from one open handle; null only when the path is absent. */
+async function readExistingRevision(target: WriteTarget): Promise<ExistingRevision | null> {
+  let handle: NodeFSP.FileHandle;
+  try {
+    handle = await NodeFSP.open(
+      target.realTargetPath,
+      NodeFS.constants.O_RDONLY |
+        (NodeFS.constants.O_NOFOLLOW ?? 0) |
+        (NodeFS.constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw writeOperationError(target, "open", error);
+  }
+  try {
+    const stat = await handle
+      .stat()
+      .catch((error: unknown) => Promise.reject(writeOperationError(target, "stat", error)));
+    if (!stat.isFile()) {
+      throw new WorkspacePathNotFileError({
+        workspaceRoot: target.cwd,
+        relativePath: target.relativePath,
+        resolvedPath: target.realTargetPath,
+      });
+    }
+    const bytes = await handle
+      .readFile()
+      .catch((error: unknown) => Promise.reject(writeOperationError(target, "read", error)));
+    return { sha256: sha256Hex(bytes), mode: stat.mode, hasUtf8Bom: hasUtf8BomBytes(bytes) };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** `O_EXCL` makes exactly one creator win, and unlike POSIX `rename` it never replaces a file. */
+async function createExclusiveFile(
+  target: WriteTarget,
+  bytes: Uint8Array,
+  mode: number,
+): Promise<{ sha256: string; byteLength: number; mtimeMs: number }> {
+  let handle: NodeFSP.FileHandle;
+  try {
+    handle = await NodeFSP.open(
+      target.realTargetPath,
+      NodeFS.constants.O_WRONLY |
+        NodeFS.constants.O_CREAT |
+        NodeFS.constants.O_EXCL |
+        (NodeFS.constants.O_NOFOLLOW ?? 0),
+      mode,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new WorkspaceFileAlreadyExistsError({
+        workspaceRoot: target.cwd,
+        relativePath: target.relativePath,
+        resolvedPath: target.realTargetPath,
+      });
+    }
+    throw writeOperationError(target, "open", error);
+  }
+  let wrote = false;
+  try {
+    await handle
+      .writeFile(bytes)
+      .catch((error: unknown) => Promise.reject(writeOperationError(target, "write-file", error)));
+    await handle
+      .sync()
+      .catch((error: unknown) => Promise.reject(writeOperationError(target, "write-file", error)));
+    const stat = await handle
+      .stat()
+      .catch((error: unknown) => Promise.reject(writeOperationError(target, "stat", error)));
+    wrote = true;
+    return { sha256: sha256Hex(bytes), byteLength: bytes.length, mtimeMs: stat.mtimeMs };
+  } finally {
+    await handle.close().catch(() => undefined);
+    if (!wrote) await NodeFSP.unlink(target.realTargetPath).catch(() => undefined);
+  }
+}
+
+/**
+ * Compares the expected digest, writes a same-directory temp file with the original mode,
+ * re-checks, then renames over the target. A non-cooperating writer between the re-check and
+ * `rename` is the honest residual window of filesystem CAS; there is no rollback afterwards.
+ */
+async function casWriteFile(
+  target: WriteTarget,
+  contents: string,
+  expectedSha256: string,
+): Promise<{ sha256: string; byteLength: number; mtimeMs: number }> {
+  return withPathLock(target.realTargetPath, async () => {
+    const current = await readExistingRevision(target);
+    if (current === null || current.sha256 !== expectedSha256) {
+      throw revisionConflict(target, expectedSha256, current?.sha256 ?? null);
+    }
+    const composedBytes =
+      current.hasUtf8Bom && !contents.startsWith(UTF8_BOM)
+        ? Buffer.concat([UTF8_BOM_BYTES, Buffer.from(contents, "utf8")])
+        : Buffer.from(contents, "utf8");
+    const tempPath = NodePath.join(
+      NodePath.dirname(target.realTargetPath),
+      `.linx-tmp-${NodeCrypto.randomUUID()}`,
+    );
+    let handle: NodeFSP.FileHandle | null = null;
+    try {
+      const tempHandle = await NodeFSP.open(
+        tempPath,
+        NodeFS.constants.O_WRONLY |
+          NodeFS.constants.O_CREAT |
+          NodeFS.constants.O_EXCL |
+          (NodeFS.constants.O_NOFOLLOW ?? 0),
+        current.mode & 0o777,
+      ).catch((error: unknown) =>
+        Promise.reject(writeOperationError(target, "open", error, tempPath)),
+      );
+      handle = tempHandle;
+      await tempHandle
+        .writeFile(composedBytes)
+        .catch((error: unknown) =>
+          Promise.reject(writeOperationError(target, "write-file", error, tempPath)),
+        );
+      await tempHandle
+        .sync()
+        .catch((error: unknown) =>
+          Promise.reject(writeOperationError(target, "write-file", error, tempPath)),
+        );
+      await tempHandle.close().catch(() => undefined);
+      handle = null;
+
+      const recheck = await readExistingRevision(target);
+      if (recheck === null || recheck.sha256 !== expectedSha256) {
+        throw revisionConflict(target, expectedSha256, recheck?.sha256 ?? null);
+      }
+      await renameWithWindowsRetry(tempPath, target.realTargetPath).catch((error: unknown) =>
+        Promise.reject(writeOperationError(target, "write-file", error, tempPath)),
+      );
+      const stat = await NodeFSP.stat(target.realTargetPath).catch((error: unknown) =>
+        Promise.reject(writeOperationError(target, "stat", error)),
+      );
+      return {
+        sha256: sha256Hex(composedBytes),
+        byteLength: composedBytes.length,
+        mtimeMs: stat.mtimeMs,
+      };
+    } finally {
+      await handle?.close().catch(() => undefined);
+      await NodeFSP.unlink(tempPath).catch(() => undefined);
+    }
+  });
 }
 
 /** @public */
@@ -447,7 +776,11 @@ export const make = Effect.gen(function* () {
             });
           }
 
-          const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);
+          const readLimit = Math.min(
+            input.maxBytes ?? PROJECT_READ_FILE_MAX_BYTES,
+            WORKSPACE_READ_FILE_HARD_MAX_BYTES,
+          );
+          const bytesToRead = Math.min(stat.size, readLimit);
           const buffer = Buffer.alloc(bytesToRead);
           let offset = 0;
           while (offset < bytesToRead) {
@@ -467,7 +800,7 @@ export const make = Effect.gen(function* () {
             offset += bytesRead;
           }
           const fileBytes = buffer.subarray(0, offset);
-          const truncated = stat.size > PROJECT_READ_FILE_MAX_BYTES;
+          const truncated = stat.size > readLimit;
           const binaryFileError = () =>
             new WorkspaceBinaryFileError({
               workspaceRoot: input.cwd,
@@ -482,7 +815,15 @@ export const make = Effect.gen(function* () {
               new TextDecoder("utf-8", { fatal: true }).decode(fileBytes, { stream: truncated }),
             catch: binaryFileError,
           });
-          return { relativePath: target.relativePath, contents, byteLength: stat.size, truncated };
+          return {
+            relativePath: target.relativePath,
+            contents,
+            byteLength: stat.size,
+            truncated,
+            // A truncated or short read would fingerprint bytes nobody saved, so it is omitted.
+            ...(truncated || offset < stat.size ? {} : { sha256: sha256Hex(fileBytes) }),
+            mtimeMs: stat.mtimeMs,
+          };
         }),
       (handle) =>
         handle === null
@@ -589,49 +930,70 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
-    const realTargetPath = target.realTargetPath;
+    const writeTarget: WriteTarget = {
+      cwd: input.cwd,
+      relativePath: target.relativePath,
+      realTargetPath: target.realTargetPath,
+    };
+    yield* fileSystem
+      .makeDirectory(path.dirname(target.realTargetPath), { recursive: true })
+      .pipe(
+        Effect.mapError((cause) =>
+          writeOperationError(
+            writeTarget,
+            "make-directory",
+            cause,
+            path.dirname(target.realTargetPath),
+          ),
+        ),
+      );
+    const attempt = <A>(run: () => Promise<A>) =>
+      Effect.tryPromise({ try: run, catch: (cause) => cause as WorkspaceFileSystemError });
+
+    if (input.expectedSha256 === null) {
+      const created = yield* attempt(() =>
+        createExclusiveFile(writeTarget, Buffer.from(input.contents, "utf8"), 0o666),
+      ).pipe(
+        Effect.catchTags({
+          WorkspaceFileAlreadyExistsError: () =>
+            Effect.promise(async () => {
+              const actual = await readExistingRevision(writeTarget).catch(() => null);
+              return revisionConflict(writeTarget, null, actual?.sha256 ?? null);
+            }).pipe(Effect.flatMap(Effect.fail)),
+        }),
+      );
+      yield* workspaceEntries.refresh(input.cwd);
+      return { relativePath: target.relativePath, ...created };
+    }
+
+    if (typeof input.expectedSha256 === "string") {
+      const written = yield* attempt(() =>
+        casWriteFile(writeTarget, input.contents, input.expectedSha256),
+      );
+      return { relativePath: target.relativePath, ...written };
+    }
+
+    // Legacy overwrite for callers that predate revisions.
     const replacesFile = yield* fileSystem
-      .exists(realTargetPath)
+      .exists(target.realTargetPath)
       .pipe(Effect.orElseSucceed(() => false));
     // readFile decodes the BOM away, so an editor save would otherwise drop it from the file.
     const keepsBom =
       replacesFile &&
       !input.contents.startsWith(UTF8_BOM) &&
-      (yield* Effect.promise(() => startsWithUtf8Bom(realTargetPath)));
+      (yield* Effect.promise(() => startsWithUtf8Bom(target.realTargetPath)));
     const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
-
-    yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: path.dirname(realTargetPath),
-            operation: "make-directory",
-            cause,
-          }),
-      ),
-    );
     yield* Effect.tryPromise({
       // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
       try: () =>
-        NodeFSP.writeFile(realTargetPath, contents, {
+        NodeFSP.writeFile(target.realTargetPath, contents, {
           flag:
             NodeFS.constants.O_WRONLY |
             NodeFS.constants.O_CREAT |
             NodeFS.constants.O_TRUNC |
             (NodeFS.constants.O_NOFOLLOW ?? 0),
         }),
-      catch: (cause) =>
-        new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: realTargetPath,
-          operationPath: realTargetPath,
-          operation: "write-file",
-          cause,
-        }),
+      catch: (cause) => writeOperationError(writeTarget, "write-file", cause),
     });
     // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and
     // fff's watcher applies the new contents on its own. A forced rescan re-walks the whole
@@ -639,10 +1001,63 @@ export const make = Effect.gen(function* () {
     if (!replacesFile) {
       yield* workspaceEntries.refresh(input.cwd);
     }
-    return { relativePath: target.relativePath };
+    const writtenBytes = Buffer.from(contents, "utf8");
+    const stat = yield* Effect.tryPromise({
+      try: () => NodeFSP.stat(target.realTargetPath),
+      catch: (cause) => writeOperationError(writeTarget, "stat", cause),
+    });
+    return {
+      relativePath: target.relativePath,
+      sha256: sha256Hex(writtenBytes),
+      byteLength: writtenBytes.length,
+      mtimeMs: stat.mtimeMs,
+    };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  const writeBytes: WorkspaceFileSystem["Service"]["writeBytes"] = Effect.fn(
+    "WorkspaceFileSystem.writeBytes",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const target = yield* resolveWriteTarget({
+      cwd: input.cwd,
+      relativePath: input.relativePath,
+      contents: "",
+    });
+    const writeTarget: WriteTarget = {
+      cwd: input.cwd,
+      relativePath: target.relativePath,
+      realTargetPath: target.realTargetPath,
+    };
+    const extension = path.extname(target.realTargetPath).toLowerCase();
+    if (!WORKSPACE_IMAGE_EXTENSIONS[input.mimeType].includes(extension)) {
+      return yield* new WorkspaceFileExtensionMismatchError({
+        workspaceRoot: input.cwd,
+        relativePath: target.relativePath,
+        mimeType: input.mimeType,
+        extension,
+      });
+    }
+    yield* fileSystem
+      .makeDirectory(path.dirname(target.realTargetPath), { recursive: true })
+      .pipe(
+        Effect.mapError((cause) =>
+          writeOperationError(
+            writeTarget,
+            "make-directory",
+            cause,
+            path.dirname(target.realTargetPath),
+          ),
+        ),
+      );
+    const created = yield* Effect.tryPromise({
+      try: () => createExclusiveFile(writeTarget, input.bytes, 0o666),
+      catch: (cause) => cause as WorkspaceFileSystemError,
+    });
+    yield* workspaceEntries.refresh(input.cwd);
+    return { relativePath: target.relativePath, ...created };
+  });
+
+  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile, writeBytes });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

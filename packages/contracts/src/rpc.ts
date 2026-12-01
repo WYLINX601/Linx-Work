@@ -343,6 +343,8 @@ import {
   ProjectWriteFileError,
   ProjectWriteFileInput,
   ProjectWriteFileResult,
+  LinxWorkspaceImportAttachmentInput,
+  LinxWorkspaceImportAttachmentResult,
 } from "./project.ts";
 import {
   TerminalAttachInput,
@@ -793,6 +795,7 @@ export const WS_METHODS = {
   linxSuitesGetBinding: "linx.suites.getBinding",
   linxThreadsLaunch: "linx.threads.launch",
   linxThreadsGetBinding: "linx.threads.getBinding",
+  linxWorkspaceImportAttachment: "linx.workspace.importAttachment",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2636,6 +2639,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
   Rpc.make(WS_METHODS.linxThreadsGetBinding, {
     payload: { threadId: ThreadId },
     success: Schema.NullOr(LinxThreadBinding),
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxWorkspaceImportAttachment, {
+    payload: LinxWorkspaceImportAttachmentInput,
+    success: LinxWorkspaceImportAttachmentResult,
     error: LinxFailure,
   }),
 ).middleware(RpcScopeAuthorization);

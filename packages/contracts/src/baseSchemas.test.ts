@@ -9,9 +9,21 @@ import {
   ForwardCompatibleUnion,
   ForwardCompatibleUnionArray,
   isUnknownUnionMember,
+  Sha256Hex,
   TrimmedNonEmptyString,
   UnknownUnionMember,
 } from "./baseSchemas.ts";
+
+const decodeSha256Hex = Schema.decodeUnknownSync(Sha256Hex);
+
+describe("Sha256Hex", () => {
+  it("accepts only lowercase hexadecimal digests", () => {
+    expect(decodeSha256Hex("a".repeat(64))).toBe("a".repeat(64));
+    expect(() => decodeSha256Hex("A".repeat(64))).toThrow();
+    expect(() => decodeSha256Hex("a".repeat(63))).toThrow();
+    expect(() => decodeSha256Hex("g".repeat(64))).toThrow();
+  });
+});
 
 const at = "2026-10-05T00:00:00.000Z";
 const Shape = Schema.Union([

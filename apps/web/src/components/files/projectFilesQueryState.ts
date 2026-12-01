@@ -68,17 +68,31 @@ function getProjectEntriesQueryAtom(
   });
 }
 
+export const EXCALIDRAW_READ_FILE_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * The one place a file's read ceiling is chosen. Every caller reaches the same atom key, so a
+ * canvas opened from the tree, a link, or a restored tab shares one cache entry.
+ */
+export function defaultProjectFileReadMaxBytes(relativePath: string | null): number | undefined {
+  return relativePath && /\.excalidraw$/i.test(relativePath)
+    ? EXCALIDRAW_READ_FILE_MAX_BYTES
+    : undefined;
+}
+
 export function getProjectFileQueryAtom(
   environmentId: EnvironmentId,
   cwd: string,
   relativePath: string | null,
 ) {
+  const maxBytes = defaultProjectFileReadMaxBytes(relativePath);
   return projectEnvironment.readFile({
     environmentId,
     input: {
       cwd,
       relativePath: relativePath ?? EMPTY_PROJECT_FILE_PATH,
       ...(relativePath === T3_PROJECT_FILE_NAME ? { allowMissing: true } : {}),
+      ...(maxBytes === undefined ? {} : { maxBytes }),
     },
   });
 }
@@ -110,6 +124,19 @@ export function getOptimisticProjectFileQueryData(
   relativePath: string,
 ): ProjectReadFileResult | null {
   return appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath))?.data ?? null;
+}
+
+/**
+ * The last server answer with no optimistic overlay, so save sessions anchor their base
+ * revision on what is on disk rather than on a draft.
+ */
+export function getServerConfirmedProjectFileQueryData(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): ProjectReadFileResult | null {
+  const result = appAtomRegistry.get(getProjectFileQueryAtom(environmentId, cwd, relativePath));
+  return Option.getOrUndefined(AsyncResult.value(result)) ?? null;
 }
 
 export function getProjectFileContents(

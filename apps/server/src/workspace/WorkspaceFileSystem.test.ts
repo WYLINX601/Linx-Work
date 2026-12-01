@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO, and reads spy on native realpath.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 
 import * as NodePath from "@effect/platform-node/NodePath";
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeCryptoEffects from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, describe, expect } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -73,7 +76,7 @@ const layerTest = Layer.empty.pipe(
       prefix: "t3-workspace-files-test-",
     }),
   ),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCryptoEffects.layer)),
 );
 
 const makeTempDir = Effect.gen(function* () {
@@ -82,6 +85,9 @@ const makeTempDir = Effect.gen(function* () {
     prefix: "t3code-workspace-files-",
   });
 });
+
+const sha256Of = (contents: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(contents).digest("hex");
 
 const writeTextFile = Effect.fn("writeTextFile")(function* (
   cwd: string,
@@ -229,12 +235,16 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           relativePath: "src/index.ts",
         });
 
-        expect(result).toEqual({
+        expect(result).toMatchObject({
           relativePath: "src/index.ts",
           contents: "export const answer = 42;\n",
           byteLength: 26,
           truncated: false,
+          sha256: NodeCrypto.createHash("sha256")
+            .update("export const answer = 42;\n")
+            .digest("hex"),
         });
+        expect(result.mtimeMs).toBeGreaterThan(0);
 
         const bomContents = "\uFEFFexport const answer = 42;\n";
         yield* writeTextFile(cwd, "bom.ts", bomContents);
@@ -293,12 +303,16 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         yield* writeTextFile(cwd, "short.txt", contents);
         const target = yield* fs.realPath(`${cwd}/short.txt`);
         yield* injectShortReads(target);
-        expect(yield* files.readFile({ cwd, relativePath: "short.txt" })).toEqual({
+        const short = yield* files.readFile({ cwd, relativePath: "short.txt" });
+        expect(short).toMatchObject({
           relativePath: "short.txt",
           contents,
           byteLength: Buffer.byteLength(contents),
           truncated: false,
         });
+        expect(short.sha256).toBe(
+          NodeCrypto.createHash("sha256").update(Buffer.from(contents)).digest("hex"),
+        );
       }),
     );
 
@@ -329,12 +343,15 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           relativePath: absolutePath,
         });
 
-        expect(result).toEqual({
+        expect(result).toMatchObject({
           relativePath: absolutePath,
           contents: "# Report\n",
           byteLength: 9,
           truncated: false,
         });
+        expect(result.sha256).toBe(
+          NodeCrypto.createHash("sha256").update("# Report\n").digest("hex"),
+        );
 
         for (const relativePath of whitespaceFilePaths) {
           yield* writeTextFile(outsideDir, relativePath, "whitespace file");
@@ -360,12 +377,14 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             .readFile({ cwd, relativePath })
             .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
 
-          expect(result).toEqual({
+          expect(result).toMatchObject({
             relativePath,
             contents: "# Notes\n",
             byteLength: 8,
-            truncated: false,
           });
+          expect(result.sha256).toBe(
+            NodeCrypto.createHash("sha256").update("# Notes\n").digest("hex"),
+          );
         }),
     );
 
@@ -569,6 +588,63 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             WorkspaceFileSystem.WorkspaceFilePathEscapeError,
           );
         }),
+    );
+
+    it.effect("clamps the caller's read limit and omits the digest when truncated", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "big.txt", "abcdefghij");
+
+        const result = yield* workspaceFileSystem.readFile({
+          cwd,
+          relativePath: "big.txt",
+          maxBytes: 4,
+        });
+
+        expect(result).toMatchObject({ contents: "abcd", byteLength: 10, truncated: true });
+        expect(result.sha256).toBeUndefined();
+        expect(result.mtimeMs).toBeGreaterThan(0);
+      }),
+    );
+
+    it.effect("clamps the read limit to 10 MiB", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const hardMax = 10 * 1024 * 1024;
+        const bytes = new Uint8Array(hardMax + 1).fill(0x61);
+        yield* fileSystem.writeFile(path.join(cwd, "huge.txt"), bytes);
+
+        const result = yield* workspaceFileSystem.readFile({
+          cwd,
+          relativePath: "huge.txt",
+          maxBytes: hardMax * 2,
+        });
+
+        expect(result.truncated).toBe(true);
+        expect(result.byteLength).toBe(hardMax + 1);
+        expect(result.contents.length).toBe(hardMax);
+        expect(result.sha256).toBeUndefined();
+      }),
+    );
+
+    it.effect("digests the raw bytes a BOM prefixes", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        const diskContents = "\uFEFF# Notes\n";
+        yield* writeTextFile(cwd, "bom.md", diskContents);
+
+        const result = yield* workspaceFileSystem.readFile({ cwd, relativePath: "bom.md" });
+
+        expect(result.truncated).toBe(false);
+        expect(result.sha256).toBe(
+          NodeCrypto.createHash("sha256").update(Buffer.from(diskContents, "utf8")).digest("hex"),
+        );
+      }),
     );
 
     it.effect("drops a multibyte character split by the read limit", () =>
@@ -959,6 +1035,240 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           yield* workspaceFileSystem.writeFile({ cwd, relativePath, contents: "ok\n" });
           expect(yield* fileSystem.readFileString(path.join(cwd, relativePath))).toBe("ok\n");
         }
+      }),
+    );
+
+    it.effect("creates a missing file with expectedSha256 null and reports its revision", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+
+        const result = yield* workspaceFileSystem.writeFile({
+          cwd,
+          relativePath: "notes/new.md",
+          contents: "# New\n",
+          expectedSha256: null,
+        });
+
+        expect(result).toMatchObject({
+          relativePath: "notes/new.md",
+          sha256: sha256Of("# New\n"),
+          byteLength: 6,
+        });
+        expect(result.mtimeMs).toBeGreaterThan(0);
+        expect(yield* fileSystem.readFileString(path.join(cwd, "notes/new.md"))).toBe("# New\n");
+      }),
+    );
+
+    it.effect("never overwrites an existing file through create-only", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "notes.md", "existing\n");
+
+        const error = yield* workspaceFileSystem
+          .writeFile({
+            cwd,
+            relativePath: "notes.md",
+            contents: "replacement\n",
+            expectedSha256: null,
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileRevisionConflictError);
+        expect(error).toMatchObject({
+          relativePath: "notes.md",
+          expectedSha256: null,
+          actualSha256: sha256Of("existing\n"),
+        });
+        expect(yield* fileSystem.readFileString(path.join(cwd, "notes.md"))).toBe("existing\n");
+        expect((yield* fileSystem.readDirectory(cwd)).sort()).toEqual(["notes.md"]);
+      }),
+    );
+
+    it.effect("replaces only the matching revision and keeps the BOM and mode", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "doc.md", "\uFEFFHello\n");
+        yield* Effect.promise(() => NodeFSP.chmod(path.join(cwd, "doc.md"), 0o640));
+        const revision = yield* workspaceFileSystem.readFile({ cwd, relativePath: "doc.md" });
+
+        const written = yield* workspaceFileSystem.writeFile({
+          cwd,
+          relativePath: "doc.md",
+          contents: "Updated\n",
+          expectedSha256: revision.sha256,
+        });
+
+        const diskBytes = yield* fileSystem.readFile(path.join(cwd, "doc.md"));
+        expect([...diskBytes]).toEqual([...new TextEncoder().encode("\uFEFFUpdated\n")]);
+        expect(written.sha256).toBe(sha256Of("\uFEFFUpdated\n"));
+        expect(written.byteLength).toBe(Buffer.byteLength("\uFEFFUpdated\n"));
+        const stat = yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "doc.md")));
+        expect(stat.mode & 0o777).toBe(0o640);
+        expect((yield* fileSystem.readDirectory(cwd)).sort()).toEqual(["doc.md"]);
+      }),
+    );
+
+    it.effect("rejects a stale revision with both digests and leaves the disk untouched", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "doc.md", "base\n");
+        const stale = yield* workspaceFileSystem.readFile({ cwd, relativePath: "doc.md" });
+        yield* writeTextFile(cwd, "doc.md", "changed elsewhere\n");
+
+        const error = yield* workspaceFileSystem
+          .writeFile({
+            cwd,
+            relativePath: "doc.md",
+            contents: "mine\n",
+            expectedSha256: stale.sha256,
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileRevisionConflictError);
+        expect(error).toMatchObject({
+          expectedSha256: stale.sha256,
+          actualSha256: sha256Of("changed elsewhere\n"),
+        });
+        expect(yield* fileSystem.readFileString(path.join(cwd, "doc.md"))).toBe(
+          "changed elsewhere\n",
+        );
+        expect((yield* fileSystem.readDirectory(cwd)).sort()).toEqual(["doc.md"]);
+      }),
+    );
+
+    it.effect("reports a null actual revision when a cas target is missing", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+
+        const error = yield* workspaceFileSystem
+          .writeFile({
+            cwd,
+            relativePath: "gone.md",
+            contents: "mine\n",
+            expectedSha256: sha256Of("gone\n"),
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileRevisionConflictError);
+        expect(error).toMatchObject({ expectedSha256: sha256Of("gone\n"), actualSha256: null });
+      }),
+    );
+
+    it.effect("lets only one of two concurrent matching revisions win", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "doc.md", "base\n");
+        const revision = yield* workspaceFileSystem.readFile({ cwd, relativePath: "doc.md" });
+
+        const results = yield* Effect.forEach(
+          [1, 2],
+          (editor) =>
+            workspaceFileSystem
+              .writeFile({
+                cwd,
+                relativePath: "doc.md",
+                contents: `editor ${editor}\n`,
+                expectedSha256: revision.sha256,
+              })
+              .pipe(Effect.exit),
+          { concurrency: "unbounded" },
+        );
+
+        expect(results.filter(Exit.isSuccess)).toHaveLength(1);
+        const failure = results.find(Exit.isFailure);
+        expect(failure && Cause.squash(failure.cause)).toBeInstanceOf(
+          WorkspaceFileSystem.WorkspaceFileRevisionConflictError,
+        );
+      }),
+    );
+  });
+
+  describe("writeBytes", () => {
+    const pngBytes = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+
+    it.effect("writes image bytes create-only and reports their revision", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+
+        const result = yield* workspaceFileSystem.writeBytes({
+          cwd,
+          relativePath: "assets/pasted.png",
+          bytes: pngBytes,
+          mimeType: "image/png",
+        });
+
+        expect(result).toMatchObject({
+          relativePath: "assets/pasted.png",
+          sha256: sha256Of(pngBytes),
+          byteLength: pngBytes.length,
+        });
+        expect([...(yield* fileSystem.readFile(path.join(cwd, "assets/pasted.png")))]).toEqual([
+          ...pngBytes,
+        ]);
+      }),
+    );
+
+    it.effect("rejects an extension that does not match the image type", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+
+        const error = yield* workspaceFileSystem
+          .writeBytes({
+            cwd,
+            relativePath: "assets/pasted.gif",
+            bytes: pngBytes,
+            mimeType: "image/png",
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileExtensionMismatchError);
+        expect(yield* fileSystem.exists(path.join(cwd, "assets/pasted.gif"))).toBe(false);
+      }),
+    );
+
+    it.effect("never overwrites an existing workspace file", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "assets/pasted.png", "existing");
+
+        const error = yield* workspaceFileSystem
+          .writeBytes({
+            cwd,
+            relativePath: "assets/pasted.png",
+            bytes: pngBytes,
+            mimeType: "image/png",
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileAlreadyExistsError);
+        expect(yield* fileSystem.readFileString(path.join(cwd, "assets/pasted.png"))).toBe(
+          "existing",
+        );
       }),
     );
   });

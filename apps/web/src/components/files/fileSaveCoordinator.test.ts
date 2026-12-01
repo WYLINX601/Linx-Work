@@ -179,4 +179,73 @@ describe("FileSaveCoordinator", () => {
     expect(persist).not.toHaveBeenCalled();
     expect(onPendingChange).not.toHaveBeenCalled();
   });
+
+  it("pauses autosave and writes again only after resume", async () => {
+    vi.useFakeTimers();
+    const persist = vi
+      .fn<(contents: string) => Promise<AtomCommandResult<void, never>>>()
+      .mockResolvedValue(AsyncResult.success(undefined));
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist,
+      onPendingChange: vi.fn(),
+      onConfirmed: vi.fn(),
+    });
+
+    coordinator.pause("revision_conflict");
+    coordinator.change("draft");
+    await vi.runAllTimersAsync();
+    expect(persist).not.toHaveBeenCalled();
+    await expect(coordinator.flush()).resolves.toBe("paused");
+
+    coordinator.resume();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(persist).toHaveBeenCalledWith("draft");
+  });
+
+  it("resolves flush after the draft queued behind an in-flight write", async () => {
+    vi.useFakeTimers();
+    const inFlight = deferred();
+    const persist = vi
+      .fn<(contents: string) => Promise<AtomCommandResult<void, never>>>()
+      .mockReturnValueOnce(inFlight.promise)
+      .mockResolvedValue(AsyncResult.success(undefined));
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist,
+      onPendingChange: vi.fn(),
+      onConfirmed: vi.fn(),
+    });
+
+    coordinator.change("first");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(coordinator.isSaving).toBe(true);
+    coordinator.change("latest");
+    const flushing = coordinator.flush();
+    inFlight.resolve(AsyncResult.success(undefined));
+
+    await expect(flushing).resolves.toBe("saved");
+    expect(coordinator.isSaving).toBe(false);
+    expect(persist).toHaveBeenLastCalledWith("latest");
+  });
+
+  it("reports a failed write without clearing its pending draft", async () => {
+    vi.useFakeTimers();
+    const onFailure = vi.fn();
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist: vi
+        .fn<(contents: string) => Promise<AtomCommandResult<void, Error>>>()
+        .mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("offline")))),
+      onPendingChange: vi.fn(),
+      onConfirmed: vi.fn(),
+      onFailure,
+    });
+
+    coordinator.change("draft");
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ _tag: "Failure" }), "draft");
+    expect(coordinator.unconfirmedContents).toBe("draft");
+  });
 });

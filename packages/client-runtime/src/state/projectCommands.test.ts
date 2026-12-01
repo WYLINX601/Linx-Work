@@ -48,6 +48,11 @@ const PROJECT = {
 
 const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const metadataRequests: string[][] = [];
+  const importedAttachments: Array<{
+    cwd: string;
+    relativePath: string;
+    attachmentId: string;
+  }> = [];
   const file = { byteLength: 5 };
   const readResponse = {
     wait: Effect.void as Effect.Effect<void, ProjectReadFileError>,
@@ -83,6 +88,21 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
             Effect.sync(() => {
               file.byteLength = 10;
               return { relativePath: "foo" };
+            }),
+          [WS_METHODS.linxWorkspaceImportAttachment]: (input: {
+            cwd: string;
+            relativePath: string;
+            attachmentId: string;
+          }) =>
+            Effect.sync(() => {
+              importedAttachments.push(input);
+              file.byteLength = 10;
+              return {
+                relativePath: input.relativePath,
+                sha256: "a".repeat(64),
+                byteLength: 10,
+                mimeType: "image/png" as const,
+              };
             }),
           [WS_METHODS.filesystemGetMetadata]: (input: { paths: string[] }) =>
             Effect.sync(() => {
@@ -143,7 +163,15 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.exit(
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    readResponse,
+    importedAttachments,
+  };
 });
 
 describe("writeFile metadata", () => {
@@ -320,6 +348,46 @@ describe("writeFile metadata", () => {
       h.registry.refresh(metadata);
       expect(yield* readMetadata()).toEqual({ kind: "file", byteLength: 10 });
       expect(h.metadataRequests).toHaveLength(2);
+    }),
+  );
+
+  it.effect("refreshes metadata after importing an attachment into the workspace", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const threadId = ThreadId.make("import-attachment-thread");
+      h.registry.mount(h.commands.fileMetadataThread({ environmentId: ENVIRONMENT_ID, threadId }));
+      const metadata = h.commands.fileMetadata({
+        environmentId: ENVIRONMENT_ID,
+        input: { path: "/repo/assets/pasted.png", threadId },
+      });
+      h.registry.mount(metadata);
+      const readMetadata = () =>
+        AtomRegistry.getResult(h.registry, metadata, { suspendOnWaiting: true });
+      yield* readMetadata();
+
+      const result = yield* Effect.exit(
+        h.commands.importAttachment.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            cwd: "/repo",
+            relativePath: "assets/pasted.png",
+            attachmentId: "pending-0b9f6f8e-3d1a-4b6e-9b6e-3d1a4b6e9b6e",
+          },
+        }),
+      );
+      expect(result).toMatchObject({
+        _tag: "Success",
+        value: { relativePath: "assets/pasted.png", mimeType: "image/png" },
+      });
+      expect(h.importedAttachments).toEqual([
+        {
+          cwd: "/repo",
+          relativePath: "assets/pasted.png",
+          attachmentId: "pending-0b9f6f8e-3d1a-4b6e-9b6e-3d1a4b6e9b6e",
+        },
+      ]);
+      expect(yield* readMetadata()).toEqual({ kind: "file", byteLength: 10 });
+      expect(h.metadataRequests.flat()).toContain("/repo/assets/pasted.png");
     }),
   );
 

@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Struct from "effect/Struct";
+import { ChatAttachmentId } from "./chatAttachment.ts";
 import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import {
@@ -11,6 +12,7 @@ import {
   NonNegativeInt,
   PositiveInt,
   ProjectId,
+  Sha256Hex,
   ThreadId,
   TrimmedNonEmptyString,
   TrimmedString,
@@ -20,8 +22,9 @@ import {
 const PROJECT_SEARCH_ENTRIES_MAX_LIMIT = 200;
 const PROJECT_SEARCH_CONTENTS_MAX_LIMIT = 500;
 export const PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH = 256;
-const PROJECT_WRITE_FILE_PATH_MAX_LENGTH = 512;
-const PROJECT_READ_FILE_PATH_MAX_LENGTH = 512;
+// Long enough for `.linx/annotations/<posixPath>.json` beside a deep document path.
+const PROJECT_WRITE_FILE_PATH_MAX_LENGTH = 1024;
+const PROJECT_READ_FILE_PATH_MAX_LENGTH = 1024;
 
 export const ProjectScriptIcon = Schema.Literals([
   "play",
@@ -481,6 +484,8 @@ export const ProjectReadFileInput = Schema.Struct({
   relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_READ_FILE_PATH_MAX_LENGTH)),
   // Optional files can be absent without failing the read.
   allowMissing: Schema.optional(Schema.Boolean),
+  // The server clamps this to 10 MiB; callers never pick the hard ceiling.
+  maxBytes: Schema.optional(PositiveInt),
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
@@ -491,6 +496,10 @@ export const ProjectReadFileResult = Schema.Struct({
   truncated: Schema.Boolean,
   // Omitted by older servers; false only for an absent optional file.
   exists: Schema.optional(Schema.Boolean),
+  // Raw disk bytes including a BOM; absent when missing or truncated.
+  sha256: Schema.optional(Sha256Hex),
+  // Diagnostic only; revision checks compare `sha256`, never timestamps.
+  mtimeMs: Schema.optional(Schema.Number),
 });
 export type ProjectReadFileResult = typeof ProjectReadFileResult.Type;
 
@@ -499,6 +508,7 @@ export const ProjectFileFailure = Schema.Literals([
   "resolved_path_outside_root",
   "path_not_file",
   "binary_file",
+  "revision_conflict",
   "operation_failed",
 ]);
 export type ProjectFileFailure = typeof ProjectFileFailure.Type;
@@ -555,13 +565,49 @@ export const ProjectWriteFileInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
   contents: Schema.String,
+  /**
+   * `null` creates only, a digest replaces the matching revision, and `undefined` keeps the
+   * legacy overwrite for callers that predate revisions.
+   */
+  expectedSha256: Schema.optional(Schema.NullOr(Sha256Hex)),
 });
 export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 
 export const ProjectWriteFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
+  // New servers always return the digest of the bytes they wrote.
+  sha256: Schema.optional(Sha256Hex),
+  byteLength: Schema.optional(NonNegativeInt),
+  mtimeMs: Schema.optional(Schema.Number),
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
+
+export const LinxWorkspaceImportAttachmentInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
+  attachmentId: ChatAttachmentId,
+});
+export type LinxWorkspaceImportAttachmentInput = typeof LinxWorkspaceImportAttachmentInput.Type;
+
+export const LinxWorkspaceImportAttachmentResult = Schema.Struct({
+  relativePath: Schema.NonEmptyString,
+  sha256: Sha256Hex,
+  byteLength: NonNegativeInt,
+  mimeType: Schema.Literals(["image/png", "image/jpeg", "image/webp", "image/gif"]),
+});
+export type LinxWorkspaceImportAttachmentResult = typeof LinxWorkspaceImportAttachmentResult.Type;
+
+export const LinxWorkspaceImportAttachmentFailure = Schema.Literals([
+  "attachment_not_found",
+  "attachment_not_pending",
+  "attachment_too_large",
+  "unsupported_mime_type",
+  "workspace_path_outside_root",
+  "resolved_path_outside_root",
+  "file_exists",
+  "operation_failed",
+]);
+export type LinxWorkspaceImportAttachmentFailure = typeof LinxWorkspaceImportAttachmentFailure.Type;
 
 export const ProjectEnsureScratchResult = Schema.Struct({
   projectId: ProjectId,
@@ -591,6 +637,11 @@ export const ProjectCreateFromThreadResult = Schema.Struct({
 });
 export type ProjectCreateFromThreadResult = typeof ProjectCreateFromThreadResult.Type;
 
+type ProjectWriteFileFailureContext = ProjectFileFailureContext & {
+  readonly expectedSha256?: Sha256Hex | null;
+  readonly actualSha256?: Sha256Hex | null;
+};
+
 export class ProjectWriteFileError extends Schema.TaggedError<ProjectWriteFileError>()(
   "ProjectWriteFileError",
   {
@@ -601,12 +652,15 @@ export class ProjectWriteFileError extends Schema.TaggedError<ProjectWriteFileEr
     resolvedWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
     operation: Schema.optional(ProjectFileOperation),
     operationPath: Schema.optional(Schema.NonEmptyString),
+    // Both revisions of a conflict; the disk contents are fetched through `projects.readFile`.
+    expectedSha256: Schema.optional(Schema.NullOr(Sha256Hex)),
+    actualSha256: Schema.optional(Schema.NullOr(Sha256Hex)),
     message: TrimmedNonEmptyString,
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   // @effect-diagnostics-next-line overriddenSchemaConstructor:off
-  constructor(props: ProjectFileFailureContext) {
+  constructor(props: ProjectWriteFileFailureContext) {
     super({
       ...props,
       message:
