@@ -784,6 +784,133 @@ it("saves after deleting consecutive paragraphs", async () => {
   expect(lastSavedMarkdown()).toContain("# 标题");
 });
 
+it("reopens a blocked draft against the server-confirmed protected baseline", async () => {
+  const source =
+    "# 项目说明\n\n<!-- AGENTS:START -->\n- 使用中文回复\n<!-- AGENTS:END -->\n\n以上约定由维护者管理。\n";
+  const damaged = source.replace("- 使用中文回复", "- 使用英文回复");
+  serveRevision(source, REVISION);
+  mocks.setBlockedFileDraft.mockClear();
+  mocks.changeFileSaveSession.mockClear();
+  const target = { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "notes/today.md" };
+
+  const { screen } = await mountEditor(damaged);
+
+  await expect.element(screen.getByTestId("linx-markdown-protected-warning")).toBeVisible();
+  expect(
+    screen.container
+      .querySelector("[data-linx-markdown-mode]")
+      ?.getAttribute("data-linx-markdown-mode"),
+  ).toBe("source");
+  expect(mocks.setBlockedFileDraft).toHaveBeenCalledWith(target, damaged);
+
+  const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
+  await userEvent.click(textarea);
+  await act(() => {
+    textarea.setSelectionRange(damaged.length, damaged.length);
+  });
+  await cdp().send("Input.insertText", { text: "补充。" });
+  expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
+
+  await userEvent.click(screen.getByTestId("linx-markdown-restore-protected").element());
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toBe(`${source}补充。`));
+  expect(mocks.setBlockedFileDraft).toHaveBeenLastCalledWith(target, null);
+});
+
+it("adopts raw-source edits when the host switches back to WYSIWYG", async () => {
+  serveRevision(SOURCE, REVISION);
+  await using screen = await render(
+    <LinxMarkdownSurface {...baseProps()} renderMarkdown={false} />,
+  );
+  const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
+  await userEvent.click(textarea);
+  const insertAt = SOURCE.indexOf("第二段。") + "第二段。".length;
+  await act(() => {
+    textarea.setSelectionRange(insertAt, insertAt);
+  });
+  await cdp().send("Input.insertText", { text: "补充" });
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toBe("# 标题\n\n第一段。\n\n第二段。补充\n"));
+
+  await screen.rerender(<LinxMarkdownSurface {...baseProps()} renderMarkdown />);
+  await vi.waitFor(() =>
+    expect(screen.container.querySelector('[data-testid="linx-markdown-source"]')).toBeNull(),
+  );
+  await vi.waitFor(() => expect(screen.container.textContent).toContain("第二段。补充"));
+
+  const paragraph = screen.getByText("第二段。补充").element();
+  await userEvent.click(paragraph);
+  await userEvent.keyboard("{End}");
+  await cdp().send("Input.insertText", { text: "再补" });
+
+  await vi.waitFor(() =>
+    expect(lastSavedMarkdown()).toBe("# 标题\n\n第一段。\n\n第二段。补充再补\n"),
+  );
+});
+
+it("keeps list markers across repeated checkbox clicks", async () => {
+  const source = ["* [ ] 第一项", "* [ ] 第二项", "* [ ] 第三项", ""].join("\n");
+  serveRevision(source, REVISION);
+  await using mounted = await mountEditor(source);
+  const { screen } = mounted;
+  const boxes = screen.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  expect(boxes).toHaveLength(3);
+
+  await userEvent.click(boxes[0] as HTMLInputElement);
+  await vi.waitFor(() =>
+    expect(lastSavedMarkdown()).toBe("* [x] 第一项\n* [ ] 第二项\n* [ ] 第三项\n"),
+  );
+
+  await userEvent.click(boxes[1] as HTMLInputElement);
+  await vi.waitFor(() =>
+    expect(lastSavedMarkdown()).toBe("* [x] 第一项\n* [x] 第二项\n* [ ] 第三项\n"),
+  );
+  expect(lastSavedMarkdown()).not.toContain("- [");
+});
+
+it("saves a paragraph pasted from another document with an external block id", async () => {
+  serveRevision(SOURCE, REVISION);
+  await using mounted = await mountEditor();
+  const { editor } = mounted;
+  mocks.changeFileSaveSession.mockClear();
+
+  const data = new DataTransfer();
+  data.setData("text/html", '<p data-block-id="block-9">粘贴段落。</p>');
+  await act(async () => {
+    editor.view.dom.dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }),
+    );
+  });
+
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toContain("粘贴段落。"));
+});
+
+it("keeps CRLF line endings when editing raw source outside a protected block", async () => {
+  const source = [
+    "# 标题",
+    "",
+    "<!-- AGENTS:START -->",
+    "- 使用中文回复",
+    "<!-- AGENTS:END -->",
+    "",
+    "以上约定由维护者管理。",
+    "",
+  ].join("\r\n");
+  serveRevision(source, REVISION);
+  const { screen } = await mountEditor(source);
+  await userEvent.click(screen.getByRole("button", { name: "</>" }));
+  const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
+  await userEvent.click(textarea);
+  await act(() => {
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  });
+  await cdp().send("Input.insertText", { text: "补充。" });
+
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toBe(`${source}补充。`));
+  expect(lastSavedMarkdown()?.replace(/\r\n/gu, "")).not.toContain("\n");
+  expect(
+    screen.container.querySelector('[data-testid="linx-markdown-protected-warning"]'),
+  ).toBeNull();
+});
+
 it("keeps the mounted editor and its undo stack through a WebSocket drop", async () => {
   mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
     relativePath: "notes/today.md",

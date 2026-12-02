@@ -152,7 +152,7 @@ function withBlockNewline(block: SourceBlock, text: string): string {
 }
 
 function tableRowSlices(line: string): TableRowSlices {
-  const boundaries = tableBoundaries(line, true) ?? tableBoundaries(line, false) ?? [];
+  const boundaries = tableBoundaries(line);
   const segments: TableCellSlice[] = [];
   let from = 0;
   for (const boundary of boundaries) {
@@ -168,10 +168,13 @@ function tableRowSlices(line: string): TableRowSlices {
   return { cells: segments };
 }
 
-/** Pipe positions outside escapes and inline code. Null when a code span never closes. */
-function tableBoundaries(line: string, trackCode: boolean): number[] | null {
+/**
+ * Pipe positions outside backslash escapes. GFM splits a row on every unescaped
+ * pipe, including one inside a code span, so tracking backticks here would let a
+ * pair of literal backticks across two cells swallow a column separator.
+ */
+function tableBoundaries(line: string): number[] {
   const boundaries: number[] = [];
-  let codeRun = 0;
   let index = 0;
   while (index < line.length) {
     const character = line[index];
@@ -179,18 +182,10 @@ function tableBoundaries(line: string, trackCode: boolean): number[] | null {
       index += 2;
       continue;
     }
-    if (trackCode && character === "`") {
-      let run = 1;
-      while (line[index + run] === "`") run += 1;
-      if (codeRun === 0) codeRun = run;
-      else if (codeRun === run) codeRun = 0;
-      index += run;
-      continue;
-    }
-    if (character === "|" && codeRun === 0) boundaries.push(index);
+    if (character === "|") boundaries.push(index);
     index += 1;
   }
-  return trackCode && codeRun !== 0 ? null : boundaries;
+  return boundaries;
 }
 
 function escapeTableCellText(text: string): string {
@@ -253,7 +248,12 @@ export function serializeMarkdownEditor(
       continue;
     }
     const block = byId.get(snapshot.blockId);
-    if (block === undefined) throw new Error(`Unknown markdown block: ${snapshot.blockId}`);
+    if (block === undefined) {
+      // A block pasted from another document still carries that document's id.
+      // Treat it as a new block instead of failing the whole save.
+      emittedText.push(withDocumentNewline(doc, snapshot.markdown));
+      continue;
+    }
     if (snapshot.changed && !block.editable) throw new ReadonlyMarkdownBlockError(snapshot.blockId);
     present.add(block.id);
     const text = withBlockNewline(block, snapshot.markdown);
@@ -297,12 +297,12 @@ export function serializeMarkdownEditor(
   }
   flushMissingRun();
 
-  // New blocks attach after the nearest preceding original block, so their
-  // position survives edits to other blocks.
+  // New blocks (and blocks whose foreign id is not in the base) attach after the
+  // nearest preceding original block, so their position survives edits to others.
   const insertions = new Map<string | null, string[]>();
   let anchor: string | null = null;
   for (const snapshot of snapshots) {
-    if (snapshot.blockId !== null) {
+    if (snapshot.blockId !== null && byId.has(snapshot.blockId)) {
       anchor = snapshot.blockId;
       continue;
     }

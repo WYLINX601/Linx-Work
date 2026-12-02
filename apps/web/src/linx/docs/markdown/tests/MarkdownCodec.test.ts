@@ -442,6 +442,38 @@ describe("task checkbox offsets", () => {
 
     expect(current).toContain("- [x] 正文 [x] 字面量");
   });
+
+  it("keeps every list marker through repeated flips against the opening baseline", () => {
+    const source = ["* [ ] 第一项", "* [ ] 第二项", "* [ ] 第三项", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    if (taskList === undefined) throw new Error("Sample has no task list");
+    const items = taskList.content ?? [];
+    const flip = (checked: ReadonlyArray<number>) =>
+      content.map((node) =>
+        node === taskList
+          ? {
+              ...node,
+              content: items.map((item, index) =>
+                checked.includes(index)
+                  ? { ...item, attrs: { ...item.attrs, checked: true } }
+                  : item,
+              ),
+            }
+          : node,
+      );
+
+    expect(serializeMarkdownEditorContent(document, flip([0]), baseNodes).markdown).toBe(
+      "* [x] 第一项\n* [ ] 第二项\n* [ ] 第三项\n",
+    );
+    expect(serializeMarkdownEditorContent(document, flip([0, 1]), baseNodes).markdown).toBe(
+      "* [x] 第一项\n* [x] 第二项\n* [ ] 第三项\n",
+    );
+    expect(serializeMarkdownEditorContent(document, flip([0, 1, 2]), baseNodes).markdown).toBe(
+      "* [x] 第一项\n* [x] 第二项\n* [x] 第三项\n",
+    );
+  });
 });
 
 describe("markdownJsonEqual", () => {

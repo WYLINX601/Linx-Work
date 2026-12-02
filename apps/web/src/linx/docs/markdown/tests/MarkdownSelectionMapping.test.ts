@@ -70,4 +70,15 @@ describe("markdownSourceRangeForEditorSelection", () => {
       end: first + "重复。".length,
     });
   });
+
+  it("binds a bold selection to visible text instead of a link destination", () => {
+    const source = "# [first](second) __second__\n";
+    const { serialization, doc } = setup(source);
+    const selection = paragraphSelection(doc, 0, "first ".length, "second".length);
+
+    expect(markdownSourceRangeForEditorSelection(doc, selection, serialization, source)).toEqual({
+      start: 20,
+      end: 26,
+    });
+  });
 });

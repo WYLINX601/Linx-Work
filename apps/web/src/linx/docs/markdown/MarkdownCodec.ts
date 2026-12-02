@@ -95,11 +95,9 @@ export function serializeMarkdownEditorContent(
     const base = blockId === null ? undefined : baseNodes.get(blockId);
     const changed = base === undefined || !markdownJsonEqual(node, base);
     if (!changed) return { blockId, changed, markdown: "" };
-    const toggle = block !== undefined && base !== undefined ? singleTaskToggle(node, base) : null;
+    const toggle = block !== undefined && base !== undefined ? taskToggleChanges(node, base) : null;
     const taskText =
-      toggle === null || block === undefined
-        ? null
-        : toggledTaskBlockText(document, block, toggle.index, toggle.checked);
+      toggle === null || block === undefined ? null : toggledTaskBlockText(document, block, toggle);
     return {
       blockId,
       changed,
@@ -114,20 +112,26 @@ interface TaskToggle {
   readonly checked: boolean;
 }
 
-function singleTaskToggle(current: JSONContent, base: JSONContent): TaskToggle | null {
+/**
+ * Every checkbox the editor changed since the opening snapshot, provided nothing
+ * else changed. The mounted editor keeps its base document across saves, so a
+ * second click arrives as two changed checkboxes, not one.
+ */
+function taskToggleChanges(
+  current: JSONContent,
+  base: JSONContent,
+): ReadonlyArray<TaskToggle> | null {
   if (current.type !== "taskList" || base.type !== "taskList") return null;
   if (!markdownJsonEqual(stripTaskChecked(current), stripTaskChecked(base))) return null;
   const currentChecks = collectTaskChecks(current);
   const baseChecks = collectTaskChecks(base);
   if (currentChecks.length !== baseChecks.length) return null;
-  let changedIndex: number | null = null;
+  const changes: TaskToggle[] = [];
   for (let index = 0; index < currentChecks.length; index += 1) {
     if (currentChecks[index] === baseChecks[index]) continue;
-    if (changedIndex !== null) return null;
-    changedIndex = index;
+    changes.push({ index, checked: currentChecks[index] === true });
   }
-  if (changedIndex === null) return null;
-  return { index: changedIndex, checked: currentChecks[changedIndex] === true };
+  return changes.length === 0 ? null : changes;
 }
 
 function collectTaskChecks(node: JSONContent): boolean[] {
@@ -155,21 +159,22 @@ function stripTaskChecked(node: JSONContent): JSONContent {
 }
 
 /**
- * A checkbox click edits one character through the shared helper, so the
- * surrounding list bytes and its indentation never move. The offset comes from
- * the parsed list item itself, never from the order `[x]` appears in the raw
- * text: an item whose body contains a literal `[x]` must not shift the index.
+ * Applies each checkbox edit as a one-character splice, keeping list bytes and
+ * bullet markers intact; a literal `[x]` in item text cannot shift the index.
  */
 function toggledTaskBlockText(
   document: MarkdownDocument,
   block: SourceBlock,
-  index: number,
-  checked: boolean,
+  toggles: ReadonlyArray<TaskToggle>,
 ): string | null {
-  const marker = taskMarkerOffsets(block, document.text)[index];
-  if (marker === undefined) return null;
-  const updated = setMarkdownTaskChecked(document.text, marker.offset, checked);
-  return updated.slice(block.start, block.end);
+  const markers = taskMarkerOffsets(block, document.text);
+  let updated = document.text;
+  for (const toggle of toggles) {
+    const marker = markers[toggle.index];
+    if (marker === undefined) return null;
+    updated = setMarkdownTaskChecked(updated, marker.offset, toggle.checked);
+  }
+  return updated === document.text ? null : updated.slice(block.start, block.end);
 }
 
 interface TaskMarkerOffset {

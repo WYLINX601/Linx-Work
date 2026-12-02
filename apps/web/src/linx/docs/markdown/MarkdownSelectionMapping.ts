@@ -3,6 +3,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 
 import { markdownInlineSourceOffsets, markdownInlineTextPrefixLength } from "./MarkdownCodec";
 import type { MarkdownEditorSerialization } from "./MarkdownPatchSerializer";
+import { parseMarkdownSource } from "./MarkdownSourceMap";
 
 export interface MarkdownSourceRange {
   readonly start: number;
@@ -114,9 +115,62 @@ function blockQuoteRange(
   const before = doc.textBetween(contentStart, from, "\n");
   const ordinal = countOccurrences(before, quote);
   const source = markdown.slice(range.start, range.end);
-  const index = nthOccurrence(source, quote, ordinal);
+  const index = nthOccurrenceInVisibleText(source, quote, ordinal);
   if (index === -1) return null;
   return { start: range.start + index, end: range.start + index + quote.length };
+}
+
+interface TextRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * Source ranges of the block's mdast text nodes. Searching inside them skips
+ * link and image destinations and the syntax delimiters around marks, so a
+ * link target such as `(second)` can never capture a selection whose visible
+ * text quoted `__second__`.
+ */
+function visibleTextRanges(source: string): TextRange[] {
+  const ranges: TextRange[] = [];
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    const candidate = node as {
+      readonly type?: string;
+      readonly position?: {
+        readonly start?: { readonly offset?: number };
+        readonly end?: { readonly offset?: number };
+      };
+      readonly children?: ReadonlyArray<unknown>;
+    };
+    const start = candidate.position?.start?.offset;
+    const end = candidate.position?.end?.offset;
+    if (candidate.type === "text" && typeof start === "number" && typeof end === "number") {
+      ranges.push({ start, end });
+      return;
+    }
+    for (const child of candidate.children ?? []) visit(child);
+  };
+  for (const block of parseMarkdownSource(source).blocks) {
+    if (block.ast !== null) visit(block.ast);
+  }
+  return ranges;
+}
+
+function nthOccurrenceInVisibleText(source: string, quote: string, ordinal: number): number {
+  if (quote.length === 0 || ordinal < 0) return -1;
+  let count = 0;
+  for (const range of visibleTextRanges(source)) {
+    let from = range.start;
+    while (from + quote.length <= range.end) {
+      const index = source.indexOf(quote, from);
+      if (index === -1 || index + quote.length > range.end) break;
+      if (count === ordinal) return index;
+      count += 1;
+      from = index + quote.length;
+    }
+  }
+  return -1;
 }
 
 function topLevelBlockAt(doc: ProseMirrorNode, position: number): TopLevelBlock | null {
@@ -141,16 +195,4 @@ function countOccurrences(haystack: string, needle: string): number {
     index = haystack.indexOf(needle, index + needle.length);
   }
   return count;
-}
-
-function nthOccurrence(haystack: string, needle: string, ordinal: number): number {
-  if (needle.length === 0 || ordinal < 0) return -1;
-  let index = -1;
-  let from = 0;
-  for (let count = 0; count <= ordinal; count += 1) {
-    index = haystack.indexOf(needle, from);
-    if (index === -1) return -1;
-    from = index + needle.length;
-  }
-  return index;
 }

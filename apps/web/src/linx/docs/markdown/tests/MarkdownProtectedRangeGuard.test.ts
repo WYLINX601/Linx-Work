@@ -48,6 +48,34 @@ describe("evaluateProtectedRanges", () => {
     expect(result.ok).toBe(false);
     expect(result.violations[0]?.status).toBe("modified");
   });
+
+  it("rejects text placed before the START marker on its line", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const current = source.replace("<!-- AGENTS:START -->", "前缀 <!-- AGENTS:START -->");
+
+    expect(guardProtectedRanges(base(), current)).toBe(false);
+  });
+
+  it("rejects a controlled block swallowed by a code fence", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const start = source.indexOf("<!-- AGENTS:START -->");
+    const end = source.indexOf("<!-- AGENTS:END -->") + "<!-- AGENTS:END -->".length;
+    const current = `${source.slice(0, start)}~~~md\n${source.slice(start, end)}\n~~~${source.slice(
+      end,
+    )}`;
+
+    expect(guardProtectedRanges(base(), current)).toBe(false);
+  });
+
+  it("rejects a duplicated same-name controlled block", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const start = source.indexOf("<!-- AGENTS:START -->");
+    const end = source.indexOf("<!-- AGENTS:END -->") + "<!-- AGENTS:END -->".length;
+    const block = source.slice(start, end);
+    const current = `${source}\n${block}\n`;
+
+    expect(guardProtectedRanges(base(), current)).toBe(false);
+  });
 });
 
 describe("repairProtectedRanges", () => {
@@ -124,6 +152,27 @@ describe("repairProtectedRanges", () => {
     expect(repaired.repaired).toEqual([]);
     expect(repaired.unresolved).toEqual(["AGENTS"]);
     expect(repaired.text).toBe(current);
+  });
+
+  it("never searches past the surviving inner-line prefix for a missing END", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const current = `${source
+      .replace("<!-- AGENTS:END -->\n", "")
+      .replace(
+        "- 修改前先读 `AGENTS.md`",
+        "- 尾行已改写",
+      )}独立正文段落。\n\n- 修改前先读 \`AGENTS.md\`\n`;
+    const repaired = repairProtectedRanges(base(), current);
+
+    // The tail line is gone, so the block boundary cannot be proven; nothing is
+    // replaced and every byte outside the markers is kept.
+    expect(repaired.repaired).toEqual([]);
+    expect(repaired.unresolved).toEqual(["AGENTS"]);
+    expect(repaired.text).toBe(current);
+    expect(repaired.text).toContain("- 尾行已改写");
+    expect(repaired.text).toContain("以上约定由维护者管理。");
+    expect(repaired.text).toContain("独立正文段落。");
+    expect(repaired.text.match(/- 修改前先读 `AGENTS\.md`/gu)).toHaveLength(1);
   });
 
   it("leaves an unrecoverable block untouched and reports it", () => {

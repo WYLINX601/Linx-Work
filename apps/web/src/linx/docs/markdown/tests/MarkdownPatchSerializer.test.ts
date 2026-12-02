@@ -138,6 +138,21 @@ describe("GFM table patches", () => {
     expect(edited.split("\n")[2]).toContain("a \\| b");
     expect(reparsedTable?.hints.table?.columnCount).toBe(3);
   });
+
+  it("splits cells on unescaped pipes even when backticks straddle the boundary", () => {
+    const source = ["| `A | `B |", "| :--- | :--- |", "| a | b |", ""].join("\n");
+    const doc = parseMarkdownSource(source);
+    const block = doc.blocks.find((candidate) => candidate.type === "table");
+    if (!block) throw new Error("Sample has no table block");
+
+    const edited = editMarkdownTableCell(block, { row: 0, column: 0, text: "甲" });
+
+    expect(edited.split("\n")).toEqual(["| 甲 | `B |", "| :--- | :--- |", "| a | b |"]);
+    const reparsed = parseMarkdownSource(edited);
+    expect(
+      reparsed.blocks.find((candidate) => candidate.type === "table")?.hints.table?.columnCount,
+    ).toBe(2);
+  });
 });
 
 function editTableOnly(block: ReturnType<typeof paragraphBlock>["block"], editedBlockText: string) {
@@ -226,6 +241,18 @@ describe("editor snapshots", () => {
     }));
 
     expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe("一。\n\n四。\n");
+  });
+
+  it("inserts a snapshot whose block id is absent from the base as a new block", () => {
+    const doc = parseMarkdownSource("第一段。\n\n第二段。\n");
+    const snapshots = [
+      ...doc.blocks.map((block) => ({ blockId: block.id, markdown: block.raw, changed: false })),
+      { blockId: "block-9", markdown: "粘贴段落。", changed: true },
+    ];
+
+    expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe(
+      "第一段。\n\n第二段。\n\n粘贴段落。\n",
+    );
   });
 });
 

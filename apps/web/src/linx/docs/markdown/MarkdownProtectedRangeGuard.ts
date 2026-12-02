@@ -36,9 +36,8 @@ interface Replacement {
 const CONTROLLED_MARKER_LINE = /^ {0,3}<!--\s*([A-Za-z][A-Za-z0-9_.-]*)\s*:(START|END)\s*-->\s*$/u;
 
 /**
- * Checks every paired controlled range from the last confirmed disk revision
- * against the source being edited. A block still containing its exact original
- * bytes is healthy even when edits elsewhere shifted its offsets.
+ * Checks every controlled range from the last confirmed disk revision; the
+ * scanner's exact range sequence must match, not a copy of the bytes elsewhere.
  */
 export function evaluateProtectedRanges(
   base: MarkdownSourceDocument,
@@ -46,20 +45,54 @@ export function evaluateProtectedRanges(
 ): MarkdownProtectedGuardResult {
   const violations: MarkdownProtectedViolation[] = [];
   const currentRanges = scanProtectedRanges(currentText);
+  const rangeCount = Math.max(base.ranges.length, currentRanges.length);
 
-  for (const range of base.ranges) {
+  for (let index = 0; index < rangeCount; index += 1) {
+    const range = base.ranges[index];
+    const current = currentRanges[index];
+    if (range === undefined) {
+      // A controlled range the confirmed revision never had (a copy pasted or
+      // typed into the source) changes the boundary landscape and is refused.
+      if (current === undefined) continue;
+      const sameName = base.ranges.find((candidate) => candidate.name === current.name);
+      violations.push({
+        name: current.name,
+        status: "modified",
+        baseStart: sameName?.start ?? current.start,
+        baseEnd: sameName?.end ?? current.end,
+        baseRaw:
+          sameName === undefined
+            ? currentText.slice(current.start, current.end)
+            : base.text.slice(sameName.start, sameName.end),
+        currentStart: current.start,
+        currentEnd: current.end,
+        currentStatus: current.status,
+      });
+      continue;
+    }
+
     const baseRaw = base.text.slice(range.start, range.end);
-    if (findIntactRange(currentText, baseRaw) !== null) continue;
-    const current = currentRanges.find((candidate) => candidate.name === range.name);
+    if (
+      current !== undefined &&
+      current.name === range.name &&
+      current.status === range.status &&
+      currentText.slice(current.start, current.end) === baseRaw
+    ) {
+      continue;
+    }
+    const candidate =
+      current?.name === range.name
+        ? current
+        : currentRanges.find((candidateRange) => candidateRange.name === range.name);
     violations.push({
       name: range.name,
-      status: current === undefined ? "missing" : "modified",
+      status: candidate === undefined ? "missing" : "modified",
       baseStart: range.start,
       baseEnd: range.end,
       baseRaw,
-      currentStart: current?.start ?? null,
-      currentEnd: current?.end ?? null,
-      currentStatus: current?.status ?? null,
+      currentStart: candidate?.start ?? null,
+      currentEnd: candidate?.end ?? null,
+      currentStatus: candidate?.status ?? null,
     });
   }
 
@@ -68,24 +101,6 @@ export function evaluateProtectedRanges(
 
 export function guardProtectedRanges(base: MarkdownSourceDocument, currentText: string): boolean {
   return evaluateProtectedRanges(base, currentText).ok;
-}
-
-/**
- * The original bytes are intact only when the matched copy also ends its line:
- * appending text after the END marker makes the boundary invalid.
- */
-function findIntactRange(text: string, raw: string): number | null {
-  let from = 0;
-  while (from <= text.length) {
-    const index = text.indexOf(raw, from);
-    if (index === -1) return null;
-    const after = index + raw.length;
-    const newline = text.indexOf("\n", after);
-    const lineRest = text.slice(after, newline === -1 ? text.length : newline);
-    if (/^[ \t\r]*$/u.test(lineRest)) return index;
-    from = index + 1;
-  }
-  return null;
 }
 
 /**
@@ -250,17 +265,23 @@ function findMarkerLine(
 }
 
 /**
- * The last inner line of the base block, which must survive for a repair to
- * replace the damaged tail without swallowing text written after the block.
- * Returns the line end so the repair keeps the newline that follows it.
+ * The end of the original inner lines when all of them still follow START
+ * contiguously; a missing END is only repairable inside that complete prefix.
  */
 function lastInnerLineAfter(baseRaw: string, currentText: string, after: number): number | null {
-  const lines = baseRaw.split(/\r?\n/u);
-  for (let index = lines.length - 2; index > 0; index -= 1) {
-    const line = lines[index]?.trim() ?? "";
-    if (line.length === 0) continue;
-    const found = currentText.indexOf(line, after);
-    return found === -1 ? null : found + line.length;
+  const innerLines = baseRaw.split(/\r?\n/u).slice(1, -1);
+  if (innerLines.length === 0) return null;
+  let offset = after;
+  let lastEnd: number | null = null;
+  for (const expected of innerLines) {
+    if (offset >= currentText.length || currentText[offset] !== "\n") return null;
+    const lineStart = offset + 1;
+    const newline = currentText.indexOf("\n", lineStart);
+    const contentEnd = newline === -1 ? currentText.length : newline;
+    const line = currentText.slice(lineStart, contentEnd).replace(/\r$/u, "");
+    if (line !== expected) return null;
+    lastEnd = currentText[contentEnd - 1] === "\r" ? contentEnd - 1 : contentEnd;
+    offset = contentEnd;
   }
-  return null;
+  return lastEnd;
 }

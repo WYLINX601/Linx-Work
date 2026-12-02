@@ -5,7 +5,7 @@ import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/
 import { EditorContent, useEditor } from "@tiptap/react";
 import { msg } from "gt-react";
 import { AlertTriangle, Wifi, WifiOff } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   changeFileSaveSession,
@@ -149,8 +149,19 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   } = props;
 
   const [typography, setTypography] = useDocTypographyPreferences();
+  // The protected-block baseline is the last server-confirmed read, never the optimistic
+  // draft a reopened tab may carry: a block damaged before the close must stay blocked.
+  const serverRevision = readServerRevision(environmentId, cwd, relativePath);
+  const serverConfirmedContents = serverRevision.exists ? serverRevision.contents : null;
+  const [initialGuardBase] = useState(() =>
+    parseMarkdownDocument(serverConfirmedContents ?? contents),
+  );
+  const [initialGuardResult] = useState(() =>
+    evaluateProtectedRanges(initialGuardBase.source, contents),
+  );
+  const initiallyBlocked = !initialGuardResult.ok;
   const [mode, setMode] = useState<MarkdownSurfaceMode>(() =>
-    renderMarkdown === false ? "source" : "wysiwyg",
+    renderMarkdown === false || initiallyBlocked ? "source" : "wysiwyg",
   );
   const [baseDocument, setBaseDocument] = useState<MarkdownDocument>(() =>
     parseMarkdownDocument(contents),
@@ -158,7 +169,10 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const [markdownText, setMarkdownText] = useState(contents);
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const [partialPending, setPartialPending] = useState(false);
-  const [guardWarning, setGuardWarning] = useState<GuardWarning | null>(null);
+  const [guardBaseDocument, setGuardBaseDocument] = useState(initialGuardBase);
+  const [guardWarning, setGuardWarning] = useState<GuardWarning | null>(() =>
+    initiallyBlocked ? { violations: initialGuardResult.violations, unresolved: false } : null,
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [selection, setSelection] = useState<MarkdownSelectionSnapshot | null>(null);
   const [conflictDiskState, setConflictDiskState] = useState<{
@@ -166,7 +180,6 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     readonly status: ConflictDiskState;
   } | null>(null);
 
-  const serverRevision = readServerRevision(environmentId, cwd, relativePath);
   const sha256 = documentSha256 !== undefined ? documentSha256 : serverRevision.sha256;
   const byteLength = new TextEncoder().encode(contents).byteLength;
   const writability = markdownWritability({
@@ -187,7 +200,6 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const editorContent = buildMarkdownEditorContent(baseDocument);
 
   const markdownTextRef = useRef(markdownText);
-  const guardBaseRef = useRef(baseDocument);
   const selectionDocRef = useRef<CachedSelectionDocument | null>(null);
   const serializationRef = useRef<MarkdownEditorSerialization | null>(null);
   const pendingRef = useRef(false);
@@ -290,6 +302,15 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
 
   useFileSaveSession(target, pendingListener, { revisionPolicy: "required" });
 
+  const notifyBlockedDraft = useStableCallback(() => {
+    setBlockedFileDraft({ environmentId, cwd, relativePath }, markdownTextRef.current);
+  });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a reopened draft whose protected block is already damaged stays visible to tab-close and unload guards until repaired.
+  useEffect(() => {
+    if (initiallyBlocked) notifyBlockedDraft();
+  }, [initiallyBlocked, notifyBlockedDraft]);
+
   const handleEditorUpdate = useStableCallback((editor: Editor) => {
     if (!writable) return;
     let serialization: MarkdownEditorSerialization;
@@ -315,7 +336,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       serializationRef.current = serialization;
       return;
     }
-    const guard = evaluateProtectedRanges(guardBaseRef.current.source, serialization.markdown);
+    const guard = evaluateProtectedRanges(guardBaseDocument.source, serialization.markdown);
     if (!guard.ok) {
       setBlockedFileDraft(target, serialization.markdown);
       setGuardWarning({ violations: guard.violations, unresolved: false });
@@ -423,6 +444,10 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
         void insertWorkspaceImages(files);
         return true;
       },
+      // A pasted block carries the source document's id; keeping it would make the
+      // patch serializer look up a block this document does not have.
+      transformPastedHTML: (html) =>
+        html.replace(/\sdata-block-id\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/giu, ""),
     },
     onUpdate: ({ editor: current }) => handleEditorUpdate(current),
     onSelectionUpdate: ({ editor: current }) => updateSelection(current),
@@ -435,13 +460,30 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   // The adjustment runs during render because the control changed outside this component.
   const [hostRendered, setHostRendered] = useState(renderMarkdown !== false);
   if ((renderMarkdown !== false) !== hostRendered) {
-    setHostRendered(renderMarkdown !== false);
-    if (renderMarkdown === false) {
+    const hostWantsWysiwyg = renderMarkdown !== false;
+    setHostRendered(hostWantsWysiwyg);
+    if (!hostWantsWysiwyg) {
       setMode("source");
-    } else if (guardWarning === null) {
-      setMode("wysiwyg");
+    } else {
+      // Switching back to WYSIWYG must parse the raw text first, exactly like the
+      // toolbar toggle, or the hidden ProseMirror document would overwrite it.
+      const guard = evaluateProtectedRanges(guardBaseDocument.source, markdownText);
+      if (!guard.ok) {
+        setGuardWarning({ violations: guard.violations, unresolved: false });
+        setMode("source");
+      } else {
+        setGuardWarning(null);
+        setBaseDocument(parseMarkdownDocument(markdownText));
+        setMode("wysiwyg");
+      }
     }
   }
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ProseMirror is imperative and must adopt a newly parsed base before the next paint after every source/mode/revision sync.
+  useLayoutEffect(() => {
+    if (editor === null) return;
+    resetMarkdownEditorContent(editor, buildMarkdownEditorContent(baseDocument).content);
+  }, [editor, baseDocument]);
 
   // A line-number link can only land on the raw source. The textarea mounts once the host
   // preference switches to source; its ref callback scrolls the requested line into view.
@@ -487,10 +529,9 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       const next = parseMarkdownDocument(revision.contents);
       // oxlint-disable-next-line react/set-state-in-effect -- the disk revision is the external system this effect mirrors.
       setBaseDocument(next);
-      guardBaseRef.current = next;
+      setGuardBaseDocument(next);
       markdownTextRef.current = revision.contents;
       setMarkdownText(revision.contents);
-      resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);
       baseShaRef.current = revision.sha256;
       lastCleanRef.current = { contents: revision.contents, sha256: revision.sha256 };
       syncExternalCleanRevision(
@@ -506,28 +547,31 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     // The write was confirmed (or the disk already matched); adopt the new base.
     baseShaRef.current = revision.sha256;
     lastCleanRef.current = { contents: markdownText, sha256: revision.sha256 };
-  }, [contents, editor, environmentId, cwd, relativePath, sessionConflict, markdownText]);
+  }, [contents, environmentId, cwd, relativePath, sessionConflict, markdownText]);
 
   const toggleMode = () => {
     if (mode === "source") {
-      const guard = evaluateProtectedRanges(guardBaseRef.current.source, markdownTextRef.current);
+      const guard = evaluateProtectedRanges(guardBaseDocument.source, markdownTextRef.current);
       if (!guard.ok) {
         setGuardWarning({ violations: guard.violations, unresolved: false });
         return;
       }
       const next = parseMarkdownDocument(markdownTextRef.current);
       setBaseDocument(next);
-      resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);
       setMode("wysiwyg");
       return;
     }
     setMode("source");
   };
 
-  const handleSourceChange = (next: string) => {
+  const handleSourceChange = (raw: string) => {
+    // A textarea reports LF regardless of the file's real line endings; restore the
+    // confirmed document's style before the guard and the save see the text.
+    const next =
+      guardBaseDocument.source.newline === "crlf" ? raw.replace(/\r\n|\n/gu, "\r\n") : raw;
     markdownTextRef.current = next;
     setMarkdownText(next);
-    const guard = evaluateProtectedRanges(guardBaseRef.current.source, next);
+    const guard = evaluateProtectedRanges(guardBaseDocument.source, next);
     if (guard.ok) {
       setGuardWarning(null);
       setBlockedFileDraft(target, null);
@@ -543,7 +587,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   };
 
   const handleRepairProtected = () => {
-    const repaired = repairProtectedRanges(guardBaseRef.current.source, markdownTextRef.current);
+    const repaired = repairProtectedRanges(guardBaseDocument.source, markdownTextRef.current);
     markdownTextRef.current = repaired.text;
     setMarkdownText(repaired.text);
     if (repaired.unresolved.length > 0) {
@@ -630,10 +674,9 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     setBlockedFileDraft(target, null);
     const next = parseMarkdownDocument(disk.contents);
     setBaseDocument(next);
-    guardBaseRef.current = next;
+    setGuardBaseDocument(next);
     markdownTextRef.current = disk.contents;
     setMarkdownText(disk.contents);
-    resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);
     baseShaRef.current = disk.sha256;
     lastCleanRef.current = { contents: disk.contents, sha256: disk.sha256 };
     const resolved = await resolveFileSaveConflict(target, "reload_disk");
