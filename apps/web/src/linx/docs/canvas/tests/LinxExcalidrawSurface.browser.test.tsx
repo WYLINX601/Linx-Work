@@ -20,6 +20,10 @@ const mocks = vi.hoisted(() => ({
   useFileSaveSession: vi.fn(),
   setProjectFileQueryData: vi.fn(),
   serializeOverride: null as null | ((scene: unknown, options?: unknown) => string),
+  exportPng: null as null | (() => Promise<Blob>),
+  getConfirmedFileRevision: vi.fn(
+    (): { readonly contents: string; readonly sha256: string | null } | null => null,
+  ),
   uploadPendingAttachment: vi.fn(),
   releaseAttachmentUpload: vi.fn(),
   getServerConfirmedProjectFileQueryData: vi.fn((): Record<string, unknown> | undefined => ({
@@ -32,6 +36,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("~/components/files/fileSaveSessions", () => ({
   useFileSaveSession: mocks.useFileSaveSession,
   changeFileSaveSession: mocks.changeFileSaveSession,
+  getConfirmedFileRevision: () => mocks.getConfirmedFileRevision(),
   syncExternalCleanRevision: vi.fn(),
 }));
 
@@ -49,6 +54,8 @@ vi.mock("../excalidrawAdapter", async (original) => {
       options?: Parameters<typeof actual.serializeExcalidrawScene>[1],
     ) =>
       mocks.serializeOverride?.(scene, options) ?? actual.serializeExcalidrawScene(scene, options),
+    exportExcalidrawPngBlob: (...args: Parameters<typeof actual.exportExcalidrawPngBlob>) =>
+      mocks.exportPng === null ? actual.exportExcalidrawPngBlob(...args) : mocks.exportPng(),
   };
 });
 
@@ -143,6 +150,9 @@ function setup() {
   mocks.useFileSaveSession.mockClear();
   mocks.setProjectFileQueryData.mockClear();
   mocks.serializeOverride = null;
+  mocks.exportPng = null;
+  mocks.getConfirmedFileRevision.mockReset();
+  mocks.getConfirmedFileRevision.mockReturnValue(null);
   mocks.uploadPendingAttachment.mockClear();
   mocks.releaseAttachmentUpload.mockClear();
   mocks.getServerConfirmedProjectFileQueryData.mockReset();
@@ -304,6 +314,12 @@ it("refuses to write a scene larger than the 10 MiB read ceiling", async () => {
   );
   expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
   expect(mocks.setProjectFileQueryData).not.toHaveBeenCalled();
+  // Changes larger than the save ceiling may not be pinned to a revision as a snapshot.
+  const snapshotButton = screen
+    .getByRole("button", { name: "Send PNG snapshot to composer" })
+    .element();
+  expect(snapshotButton.hasAttribute("disabled")).toBe(true);
+  expect(mocks.uploadPendingAttachment).not.toHaveBeenCalled();
 });
 
 it("keeps the editor closed when the read was truncated at the byte ceiling", async () => {
@@ -453,4 +469,37 @@ it("attaches an exported PNG snapshot to the composer with its document source",
     environmentId: ENVIRONMENT_ID,
     attachmentId: "attachment-snapshot",
   });
+});
+
+it("does not deliver a snapshot whose confirmed revision moved during export", async () => {
+  setup();
+  mocks.getConfirmedFileRevision.mockReturnValue({ contents: "", sha256: REVISION });
+  let finishExport!: (png: Blob) => void;
+  mocks.exportPng = () =>
+    new Promise<Blob>((resolve) => {
+      finishExport = resolve;
+    });
+  let api: ExcalidrawImperativeAPI | null = null;
+
+  await using screen = await renderSurface(initialContents, (ready) => {
+    api = ready;
+  });
+
+  await vi.waitFor(() => expect(api).not.toBeNull(), { timeout: 5_000 });
+  await userEvent.click(screen.getByRole("button", { name: "Send PNG snapshot to composer" }));
+
+  // A save confirms a newer revision while the PNG is still being rendered.
+  mocks.getConfirmedFileRevision.mockReturnValue({ contents: "", sha256: "c".repeat(64) });
+  await act(async () => finishExport(new Blob(["png"], { type: "image/png" })));
+
+  await vi.waitFor(
+    () =>
+      expect(
+        screen.container
+          .querySelector("[data-linx-snapshot-status]")
+          ?.getAttribute("data-linx-snapshot-status"),
+      ).toBe("unsaved_changes"),
+    { timeout: 5_000 },
+  );
+  expect(mocks.uploadPendingAttachment).not.toHaveBeenCalled();
 });

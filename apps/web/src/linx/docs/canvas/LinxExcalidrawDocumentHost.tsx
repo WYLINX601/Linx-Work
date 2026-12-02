@@ -1,11 +1,13 @@
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
+import { msg } from "gt-react";
 import { useEffect, useState } from "react";
 
 import {
-  getProjectFileQueryAtom,
+  getProjectFileConflictReadAtom,
   getServerConfirmedProjectFileQueryData,
 } from "~/components/files/projectFilesQueryState";
 import { resolveConflict, useFileSaveConflict } from "~/components/files/fileSaveSessions";
+import { m } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
 import { FileRevisionConflictDialog } from "../markdown/FileRevisionConflictDialog";
@@ -30,6 +32,7 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
   const target = { environmentId, cwd, relativePath };
   const conflict = useFileSaveConflict(target);
   const [diskContents, setDiskContents] = useState("");
+  const [adoptNotice, setAdoptNotice] = useState<string | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches the conflicting disk revision, which lives outside React.
   useEffect(() => {
@@ -37,7 +40,7 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
     let cancelled = false;
     void executeAtomQuery(
       appAtomRegistry,
-      getProjectFileQueryAtom(environmentId, cwd, relativePath),
+      getProjectFileConflictReadAtom(environmentId, cwd, relativePath),
       { label: "linx.canvas.conflictRead", refresh: true },
     ).then((result) => {
       if (cancelled || result._tag !== "Success") return;
@@ -49,16 +52,37 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
   }, [conflict, environmentId, cwd, relativePath]);
 
   const adoptDisk = async () => {
-    await executeAtomQuery(
+    setAdoptNotice(null);
+    const result = await executeAtomQuery(
       appAtomRegistry,
-      getProjectFileQueryAtom(environmentId, cwd, relativePath),
+      getProjectFileConflictReadAtom(environmentId, cwd, relativePath),
       { label: "linx.canvas.conflictRead", refresh: true },
     );
-    await resolveConflict(target, "reload_disk");
+    if (result._tag !== "Success") {
+      // The disk side never loaded. Discarding the draft now would lose the only copy.
+      setAdoptNotice(
+        m(msg("The disk version could not be read, so your local draft is still here. Try again.")),
+      );
+      return;
+    }
+    await resolveConflict(target, "reload_disk", undefined, {
+      contents: result.value.exists === false ? "" : result.value.contents,
+      sha256: result.value.sha256 ?? null,
+      exists: result.value.exists !== false,
+    });
   };
 
   const keepLocal = async () => {
-    await resolveConflict(target, "keep_local");
+    const resolved = await resolveConflict(target, "keep_local");
+    if (!resolved) {
+      setAdoptNotice(
+        m(
+          msg(
+            "The canvas could not be saved over the disk version. Your local edits are still here; try again.",
+          ),
+        ),
+      );
+    }
   };
 
   const saveCopy = (copyPath: string) => resolveConflict(target, "save_copy", copyPath);
@@ -72,6 +96,7 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
         baseContents={conflict?.baseContents ?? serverContents(relativePath, environmentId, cwd)}
         localContents={conflict?.localContents ?? ""}
         diskContents={diskContents}
+        notice={adoptNotice}
         onAdoptDisk={adoptDisk}
         onKeepLocal={keepLocal}
         onSaveCopy={saveCopy}

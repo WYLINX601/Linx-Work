@@ -19,7 +19,7 @@ import {
 } from "~/components/files/fileSaveSessions";
 import {
   clearProjectFileQueryData,
-  getProjectFileQueryAtom,
+  getProjectFileConflictReadAtom,
   getServerConfirmedProjectFileQueryData,
   setProjectFileQueryData,
   useProjectEntriesQuery,
@@ -238,7 +238,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     if (readDiskRevision !== undefined) return readDiskRevision(target);
     const result = await executeAtomQuery(
       appAtomRegistry,
-      getProjectFileQueryAtom(environmentId, cwd, relativePath),
+      getProjectFileConflictReadAtom(environmentId, cwd, relativePath),
       { label: "markdown.conflictProbe", refresh: true },
     );
     if (result._tag !== "Success") return null;
@@ -679,7 +679,12 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     setMarkdownText(disk.contents);
     baseShaRef.current = disk.sha256;
     lastCleanRef.current = { contents: disk.contents, sha256: disk.sha256 };
-    const resolved = await resolveFileSaveConflict(target, "reload_disk");
+    const resolved = await resolveFileSaveConflict(target, "reload_disk", undefined, {
+      contents: disk.contents,
+      sha256: disk.sha256,
+      // A deleted file reads as empty with no digest; keep that distinct from an empty file.
+      exists: disk.sha256 !== null,
+    });
     if (!resolved) {
       setNotice(m(msg("The document could not be reloaded from disk. Try again.")));
       return;

@@ -1,0 +1,64 @@
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import { matchingGitIgnoreRule, probeAnnotationIgnored } from "../annotationGitIgnore.ts";
+
+const SIDECAR = ".linx/annotations/notes/today.md.json";
+
+describe("matchingGitIgnoreRule", () => {
+  it.each([
+    ["directory rule", ".linx/\n"],
+    ["bare directory name", ".linx\n"],
+    ["root-anchored rule", "/.linx/\n"],
+    ["annotations directory", ".linx/annotations\n"],
+    ["globbed directory", "**/.linx/\n"],
+  ])("matches the sidecar through a %s", (_label, rule) => {
+    expect(matchingGitIgnoreRule(rule, SIDECAR)).toBe(rule.trim());
+  });
+
+  it("lets a later negation re-include the annotations directory", () => {
+    expect(matchingGitIgnoreRule(".linx/\n!.linx/annotations/\n", SIDECAR)).toBeNull();
+  });
+
+  it("ignores rules that only match a sibling path", () => {
+    expect(matchingGitIgnoreRule("dist/\n*.tmp\n", SIDECAR)).toBeNull();
+  });
+});
+
+describe("probeAnnotationIgnored", () => {
+  it("reports ignored when the server lists an annotations sidecar", async () => {
+    const output = await probeAnnotationIgnored(SIDECAR, {
+      listIgnoredFiles: async () => [SIDECAR],
+      readFile: vi.fn(),
+    });
+
+    expect(output.exitCode).toBe(0);
+  });
+
+  it("falls back to the root .gitignore when nothing exists to list", async () => {
+    const output = await probeAnnotationIgnored(SIDECAR, {
+      listIgnoredFiles: async () => [],
+      readFile: async () => ({ exists: true, contents: ".linx/\n" }),
+    });
+
+    expect(output.exitCode).toBe(0);
+    expect(output.stdout).toContain(".linx/");
+  });
+
+  it("reports not ignored when both probes answer and no rule matches", async () => {
+    const output = await probeAnnotationIgnored(SIDECAR, {
+      listIgnoredFiles: async () => [],
+      readFile: async () => ({ exists: true, contents: "dist/\n" }),
+    });
+
+    expect(output.exitCode).toBe(1);
+  });
+
+  it("reports unknown when neither probe is available", async () => {
+    const output = await probeAnnotationIgnored(SIDECAR, {
+      listIgnoredFiles: async () => null,
+      readFile: async () => null,
+    });
+
+    expect(output.exitCode).toBe(2);
+  });
+});

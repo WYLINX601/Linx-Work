@@ -90,11 +90,13 @@ describe("createSceneChangeGuard", () => {
 
   it("reports referenced binary file changes", () => {
     const guard = createSceneChangeGuard();
-    guard.evaluate(baseScene());
+    const image = element("image-1", 1, { type: "image", fileId: "file-1" });
+    guard.evaluate(baseScene({ elements: [image] }));
 
     expect(
       guard.evaluate(
         baseScene({
+          elements: [image],
           files: {
             "file-1": {
               id: "file-1",
@@ -110,6 +112,7 @@ describe("createSceneChangeGuard", () => {
     expect(
       guard.evaluate(
         baseScene({
+          elements: [image],
           files: {
             "file-1": {
               id: "file-1",
@@ -120,6 +123,39 @@ describe("createSceneChangeGuard", () => {
           },
         }),
       ),
+    ).toEqual({ changed: true, reason: "files" });
+  });
+
+  it("ignores binaries no visible element references", () => {
+    const guard = createSceneChangeGuard();
+    guard.evaluate(baseScene());
+
+    expect(
+      guard.evaluate(
+        baseScene({
+          files: {
+            "orphan-1": {
+              id: "orphan-1",
+              mimeType: "image/png",
+              dataURL: "data:image/png;base64,AAAA",
+              created: 1,
+            },
+          },
+        }),
+      ),
+    ).toEqual({ changed: false, reason: null });
+  });
+
+  it("notices an equal-length replacement of a referenced binary", () => {
+    const guard = createSceneChangeGuard();
+    const image = element("image-1", 1, { type: "image", fileId: "file-1" });
+    const file = (dataURL: string) => ({
+      "file-1": { id: "file-1", mimeType: "image/png", dataURL, created: 1 },
+    });
+    guard.evaluate(baseScene({ elements: [image], files: file("data:image/png;base64,AAAA") }));
+
+    expect(
+      guard.evaluate(baseScene({ elements: [image], files: file("data:image/png;base64,BBBB") })),
     ).toEqual({ changed: true, reason: "files" });
   });
 
@@ -264,6 +300,41 @@ describe("parseExcalidrawFile", () => {
     if (!parsed.ok) throw new Error(`expected a parsed scene, got ${parsed.reason}`);
     expect(parsed.scene.files).toEqual({});
     expect(parsed.scene.appState).toEqual({ viewBackgroundColor: null, gridSize: null });
+  });
+
+  it("accepts well-formed embedded files", () => {
+    const files = {
+      "file-1": {
+        id: "file-1",
+        mimeType: "image/png",
+        dataURL: "data:image/png;base64,AAAA",
+        created: 1,
+      },
+    };
+    const parsed = parseExcalidrawFile(
+      JSON.stringify({ type: "excalidraw", version: 2, elements: [], files }),
+    );
+
+    if (!parsed.ok) throw new Error(`expected a parsed scene, got ${parsed.reason}`);
+    expect(parsed.scene.files).toEqual(files);
+  });
+
+  it.each([
+    ["a scalar file entry", { "file-1": "corrupt" }],
+    ["a null file entry", { "file-1": null }],
+    [
+      "a file without an id",
+      { "file-1": { mimeType: "image/png", dataURL: "data:image/png;base64,AAAA" } },
+    ],
+    [
+      "a file without a mime type",
+      { "file-1": { id: "file-1", dataURL: "data:image/png;base64,AAAA" } },
+    ],
+    ["a file without a data URL", { "file-1": { id: "file-1", mimeType: "image/png" } }],
+  ])("rejects %s instead of mounting a damaged scene", (_label, files) => {
+    expect(
+      parseExcalidrawFile(JSON.stringify({ type: "excalidraw", version: 2, elements: [], files })),
+    ).toEqual({ ok: false, reason: "corrupt" });
   });
 
   it.each([

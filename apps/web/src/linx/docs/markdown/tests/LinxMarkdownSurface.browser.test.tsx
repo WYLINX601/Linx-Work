@@ -42,6 +42,7 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
   clearProjectFileQueryData: mocks.clearProjectFileQueryData,
+  getProjectFileConflictReadAtom: mocks.getProjectFileQueryAtom,
   getProjectFileQueryAtom: mocks.getProjectFileQueryAtom,
   getServerConfirmedProjectFileQueryData: mocks.getServerConfirmedProjectFileQueryData,
   setProjectFileQueryData: mocks.setProjectFileQueryData,

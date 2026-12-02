@@ -106,6 +106,38 @@ function positionAt(index: number, segments: ReadonlyArray<TextSegment>): number
 }
 
 /**
+ * Maps a Markdown source range onto the editor document. The anchor resolver already chose
+ * the occurrence, so the quote's ordinal in the source picks the same occurrence here even
+ * when the visible text is duplicated; the view never has to guess or skip.
+ */
+export function proseMirrorRangeForSourceOffsets(
+  doc: ProseMirrorNode,
+  markdownText: string,
+  startOffset: number,
+  exact: string,
+): { readonly from: number; readonly to: number } | null {
+  if (exact.length === 0) return null;
+  let sourceOrdinal = 0;
+  let sourceIndex = markdownText.indexOf(exact);
+  while (sourceIndex !== -1 && sourceIndex < startOffset) {
+    sourceOrdinal += 1;
+    sourceIndex = markdownText.indexOf(exact, sourceIndex + 1);
+  }
+  if (sourceIndex !== startOffset) return null;
+
+  const index = buildDocumentTextIndex(doc);
+  let found = index.text.indexOf(exact);
+  for (let remaining = sourceOrdinal; remaining > 0 && found !== -1; remaining -= 1) {
+    found = index.text.indexOf(exact, found + 1);
+  }
+  if (found === -1) return null;
+  const from = positionAt(found, index.segments);
+  const to = positionAt(found + exact.length - 1, index.segments);
+  if (from === null || to === null || to + 1 <= from) return null;
+  return { from, to: to + 1 };
+}
+
+/**
  * Maps exact quotes to ProseMirror ranges. A quote that occurs more than once without an
  * explicit range is left undecorated: the anchor resolver decides ambiguity, never the view.
  */

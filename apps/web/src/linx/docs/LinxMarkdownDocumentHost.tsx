@@ -1,5 +1,6 @@
 /* oxlint-disable t3code/no-untranslated-copy -- Sidecar diagnostics are technical strings; AnnotationRail owns the localized UI copy. */
 import type { Editor } from "@tiptap/core";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { ProjectWriteFileError, type EnvironmentId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -10,9 +11,12 @@ import {
   createAnnotationSidecarStore,
   type AnnotationSidecarStore,
   type AnnotationSidecarStoreDeps,
+  type GitIgnoreStatus,
 } from "./annotations/AnnotationSidecarStore";
+import { probeAnnotationIgnored } from "./annotations/annotationGitIgnore";
 import {
   AnnotationDecorationPlugin,
+  proseMirrorRangeForSourceOffsets,
   type AnnotationSpanSource,
 } from "./annotations/AnnotationDecorationPlugin";
 import {
@@ -88,6 +92,37 @@ function annotationSidecarDeps(environmentId: EnvironmentId): AnnotationSidecarS
         message: failure === null ? "The annotation file could not be saved." : failure.message,
       };
     },
+    probeGitIgnore: async ({ cwd, relativePath }) => {
+      const [listed, gitignore] = await Promise.all([
+        executeAtomQuery(
+          appAtomRegistry,
+          projectEnvironment.listIgnoredFiles({
+            environmentId,
+            input: { cwd, query: ".linx/annotations" },
+          }),
+          { label: "linx.annotations.ignoreProbe", refresh: true },
+        ),
+        executeAtomQuery(
+          appAtomRegistry,
+          projectEnvironment.readFile({
+            environmentId,
+            input: { cwd, relativePath: ".gitignore", allowMissing: true },
+          }),
+          { label: "linx.annotations.ignoreProbe", refresh: true },
+        ),
+      ]);
+      return probeAnnotationIgnored(relativePath, {
+        listIgnoredFiles: async () =>
+          listed._tag === "Success" ? listed.value.files.map((file) => file.path) : null,
+        readFile: async () =>
+          gitignore._tag === "Success"
+            ? {
+                exists: gitignore.value.exists !== false,
+                contents: gitignore.value.exists === false ? "" : gitignore.value.contents,
+              }
+            : null,
+      });
+    },
   };
 }
 
@@ -105,18 +140,26 @@ function anchoredSpanSources(
   sidecar: AnnotationSidecar | null,
   documentText: string,
   selectedId: string | null,
+  doc: ProseMirrorNode,
 ): ReadonlyArray<AnnotationSpanSource> {
-  return sidecarItems(sidecar, documentText).flatMap((item) =>
-    item.resolution.state === "anchored"
-      ? [
-          {
-            id: item.annotation.id,
-            exact: item.annotation.exact,
-            ...(selectedId === item.annotation.id ? { selected: true } : {}),
-          },
-        ]
-      : [],
-  );
+  return sidecarItems(sidecar, documentText).flatMap((item) => {
+    if (item.resolution.state !== "anchored") return [];
+    const range = proseMirrorRangeForSourceOffsets(
+      doc,
+      documentText,
+      item.resolution.startOffset,
+      item.annotation.exact,
+    );
+    const id = item.annotation.id;
+    const selected = selectedId === id;
+    // The resolver picked one occurrence in the Markdown source; carrying that position
+    // into the editor stops a duplicate quote elsewhere from swallowing the decoration.
+    return [
+      range === null
+        ? { id, exact: item.annotation.exact, selected }
+        : { id, exact: item.annotation.exact, selected, from: range.from, to: range.to },
+    ];
+  });
 }
 
 function loadRailStatus(reason: string, message: string): AnnotationRailStatus {
@@ -172,6 +215,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   const [handle] = useState(() => store.open({ cwd, documentPath: relativePath }));
   const [sidecar, setSidecar] = useState<AnnotationSidecar | null>(null);
   const [status, setStatus] = useState<AnnotationRailStatus>({ kind: "loading" });
+  const [ignoreStatus, setIgnoreStatus] = useState<GitIgnoreStatus | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selection, setSelection] = useState<MarkdownSelectionSnapshot | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -203,6 +247,9 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       baselineLoadedRef.current = true;
       setSidecar(loaded.sidecar);
       setStatus({ kind: "ready" });
+      void handle.checkAnnotationsIgnored().then((ignored) => {
+        if (!cancelled) setIgnoreStatus(ignored);
+      });
     });
     return () => {
       cancelled = true;
@@ -217,6 +264,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       sidecar,
       contents,
       selectedId,
+      current.state.doc,
     );
     current.commands.refreshAnnotationDecorations();
   }, [editor, sidecar, contents, selectedId]);
@@ -362,6 +410,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
           selection={railSelection}
           selectedId={selectedId}
           status={status}
+          ignoreStatus={ignoreStatus}
           onSelect={setSelectedId}
           onCreate={createAnnotation}
           onDelete={deleteAnnotation}

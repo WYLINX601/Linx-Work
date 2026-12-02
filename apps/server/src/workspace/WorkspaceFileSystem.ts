@@ -334,12 +334,13 @@ async function renameWithWindowsRetry(
       ) {
         throw error;
       }
-      // The retry will replace the target again; a writer that moved it during the
-      // failed rename must surface as a revision conflict instead of being overwritten.
-      await beforeRetry();
       const delay = RENAME_RETRY_DELAYS_MS[attempt];
       if (delay === undefined) throw error;
+      // Wait out the lock first, then re-check the target immediately before the retried
+      // rename. A writer that moved the file during the backoff must surface as a revision
+      // conflict instead of being overwritten.
       await new Promise((resolve) => setTimeout(resolve, delay));
+      await beforeRetry();
     }
   }
 }

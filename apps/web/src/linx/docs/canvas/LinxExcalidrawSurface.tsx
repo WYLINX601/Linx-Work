@@ -10,6 +10,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import {
   changeFileSaveSession,
+  getConfirmedFileRevision,
   syncExternalCleanRevision,
   useFileSaveSession,
 } from "~/components/files/fileSaveSessions";
@@ -121,6 +122,15 @@ function errorCardCopy(reason: ExcalidrawParseFailureReason): {
           ),
         ),
       };
+    case "corrupt":
+      return {
+        title: m(msg("This canvas is damaged")),
+        description: m(
+          msg(
+            "The file lists embedded images or attachments without the fields Excalidraw needs, so Linx did not mount an editor and will not overwrite it. Inspect the raw contents or open the file in an external app.",
+          ),
+        ),
+      };
     case "truncated":
       return {
         title: m(msg("This canvas could not be read in full")),
@@ -212,6 +222,7 @@ export function LinxExcalidrawSurface({
   const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>({ kind: "idle" });
   const [pendingChanges, setPendingChanges] = useState(false);
   const [writeBlocked, setWriteBlocked] = useState(false);
+  const writeBlockedRef = useRef(false);
   const parsed: ReturnType<typeof parseExcalidrawFile> =
     truncated === true ? { ok: false, reason: "truncated" } : parseExcalidrawFile(contents);
 
@@ -247,9 +258,11 @@ export function LinxExcalidrawSurface({
     // A file past the read ceiling could never be opened again; keep the edit in the
     // editor only, and say so instead of writing an unreadable canvas.
     if (!excalidrawWithinWriteLimit(serialized)) {
+      writeBlockedRef.current = true;
       setWriteBlocked(true);
       return;
     }
+    writeBlockedRef.current = false;
     setWriteBlocked(false);
     // The optimistic cache is what the confirm step compares against; without it a
     // successful write looks like another editor's newer draft and pending never clears.
@@ -290,25 +303,35 @@ export function LinxExcalidrawSurface({
     }
   }, [contents, api, guard, environmentId, cwd, relativePath]);
 
+  const confirmedRevision = () =>
+    getConfirmedFileRevision({ environmentId, cwd, relativePath })?.sha256 ??
+    readCanvasDocumentRevision(environmentId, cwd, relativePath);
+
   const handleSnapshot = async () => {
     if (api === null || snapshotStatus.kind === "sending") return;
-    if (pendingRef.current) {
+    if (pendingRef.current || writeBlockedRef.current) {
       setSnapshotStatus({ kind: "failed", reason: "unsaved_changes" });
+      return;
+    }
+    // Pin the revision before the async export: the PNG must describe one confirmed scene,
+    // and a save that lands mid-export must not relabel the image with a newer digest.
+    const revisionBefore = confirmedRevision();
+    if (revisionBefore === null) {
+      setSnapshotStatus({ kind: "failed", reason: "missing_revision" });
       return;
     }
     setSnapshotStatus({ kind: "sending" });
     try {
       const png = await exportExcalidrawPngBlob(readSceneFromApi(api));
-      const documentRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
-      if (documentRevision === null) {
-        setSnapshotStatus({ kind: "failed", reason: "missing_revision" });
+      if (pendingRef.current || writeBlockedRef.current || confirmedRevision() !== revisionBefore) {
+        setSnapshotStatus({ kind: "failed", reason: "unsaved_changes" });
         return;
       }
       const result = await deliverExcalidrawSnapshot({
         environmentId,
         threadRef,
         relativePath,
-        documentRevision,
+        documentRevision: revisionBefore,
         png,
       });
       setSnapshotStatus(result.ok ? { kind: "sent" } : { kind: "failed", reason: result.reason });
@@ -377,7 +400,9 @@ export function LinxExcalidrawSurface({
           type="button"
           size="sm"
           variant="outline"
-          disabled={api === null || snapshotStatus.kind === "sending" || pendingChanges}
+          disabled={
+            api === null || snapshotStatus.kind === "sending" || pendingChanges || writeBlocked
+          }
           onClick={() => void handleSnapshot()}
         >
           {snapshotStatus.kind === "sending"

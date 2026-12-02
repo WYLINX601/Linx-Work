@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO, and reads spy on native realpath.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - FileSystem cannot create a FIFO, reads spy on native realpath, and the Windows backoff test needs the real timer.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
 import * as NodePath from "@effect/platform-node/NodePath";
@@ -1193,6 +1194,66 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         });
         expect(rename).toHaveBeenCalledTimes(1);
         expect(yield* fileSystem.readFileString(path.join(cwd, "doc.md"))).toBe("writer b\n");
+      }),
+    );
+
+    it.effect("re-checks the target revision after the Windows backoff wait", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.make.pipe(
+          Effect.provide(layerKnownWorkspacesTest),
+          Effect.provideService(HostProcess.Platform, "win32" as NodeJS.Platform),
+        );
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "doc.md", "base\n");
+        const revision = yield* workspaceFileSystem.readFile({ cwd, relativePath: "doc.md" });
+
+        const native = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const rename = vi.mocked(NodeFSP.rename).mockImplementation(async () => {
+          throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => rename.mockImplementation(native.rename)),
+        );
+
+        // The first rename fails without touching the target; an external writer lands while
+        // the retry waits out the lock, so only the post-backoff recheck can catch it.
+        const realSetTimeout = globalThis.setTimeout;
+        let wroteDuringBackoff = false;
+        const timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+          handler: Parameters<typeof setTimeout>[0],
+          timeout?: number,
+        ) => {
+          if (timeout === 20 && !wroteDuringBackoff) {
+            wroteDuringBackoff = true;
+            NodeFS.writeFileSync(path.join(cwd, "doc.md"), "writer b\n");
+          }
+          return realSetTimeout(handler as () => void, timeout);
+        }) as never);
+        yield* Effect.addFinalizer(() => Effect.sync(() => timers.mockRestore()));
+
+        const error = yield* workspaceFileSystem
+          .writeFile({
+            cwd,
+            relativePath: "doc.md",
+            contents: "mine\n",
+            expectedSha256: revision.sha256,
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileRevisionConflictError);
+        expect(error).toMatchObject({
+          expectedSha256: revision.sha256,
+          actualSha256: sha256Of("writer b\n"),
+        });
+        expect(rename).toHaveBeenCalledTimes(1);
+        expect(yield* fileSystem.readFileString(path.join(cwd, "doc.md"))).toBe("writer b\n");
+        expect(
+          (yield* fileSystem.readDirectory(cwd)).filter((name) => name.startsWith(".linx-tmp-")),
+        ).toEqual([]);
       }),
     );
 

@@ -98,6 +98,28 @@ export function getProjectFileQueryAtom(
   });
 }
 
+/**
+ * Conflict probes read the current disk revision. `allowMissing` makes a file deleted outside
+ * the app answer `{ exists: false, sha256: null }` instead of a read failure, so the probe and
+ * the conflict dialog can still describe the disk side.
+ */
+export function getProjectFileConflictReadAtom(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+) {
+  const maxBytes = defaultProjectFileReadMaxBytes(relativePath);
+  return projectEnvironment.readFile({
+    environmentId,
+    input: {
+      cwd,
+      relativePath,
+      allowMissing: true,
+      ...(maxBytes === undefined ? {} : { maxBytes }),
+    },
+  });
+}
+
 export function setProjectFileQueryData(
   environmentId: EnvironmentId,
   cwd: string,

@@ -6,6 +6,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../../test/render";
+import { LinxDocPreviewDispatch } from "../LinxDocPreviewDispatch";
 import { LinxMarkdownDocumentHost } from "../LinxMarkdownDocumentHost";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
@@ -23,6 +24,9 @@ const mocks = vi.hoisted(() => ({
   getServerConfirmedProjectFileQueryData: vi.fn(),
   executeAtomQuery: vi.fn(),
   runAtomCommand: vi.fn(),
+  gitignore: null as string | null,
+  ignoredFiles: [] as string[],
+  sidecar: null as Record<string, unknown> | null,
   writes: [] as Array<{
     cwd: string;
     relativePath: string;
@@ -45,6 +49,8 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
   clearProjectFileQueryData: mocks.clearProjectFileQueryData,
+  getProjectFileConflictReadAtom: mocks.getProjectFileQueryAtom,
+  getProjectFileContents: () => undefined,
   getProjectFileQueryAtom: mocks.getProjectFileQueryAtom,
   getServerConfirmedProjectFileQueryData: mocks.getServerConfirmedProjectFileQueryData,
   setProjectFileQueryData: mocks.setProjectFileQueryData,
@@ -72,6 +78,7 @@ vi.mock("~/state/session", async (original) => ({
 vi.mock("~/state/projects", () => ({
   projectEnvironment: {
     readFile: (input: { input: { relativePath: string } }) => ({ readFile: input }),
+    listIgnoredFiles: (input: { input: { query?: string } }) => ({ listIgnoredFiles: input }),
     writeFile: { writeFile: true },
   },
 }));
@@ -104,15 +111,68 @@ function serveRevision(contents: string, sha256: string): void {
   });
 }
 
-function setup() {
-  serveRevision(SOURCE, REVISION);
+function setup(
+  options: {
+    readonly gitignore?: string | null;
+    readonly ignoredFiles?: string[];
+    readonly sidecar?: Record<string, unknown> | null;
+    readonly contents?: string;
+  } = {},
+) {
+  const contents = options.contents ?? SOURCE;
+  serveRevision(contents, REVISION);
+  mocks.gitignore = options.gitignore ?? null;
+  mocks.ignoredFiles = options.ignoredFiles ?? [];
+  mocks.sidecar = options.sidecar ?? null;
   mocks.executeAtomQuery.mockReset();
   mocks.executeAtomQuery.mockImplementation(
-    async (_registry: unknown, atom: { readFile?: { input: { relativePath: string } } }) => {
-      const relativePath = atom.readFile?.input.relativePath ?? "";
-      mocks.reads.push(relativePath);
+    async (
+      _registry: unknown,
+      atom: {
+        readFile?: { input: { relativePath: string } };
+        listIgnoredFiles?: { input: { query?: string } };
+      },
+    ) => {
+      const readFile = atom.readFile;
+      if (readFile !== undefined) {
+        const relativePath = readFile.input.relativePath ?? "";
+        mocks.reads.push(relativePath);
+        if (relativePath === ".gitignore" && mocks.gitignore !== null) {
+          return AsyncResult.success({
+            relativePath,
+            exists: true,
+            contents: mocks.gitignore,
+            byteLength: mocks.gitignore.length,
+            truncated: false,
+          });
+        }
+        if (relativePath === SIDECAR_PATH && mocks.sidecar !== null) {
+          const serialized = JSON.stringify(mocks.sidecar);
+          return AsyncResult.success({
+            relativePath,
+            exists: true,
+            contents: serialized,
+            byteLength: serialized.length,
+            truncated: false,
+            sha256: "e".repeat(64),
+          });
+        }
+        return AsyncResult.success({
+          relativePath,
+          exists: false,
+          contents: "",
+          byteLength: 0,
+          truncated: false,
+        });
+      }
+      if (atom.listIgnoredFiles !== undefined) {
+        return AsyncResult.success({
+          files: mocks.ignoredFiles.map((path) => ({ path, byteLength: 1 })),
+          truncated: false,
+        });
+      }
       return AsyncResult.success({
-        relativePath,
+        relativePath: "",
         exists: false,
         contents: "",
         byteLength: 0,
@@ -135,14 +195,14 @@ function setup() {
   );
 }
 
-function host(onEditorReady: (editor: Editor | null) => void) {
+function host(onEditorReady: (editor: Editor | null) => void, contents = SOURCE) {
   return (
     <LinxMarkdownDocumentHost
       environmentId={ENVIRONMENT_ID}
       cwd="/repo"
       relativePath="notes/today.md"
       threadRef={THREAD_REF}
-      contents={SOURCE}
+      contents={contents}
       workspaceMutationId="revision-1"
       canWriteFiles={true}
       onPendingChange={vi.fn()}
@@ -209,4 +269,87 @@ it("loads the sidecar, creates an annotation and decorates the quote", async () 
       "the annotation quote was not decorated",
     ).not.toBeNull(),
   );
+});
+
+it("warns when the root .gitignore ignores .linx", async () => {
+  setup({ gitignore: ".linx/\n" });
+  await using screen = await render(host(() => undefined));
+
+  await expect
+    .element(
+      screen.getByText(
+        ".linx/annotations is ignored in this worktree; annotations stay local and will not be committed.",
+      ),
+    )
+    .toBeVisible();
+});
+
+it("decorates the duplicate quote the heading path anchors to", async () => {
+  const duplicated = "# First\n\nshared quote text\n\n# Second\n\nshared quote text\n";
+  const secondStart = duplicated.lastIndexOf("shared quote text");
+  setup({
+    contents: duplicated,
+    sidecar: {
+      version: 1,
+      documentPath: "notes/today.md",
+      annotations: [
+        {
+          id: "annotation-second",
+          body: "Second note",
+          headingPath: ["Second"],
+          approxCharOffset: secondStart,
+          exact: "shared quote text",
+          prefix: "# Second\n\n",
+          suffix: "\n",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    },
+  });
+  let editor: Editor | null = null;
+  await using _screen = await render(
+    host((ready) => {
+      editor = ready;
+    }, duplicated),
+  );
+
+  await vi.waitFor(() => expect(editor).not.toBeNull());
+  await vi.waitFor(() => {
+    const paragraphs = [...document.querySelectorAll(".ProseMirror p")].filter(
+      (paragraph) => paragraph.textContent === "shared quote text",
+    );
+    expect(paragraphs).toHaveLength(2);
+    expect(
+      paragraphs[1]?.querySelector("[data-linx-annotation-id='annotation-second']"),
+    ).not.toBeNull();
+    expect(paragraphs[0]?.querySelector("[data-linx-annotation-id]")).toBeNull();
+  });
+});
+
+it("opens the target of a wiki link through the host's open-file callback", async () => {
+  const linked = "# Guide\n\nSee [[target]].\n";
+  setup({ contents: linked });
+  const onOpenFile = vi.fn();
+  await using screen = await render(
+    <LinxDocPreviewDispatch
+      environmentId={ENVIRONMENT_ID}
+      cwd="/repo"
+      relativePath="notes/today.md"
+      threadRef={THREAD_REF}
+      contents={linked}
+      workspaceMutationId="revision-1"
+      canWriteFiles={true}
+      onPendingChange={vi.fn()}
+      onOpenFile={onOpenFile}
+    />,
+  );
+
+  await vi.waitFor(
+    () => expect(document.querySelector("[data-linx-wikilink='target']")).not.toBeNull(),
+    { timeout: 5_000 },
+  );
+  await userEvent.click(screen.getByText("target"));
+
+  await vi.waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("target.md", undefined));
 });

@@ -52,15 +52,41 @@ const getSceneVersion = (elements: readonly ExcalidrawElementLike[]) =>
 const fingerprintElements = (elements: readonly ExcalidrawElementLike[]) =>
   `${elements.length}:${getSceneVersion(elements)}`;
 
-/** Keys plus cheap descriptors; hashing every embedded image would run on each onChange. */
-const fingerprintFiles = (files: ExcalidrawFilesLike) =>
-  Object.keys(files)
+/**
+ * Only binaries the visible scene actually references matter, and the digest must follow the
+ * bytes: replacing an image with another of the same encoded length is still a change.
+ */
+const referencedFileIds = (elements: readonly ExcalidrawElementLike[]): ReadonlySet<string> => {
+  const ids = new Set<string>();
+  for (const element of elements) {
+    if (element.isDeleted) continue;
+    const fileId = (element as { readonly fileId?: unknown }).fileId;
+    if (typeof fileId === "string" && fileId.length > 0) ids.add(fileId);
+  }
+  return ids;
+};
+
+/** FNV-1a pair over the data URL; a length alone misses equal-length replacements. */
+const fingerprintValue = (value: string): string => {
+  let first = 0x811c9dc5;
+  let second = 0x01000193;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ code, 0x85ebca6b);
+  }
+  return `${(first >>> 0).toString(16)}:${(second >>> 0).toString(16)}`;
+};
+
+const fingerprintFiles = (elements: readonly ExcalidrawElementLike[], files: ExcalidrawFilesLike) =>
+  [...referencedFileIds(elements)]
+    .filter((id) => files[id] !== undefined)
     .sort()
     .map((id) => {
       const file = files[id];
       return file === undefined
         ? id
-        : `${id}:${file.mimeType}:${file.created}:${file.dataURL.length}`;
+        : `${id}:${file.mimeType}:${file.created}:${fingerprintValue(file.dataURL)}`;
     })
     .join("|");
 
@@ -75,7 +101,7 @@ interface SceneFingerprint {
 
 const fingerprintScene = (scene: ExcalidrawSceneInput): SceneFingerprint => ({
   elements: fingerprintElements(scene.elements),
-  files: fingerprintFiles(scene.files),
+  files: fingerprintFiles(scene.elements, scene.files),
   appState: fingerprintAppState(scene.appState),
 });
 
@@ -147,6 +173,7 @@ export type ExcalidrawParseFailureReason =
   | "too_large"
   | "invalid_json"
   | "unsupported_document"
+  | "corrupt"
   | "truncated";
 
 /** A write past the read ceiling would produce a file the app cannot open again. */
@@ -184,6 +211,17 @@ const isExcalidrawElementLike = (value: unknown): value is ExcalidrawElementLike
   Number.isFinite(value.versionNonce) &&
   typeof value.isDeleted === "boolean";
 
+/**
+ * Embedded binaries Excalidraw dereferences by these fields; a malformed entry would throw
+ * inside the editor's `onChange` instead of surfacing as a readable error card.
+ */
+const isExcalidrawBinaryFileLike = (value: unknown): value is ExcalidrawBinaryFileLike =>
+  isRecord(value) &&
+  typeof value.id === "string" &&
+  value.id.length > 0 &&
+  typeof value.mimeType === "string" &&
+  typeof value.dataURL === "string";
+
 /** Never throws: corrupt or oversized files become a structured failure for the error card. */
 export function parseExcalidrawFile(contents: string): ExcalidrawParseResult {
   if (
@@ -204,12 +242,19 @@ export function parseExcalidrawFile(contents: string): ExcalidrawParseResult {
   if (!document.elements.every(isExcalidrawElementLike)) {
     return { ok: false, reason: "unsupported_document" };
   }
+  const filesValue = document.files;
+  if (
+    filesValue !== undefined &&
+    (!isRecord(filesValue) || !Object.values(filesValue).every(isExcalidrawBinaryFileLike))
+  ) {
+    return { ok: false, reason: "corrupt" };
+  }
   const appState = isRecord(document.appState) ? document.appState : {};
   return {
     ok: true,
     scene: {
       elements: document.elements,
-      files: isRecord(document.files) ? (document.files as unknown as ExcalidrawFilesLike) : {},
+      files: isRecord(filesValue) ? (filesValue as unknown as ExcalidrawFilesLike) : {},
       appState: {
         viewBackgroundColor:
           typeof appState.viewBackgroundColor === "string" ? appState.viewBackgroundColor : null,

@@ -22,6 +22,13 @@ export interface LinxDocPreviewProps {
    */
   readonly canWriteFiles: boolean;
   readonly onPendingChange: (relativePath: string, pending: boolean) => void;
+  /** Wiki and document links; the dispatch resolves the target and forwards it to onOpenFile. */
+  readonly onOpenDocumentLink?: (target: {
+    readonly relativePath: string;
+    readonly heading: string | null;
+  }) => void;
+  /** Opens another workspace file; the optional line reveals it, as a heading link requests. */
+  readonly onOpenFile?: (relativePath: string, line?: number) => void;
 }
 
 export interface LinxDocViewDefinition {

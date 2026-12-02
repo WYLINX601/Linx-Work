@@ -338,6 +338,34 @@ describe("file save sessions", () => {
     expect(h.sessions.hasPendingOrConflict(target)).toBe(false);
   });
 
+  it("keeps the conflict open when keep_local cannot reach the disk", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    h.state.writable = false;
+    await expect(h.sessions.resolveConflict(target, "keep_local")).resolves.toBe(false);
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+    expect(h.sessions.getConflict(target)).toMatchObject({ actualSha256: "sha-disk" });
+    expect(h.state.unsaved).toBeNull();
+  });
+
+  it("keeps the conflict open when keep_local is paused by another disk revision", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    await expect(h.sessions.resolveConflict(target, "keep_local")).resolves.toBe(false);
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+    expect(h.sessions.getConflict(target)).not.toBeNull();
+  });
+
   it("adopts the disk revision on reload and drops the local draft", async () => {
     using h = setup();
     h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };

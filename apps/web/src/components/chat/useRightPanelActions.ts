@@ -27,6 +27,8 @@ import {
 import { requestWorkspaceContentFocus, requestWorkspaceFocus } from "../../lib/workspaceFocus";
 import { setActivePreviewTab } from "../../previewStateStore";
 import { isBrowserSettingsReadError } from "../../browser/openFileInPreview";
+import { hasBlockedFileDraft } from "../files/fileSaveSessions";
+import { readLocalApi } from "../../localApi";
 import { addBrowserSurface } from "../preview/addBrowserSurface";
 import { focusActivePanelTerminal, focusTerminal } from "../../lib/terminalFocus";
 import { subscribePreviewAction } from "../preview/previewActionBus";
@@ -171,9 +173,9 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().open(activeThreadRef, "device");
   };
   const addDeviceSurfaceStable = useStableCallback(addDeviceSurface);
-  const openFileSurface = (relativePath: string) => {
+  const openFileSurface = (relativePath: string, line?: number) => {
     if (!activeThreadRef || !activeProject) return;
-    useRightPanelStore.getState().openFile(activeThreadRef, relativePath);
+    useRightPanelStore.getState().openFile(activeThreadRef, relativePath, line);
   };
   const openFileSurfaceStable = useStableCallback(openFileSurface);
   const closePreviewPanel = () => {
@@ -209,7 +211,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     }
   };
   const togglePreviewPanelStable = useStableCallback(togglePreviewPanel);
-  const activateRightPanelSurface = (surface: RightPanelSurface) => {
+  const activateRightPanelSurfaceNow = (surface: RightPanelSurface) => {
     if (!activeThreadRef) return;
     useRightPanelStore.getState().activateSurface(activeThreadRef, surface.id);
     if (surface.kind === "preview" && surface.resourceId) {
@@ -235,6 +237,44 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     if (surface.kind === "diff" && !diffOpen) {
       onDiffPanelOpen?.();
     }
+  };
+  const activateRightPanelSurface = (surface: RightPanelSurface) => {
+    if (!activeThreadRef) return;
+    const activeFile = activeRightPanelSurface;
+    // SPEC §7.4: a protected block keeps its raw draft out of the save session, so leaving the
+    // tab is the last moment the user can be told the change is not on disk.
+    if (
+      activeFile?.kind === "file" &&
+      activeFile.id !== surface.id &&
+      activeFile.attachment === undefined &&
+      activeProjectCwd !== null
+    ) {
+      const blocked = hasBlockedFileDraft({
+        environmentId: activeThreadRef.environmentId,
+        cwd: activeProjectCwd,
+        relativePath: activeFile.relativePath,
+      });
+      const localApi = blocked ? readLocalApi() : undefined;
+      if (localApi !== undefined) {
+        void localApi.dialogs
+          .confirm(
+            m(
+              msg(
+                "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
+              ),
+            ),
+            { variant: "destructive" },
+          )
+          .then(
+            (confirmed) => {
+              if (confirmed) activateRightPanelSurfaceNow(surface);
+            },
+            () => undefined,
+          );
+        return;
+      }
+    }
+    activateRightPanelSurfaceNow(surface);
   };
   const activateRightPanelSurfaceStable = useStableCallback(activateRightPanelSurface);
   const toggleRightPanel = () => {

@@ -320,6 +320,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     target: FileSaveTarget,
     resolution: FileConflictResolution,
     copyPath?: string,
+    diskRevision?: FileServerRevision | null,
   ): Promise<boolean> => {
     const key = fileSaveKey(target);
     const session = sessions.get(key);
@@ -327,8 +328,12 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     if (session === undefined) return Promise.resolve(false);
     if (resolution === "reload_disk") {
       // An explicit reload also drops a draft the probe flagged, even when the
-      // write itself never reached the server to record a conflict.
-      const server = revisionFromServer(deps.readServerRevision(target));
+      // write itself never reached the server to record a conflict. A caller that
+      // just read the disk passes those bytes so the adopted revision is the one
+      // the user actually saw, including a file deleted outside the app.
+      const server = revisionFromServer(
+        diskRevision === undefined ? deps.readServerRevision(target) : diskRevision,
+      );
       deps.discardUnsaved(target);
       session.revision = server.revision;
       session.revisionKnown = server.known;
@@ -353,8 +358,19 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         session.coordinator.resume();
         notifyConflict(key, null);
         return session.coordinator.flush().then((outcome) => {
-          if (outcome !== "paused") retireIfIdle(key, session);
-          return outcome !== "paused";
+          if (outcome === "saved") {
+            retireIfIdle(key, session);
+            return true;
+          }
+          // The write never settled (`unavailable`) or hit another disk revision
+          // (`paused`). Only a confirmed save resolves a conflict; otherwise the
+          // dialog stays open over the still-pending draft.
+          if (session.revision.conflict === null) {
+            session.revision = { ...session.revision, conflict };
+            notifyConflict(key, conflict);
+          }
+          if (outcome === "unavailable") session.coordinator.pause("unavailable");
+          return false;
         });
       }
       case "save_copy": {
@@ -547,8 +563,9 @@ export function resolveConflict(
   target: FileSaveTarget,
   resolution: FileConflictResolution,
   copyPath?: string,
+  diskRevision?: FileServerRevision | null,
 ): Promise<boolean> {
-  return fileSaveSessions.resolveConflict(target, resolution, copyPath);
+  return fileSaveSessions.resolveConflict(target, resolution, copyPath, diskRevision);
 }
 
 /** Writes the session's newest draft now and resolves once it settles. */
