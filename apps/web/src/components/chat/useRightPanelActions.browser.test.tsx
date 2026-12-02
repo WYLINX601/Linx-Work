@@ -137,6 +137,34 @@ it("confirms a blocked draft before opening the diff surface", async () => {
   open.mockRestore();
 });
 
+it("confirms a blocked draft before opening a chat attachment", async () => {
+  mocks.hasBlockedDraft.mockReturnValue(true);
+  mocks.confirm.mockClear();
+  mocks.confirm.mockImplementation(async () => false);
+  const openAttachment = vi.spyOn(useRightPanelStore.getState(), "openAttachment");
+  openAttachment.mockClear();
+  let actions: ReturnType<typeof useRightPanelActions> | null = null;
+  const Harness = actionsFor((ready) => {
+    actions = ready;
+  });
+  await using _screen = await render(<Harness />, { router: false });
+
+  await act(async () => {
+    actions?.openAttachmentSurfaceStable({ id: "attachment-1", name: "image.png" } as never);
+  });
+
+  // Opening an attachment replaces the file surface, so a blocked draft must ask first.
+  expect(mocks.confirm).toHaveBeenCalledTimes(1);
+  expect(openAttachment).not.toHaveBeenCalled();
+
+  mocks.confirm.mockImplementation(async () => true);
+  await act(async () => {
+    actions?.openAttachmentSurfaceStable({ id: "attachment-1", name: "image.png" } as never);
+  });
+  expect(openAttachment).toHaveBeenCalledTimes(1);
+  openAttachment.mockRestore();
+});
+
 it("opens a surface without a prompt when no draft is blocked", async () => {
   mocks.hasBlockedDraft.mockReturnValue(false);
   mocks.confirm.mockClear();

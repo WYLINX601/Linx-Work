@@ -187,6 +187,10 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     ) {
       return;
     }
+    // A protected-block draft is waiting for its surface to reopen. Retiring the
+    // session would drop the baseline revision the repair must be saved against, so
+    // the reopened editor would overwrite an external disk change without a conflict.
+    if (blockedDrafts.has(key)) return;
     notifyConflict(key, null);
     if (sessions.get(key) === session) sessions.delete(key);
     stopWatchingWritable(session);

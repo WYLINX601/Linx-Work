@@ -12,6 +12,8 @@ export interface WikiLinkOptions {
   getSuggestions: (() => ReadonlyArray<string>) | null;
   /** Headings of the current document, offered after `[[#` or `[[path#`. */
   getHeadings: (() => ReadonlyArray<string>) | null;
+  /** The current document's relative path, for `[[path#` completions. */
+  getCurrentPath: (() => string | null) | null;
 }
 
 export interface WikiLinkSuggestion {
@@ -21,19 +23,21 @@ export interface WikiLinkSuggestion {
 
 /**
  * File completions for `[[`, heading completions for `[[#fragment`, and
- * `path#fragment` completions (the current document's headings stand in for the
- * target document's; the workspace read that would list another file's headings
- * is not available while the suggestion popup is open).
+ * `path#fragment` completions when `path` names the current document. Another
+ * file's headings are not loaded while the popup is open, so a cross-file
+ * `[[other#` offers nothing rather than a wrong `[[other#CurrentHeading]]`.
  */
 export function wikiLinkSuggestions(
   rawQuery: string,
   files: ReadonlyArray<string>,
   headings: ReadonlyArray<string>,
+  currentPath: string | null = null,
 ): WikiLinkSuggestion[] {
   const query = rawQuery.trim();
   const hash = query.indexOf("#");
   if (hash !== -1) {
     const path = query.slice(0, hash);
+    if (path.length > 0 && normalizeWikiPath(path) !== normalizeWikiPath(currentPath)) return [];
     const fragment = query
       .slice(hash + 1)
       .trim()
@@ -51,6 +55,11 @@ export function wikiLinkSuggestions(
     .map((file) => ({ label: file, target: file }));
 }
 
+function normalizeWikiPath(path: string | null): string {
+  if (path === null) return "";
+  return path.replace(/^\.\//u, "").replace(/\/+$/u, "");
+}
+
 const WIKI_LINK_SUGGESTIONS_KEY = new PluginKey("linxWikiLinkSuggestions");
 
 /**
@@ -65,7 +74,12 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
   selectable: true,
 
   addOptions() {
-    return { onOpen: null, getSuggestions: null, getHeadings: null };
+    return {
+      onOpen: null,
+      getSuggestions: null,
+      getHeadings: null,
+      getCurrentPath: null,
+    };
   },
 
   addAttributes() {
@@ -111,6 +125,7 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
   addProseMirrorPlugins() {
     const getSuggestions = this.options.getSuggestions;
     const getHeadings = this.options.getHeadings;
+    const getCurrentPath = this.options.getCurrentPath;
     const editor = this.editor;
     if (getSuggestions === null) return [];
     return [
@@ -133,6 +148,7 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
               rawQuery,
               getSuggestions(),
               getHeadings?.() ?? [],
+              getCurrentPath?.() ?? null,
             ).slice(0, 8);
             if (suggestions.length === 0) return null;
 

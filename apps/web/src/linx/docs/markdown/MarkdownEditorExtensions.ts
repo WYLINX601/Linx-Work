@@ -15,6 +15,7 @@ import { MermaidNode } from "./nodes/MermaidNode";
 import { ObsidianCommentNode } from "./nodes/ObsidianCommentNode";
 import { OpaqueBlockNode } from "./nodes/OpaqueBlockNode";
 import { ProtectedBlockNode } from "./nodes/ProtectedBlockNode";
+import { ReferenceLinkNode } from "./nodes/ReferenceLinkNode";
 import { WikiLinkNode } from "./nodes/WikiLinkNode";
 import { MarkdownReadonlyBlockGuard } from "./MarkdownReadonlyBlockGuard";
 
@@ -26,6 +27,8 @@ export interface MarkdownEditorExtensionOptions {
   readonly onOpenWikiLink?: ((target: string) => void) | null;
   readonly getWikiSuggestions?: (() => ReadonlyArray<string>) | null;
   readonly getWikiHeadings?: (() => ReadonlyArray<string>) | null;
+  /** The document's relative path, so `[[path#` only offers its own headings for itself. */
+  readonly getWikiCurrentPath?: (() => string | null) | null;
 }
 
 export function createMarkdownEditorExtensions(
@@ -53,7 +56,9 @@ export function createMarkdownEditorExtensions(
       onOpen: options.onOpenWikiLink ?? null,
       getSuggestions: options.getWikiSuggestions ?? null,
       getHeadings: options.getWikiHeadings ?? null,
+      getCurrentPath: options.getWikiCurrentPath ?? null,
     }),
+    ReferenceLinkNode,
     FootnoteDefinitionNode,
     FootnoteReferenceNode,
     HighlightMark,

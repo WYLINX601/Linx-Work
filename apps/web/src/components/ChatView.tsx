@@ -1679,13 +1679,6 @@ export default function ChatView(props: ChatViewProps) {
     }
   };
   const downloadFileAttachmentStable = useStableCallback(downloadFileAttachment);
-  const openFileAttachment = (attachment: ChatFileAttachment) => {
-    if (activeThreadRef) {
-      useRightPanelStore.getState().openAttachment(activeThreadRef, attachment);
-      return;
-    }
-  };
-  const openFileAttachmentStable = useStableCallback(openFileAttachment);
   const { timelineAttachmentUrlById } = useAttachmentPreviewHandoff({
     environmentId,
     threadId,
@@ -2594,6 +2587,7 @@ export default function ChatView(props: ChatViewProps) {
     duplicateBrowserSurfaceStable,
     moveRightPanelSurfaceStable,
     onOpenToolDiffStable,
+    openAttachmentSurfaceStable,
     openChangesFromThreadPanelStable,
     openFileSurfaceStable,
     toggleRightPanelMaximizedStable,
@@ -3432,7 +3426,7 @@ export default function ChatView(props: ChatViewProps) {
           <GuestPendingMessages
             threadRef={scopeThreadRef(activeThread.environmentId, activeThread.id)}
             onImageExpand={onExpandTimelineImageStable}
-            onFileOpen={openFileAttachmentStable}
+            onFileOpen={openAttachmentSurfaceStable}
           />
         ) : null}
         {hasQueuedTurns ? queuedRunsControl : null}
@@ -3790,7 +3784,7 @@ export default function ChatView(props: ChatViewProps) {
                   onSendAppMessage={sendAppMessageStable}
                   isRevertingCheckpoint={isRevertingCheckpoint}
                   onImageExpand={onExpandTimelineImageStable}
-                  onFileOpen={openFileAttachmentStable}
+                  onFileOpen={openAttachmentSurfaceStable}
                   onFileDownload={downloadFileAttachmentStable}
                   markdownCwd={gitCwd ?? undefined}
                   resolvedTheme={resolvedTheme}
@@ -4070,7 +4064,7 @@ export default function ChatView(props: ChatViewProps) {
                                 scheduleComposerFocus={scheduleComposerFocusStable}
                                 setThreadError={setThreadError}
                                 onExpandImage={onExpandTimelineImageStable}
-                                onFileOpen={openFileAttachmentStable}
+                                onFileOpen={openAttachmentSurfaceStable}
                                 editingQueuedAttachments={queuedRunEdit.editingAttachments}
                                 removedEditingQueuedAttachments={
                                   queuedRunEdit.removedEditingAttachments

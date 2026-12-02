@@ -40,6 +40,7 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
 import { openDeviceSetupDialog } from "./ChatOverlayHosts";
 import { blockedDraftTargetForSurfaceChange } from "./rightPanelBlockedDraft";
 import { previewEnvironment } from "../../state/preview";
+import type { ChatFileAttachment } from "../../types";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 interface RightPanelActionsInput {
@@ -265,6 +266,16 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     );
   };
   const openFileSurfaceStable = useStableCallback(openFileSurface);
+  const openAttachmentSurface = (attachment: ChatFileAttachment) => {
+    if (!activeThreadRef) return;
+    const threadRef = activeThreadRef;
+    // Opening a chat attachment leaves the current file surface (and therefore any
+    // blocked protected-block draft) just like any other surface switch.
+    switchSurface(threadRef.environmentId, () => {
+      useRightPanelStore.getState().openAttachment(threadRef, attachment);
+    });
+  };
+  const openAttachmentSurfaceStable = useStableCallback(openAttachmentSurface);
   const closePreviewPanel = () => {
     if (activeThreadRef) {
       if (activeRightPanelSurface?.kind === "preview" && activeRightPanelSurface.resourceId) {
@@ -468,6 +479,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     moveRightPanelSurfaceStable,
     onOpenToolDiffStable,
     onToggleDiffStable,
+    openAttachmentSurfaceStable,
     openChangesFromThreadPanelStable,
     openFileSurfaceStable,
     toggleRightPanelMaximizedStable,

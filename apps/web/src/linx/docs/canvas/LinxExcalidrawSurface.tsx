@@ -51,9 +51,23 @@ const LazyExcalidraw = lazy(async () => {
 
 const RAW_PREVIEW_LIMIT = 200_000;
 
+/** Used once the editor is mounted; Excalidraw reads `initialData` only at mount. */
+const MOUNTED_SCENE_INITIAL_DATA = {
+  elements: [] as readonly ExcalidrawElement[],
+  appState: { viewBackgroundColor: "#ffffff", gridSize: 20 },
+  files: {} as BinaryFiles,
+  scrollToContent: false,
+};
+
 export interface LinxExcalidrawSurfaceProps extends LinxDocPreviewProps {
   /** Hosts that need the editor instance (tests, future toolbars) can observe it here. */
   readonly onApiReady?: (api: ExcalidrawImperativeAPI) => void;
+  /**
+   * The digest read together with `contents` by a host that adopted a disk
+   * revision. It is authoritative for those bytes while a refresh could still
+   * leave the regular query cache naming another revision.
+   */
+  readonly documentSha256?: string | null;
 }
 
 type SnapshotStatus =
@@ -218,6 +232,7 @@ export function LinxExcalidrawSurface({
   canWriteFiles,
   onPendingChange,
   onApiReady,
+  documentSha256,
 }: LinxExcalidrawSurfaceProps) {
   const [guard] = useState(createSceneChangeGuard);
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
@@ -291,8 +306,15 @@ export function LinxExcalidrawSurface({
   const documentRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes an external clean disk revision into the mounted Excalidraw instance, which owns its scene outside React.
   useEffect(() => {
-    const revision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
+    const queryRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
     const contentsChanged = contents !== lastContentsRef.current;
+    // An adopting host passes the digest read with these exact bytes. It wins over
+    // the query cache, which a concurrent refresh may already have moved to a newer
+    // revision; pairing those bytes with the newer digest would corrupt the session.
+    const revision =
+      contentsChanged && documentSha256 !== undefined && documentSha256 !== null
+        ? documentSha256
+        : queryRevision;
     const revisionChanged = revision !== null && revision !== baseShaRef.current;
     if (!contentsChanged && !revisionChanged) return;
     if (pendingRef.current || writeBlockedRef.current) {
@@ -344,7 +366,7 @@ export function LinxExcalidrawSurface({
       );
     }
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- documentRevision is read during render only so a digest-only external change reruns this sync effect.
-  }, [contents, documentRevision, api, guard, environmentId, cwd, relativePath]);
+  }, [contents, documentRevision, documentSha256, api, guard, environmentId, cwd, relativePath]);
 
   // A blocked oversized draft must stop guarding once the surface is gone.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the external blocked-draft registry entry when this surface unmounts.
@@ -390,7 +412,11 @@ export function LinxExcalidrawSurface({
     }
   };
 
-  if (!parsed.ok) {
+  // A mounted editor that holds unsaved changes keeps its scene even when the
+  // external read arrives corrupt or truncated: replacing it with an error card
+  // would discard the only copy of the draft. A mounted Excalidraw ignores
+  // initialData changes, so the placeholder below cannot replace its scene.
+  if (!parsed.ok && (api === null || !(pendingChanges || writeBlocked))) {
     return (
       <CanvasErrorCard
         reason={parsed.reason}
@@ -402,15 +428,17 @@ export function LinxExcalidrawSurface({
     );
   }
 
-  const initialData = {
-    elements: parsed.scene.elements as readonly ExcalidrawElement[],
-    appState: {
-      viewBackgroundColor: parsed.scene.appState.viewBackgroundColor ?? "#ffffff",
-      gridSize: parsed.scene.appState.gridSize ?? 20,
-    },
-    files: parsed.scene.files as unknown as BinaryFiles,
-    scrollToContent: false,
-  };
+  const initialData = parsed.ok
+    ? {
+        elements: parsed.scene.elements as readonly ExcalidrawElement[],
+        appState: {
+          viewBackgroundColor: parsed.scene.appState.viewBackgroundColor ?? "#ffffff",
+          gridSize: parsed.scene.appState.gridSize ?? 20,
+        },
+        files: parsed.scene.files as unknown as BinaryFiles,
+        scrollToContent: false,
+      }
+    : MOUNTED_SCENE_INITIAL_DATA;
 
   return (
     <div className="flex h-full w-full flex-col">

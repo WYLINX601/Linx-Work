@@ -309,6 +309,33 @@ describe("repairProtectedRanges", () => {
     expect(repaired.text).toContain("trailing");
   });
 
+  it("reports an END marker sharing its line with trailing body instead of inserting a duplicate", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const current = source.replace("<!-- AGENTS:END -->", "<!-- AGENTS:END --> 尾巴");
+    const repaired = repairProtectedRanges(base(), current);
+
+    // The trailing bytes are outside the block; replacing the boundary would delete
+    // them and leave the original END marker behind as a duplicate.
+    expect(repaired.repaired).toEqual([]);
+    expect(repaired.unresolved).toEqual(["AGENTS"]);
+    expect(repaired.text).toBe(current);
+    expect(repaired.text.match(/<!-- AGENTS:END -->/gu)).toHaveLength(1);
+    expect(repaired.text).toContain("尾巴");
+  });
+
+  it("reports a START marker sharing its line with leading body instead of deleting it", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const current = source.replace("<!-- AGENTS:START -->", "前缀 <!-- AGENTS:START -->");
+    const repaired = repairProtectedRanges(base(), current);
+
+    // The leading text is outside the block; a whole-line replacement would erase it.
+    expect(repaired.repaired).toEqual([]);
+    expect(repaired.unresolved).toEqual(["AGENTS"]);
+    expect(repaired.text).toBe(current);
+    expect(repaired.text).toContain("前缀");
+    expect(repaired.text.match(/<!-- AGENTS:START -->/gu)).toHaveLength(1);
+  });
+
   it("restores a missing START from its complete surviving inner suffix", () => {
     const source = [
       "# Doc",

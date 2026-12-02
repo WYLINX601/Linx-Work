@@ -201,6 +201,10 @@ function repairReplacement(
     if (closing !== null) {
       return { start: opening.start, end: closing.end, text: violation.baseRaw };
     }
+    // An END marker still exists, but shares its line with bytes outside the block
+    // (`<!-- name:END --> trailing`). Its real boundary is unknowable: falling back
+    // to the inner lines would insert a second END and leave the first one behind.
+    if (markerLineExists(currentText, violation.name, "END")) return null;
     // The END marker is gone. End the repair at the last surviving inner line that
     // provably belongs to this block: everything after it, including lines the user
     // wrote after the block, stays untouched.
@@ -210,6 +214,11 @@ function repairReplacement(
     }
     return null;
   }
+
+  // A START marker that shares its line with leading body text (`prefix <!-- name:START -->`)
+  // is not a boundary: replacing that whole line would delete the user's text. The same
+  // applies to the missing-START path below, which would otherwise insert a second START.
+  if (markerLineExists(currentText, violation.name, "START")) return null;
 
   // The START marker is gone but an END marker may still mark the block's tail.
   // Rewind only to the first inner line when the block's complete inner content
@@ -250,8 +259,7 @@ function findMarkerLine(
   from = 0,
   tolerant = false,
 ): LineMarker | null {
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const pattern = tolerant ? new RegExp(`<!--\\s*${escaped}\\s*:\\s*${kind}\\s*-->`, "u") : null;
+  const pattern = tolerant ? markerPattern(name, kind) : null;
   let offset = Math.max(0, from);
   while (offset <= text.length) {
     const newline = text.indexOf("\n", offset);
@@ -264,14 +272,16 @@ function findMarkerLine(
     if (pattern !== null) {
       const inline = pattern.exec(line);
       if (inline !== null) {
+        const before = line.slice(0, inline.index);
+        const after = line.slice(inline.index + inline[0].length);
         // An END marker sharing its line with body text is not a boundary: the
-        // trailing bytes belong to the surrounding document, and replacing the
-        // whole line would delete them. Stop here instead of trusting a later
-        // same-name marker beyond the ambiguous one.
+        // trailing bytes belong outside the block. A START marker with leading
+        // text is equally ambiguous. Stop instead of trusting a later same-name
+        // marker beyond the ambiguous one.
         if (kind === "END") {
-          const before = line.slice(0, inline.index);
-          const after = line.slice(inline.index + inline[0].length);
           if (before.trim().length > 0 || after.trim().length > 0) return null;
+        } else if (before.trim().length > 0) {
+          return null;
         }
         return { start: offset, end };
       }
@@ -280,6 +290,26 @@ function findMarkerLine(
     offset = newline + 1;
   }
   return null;
+}
+
+function markerPattern(name: string, kind: "START" | "END"): RegExp {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  return new RegExp(`<!--\\s*${escaped}\\s*:\\s*${kind}\\s*-->`, "u");
+}
+
+/** Whether a marker for this name and kind appears on any line, whatever surrounds it. */
+function markerLineExists(text: string, name: string, kind: "START" | "END"): boolean {
+  const pattern = markerPattern(name, kind);
+  let offset = 0;
+  while (offset <= text.length) {
+    const newline = text.indexOf("\n", offset);
+    const end = newline === -1 ? text.length : newline;
+    const line = text.slice(offset, end).replace(/\r$/u, "");
+    if (pattern.test(line)) return true;
+    if (newline === -1) break;
+    offset = newline + 1;
+  }
+  return false;
 }
 
 /**

@@ -225,6 +225,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const getWikiHeadings = useStableCallback(() =>
     baseDocument.headings.map((heading) => heading.text),
   );
+  const getWikiCurrentPath = useStableCallback(() => relativePath);
 
   const [extensions] = useState(() =>
     createMarkdownEditorExtensions({
@@ -239,6 +240,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       onOpenWikiLink: handleWikiLinkOpen,
       getWikiSuggestions,
       getWikiHeadings,
+      getWikiCurrentPath,
     }),
   );
 

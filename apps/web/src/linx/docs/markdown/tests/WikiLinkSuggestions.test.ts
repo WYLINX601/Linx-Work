@@ -12,10 +12,19 @@ describe("wikiLinkSuggestions", () => {
     ]);
   });
 
-  it("keeps the target path in path#fragment suggestions", () => {
-    expect(wikiLinkSuggestions("notes/today.md#guide", FILES, HEADINGS)).toEqual([
+  it("suggests current headings for a path that names the current document", () => {
+    expect(wikiLinkSuggestions("notes/today.md#guide", FILES, HEADINGS, "notes/today.md")).toEqual([
       { label: "notes/today.md#Guide", target: "notes/today.md#Guide" },
     ]);
+  });
+
+  it("does not offer the current document's headings for another file's path", () => {
+    // Headings of another file are not loaded while this popup is open; offering the
+    // current document's headings would build a wrong target such as `[[other#Guide]]`.
+    expect(wikiLinkSuggestions("notes/目标.md#guide", FILES, HEADINGS, "notes/today.md")).toEqual(
+      [],
+    );
+    expect(wikiLinkSuggestions("notes/目标.md#guide", FILES, HEADINGS)).toEqual([]);
   });
 
   it("keeps file suggestions when the query carries no fragment", () => {

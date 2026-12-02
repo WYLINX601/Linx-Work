@@ -52,7 +52,9 @@ vi.mock("~/components/files/projectFilesQueryState", () => ({
 }));
 
 vi.mock("../LinxExcalidrawSurface", () => ({
-  LinxExcalidrawSurface: () => <div data-linx-canvas-surface />,
+  LinxExcalidrawSurface: (props: { readonly documentSha256?: string | null }) => (
+    <div data-linx-canvas-surface data-document-sha={props.documentSha256 ?? ""} />
+  ),
 }));
 
 vi.mock("../../markdown/FileRevisionConflictDialog", () => ({
@@ -104,14 +106,14 @@ function setup() {
   };
 }
 
-function host() {
+function host(contents = "") {
   return (
     <LinxExcalidrawDocumentHost
       environmentId={ENVIRONMENT_ID}
       cwd="/workspace"
       relativePath="diagrams/flow.excalidraw"
       threadRef={THREAD_REF}
-      contents=""
+      contents={contents}
       workspaceMutationId={null}
       canWriteFiles
       onPendingChange={() => undefined}
@@ -180,6 +182,13 @@ it("adopts the exact disk revision the dialog just read", async () => {
     "diagrams/flow.excalidraw",
   );
   expect(mocks.setProjectFileQueryData).not.toHaveBeenCalled();
+
+  // Once the preview shows the adopted bytes, the surface gets the digest that was
+  // read with them, not whatever a later query refresh reports.
+  await screen.rerender(host("disk\n"));
+  expect(
+    screen.container.querySelector("[data-linx-canvas-surface]")?.getAttribute("data-document-sha"),
+  ).toBe("c".repeat(64));
 });
 
 it("keeps the conflict dialog open when keep_local cannot write", async () => {

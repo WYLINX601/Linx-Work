@@ -168,12 +168,12 @@ function setup() {
   useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
 }
 
-async function renderSurface(
+function surfaceElement(
   contents: string,
   onApiReady?: (api: ExcalidrawImperativeAPI) => void,
-  options: { readonly truncated?: boolean } = {},
+  options: { readonly truncated?: boolean; readonly documentSha256?: string | null } = {},
 ) {
-  return render(
+  return (
     <div style={{ height: 600 }}>
       <LinxExcalidrawSurface
         environmentId={ENVIRONMENT_ID}
@@ -185,11 +185,21 @@ async function renderSurface(
         canWriteFiles
         onPendingChange={() => undefined}
         {...(options.truncated === true ? { truncated: true } : {})}
+        {...(options.documentSha256 === undefined
+          ? {}
+          : { documentSha256: options.documentSha256 })}
         {...(onApiReady === undefined ? {} : { onApiReady })}
       />
-    </div>,
-    { router: false },
+    </div>
   );
+}
+
+async function renderSurface(
+  contents: string,
+  onApiReady?: (api: ExcalidrawImperativeAPI) => void,
+  options: { readonly truncated?: boolean; readonly documentSha256?: string | null } = {},
+) {
+  return render(surfaceElement(contents, onApiReady, options), { router: false });
 }
 
 it("keeps the editor bundle unloaded and shows a structured error card for a corrupt file", async () => {
@@ -326,6 +336,72 @@ it("refuses to write a scene larger than the 10 MiB read ceiling", async () => {
     .element();
   expect(snapshotButton.hasAttribute("disabled")).toBe(true);
   expect(mocks.uploadPendingAttachment).not.toHaveBeenCalled();
+});
+
+it("pairs an adopted disk revision with the digest read from the same bytes", async () => {
+  setup();
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({ sha256: "a".repeat(64) });
+  const onApiReady = vi.fn();
+  await using screen = await renderSurface(initialContents, onApiReady);
+  await vi.waitFor(() => expect(onApiReady).toHaveBeenCalled(), { timeout: 5_000 });
+
+  const adoptedContents = serializeExcalidrawScene({
+    elements: [rectangle()],
+    files: {},
+    appState: { viewBackgroundColor: "#ffffff", gridSize: null },
+  });
+  // The regular cache already reports a newer revision C while the host adopts B:
+  // the digest handed over with these bytes must win for the session baseline.
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({ sha256: "c".repeat(64) });
+  await screen.rerender(
+    surfaceElement(adoptedContents, undefined, { documentSha256: "b".repeat(64) }),
+  );
+
+  const target = {
+    environmentId: ENVIRONMENT_ID,
+    cwd: "/workspace",
+    relativePath: "diagrams/flow.excalidraw",
+  };
+  await vi.waitFor(() =>
+    expect(mocks.syncExternalCleanRevision).toHaveBeenCalledWith(target, {
+      contents: adoptedContents,
+      sha256: "b".repeat(64),
+    }),
+  );
+  expect(mocks.syncExternalCleanRevision).not.toHaveBeenCalledWith(expect.anything(), {
+    contents: adoptedContents,
+    sha256: "c".repeat(64),
+  });
+});
+
+it("keeps a mounted editor and its oversized draft when the disk bytes become corrupt", async () => {
+  setup();
+  mocks.serializeOverride = () => "x".repeat(10 * 1024 * 1024 + 1);
+  let api: ExcalidrawImperativeAPI | null = null;
+
+  await using screen = await renderSurface(initialContents, (ready) => {
+    api = ready;
+  });
+  await vi.waitFor(() => expect(api).not.toBeNull(), { timeout: 5_000 });
+  const excalidraw = api as ExcalidrawImperativeAPI | null;
+  if (excalidraw === null) throw new Error("expected the Excalidraw API");
+  await act(async () => {
+    excalidraw.updateScene({ elements: [rectangle()] });
+  });
+  await vi.waitFor(() =>
+    expect(screen.container.querySelector("[data-linx-canvas-write-error]")).not.toBeNull(),
+  );
+
+  await screen.rerender(surfaceElement("{not json"));
+  await act(async () => {});
+  expect(screen.container.querySelector(".excalidraw")).not.toBeNull();
+  expect(screen.container.querySelector("[role='alert']")).toBeNull();
+
+  await screen.rerender(surfaceElement("{not json", undefined, { truncated: true }));
+  await act(async () => {});
+  expect(screen.container.querySelector(".excalidraw")).not.toBeNull();
+  expect(screen.container.querySelector("[data-linx-canvas-error]")).toBeNull();
+  expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
 });
 
 it("keeps the editor closed when the read was truncated at the byte ceiling", async () => {

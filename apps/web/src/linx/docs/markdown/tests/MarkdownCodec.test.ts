@@ -270,6 +270,76 @@ describe("editor block patches", () => {
     expect(serialized).toBe(source.replace("- [ ] 子任务待办", "- [x] 子任务待办"));
   });
 
+  it("indents nested content by the parent ordered marker so one list survives", () => {
+    const source = ["10. [ ] 父任务", "    - 子项", "11. [ ] 后续", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    const firstItem = taskList?.content?.[0];
+    if (taskList === undefined || firstItem === undefined) {
+      throw new Error("Source has no ordered task list");
+    }
+    const [firstParagraph, ...rest] = firstItem.content ?? [];
+    if (firstParagraph === undefined) throw new Error("Task item has no paragraph");
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [
+              {
+                ...firstItem,
+                content: [
+                  { ...firstParagraph, content: [{ type: "text", text: "父任务已改" }] },
+                  ...rest,
+                ],
+              },
+              ...(taskList.content ?? []).slice(1),
+            ],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe(source.replace("父任务", "父任务已改"));
+    // Four spaces keep the nested item inside item 10 instead of starting a third list.
+    expect(serialized).toContain("\n    - 子项\n");
+  });
+
+  it("keeps reference-style links and images inside an edited paragraph", () => {
+    const source = [
+      "开头 [全引用][ref] 与 [折叠][] 还有 [短引用] 以及 ![图片][img] 结尾。",
+      "",
+      "[ref]: https://example.com",
+      "[折叠]: https://example.com/fold",
+      "[短引用]: https://example.com/short",
+      "[img]: image.png",
+      "",
+    ].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const paragraph = content[0];
+    const first = paragraph?.content?.[0];
+    if (paragraph === undefined || first === undefined) {
+      throw new Error("Source has no leading paragraph");
+    }
+    const edited = content.map((node) =>
+      node === paragraph
+        ? {
+            ...node,
+            content: [{ ...first, text: "开头已改 " }, ...(paragraph.content ?? []).slice(1)],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe(source.replace("开头 ", "开头已改 "));
+    for (const reference of ["[全引用][ref]", "[折叠][]", "[短引用]", "![图片][img]"]) {
+      expect(serialized).toContain(reference);
+    }
+  });
+
   it("refuses to serialize a changed protected block", () => {
     const document = parseMarkdownDocument(markdownSample("agents-controlled").markdown);
     const { content, baseNodes } = buildMarkdownEditorContent(document);

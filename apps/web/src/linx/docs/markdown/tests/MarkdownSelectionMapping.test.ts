@@ -5,7 +5,10 @@ import { describe, expect, it } from "vite-plus/test";
 import { buildMarkdownEditorContent, serializeMarkdownEditorContent } from "../MarkdownCodec";
 import { parseMarkdownDocument } from "../MarkdownDocument";
 import { createMarkdownEditorExtensions } from "../MarkdownEditorExtensions";
-import { markdownSourceRangeForEditorSelection } from "../MarkdownSelectionMapping";
+import {
+  markdownSourceRangeForEditorSelection,
+  visibleTextRanges,
+} from "../MarkdownSelectionMapping";
 
 function setup(source: string) {
   const document = parseMarkdownDocument(source);
@@ -91,6 +94,12 @@ describe("markdownSourceRangeForEditorSelection", () => {
       start: source.lastIndexOf("same"),
       end: source.lastIndexOf("same") + "same".length,
     });
+  });
+
+  it("maps an unterminated fence body when the file ends without a trailing newline", () => {
+    const source = "```\n代码";
+
+    expect(visibleTextRanges(source)).toEqual([{ start: 4, end: source.length }]);
   });
 
   it("maps a selection inside a fenced code block to its source body", () => {

@@ -279,6 +279,23 @@ describe("file save sessions", () => {
     expect(h.persist).not.toHaveBeenCalled();
   });
 
+  it("keeps the baseline revision while a blocked draft waits for a reopen", async () => {
+    using h = setup();
+    h.sessions.setBlockedDraft(target, "blocked raw draft");
+    const release = h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    release();
+    await vi.runAllTimersAsync();
+
+    // The file changed on disk while the tab was closed. A retired session would
+    // recreate its baseline from the new revision and silently overwrite it.
+    h.state.server = { contents: "external", sha256: "sha-disk", exists: true };
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "repaired draft");
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(h.writes()).toEqual([[target, "repaired draft", "sha-base"]]);
+  });
+
   it("anchors required saves on the server-confirmed revision", async () => {
     using h = setup();
     h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });

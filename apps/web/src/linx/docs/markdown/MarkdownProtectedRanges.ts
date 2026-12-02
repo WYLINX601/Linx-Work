@@ -4,6 +4,7 @@
  * markers inside documentation never become protected ranges.
  */
 import type { Root } from "mdast";
+import remarkFrontmatter from "remark-frontmatter";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
@@ -16,7 +17,9 @@ export interface MarkdownProtectedRange {
   readonly end: number;
 }
 
-const MARKDOWN_PROCESSOR = unified().use(remarkParse);
+// The same syntax the source map parses with: YAML frontmatter is one node, so a
+// fence inside a literal block can never open a code block that swallows the body.
+const MARKDOWN_PROCESSOR = unified().use(remarkParse).use(remarkFrontmatter, ["yaml"]);
 const CONTROLLED_MARKER = /^ {0,3}<!--\s*([A-Za-z][A-Za-z0-9_.-]*)\s*:(START|END)\s*-->\s*$/u;
 
 interface SourceLine {
@@ -64,16 +67,13 @@ interface PositionedNode {
   readonly children?: ReadonlyArray<PositionedNode>;
 }
 
-const ANY_FENCE = /^ {0,3}(`{3,}|~{3,})/mu;
-
 /**
- * The 1-based lines the CommonMark parser assigns to code blocks. A lexical
- * fence flag mis-handles a fence inside a list: the code block ends with the
- * list item, so later top-level markers stay outside it.
+ * The 1-based lines the CommonMark parser assigns to code blocks. A fence inside
+ * a list ends with the item, and a lexical pre-check misses list-first-line
+ * fences, so trust the parser's node ranges unconditionally.
  */
 function codeBlockLineNumbers(text: string): ReadonlySet<number> {
   const lines = new Set<number>();
-  if (!ANY_FENCE.test(text)) return lines;
   let tree: Root;
   try {
     tree = MARKDOWN_PROCESSOR.parse(text) as Root;

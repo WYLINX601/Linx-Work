@@ -34,6 +34,13 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
   const target = { environmentId, cwd, relativePath };
   const conflict = useFileSaveConflict(target);
   const [diskContents, setDiskContents] = useState("");
+  // The bytes and digest of the one disk read that was adopted. The surface must
+  // pair them until its contents prop catches up, even if a refresh has already
+  // moved the regular query cache to a newer revision.
+  const [adoptedRevision, setAdoptedRevision] = useState<{
+    readonly contents: string;
+    readonly sha256: string | null;
+  } | null>(null);
   const [adoptNotice, setAdoptNotice] = useState<string | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- fetches the conflicting disk revision, which lives outside React.
@@ -88,6 +95,7 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
       sha256,
       result.value.exists !== false,
     );
+    setAdoptedRevision({ contents, sha256 });
   };
 
   const keepLocal = async () => {
@@ -107,7 +115,12 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
 
   return (
     <>
-      <LinxExcalidrawSurface {...props} />
+      <LinxExcalidrawSurface
+        {...props}
+        {...(adoptedRevision !== null && adoptedRevision.contents === props.contents
+          ? { documentSha256: adoptedRevision.sha256 }
+          : {})}
+      />
       <FileRevisionConflictDialog
         open={conflict !== null}
         filePath={relativePath}

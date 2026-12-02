@@ -203,13 +203,16 @@ function fencedCodeBodyRange(source: string, start: number, end: number): TextRa
   if (marker[0] === "`" && (openingMatch[2] ?? "").includes("`")) return null;
 
   const lastNewline = raw.lastIndexOf("\n");
-  if (lastNewline <= firstNewline) return null;
-  const closing = raw.slice(lastNewline + 1).replace(/\r$/u, "");
+  const hasClosingLine = lastNewline > firstNewline;
+  const closing = hasClosingLine ? raw.slice(lastNewline + 1).replace(/\r$/u, "") : "";
   const closingMatch = /^ {0,3}(`{3,}|~{3,})\s*$/u.exec(closing);
   const closes =
+    hasClosingLine &&
     closingMatch?.[1] !== undefined &&
     closingMatch[1][0] === marker[0] &&
     closingMatch[1].length >= marker.length;
+  // An unclosed fence that ends the file right after one newline still has a body:
+  // `[firstNewline + 1, nodeEnd)` is every byte after the opening fence line.
   const bodyEnd = closes ? start + lastNewline : end;
   const bodyStart = start + firstNewline + 1;
   return bodyEnd > bodyStart ? { start: bodyStart, end: bodyEnd } : null;

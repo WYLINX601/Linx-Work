@@ -424,6 +424,19 @@ function inlineNodes(
           },
         });
         break;
+      case "linkReference":
+      case "imageReference":
+        // Reference-style syntax resolves through a definition elsewhere in the
+        // document. Keep the exact source fragment so editing this paragraph cannot
+        // silently drop `[label][id]` or `![alt][id]`.
+        nodes.push({
+          type: "referenceLink",
+          attrs: {
+            raw: inlineRaw(child, context.block) || reconstructReference(child),
+            image: child.type === "imageReference",
+          },
+        });
+        break;
       case "html":
         nodes.push(
           ...textNodes(child.value, child.position?.start.offset ?? context.block.start, [], marks),
@@ -732,6 +745,33 @@ function rawSlice(
   return source.text.slice(start, end);
 }
 
+/** The exact source bytes of an inline node inside its block. */
+function inlineRaw(node: PhrasingContent, block: SourceBlock): string {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (typeof start !== "number" || typeof end !== "number") return "";
+  return block.raw.slice(start - block.start, end - block.start);
+}
+
+/** A best-effort spelling when the parser did not record source positions. */
+function reconstructReference(
+  node: Extract<PhrasingContent, { type: "linkReference" | "imageReference" }>,
+): string {
+  const label =
+    node.type === "imageReference"
+      ? (node.alt ?? node.label ?? node.identifier)
+      : mdastInlineText(node.children) || (node.label ?? node.identifier);
+  const prefix = node.type === "imageReference" ? "!" : "";
+  switch (node.referenceType) {
+    case "collapsed":
+      return `${prefix}[${label}][]`;
+    case "shortcut":
+      return `${prefix}[${label}]`;
+    default:
+      return `${prefix}[${label}][${node.identifier}]`;
+  }
+}
+
 function mdastInlineText(nodes: ReadonlyArray<PhrasingContent>): string {
   let text = "";
   for (const node of nodes) {
@@ -846,7 +886,13 @@ function serializeTaskList(node: JSONContent, block: SourceBlock | undefined): s
       if (isPlainTaskMarker(item.attrs?.taskMarker)) {
         return serializeListItem(item, marker);
       }
-      return serializeListItem(item, `${marker} [${item.attrs?.checked === true ? "x" : " "}]`);
+      // The checkbox is item content, so continuation blocks align under the list
+      // marker itself, not under the checkbox.
+      return serializeListItem(
+        item,
+        `${marker} [${item.attrs?.checked === true ? "x" : " "}]`,
+        marker.length,
+      );
     })
     .join("\n");
 }
@@ -857,14 +903,18 @@ function originalTaskItemMarker(item: JSONContent): string | null {
   return /^(?:[-+*]|\d{1,9}[.)])$/u.test(marker) ? marker : null;
 }
 
-function serializeListItem(item: JSONContent, marker: string): string {
+function serializeListItem(item: JSONContent, marker: string, markerWidth = marker.length): string {
   const blocks = item.content ?? [];
   const [first, ...rest] = blocks;
   const firstText = first === undefined ? "" : serializeMarkdownNode(first);
   let output = firstText.length === 0 ? marker : `${marker} ${firstText}`;
+  // Continuation blocks belong to this item only when indented to its content
+  // column: the real marker width plus one space (`10. ` is four). A fixed two
+  // spaces tore mixed ordered lists into extra top-level lists.
+  const indent = markerWidth + 1;
   for (const child of rest) {
     const text = serializeMarkdownNode(child);
-    output += `\n${indentBlock(text, 2)}`;
+    output += `\n${indentBlock(text, indent)}`;
   }
   return output;
 }
@@ -1020,6 +1070,8 @@ function serializeInlineNode(node: JSONContent, options: InlineSerializationOpti
       return typeof node.attrs?.raw === "string"
         ? node.attrs.raw
         : `[[${String(node.attrs?.target ?? "")}]]`;
+    case "referenceLink":
+      return typeof node.attrs?.raw === "string" ? node.attrs.raw : "";
     case "obsidianComment":
       return typeof node.attrs?.raw === "string" ? node.attrs.raw : "%% %%";
     case "footnoteReference":
