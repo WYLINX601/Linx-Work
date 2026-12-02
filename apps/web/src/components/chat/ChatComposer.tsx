@@ -1212,6 +1212,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     elementContextCount:
       composerPreviewAnnotations.length +
       composerReviewComments.length +
+      composerDocumentSelections.length +
       composerThreadContexts.length +
       composerEnvironmentContexts.length,
   });

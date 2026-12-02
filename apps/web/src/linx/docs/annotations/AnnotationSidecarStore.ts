@@ -272,6 +272,7 @@ export function createAnnotationSidecarStore(
           // Adopting its digest to write the caller's list would erase those annotations;
           // the host loads the rail before enabling any write, so refuse instead.
           if (loaded.status === "present") {
+            revision = { tag: "unloaded" };
             return failure(
               "baseline_unloaded",
               "The annotation sidecar was loaded from disk; reload it before saving.",

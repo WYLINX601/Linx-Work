@@ -151,8 +151,10 @@ export function serializeExcalidrawScene(
   scene: ExcalidrawSceneInput,
   options: SerializeOptions = {},
 ): string {
+  const referenced = referencedFileIds(scene.elements);
   const files = Object.fromEntries(
     Object.keys(scene.files)
+      .filter((id) => referenced.has(id))
       .sort()
       .map((id) => [id, scene.files[id]]),
   );
@@ -176,10 +178,11 @@ export type ExcalidrawParseFailureReason =
   | "corrupt"
   | "truncated";
 
-/** A write past the read ceiling would produce a file the app cannot open again. */
+/** A write past the read ceiling (leaving 3 bytes for a preserved UTF-8 BOM) could not be reopened. */
 export function excalidrawWithinWriteLimit(serialized: string): boolean {
-  if (serialized.length > EXCALIDRAW_MAX_FILE_BYTES) return false;
-  return new TextEncoder().encode(serialized).byteLength <= EXCALIDRAW_MAX_FILE_BYTES;
+  const maxBytes = EXCALIDRAW_MAX_FILE_BYTES - 3;
+  if (serialized.length > maxBytes) return false;
+  return new TextEncoder().encode(serialized).byteLength <= maxBytes;
 }
 
 export interface ParsedExcalidrawScene {

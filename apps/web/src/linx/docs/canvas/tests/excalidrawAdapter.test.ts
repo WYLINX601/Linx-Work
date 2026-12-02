@@ -195,7 +195,10 @@ describe("serializeExcalidrawScene", () => {
   it("writes the standard excalidraw document shape with only persisted appState", () => {
     const serialized = serializeExcalidrawScene(
       {
-        elements: [element("rect-1", 2)],
+        elements: [
+          element("img-1", 2, { type: "image", fileId: "file-1" }),
+          element("img-2", 2, { type: "image", fileId: "file-2" }),
+        ],
         files: {
           "file-2": {
             id: "file-2",
@@ -208,6 +211,12 @@ describe("serializeExcalidrawScene", () => {
             mimeType: "image/png",
             dataURL: "data:image/png;base64,AAAA",
             created: 1,
+          },
+          "file-orphan": {
+            id: "file-orphan",
+            mimeType: "image/png",
+            dataURL: "data:image/png;base64,DDDD",
+            created: 4,
           },
         },
         appState: {
@@ -227,7 +236,7 @@ describe("serializeExcalidrawScene", () => {
     expect(document.type).toBe("excalidraw");
     expect(document.version).toBe(2);
     expect(document.source).toBe("linx-work");
-    expect(document.elements).toHaveLength(1);
+    expect(document.elements).toHaveLength(2);
     expect(document.appState).toEqual({ viewBackgroundColor: "#f8f9fa", gridSize: 20 });
     expect(Object.keys(document.files)).toEqual(["file-1", "file-2"]);
   });
@@ -360,9 +369,9 @@ describe("parseExcalidrawFile", () => {
 });
 
 describe("excalidrawWithinWriteLimit", () => {
-  it("accepts a scene at the read ceiling and refuses one past it", () => {
-    expect(excalidrawWithinWriteLimit("x".repeat(EXCALIDRAW_MAX_FILE_BYTES))).toBe(true);
-    expect(excalidrawWithinWriteLimit("x".repeat(EXCALIDRAW_MAX_FILE_BYTES + 1))).toBe(false);
+  it("accepts a scene within the BOM-safe ceiling and refuses one past it", () => {
+    expect(excalidrawWithinWriteLimit("x".repeat(EXCALIDRAW_MAX_FILE_BYTES - 3))).toBe(true);
+    expect(excalidrawWithinWriteLimit("x".repeat(EXCALIDRAW_MAX_FILE_BYTES - 2))).toBe(false);
   });
 
   it("counts UTF-8 bytes rather than UTF-16 code units", () => {

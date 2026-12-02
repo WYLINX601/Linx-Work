@@ -212,9 +212,25 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   const [store] = useState<AnnotationSidecarStore>(() =>
     createAnnotationSidecarStore(annotationSidecarDeps(environmentId)),
   );
-  const [handle] = useState(() => store.open({ cwd, documentPath: relativePath }));
+  const [opened] = useState<{
+    readonly handle: ReturnType<typeof store.open> | null;
+    readonly error: string | null;
+  }>(() => {
+    try {
+      return { handle: store.open({ cwd, documentPath: relativePath }), error: null };
+    } catch (error) {
+      return {
+        handle: null,
+        error:
+          error instanceof Error ? error.message : "Annotations are unavailable for this path.",
+      };
+    }
+  });
+  const handle = opened.handle;
   const [sidecar, setSidecar] = useState<AnnotationSidecar | null>(null);
-  const [status, setStatus] = useState<AnnotationRailStatus>({ kind: "loading" });
+  const [status, setStatus] = useState<AnnotationRailStatus>(() =>
+    opened.error === null ? { kind: "loading" } : { kind: "error", message: opened.error },
+  );
   const [ignoreStatus, setIgnoreStatus] = useState<GitIgnoreStatus | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selection, setSelection] = useState<MarkdownSelectionSnapshot | null>(null);
@@ -235,6 +251,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads the sidecar from the workspace, which lives outside React.
   useEffect(() => {
+    if (handle === null) return;
     let cancelled = false;
     void handle.load().then((loaded) => {
       if (cancelled) return;
@@ -280,7 +297,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
         };
 
   const persist = (next: AnnotationSidecar) => {
-    if (!baselineLoadedRef.current) return;
+    if (handle === null || !baselineLoadedRef.current) return;
     sidecarRef.current = next;
     latestSidecarRef.current = next;
     setSidecar(next);
@@ -305,7 +322,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   };
 
   const updateAnnotations = (annotations: ReadonlyArray<AnnotationRecord>) => {
-    if (!baselineLoadedRef.current) return;
+    if (handle === null || !baselineLoadedRef.current) return;
     persist({
       version: ANNOTATION_SIDECAR_VERSION,
       documentPath: handle.documentPath,
@@ -336,6 +353,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       createdAt: now,
       updatedAt: now,
     };
+    if (handle === null) return;
     void handle.ensureLinxIgnoreFile();
     updateAnnotations([...currentAnnotations(), annotation]);
   };
@@ -365,6 +383,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   };
 
   const resolveSidecarConflict = (resolution: "reload_disk" | "keep_local" | "save_copy") => {
+    if (handle === null) return;
     void handle.resolveConflict(resolution).then((result) => {
       if (!result.ok) {
         if (result.reason === "conflict" && result.conflict !== undefined) {
