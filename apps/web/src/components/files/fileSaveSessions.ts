@@ -268,7 +268,13 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     // A retained session (closed tab with a draft or conflict) re-subscribes on reopening.
     const rejoining = existing !== undefined && session.leases === 0;
     sessions.set(key, session);
-    if (existing && options.revisionPolicy === "required" && !session.revisionKnown) {
+    if (
+      existing &&
+      options.revisionPolicy === "required" &&
+      !session.revisionKnown &&
+      session.coordinator.unconfirmedContents === null &&
+      session.revision.conflict === null
+    ) {
       session.revisionPolicy = "required";
       const server = revisionFromServer(deps.readServerRevision(target));
       session.revision = server.revision;

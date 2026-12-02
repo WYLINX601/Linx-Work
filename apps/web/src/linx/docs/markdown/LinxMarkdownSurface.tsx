@@ -315,6 +315,12 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       serializationRef.current = serialization;
       return;
     }
+    const guard = evaluateProtectedRanges(guardBaseRef.current.source, serialization.markdown);
+    if (!guard.ok) {
+      setBlockedFileDraft(target, serialization.markdown);
+      setGuardWarning({ violations: guard.violations, unresolved: false });
+      return;
+    }
     serializationRef.current = serialization;
     markdownTextRef.current = serialization.markdown;
     setMarkdownText(serialization.markdown);
@@ -430,7 +436,11 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const [hostRendered, setHostRendered] = useState(renderMarkdown !== false);
   if ((renderMarkdown !== false) !== hostRendered) {
     setHostRendered(renderMarkdown !== false);
-    setMode(renderMarkdown !== false ? "wysiwyg" : "source");
+    if (renderMarkdown === false) {
+      setMode("source");
+    } else if (guardWarning === null) {
+      setMode("wysiwyg");
+    }
   }
 
   // A line-number link can only land on the raw source. The textarea mounts once the host
@@ -500,6 +510,11 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
 
   const toggleMode = () => {
     if (mode === "source") {
+      const guard = evaluateProtectedRanges(guardBaseRef.current.source, markdownTextRef.current);
+      if (!guard.ok) {
+        setGuardWarning({ violations: guard.violations, unresolved: false });
+        return;
+      }
       const next = parseMarkdownDocument(markdownTextRef.current);
       setBaseDocument(next);
       resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);

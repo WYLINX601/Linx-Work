@@ -232,11 +232,15 @@ export function LinxExcalidrawSurface({
     debounceMs: 1500,
   });
 
+  const hasServerRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath) !== null;
+  const effectiveCanWrite = canWriteFiles && hasServerRevision;
+
   const handleChange = (
     elements: readonly ExcalidrawElement[],
     appState: AppState,
     files: BinaryFiles,
   ) => {
+    if (!effectiveCanWrite) return;
     const decision = guard.evaluate({ elements, files, appState });
     if (!decision.changed) return;
     const serialized = serializeExcalidrawScene({ elements, files, appState });
@@ -391,7 +395,7 @@ export function LinxExcalidrawSurface({
         >
           <LazyExcalidraw
             initialData={initialData}
-            viewModeEnabled={!canWriteFiles}
+            viewModeEnabled={!effectiveCanWrite}
             excalidrawAPI={handleApiReady}
             onChange={handleChange}
           />

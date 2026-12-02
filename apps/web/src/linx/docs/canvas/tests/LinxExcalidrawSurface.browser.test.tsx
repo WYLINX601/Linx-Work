@@ -22,7 +22,9 @@ const mocks = vi.hoisted(() => ({
   serializeOverride: null as null | ((scene: unknown, options?: unknown) => string),
   uploadPendingAttachment: vi.fn(),
   releaseAttachmentUpload: vi.fn(),
-  getServerConfirmedProjectFileQueryData: vi.fn(),
+  getServerConfirmedProjectFileQueryData: vi.fn((): Record<string, unknown> | undefined => ({
+    sha256: "b".repeat(64),
+  })),
   externalOpen: { canOpen: false, open: vi.fn() },
   uploadsByImageId: {} as Record<string, unknown>,
 }));
