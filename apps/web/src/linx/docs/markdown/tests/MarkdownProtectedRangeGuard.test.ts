@@ -224,6 +224,32 @@ describe("repairProtectedRanges", () => {
     });
   });
 
+  it("leaves the draft untouched when END moves past an edited line duplicated right after it", () => {
+    const source = [
+      "<!-- managed:START -->",
+      "managed A",
+      "managed B",
+      "<!-- managed:END -->",
+      "same",
+      "same",
+      "",
+    ].join("\n");
+    const draft = [
+      "<!-- managed:START -->",
+      "managed A",
+      "same edited",
+      "<!-- managed:END -->",
+      "same",
+      "",
+    ].join("\n");
+
+    expect(repairProtectedRanges(parseMarkdownSource(source), draft)).toEqual({
+      text: draft,
+      repaired: [],
+      unresolved: ["managed"],
+    });
+  });
+
   it("leaves the draft untouched when START moves before an edited outside line while an inner line is deleted", () => {
     const source = [
       "lead",

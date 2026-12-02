@@ -792,6 +792,35 @@ describe("task checkbox offsets", () => {
     );
     expect(linkNode?.marks?.find((mark) => mark.type === "link")?.attrs?.href).toBe("a b.md");
   });
+
+  it("escapes trailing backslashes in link and image destinations when editing the same paragraph", () => {
+    const source = "Before [text](<a b\\\\>) ![img](<dir\\\\>) EDIT\n";
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const paragraph = content[0];
+    if (paragraph === undefined) throw new Error("Missing paragraph");
+
+    const edited = [
+      {
+        ...paragraph,
+        content: (paragraph.content ?? []).map((child) =>
+          child.type === "text" && child.text?.includes("EDIT")
+            ? { ...child, text: child.text.replace("EDIT", "UPDATED") }
+            : child,
+        ),
+      },
+    ];
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe("Before [text](<a b\\\\>) ![img](<dir\\\\>) UPDATED\n");
+
+    const reparsed = buildMarkdownEditorContent(parseMarkdownDocument(serialized)).content[0];
+    const linkNode = (reparsed?.content ?? []).find((child) =>
+      child.marks?.some((mark) => mark.type === "link"),
+    );
+    const imageNode = (reparsed?.content ?? []).find((child) => child.type === "image");
+    expect(linkNode?.marks?.find((mark) => mark.type === "link")?.attrs?.href).toBe("a b\\");
+    expect(imageNode?.attrs?.src).toBe("dir\\");
+  });
 });
 
 describe("markdownJsonEqual", () => {

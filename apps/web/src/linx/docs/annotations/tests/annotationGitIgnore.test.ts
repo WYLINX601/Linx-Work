@@ -18,6 +18,9 @@ describe("matchingGitIgnoreRule", () => {
   it("only lets a later negation re-include the annotations directory if its parent is included", () => {
     expect(matchingGitIgnoreRule(".linx/\n!.linx/annotations/\n", SIDECAR)).toBe(".linx/");
     expect(matchingGitIgnoreRule(".[l]inx/\n!.linx/annotations/\n", SIDECAR)).toBe(".[l]inx/");
+    expect(matchingGitIgnoreRule(".[[:lower:]]inx/\n!.linx/annotations/\n", SIDECAR)).toBe(
+      ".[[:lower:]]inx/",
+    );
     expect(matchingGitIgnoreRule(".[!a]inx/\n!.linx/annotations/\n", SIDECAR)).toBe(".[!a]inx/");
     expect(
       matchingGitIgnoreRule(".linx/\n!.linx/\n.linx/*\n!.linx/annotations/\n", SIDECAR),

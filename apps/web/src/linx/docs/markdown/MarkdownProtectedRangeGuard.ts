@@ -242,6 +242,18 @@ function nonEmptyTrimmedLines(text: string): ReadonlyArray<string> {
     .filter((line) => line.length > 0);
 }
 
+function leadingRunLength(lines: ReadonlyArray<string>, target: string): number {
+  let count = 0;
+  while (count < lines.length && lines[count] === target) count += 1;
+  return count;
+}
+
+function trailingRunLength(lines: ReadonlyArray<string>, target: string): number {
+  let count = 0;
+  while (count < lines.length && lines[lines.length - 1 - count] === target) count += 1;
+  return count;
+}
+
 function pairedReplacement(
   baseText: string,
   currentText: string,
@@ -270,9 +282,9 @@ function pairedReplacement(
     if (text.length > 0 && !originalInner.has(text) && outside.has(text)) return null;
   }
 
-  // When both sides of a marker boundary changed at once (the adjacent inner line
-  // and the adjacent outside line both no longer match baseline), the boundary is
-  // unprovable: the marker may have moved past edited outside text.
+  // When both sides of a marker boundary changed at once (including when a
+  // duplicate adjacent outside line lost a copy right next to the marker), the
+  // boundary is unprovable: the marker may have moved past edited outside text.
   const baseInnerNonEmpty = baseInner.filter((line) => line.length > 0);
   const currentInnerNonEmpty = currentInner
     .map((line) => line.trim())
@@ -280,7 +292,8 @@ function pairedReplacement(
   const baseLastBefore = baseBeforeLines.at(-1);
   if (
     baseLastBefore !== undefined &&
-    currentBeforeLines.at(-1) !== baseLastBefore &&
+    trailingRunLength(currentBeforeLines, baseLastBefore) <
+      trailingRunLength(baseBeforeLines, baseLastBefore) &&
     currentInnerNonEmpty[0] !== baseInnerNonEmpty[0]
   ) {
     return null;
@@ -288,7 +301,8 @@ function pairedReplacement(
   const baseFirstAfter = baseAfterLines[0];
   if (
     baseFirstAfter !== undefined &&
-    currentAfterLines[0] !== baseFirstAfter &&
+    leadingRunLength(currentAfterLines, baseFirstAfter) <
+      leadingRunLength(baseAfterLines, baseFirstAfter) &&
     currentInnerNonEmpty.at(-1) !== baseInnerNonEmpty.at(-1)
   ) {
     return null;

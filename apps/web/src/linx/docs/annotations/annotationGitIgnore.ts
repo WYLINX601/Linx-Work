@@ -32,6 +32,23 @@ function ignoredListingMatches(
   });
 }
 
+const POSIX_CHAR_CLASSES: Readonly<Record<string, string>> = {
+  alnum: "0-9A-Za-z",
+  alpha: "A-Za-z",
+  ascii: "\\x00-\\x7F",
+  blank: " \\t",
+  cntrl: "\\x00-\\x1F\\x7F",
+  digit: "0-9",
+  graph: "\\x21-\\x7E",
+  lower: "a-z",
+  print: "\\x20-\\x7E",
+  punct: "!\"#$%&'()*+,\\-./:;<=>?@[\\\\\\]^_`{|}~",
+  space: " \\t\\r\\n\\v\\f",
+  upper: "A-Z",
+  word: "0-9A-Za-z_",
+  xdigit: "0-9A-Fa-f",
+};
+
 function parseCharClass(
   pattern: string,
   startIndex: number,
@@ -54,6 +71,18 @@ function parseCharClass(
       };
     }
     first = false;
+    if (ch === "[" && pattern[index + 1] === ":") {
+      const closing = pattern.indexOf(":]", index + 2);
+      if (closing !== -1) {
+        const className = pattern.slice(index + 2, closing);
+        const mapped = POSIX_CHAR_CLASSES[className];
+        if (mapped !== undefined) {
+          content += mapped;
+          index = closing + 2;
+          continue;
+        }
+      }
+    }
     if (ch === "\\" && index + 1 < pattern.length) {
       const escaped = pattern[index + 1] ?? "";
       content +=

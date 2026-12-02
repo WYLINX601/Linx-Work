@@ -1156,10 +1156,10 @@ function hasBalancedParens(value: string): boolean {
 
 function formatMarkdownDestination(destination: string): string {
   if (destination.length === 0) return "";
-  if (!/[\s\u0000-\u001F\u007F<>]/u.test(destination) && hasBalancedParens(destination)) {
+  if (!/[\s\u0000-\u001F\u007F<>\\]/u.test(destination) && hasBalancedParens(destination)) {
     return destination;
   }
-  return `<${destination.replace(/[<>]/gu, "\\$&")}>`;
+  return `<${destination.replace(/[\\<>]/gu, "\\$&")}>`;
 }
 
 function wrapInlineMark(text: string, mark: JSONContent): string {
