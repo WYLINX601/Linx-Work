@@ -34,6 +34,27 @@ describe("probeAnnotationIgnored", () => {
     expect(output.exitCode).toBe(0);
   });
 
+  it("ignores a sibling sidecar listing and falls back to the .gitignore", async () => {
+    const output = await probeAnnotationIgnored(SIDECAR, {
+      listIgnoredFiles: async () => [".linx/annotations/other.md.json"],
+      readFile: async () => ({ exists: true, contents: "dist/\n" }),
+    });
+
+    expect(output.exitCode).toBe(1);
+    expect(output.stdout).toBe("");
+  });
+
+  it("reports ignored when the server lists an ancestor annotations directory", async () => {
+    for (const listed of [".linx/annotations", ".linx/annotations/", ".linx/"]) {
+      const output = await probeAnnotationIgnored(SIDECAR, {
+        listIgnoredFiles: async () => [listed],
+        readFile: vi.fn(),
+      });
+
+      expect(output.exitCode).toBe(0);
+    }
+  });
+
   it("falls back to the root .gitignore when nothing exists to list", async () => {
     const output = await probeAnnotationIgnored(SIDECAR, {
       listIgnoredFiles: async () => [],

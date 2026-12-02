@@ -61,6 +61,7 @@ import {
   markdownSelectionSnapshot,
   type MarkdownSelectionSnapshot,
 } from "./MarkdownSelectionContext";
+import { normalizeRawSourceLineEndings } from "./MarkdownSourceMap";
 import { markdownWritability, type MarkdownReadOnlyReason } from "./MarkdownSyntaxPolicy";
 
 /** One read of the file on disk, used to review a conflict before resolving it. */
@@ -204,6 +205,9 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const serializationRef = useRef<MarkdownEditorSerialization | null>(null);
   const pendingRef = useRef(false);
   const baseShaRef = useRef<string | null>(sha256);
+  // A reopened tab may have no server-confirmed read yet; until one arrives the guard
+  // baseline is only the draft a previous session left behind.
+  const guardBaseConfirmedRef = useRef(serverRevision.exists);
   const lastCleanRef = useRef({ contents, sha256 });
   const editorRef = useRef<Editor | null>(null);
   const sourceRef = useRef<HTMLTextAreaElement | null>(null);
@@ -522,14 +526,23 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   useEffect(() => {
     if (sessionConflict !== null || pendingRef.current) return;
     const revision = readServerRevision(environmentId, cwd, relativePath);
+    if (revision.sha256 === null) return;
     // A stale query answer still carries the save session's base digest; only a
-    // different digest can be an external revision.
-    if (revision.sha256 === null || revision.sha256 === baseShaRef.current) return;
-    if (revision.exists && revision.contents !== markdownText && contents !== markdownText) {
+    // different digest can be an external revision. A late first confirmation can
+    // arrive with the same digest as the host prop and still must verify the draft.
+    const digestMoved = revision.sha256 !== baseShaRef.current;
+    const lateConfirmation = !guardBaseConfirmedRef.current && revision.exists;
+    if (!digestMoved && !lateConfirmation) return;
+    if (
+      digestMoved &&
+      revision.exists &&
+      revision.contents !== markdownText &&
+      contents !== markdownText
+    ) {
       const next = parseMarkdownDocument(revision.contents);
-      // oxlint-disable-next-line react/set-state-in-effect -- the disk revision is the external system this effect mirrors.
       setBaseDocument(next);
       setGuardBaseDocument(next);
+      guardBaseConfirmedRef.current = true;
       markdownTextRef.current = revision.contents;
       setMarkdownText(revision.contents);
       baseShaRef.current = revision.sha256;
@@ -544,10 +557,32 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       setSessionEpoch((epoch) => epoch + 1);
       return;
     }
-    // The write was confirmed (or the disk already matched); adopt the new base.
+    // A late server-confirmed read replaces the draft-based guard baseline even when
+    // the bytes match what is displayed: a block damaged before the tab closed must
+    // be judged against the disk, not against the reopened draft.
+    if (lateConfirmation) {
+      guardBaseConfirmedRef.current = true;
+      const confirmed = parseMarkdownDocument(revision.contents);
+      setGuardBaseDocument(confirmed);
+      const guard = evaluateProtectedRanges(confirmed.source, markdownTextRef.current);
+      if (!guard.ok) {
+        setBlockedFileDraft({ environmentId, cwd, relativePath }, markdownTextRef.current);
+        setGuardWarning({ violations: guard.violations, unresolved: false });
+        setMode("source");
+      }
+    }
+    if (!digestMoved) return;
+    // The write was confirmed (or the disk already matched); adopt the new base. A
+    // same-text revision (for example a BOM-only external edit) still moves the
+    // session digest, or the next save would report a conflict with itself.
     baseShaRef.current = revision.sha256;
     lastCleanRef.current = { contents: markdownText, sha256: revision.sha256 };
-  }, [contents, environmentId, cwd, relativePath, sessionConflict, markdownText]);
+    syncExternalCleanRevision(
+      { environmentId, cwd, relativePath },
+      { contents: revision.contents, sha256: revision.sha256 },
+    );
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- sha256 is read during render so a digest-only external edit reruns this sync effect.
+  }, [contents, environmentId, cwd, relativePath, sessionConflict, markdownText, sha256]);
 
   const toggleMode = () => {
     if (mode === "source") {
@@ -566,9 +601,8 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
 
   const handleSourceChange = (raw: string) => {
     // A textarea reports LF regardless of the file's real line endings; restore the
-    // confirmed document's style before the guard and the save see the text.
-    const next =
-      guardBaseDocument.source.newline === "crlf" ? raw.replace(/\r\n|\n/gu, "\r\n") : raw;
+    // confirmed document's style while keeping each controlled block's own bytes.
+    const next = normalizeRawSourceLineEndings(guardBaseDocument.source, raw);
     markdownTextRef.current = next;
     setMarkdownText(next);
     const guard = evaluateProtectedRanges(guardBaseDocument.source, next);

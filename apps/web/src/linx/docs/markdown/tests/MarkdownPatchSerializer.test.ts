@@ -139,6 +139,22 @@ describe("GFM table patches", () => {
     expect(reparsedTable?.hints.table?.columnCount).toBe(3);
   });
 
+  it("escapes a pipe that follows an even backslash run", () => {
+    const { block } = tableDoc();
+    // Two backslashes encode one literal backslash, so the pipe still splits the row.
+    const edited = editMarkdownTableCell(block, {
+      row: 1,
+      column: 0,
+      text: "a\\\\| b",
+    });
+    const reparsedTable = parseMarkdownSource(editTableOnly(block, edited)).blocks.find(
+      (candidate) => candidate.type === "table",
+    );
+
+    expect(edited.split("\n")[2]).toContain("a\\\\\\| b");
+    expect(reparsedTable?.hints.table?.columnCount).toBe(3);
+  });
+
   it("splits cells on unescaped pipes even when backticks straddle the boundary", () => {
     const source = ["| `A | `B |", "| :--- | :--- |", "| a | b |", ""].join("\n");
     const doc = parseMarkdownSource(source);

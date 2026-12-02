@@ -290,6 +290,37 @@ function listHint(raw: string): MarkdownListHint | undefined {
   return { marker, ordered: /^\d/u.test(marker) };
 }
 
+/**
+ * Restores a textarea's LF-normalized source to the document's newline style.
+ * A controlled block keeps its original bytes even in a mixed-line-ending file:
+ * normalizing the whole document would rewrite a CRLF block inside an LF file
+ * and make an edit outside the block look like damage inside it.
+ */
+export function normalizeRawSourceLineEndings(base: MarkdownSourceDocument, raw: string): string {
+  const lf = raw.replace(/\r\n?/gu, "\n");
+  const newline = base.newline === "crlf" ? "\r\n" : "\n";
+  const replacements: Array<{ start: number; end: number; text: string }> = [];
+  let searchFrom = 0;
+  for (const range of scanProtectedRanges(base.text)) {
+    const baseRaw = base.text.slice(range.start, range.end);
+    const baseLf = baseRaw.replace(/\r\n?/gu, "\n");
+    if (baseLf.length === 0) continue;
+    const index = lf.indexOf(baseLf, searchFrom);
+    if (index === -1) continue;
+    replacements.push({ start: index, end: index + baseLf.length, text: baseRaw });
+    searchFrom = index + baseLf.length;
+  }
+
+  let output = "";
+  let cursor = 0;
+  for (const replacement of replacements) {
+    output += lf.slice(cursor, replacement.start).replace(/\n/gu, newline);
+    output += replacement.text;
+    cursor = replacement.end;
+  }
+  return output + lf.slice(cursor).replace(/\n/gu, newline);
+}
+
 function dominantNewline(text: string): MarkdownNewlineStyle {
   let crlf = 0;
   let lf = 0;

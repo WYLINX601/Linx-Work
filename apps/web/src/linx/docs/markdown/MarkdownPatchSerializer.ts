@@ -171,25 +171,43 @@ function tableRowSlices(line: string): TableRowSlices {
 /**
  * Pipe positions outside backslash escapes. GFM splits a row on every unescaped
  * pipe, including one inside a code span, so tracking backticks here would let a
- * pair of literal backticks across two cells swallow a column separator.
+ * pair of literal backticks across two cells swallow a column separator. An even
+ * run of backslashes leaves the pipe unescaped; only an odd run escapes it.
  */
 function tableBoundaries(line: string): number[] {
   const boundaries: number[] = [];
-  let index = 0;
-  while (index < line.length) {
+  let backslashes = 0;
+  for (let index = 0; index < line.length; index += 1) {
     const character = line[index];
     if (character === "\\") {
-      index += 2;
+      backslashes += 1;
       continue;
     }
-    if (character === "|") boundaries.push(index);
-    index += 1;
+    if (character === "|" && backslashes % 2 === 0) boundaries.push(index);
+    backslashes = 0;
   }
   return boundaries;
 }
 
-function escapeTableCellText(text: string): string {
-  return text.replace(/(?<!\\)\|/gu, "\\|");
+/**
+ * Escapes the pipes a table cell would otherwise split. A pipe preceded by an even
+ * run of backslashes is still a separator (the backslashes encode literals), so it
+ * needs one more backslash; only an odd run already escapes it.
+ */
+export function escapeTableCellText(text: string): string {
+  let output = "";
+  let backslashes = 0;
+  for (const character of text) {
+    if (character === "\\") {
+      backslashes += 1;
+      output += character;
+      continue;
+    }
+    if (character === "|" && backslashes % 2 === 0) output += "\\|";
+    else output += character;
+    backslashes = 0;
+  }
+  return output;
 }
 
 function closesFence(line: string, marker: "`" | "~", length: number): boolean {

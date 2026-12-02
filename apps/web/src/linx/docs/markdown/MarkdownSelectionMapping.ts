@@ -57,6 +57,7 @@ function sourceOffsetForPosition(
 
   const source = markdown.slice(range.start, range.end);
   const contentStart = block.start + 1;
+  const visibleRanges = visibleTextRanges(source);
   let found: number | null = null;
   let cursor = 0;
   block.node.nodesBetween(0, block.node.content.size, (node, nodePosition) => {
@@ -64,18 +65,23 @@ function sourceOffsetForPosition(
     if (!node.isInline) return true;
     const absolute = contentStart + nodePosition;
     const offsets = markdownInlineSourceOffsets(node.toJSON() as JSONContent);
-    const index = source.indexOf(offsets.source, cursor);
-    if (index !== -1) cursor = index + offsets.source.length;
     if (node.isText) {
+      // Matching only inside mdast text nodes keeps a link destination such as
+      // `(same)` from capturing a selection whose visible text quotes `same`.
+      const needle = offsets.source.slice(offsets.textStart, offsets.textEnd);
+      const index = visibleIndexOf(source, needle, cursor, visibleRanges);
+      if (index !== -1) cursor = index - offsets.textStart + offsets.source.length;
       if (position < absolute || position > absolute + node.nodeSize) return true;
       // A start boundary at the end of this text belongs to the following inline
       // node (for example the inner text of a bold span), not to its trailing edge.
       if (position === absolute + node.nodeSize && edge === "start") return true;
       if (index === -1) return false;
       const prefix = markdownInlineTextPrefixLength(node.text ?? "", position - absolute);
-      found = range.start + index + offsets.textStart + prefix;
+      found = range.start + index + prefix;
       return false;
     }
+    const index = source.indexOf(offsets.source, cursor);
+    if (index !== -1) cursor = index + offsets.source.length;
     if (position === absolute) {
       if (index !== -1) found = range.start + index + offsets.textStart;
       return false;
@@ -87,6 +93,23 @@ function sourceOffsetForPosition(
     return true;
   });
   return found;
+}
+
+/** The first occurrence of `needle` wholly inside one of the visible text ranges. */
+function visibleIndexOf(
+  source: string,
+  needle: string,
+  from: number,
+  ranges: ReadonlyArray<TextRange>,
+): number {
+  if (needle.length === 0) return -1;
+  for (const range of ranges) {
+    const start = Math.max(from, range.start);
+    if (start + needle.length > range.end) continue;
+    const index = source.indexOf(needle, start);
+    if (index !== -1 && index + needle.length <= range.end) return index;
+  }
+  return -1;
 }
 
 /**
@@ -126,12 +149,12 @@ interface TextRange {
 }
 
 /**
- * Source ranges of the block's mdast text nodes. Searching inside them skips
+ * Source ranges of the block's mdast visible text nodes. Searching inside them skips
  * link and image destinations and the syntax delimiters around marks, so a
  * link target such as `(second)` can never capture a selection whose visible
  * text quoted `__second__`.
  */
-function visibleTextRanges(source: string): TextRange[] {
+export function visibleTextRanges(source: string): TextRange[] {
   const ranges: TextRange[] = [];
   const visit = (node: unknown): void => {
     if (node === null || typeof node !== "object") return;
@@ -145,7 +168,11 @@ function visibleTextRanges(source: string): TextRange[] {
     };
     const start = candidate.position?.start?.offset;
     const end = candidate.position?.end?.offset;
-    if (candidate.type === "text" && typeof start === "number" && typeof end === "number") {
+    if (
+      (candidate.type === "text" || candidate.type === "inlineCode") &&
+      typeof start === "number" &&
+      typeof end === "number"
+    ) {
       ranges.push({ start, end });
       return;
     }
@@ -155,6 +182,37 @@ function visibleTextRanges(source: string): TextRange[] {
     if (block.ast !== null) visit(block.ast);
   }
   return ranges;
+}
+
+/** How many times `quote` starts inside visible text before `beforeOffset`. */
+export function visibleTextOrdinalBefore(
+  source: string,
+  quote: string,
+  beforeOffset: number,
+  ranges: ReadonlyArray<TextRange> = visibleTextRanges(source),
+): number {
+  if (quote.length === 0) return 0;
+  let count = 0;
+  for (const range of ranges) {
+    if (range.start >= beforeOffset) break;
+    let from = range.start;
+    while (from + quote.length <= range.end) {
+      const index = source.indexOf(quote, from);
+      if (index === -1 || index + quote.length > range.end || index >= beforeOffset) break;
+      count += 1;
+      from = index + quote.length;
+    }
+  }
+  return count;
+}
+
+/** Whether the quote at `offset` lies inside visible text rather than link syntax. */
+export function visibleTextContains(
+  ranges: ReadonlyArray<TextRange>,
+  offset: number,
+  length: number,
+): boolean {
+  return ranges.some((range) => offset >= range.start && offset + length <= range.end);
 }
 
 function nthOccurrenceInVisibleText(source: string, quote: string, ordinal: number): number {

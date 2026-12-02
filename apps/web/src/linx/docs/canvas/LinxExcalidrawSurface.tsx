@@ -11,6 +11,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   changeFileSaveSession,
   getConfirmedFileRevision,
+  setBlockedFileDraft,
   syncExternalCleanRevision,
   useFileSaveSession,
 } from "~/components/files/fileSaveSessions";
@@ -25,6 +26,7 @@ import {
   createSceneChangeGuard,
   excalidrawWithinWriteLimit,
   exportExcalidrawPngBlob,
+  externalFilesReplaced,
   parseExcalidrawFile,
   readSceneFromApi,
   serializeExcalidrawScene,
@@ -219,6 +221,9 @@ export function LinxExcalidrawSurface({
 }: LinxExcalidrawSurfaceProps) {
   const [guard] = useState(createSceneChangeGuard);
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
+  // Excalidraw 0.18's `addFiles` ignores an existing fileId, so changed image bytes
+  // only reach the editor through a remount with fresh `initialData.files`.
+  const [canvasMountKey, setCanvasMountKey] = useState(0);
   const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>({ kind: "idle" });
   const [pendingChanges, setPendingChanges] = useState(false);
   const [writeBlocked, setWriteBlocked] = useState(false);
@@ -260,10 +265,14 @@ export function LinxExcalidrawSurface({
     if (!excalidrawWithinWriteLimit(serialized)) {
       writeBlockedRef.current = true;
       setWriteBlocked(true);
+      // The oversized draft lives only in the editor; tab close and page unload
+      // must still see it until a later edit fits the write ceiling.
+      setBlockedFileDraft({ environmentId, cwd, relativePath }, serialized);
       return;
     }
     writeBlockedRef.current = false;
     setWriteBlocked(false);
+    setBlockedFileDraft({ environmentId, cwd, relativePath }, null);
     // The optimistic cache is what the confirm step compares against; without it a
     // successful write looks like another editor's newer draft and pending never clears.
     setProjectFileQueryData(environmentId, cwd, relativePath, serialized);
@@ -273,35 +282,71 @@ export function LinxExcalidrawSurface({
   // The host hands over the server revision after an external clean update. Never replace the
   // scene while a local draft is unsaved: the save session owns conflict resolution.
   const lastContentsRef = useRef(contents);
+  const baseShaRef = useRef(readCanvasDocumentRevision(environmentId, cwd, relativePath));
+  // Read during render so a revision-only change (for example an external tool
+  // adding a UTF-8 BOM) reruns the effect even when the decoded contents match.
+  const documentRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes an external clean disk revision into the mounted Excalidraw instance, which owns its scene outside React.
   useEffect(() => {
-    if (contents === lastContentsRef.current) return;
-    lastContentsRef.current = contents;
-    if (api === null || pendingRef.current) return;
-    const external = parseExcalidrawFile(contents);
-    if (!external.ok) return;
-    guard.reset();
-    const externalFiles = Object.values(external.scene.files);
-    if (externalFiles.length > 0) {
-      api.addFiles(externalFiles as unknown as BinaryFileData[]);
-    }
-    api.updateScene({
-      elements: external.scene.elements as readonly ExcalidrawElement[],
-      appState: {
-        viewBackgroundColor: external.scene.appState.viewBackgroundColor ?? "#ffffff",
-        gridSize: external.scene.appState.gridSize ?? 20,
-      },
-      // The disk revision replaces the scene; it must not enter the local undo stack.
-      captureUpdate: "NEVER",
-    });
     const revision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
-    if (revision !== null) {
+    const contentsChanged = contents !== lastContentsRef.current;
+    const revisionChanged = revision !== null && revision !== baseShaRef.current;
+    if (!contentsChanged && !revisionChanged) return;
+    if (pendingRef.current) {
+      lastContentsRef.current = contents;
+      return;
+    }
+    if (contentsChanged) {
+      lastContentsRef.current = contents;
+      const external = parseExcalidrawFile(contents);
+      if (!external.ok) return;
+      if (api !== null) {
+        guard.reset();
+        if (externalFilesReplaced(api.getFiles(), external.scene.files)) {
+          // The scene still references the same fileId with new bytes; remounting is
+          // the only way to make `initialData.files` replace the cached binary.
+          // oxlint-disable-next-line react/set-state-in-effect -- Excalidraw owns the file cache outside React and addFiles cannot replace an existing fileId.
+          setCanvasMountKey((key) => key + 1);
+        } else {
+          const externalFiles = Object.values(external.scene.files);
+          if (externalFiles.length > 0) {
+            api.addFiles(externalFiles as unknown as BinaryFileData[]);
+          }
+          api.updateScene({
+            elements: external.scene.elements as readonly ExcalidrawElement[],
+            appState: {
+              viewBackgroundColor: external.scene.appState.viewBackgroundColor ?? "#ffffff",
+              gridSize: external.scene.appState.gridSize ?? 20,
+            },
+            // The disk revision replaces the scene; it must not enter the local undo stack.
+            captureUpdate: "NEVER",
+          });
+        }
+      }
+      if (writeBlockedRef.current) {
+        writeBlockedRef.current = false;
+        setWriteBlocked(false);
+        setBlockedFileDraft({ environmentId, cwd, relativePath }, null);
+      }
+    }
+    // A revision-only change never touches the scene, but the save session must adopt
+    // the new digest or the next write would report a conflict it created itself.
+    if (revision !== null && revision !== baseShaRef.current) {
+      baseShaRef.current = revision;
       syncExternalCleanRevision(
         { environmentId, cwd, relativePath },
         { contents, sha256: revision },
       );
     }
-  }, [contents, api, guard, environmentId, cwd, relativePath]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- documentRevision is read during render only so a digest-only external change reruns this sync effect.
+  }, [contents, documentRevision, api, guard, environmentId, cwd, relativePath]);
+
+  // A blocked oversized draft must stop guarding once the surface is gone.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the external blocked-draft registry entry when this surface unmounts.
+  useEffect(
+    () => () => setBlockedFileDraft({ environmentId, cwd, relativePath }, null),
+    [environmentId, cwd, relativePath],
+  );
 
   const confirmedRevision = () =>
     getConfirmedFileRevision({ environmentId, cwd, relativePath })?.sha256 ??
@@ -419,6 +464,7 @@ export function LinxExcalidrawSurface({
           }
         >
           <LazyExcalidraw
+            key={canvasMountKey}
             initialData={initialData}
             viewModeEnabled={!effectiveCanWrite}
             excalidrawAPI={handleApiReady}

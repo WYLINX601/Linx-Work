@@ -2,6 +2,7 @@ import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
 import type { ExcalidrawImperativeAPI, NormalizedZoomValue } from "@excalidraw/excalidraw/types";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import type { ReactElement } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, userEvent } from "vite-plus/test/browser";
 
@@ -31,13 +32,16 @@ const mocks = vi.hoisted(() => ({
   })),
   externalOpen: { canOpen: false, open: vi.fn() },
   uploadsByImageId: {} as Record<string, unknown>,
+  syncExternalCleanRevision: vi.fn(),
+  setBlockedFileDraft: vi.fn(),
 }));
 
 vi.mock("~/components/files/fileSaveSessions", () => ({
   useFileSaveSession: mocks.useFileSaveSession,
   changeFileSaveSession: mocks.changeFileSaveSession,
   getConfirmedFileRevision: () => mocks.getConfirmedFileRevision(),
-  syncExternalCleanRevision: vi.fn(),
+  syncExternalCleanRevision: mocks.syncExternalCleanRevision,
+  setBlockedFileDraft: mocks.setBlockedFileDraft,
 }));
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
@@ -159,6 +163,8 @@ function setup() {
   mocks.externalOpen.canOpen = false;
   mocks.externalOpen.open.mockClear();
   mocks.uploadsByImageId = {};
+  mocks.syncExternalCleanRevision.mockClear();
+  mocks.setBlockedFileDraft.mockClear();
   useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
 }
 
@@ -502,4 +508,132 @@ it("does not deliver a snapshot whose confirmed revision moved during export", a
     { timeout: 5_000 },
   );
   expect(mocks.uploadPendingAttachment).not.toHaveBeenCalled();
+});
+
+function canvasUi(
+  contents: string,
+  onApiReady?: (api: ExcalidrawImperativeAPI) => void,
+): ReactElement {
+  return (
+    <div style={{ height: 600 }}>
+      <LinxExcalidrawSurface
+        environmentId={ENVIRONMENT_ID}
+        cwd="/workspace"
+        relativePath="diagrams/flow.excalidraw"
+        threadRef={THREAD_REF}
+        contents={contents}
+        workspaceMutationId={null}
+        canWriteFiles
+        onPendingChange={() => undefined}
+        {...(onApiReady === undefined ? {} : { onApiReady })}
+      />
+    </div>
+  );
+}
+
+it("remounts the editor when an external revision replaces a referenced image's bytes", async () => {
+  setup();
+  const image = {
+    ...rectangle(),
+    id: "image-1",
+    type: "image",
+    fileId: "file-1",
+  } as unknown as ExcalidrawElement;
+  const scene = (dataURL: string) =>
+    serializeExcalidrawScene({
+      elements: [image],
+      files: { "file-1": { id: "file-1", mimeType: "image/png", dataURL, created: 1 } },
+      appState: { viewBackgroundColor: "#ffffff", gridSize: null },
+    });
+  const apis: ExcalidrawImperativeAPI[] = [];
+
+  await using screen = await render(
+    canvasUi(scene("data:image/png;base64,AAAA"), (ready) => {
+      apis.push(ready);
+    }),
+    { router: false },
+  );
+
+  await vi.waitFor(() => expect(apis.length).toBeGreaterThan(0), { timeout: 5_000 });
+  await vi.waitFor(() => expect(apis[0]?.getFiles()["file-1"]?.dataURL).toContain("AAAA"), {
+    timeout: 5_000,
+  });
+
+  await act(async () => {
+    await screen.rerender(
+      canvasUi(scene("data:image/png;base64,BBBB"), (ready) => {
+        apis.push(ready);
+      }),
+    );
+  });
+
+  // `addFiles` would skip the existing id; the new mount must carry the new bytes.
+  await vi.waitFor(() => expect(apis.length).toBeGreaterThan(1), { timeout: 5_000 });
+  await vi.waitFor(() => expect(apis.at(-1)?.getFiles()["file-1"]?.dataURL).toContain("BBBB"), {
+    timeout: 5_000,
+  });
+});
+
+it("adopts a same-scene external revision digest so its next save is not a self-conflict", async () => {
+  setup();
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
+    exists: true,
+    contents: initialContents,
+    sha256: REVISION,
+  });
+  const nextRevision = "e".repeat(64);
+
+  await using screen = await render(canvasUi(initialContents), { router: false });
+
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
+    exists: true,
+    contents: initialContents,
+    sha256: nextRevision,
+  });
+  await act(async () => {
+    await screen.rerender(canvasUi(initialContents));
+  });
+
+  await vi.waitFor(() =>
+    expect(mocks.syncExternalCleanRevision).toHaveBeenCalledWith(
+      {
+        environmentId: ENVIRONMENT_ID,
+        cwd: "/workspace",
+        relativePath: "diagrams/flow.excalidraw",
+      },
+      { contents: initialContents, sha256: nextRevision },
+    ),
+  );
+});
+
+it("registers an oversized canvas draft with the close and unload guards", async () => {
+  setup();
+  const oversized = "x".repeat(10 * 1024 * 1024 + 1);
+  mocks.serializeOverride = () => oversized;
+  let api: ExcalidrawImperativeAPI | null = null;
+  const target = {
+    environmentId: ENVIRONMENT_ID,
+    cwd: "/workspace",
+    relativePath: "diagrams/flow.excalidraw",
+  };
+
+  await using _screen = await renderSurface(initialContents, (ready) => {
+    api = ready;
+  });
+
+  await vi.waitFor(() => expect(api).not.toBeNull(), { timeout: 5_000 });
+  const excalidraw = api as ExcalidrawImperativeAPI | null;
+  if (excalidraw === null) throw new Error("expected the Excalidraw API");
+  await act(async () => {
+    excalidraw.updateScene({ appState: { viewBackgroundColor: "#101010" } });
+  });
+
+  await vi.waitFor(() => expect(mocks.setBlockedFileDraft).toHaveBeenCalledWith(target, oversized));
+
+  // A later edit that fits the ceiling releases the blocked draft.
+  mocks.serializeOverride = null;
+  await act(async () => {
+    excalidraw.updateScene({ appState: { viewBackgroundColor: "#202020" } });
+  });
+  await vi.waitFor(() => expect(mocks.setBlockedFileDraft).toHaveBeenLastCalledWith(target, null));
 });

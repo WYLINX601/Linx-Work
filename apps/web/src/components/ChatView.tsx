@@ -2623,6 +2623,8 @@ export default function ChatView(props: ChatViewProps) {
     pullRequestsSurfaceAvailable: linkedItemsSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
+    // Keep the blocked-draft lookup on the same worktree root the editor saves under.
+    effectiveCwd: activeWorkspaceRoot ?? null,
     onDiffPanelOpen,
     closeRightPanelSurface,
   });

@@ -7,6 +7,7 @@ import {
   annotationDecorationPluginKey,
   createAnnotationDecorationPlugin,
   findAnnotationSpanAtPosition,
+  proseMirrorRangeForSourceOffsets,
   resolveAnnotationSpans,
   type AnnotationSpan,
 } from "../AnnotationDecorationPlugin.ts";
@@ -98,6 +99,21 @@ describe("resolveAnnotationSpans", () => {
     expect(resolveAnnotationSpans(doc, [{ id: "a", exact: "Alpha", selected: true }])).toEqual([
       { id: "a", from: 1, to: 6, selected: true },
     ]);
+  });
+});
+
+describe("proseMirrorRangeForSourceOffsets", () => {
+  it("ignores duplicate quote bytes in a link target when counting occurrences", () => {
+    const markdown = "[label](alpha) alpha alpha\n";
+    const doc = documentFromParagraphs(["label alpha alpha"]);
+    const firstVisible = markdown.indexOf("alpha", markdown.indexOf(")") + 1);
+
+    const range = proseMirrorRangeForSourceOffsets(doc, markdown, firstVisible, "alpha");
+
+    expect(range).not.toBeNull();
+    expect(doc.textBetween(range?.from ?? 0, range?.to ?? 0)).toBe("alpha");
+    // The first visible quote follows the link label, not the second visible quote.
+    expect(range).toEqual({ from: 7, to: 12 });
   });
 });
 

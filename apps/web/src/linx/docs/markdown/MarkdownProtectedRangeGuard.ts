@@ -44,17 +44,21 @@ export function evaluateProtectedRanges(
   currentText: string,
 ): MarkdownProtectedGuardResult {
   const violations: MarkdownProtectedViolation[] = [];
+  // Both sides use the same lexical scan: the base ranges from `parseMarkdownSource`
+  // are expanded to cover their mdast nodes, and comparing those wider spans with
+  // plain scanner ranges would flag a legitimate, byte-identical block as damaged.
+  const baseRanges = scanProtectedRanges(base.text);
   const currentRanges = scanProtectedRanges(currentText);
-  const rangeCount = Math.max(base.ranges.length, currentRanges.length);
+  const rangeCount = Math.max(baseRanges.length, currentRanges.length);
 
   for (let index = 0; index < rangeCount; index += 1) {
-    const range = base.ranges[index];
+    const range = baseRanges[index];
     const current = currentRanges[index];
     if (range === undefined) {
       // A controlled range the confirmed revision never had (a copy pasted or
       // typed into the source) changes the boundary landscape and is refused.
       if (current === undefined) continue;
-      const sameName = base.ranges.find((candidate) => candidate.name === current.name);
+      const sameName = baseRanges.find((candidate) => candidate.name === current.name);
       violations.push({
         name: current.name,
         status: "modified",
@@ -208,28 +212,30 @@ function repairReplacement(
   }
 
   // The START marker is gone but an END marker may still mark the block's tail.
-  // Rewind to the block's first inner line when it survived, so the repair
-  // replaces the block instead of duplicating it.
+  // Rewind only to the first inner line when the block's complete inner content
+  // survives immediately before END; searching further back would let an identical
+  // body line elsewhere capture the repair and delete unrelated paragraphs.
   const closing = findMarkerLine(currentText, violation.name, "END", 0, true);
   if (closing === null) return null;
-  const inner = lastInnerLineBefore(violation.baseRaw, currentText, closing.start);
-  return { start: inner ?? closing.start, end: closing.end, text: violation.baseRaw };
+  const inner = firstInnerLineBefore(violation.baseRaw, currentText, closing.start);
+  if (inner === null) return null;
+  return { start: inner, end: closing.end, text: violation.baseRaw };
 }
 
-function lastInnerLineBefore(baseRaw: string, currentText: string, before: number): number | null {
-  const lines = baseRaw.split(/\r?\n/u);
-  for (let index = lines.length - 2; index > 0; index -= 1) {
-    const line = lines[index]?.trim() ?? "";
-    if (line.length === 0) continue;
-    const found = currentText.lastIndexOf(line, before);
-    if (found === -1) continue;
-    let start = found;
-    while (start > 0 && (currentText[start - 1] === " " || currentText[start - 1] === "\t")) {
-      start -= 1;
-    }
-    return start;
+/** The start of the complete inner block when it sits contiguously before END. */
+function firstInnerLineBefore(baseRaw: string, currentText: string, before: number): number | null {
+  const innerLines = baseRaw.split(/\r?\n/u).slice(1, -1);
+  if (innerLines.length === 0) return null;
+  let lineStart = before;
+  for (let index = innerLines.length - 1; index >= 0; index -= 1) {
+    if (lineStart <= 0 || currentText[lineStart - 1] !== "\n") return null;
+    const lineEnd = lineStart - 1;
+    const previousNewline = currentText.lastIndexOf("\n", lineEnd - 1);
+    lineStart = previousNewline === -1 ? 0 : previousNewline + 1;
+    const line = currentText.slice(lineStart, lineEnd).replace(/\r$/u, "");
+    if (line !== innerLines[index]) return null;
   }
-  return null;
+  return lineStart;
 }
 
 interface LineMarker {

@@ -3,6 +3,12 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { Plugin, PluginKey } from "@tiptap/pm/state";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 
+import {
+  visibleTextContains,
+  visibleTextOrdinalBefore,
+  visibleTextRanges,
+} from "../markdown/MarkdownSelectionMapping";
+
 export interface AnnotationSpan {
   readonly id: string;
   readonly from: number;
@@ -117,13 +123,11 @@ export function proseMirrorRangeForSourceOffsets(
   exact: string,
 ): { readonly from: number; readonly to: number } | null {
   if (exact.length === 0) return null;
-  let sourceOrdinal = 0;
-  let sourceIndex = markdownText.indexOf(exact);
-  while (sourceIndex !== -1 && sourceIndex < startOffset) {
-    sourceOrdinal += 1;
-    sourceIndex = markdownText.indexOf(exact, sourceIndex + 1);
-  }
-  if (sourceIndex !== startOffset) return null;
+  // Count duplicates only among visible text: a link destination holding the same
+  // bytes is not a second quote and must not shift the ordinal.
+  const visibleRanges = visibleTextRanges(markdownText);
+  if (!visibleTextContains(visibleRanges, startOffset, 1)) return null;
+  const sourceOrdinal = visibleTextOrdinalBefore(markdownText, exact, startOffset, visibleRanges);
 
   const index = buildDocumentTextIndex(doc);
   let found = index.text.indexOf(exact);

@@ -26,6 +26,7 @@ const mocks = vi.hoisted(() => ({
   clearProjectFileQueryData: vi.fn(),
   getProjectFileQueryAtom: vi.fn(() => ({})),
   getServerConfirmedProjectFileQueryData: vi.fn(),
+  syncExternalCleanRevision: vi.fn(),
   importWorkspaceImage: vi.fn(),
 }));
 
@@ -37,7 +38,7 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
   getConfirmedFileRevision: mocks.getConfirmedFileRevision,
   resolveConflict: mocks.resolveConflict,
   setBlockedFileDraft: mocks.setBlockedFileDraft,
-  syncExternalCleanRevision: vi.fn(),
+  syncExternalCleanRevision: mocks.syncExternalCleanRevision,
 }));
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
@@ -667,6 +668,71 @@ it("adopts an external clean revision and re-acquires the save session", async (
     expect(mocks.useFileSaveSession.mock.calls.at(-1)?.[1]).not.toBe(firstListener),
   );
   expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
+});
+
+it("revalidates a reopened draft when the server-confirmed read arrives late", async () => {
+  const lateRevision = "d".repeat(64);
+  const confirmed = "# 标题\n\n<!-- AGENTS:START -->\n- 原内容\n<!-- AGENTS:END -->\n\n正文。\n";
+  const damaged = "# 标题\n\n<!-- AGENTS:START -->\n- 被改写\n<!-- AGENTS:END -->\n\n正文。\n";
+  resetSessionMocks();
+  mocks.setBlockedFileDraft.mockClear();
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue(null);
+  const screen = await render(
+    <LinxMarkdownSurface {...baseProps(damaged)} documentSha256={null} />,
+  );
+
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
+    relativePath: "notes/today.md",
+    contents: confirmed,
+    byteLength: new TextEncoder().encode(confirmed).byteLength,
+    truncated: false,
+    sha256: lateRevision,
+    exists: true,
+  });
+  await act(async () => {
+    await screen.rerender(
+      <LinxMarkdownSurface {...baseProps(damaged)} documentSha256={lateRevision} />,
+    );
+  });
+
+  await expect.element(screen.getByTestId("linx-markdown-protected-warning")).toBeVisible();
+  expect(
+    screen.container
+      .querySelector("[data-linx-markdown-mode]")
+      ?.getAttribute("data-linx-markdown-mode"),
+  ).toBe("source");
+  expect(mocks.setBlockedFileDraft).toHaveBeenCalledWith(
+    { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "notes/today.md" },
+    damaged,
+  );
+});
+
+it("adopts a same-text external revision digest without a false conflict", async () => {
+  const bomRevision = "f".repeat(64);
+  serveRevision(SOURCE, REVISION);
+  mocks.syncExternalCleanRevision.mockClear();
+  await using mounted = await mountEditor();
+  const { screen } = mounted;
+
+  // The decoded text is byte-identical; only the file digest moved (a BOM edit).
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
+    relativePath: "notes/today.md",
+    contents: SOURCE,
+    byteLength: new TextEncoder().encode(SOURCE).byteLength,
+    truncated: false,
+    sha256: bomRevision,
+    exists: true,
+  });
+  await act(async () => {
+    await screen.rerender(<LinxMarkdownSurface {...baseProps()} documentSha256={bomRevision} />);
+  });
+
+  await vi.waitFor(() =>
+    expect(mocks.syncExternalCleanRevision).toHaveBeenCalledWith(
+      { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "notes/today.md" },
+      { contents: SOURCE, sha256: bomRevision },
+    ),
+  );
 });
 
 it("blocks raw-source writes that damage a protected block and restores it", async () => {

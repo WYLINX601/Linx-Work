@@ -28,4 +28,16 @@ describe("headingSourceLine", () => {
   it("returns undefined for a missing heading", () => {
     expect(headingSourceLine(contents, "missing")).toBeUndefined();
   });
+
+  it("skips a same-named heading inside a fenced code block", () => {
+    const fenced = ["# Guide", "", "```md", "# Details", "```", "", "## Details", ""].join("\n");
+
+    expect(headingSourceLine(fenced, "details")).toBe(7);
+  });
+
+  it("skips a same-named heading inside a tilde fence", () => {
+    const fenced = ["~~~", "# Details", "~~~", "", "# Details", ""].join("\n");
+
+    expect(headingSourceLine(fenced, "details")).toBe(5);
+  });
 });

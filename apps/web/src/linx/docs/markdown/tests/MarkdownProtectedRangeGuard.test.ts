@@ -6,7 +6,7 @@ import {
   repairProtectedRanges,
 } from "../MarkdownProtectedRangeGuard.ts";
 import { markdownSample } from "../MarkdownSamples.ts";
-import { parseMarkdownSource } from "../MarkdownSourceMap.ts";
+import { normalizeRawSourceLineEndings, parseMarkdownSource } from "../MarkdownSourceMap.ts";
 
 const base = () => parseMarkdownSource(markdownSample("agents-controlled").markdown);
 
@@ -75,6 +75,33 @@ describe("evaluateProtectedRanges", () => {
     const current = `${source}\n${block}\n`;
 
     expect(guardProtectedRanges(base(), current)).toBe(false);
+  });
+
+  it("accepts byte-identical nested controlled markers", () => {
+    const source = [
+      "<!-- OUTER:START -->",
+      "<!-- INNER:START -->",
+      "inner",
+      "<!-- INNER:END -->",
+      "<!-- OUTER:END -->",
+      "",
+    ].join("\n");
+
+    expect(guardProtectedRanges(parseMarkdownSource(source), source)).toBe(true);
+  });
+
+  it("keeps a CRLF controlled block intact while normalizing an LF document", () => {
+    const source =
+      "# Doc\n\nBody\n\n<!-- AGENTS:START -->\r\ninner\r\n<!-- AGENTS:END -->\n\nTail\n";
+    const document = parseMarkdownSource(source);
+    const raw = source.replace(/\r\n/gu, "\n").replace("Tail", "Tail edited");
+
+    const next = normalizeRawSourceLineEndings(document, raw);
+
+    expect(next).toBe(
+      "# Doc\n\nBody\n\n<!-- AGENTS:START -->\r\ninner\r\n<!-- AGENTS:END -->\n\nTail edited\n",
+    );
+    expect(guardProtectedRanges(document, next)).toBe(true);
   });
 });
 
@@ -186,5 +213,60 @@ describe("repairProtectedRanges", () => {
     expect(repaired.repaired).toEqual([]);
     expect(repaired.unresolved).toEqual(["AGENTS"]);
     expect(repaired.text).toBe(current);
+  });
+
+  it("never rewinds a missing START to an identical body line elsewhere", () => {
+    const source = [
+      "# Doc",
+      "",
+      "- 同一行正文",
+      "",
+      "Keep this paragraph",
+      "",
+      "<!-- AGENTS:START -->",
+      "- 同一行正文",
+      "<!-- AGENTS:END -->",
+      "",
+    ].join("\n");
+    const document = parseMarkdownSource(source);
+    const current = source
+      .replace("<!-- AGENTS:START -->\n", "")
+      .replace("- 同一行正文\n<!-- AGENTS:END -->", "- 已改写的行\n<!-- AGENTS:END -->");
+
+    const repaired = repairProtectedRanges(document, current);
+
+    // The complete inner suffix is gone, so no boundary can be proven. The earlier
+    // identical body line must not be captured as the block start.
+    expect(repaired.repaired).toEqual([]);
+    expect(repaired.unresolved).toEqual(["AGENTS"]);
+    expect(repaired.text).toBe(current);
+    expect(repaired.text).toContain("Keep this paragraph");
+    expect(repaired.text).toContain("- 同一行正文");
+  });
+
+  it("restores a missing START from its complete surviving inner suffix", () => {
+    const source = [
+      "# Doc",
+      "",
+      "- 同一行正文",
+      "",
+      "Keep this paragraph",
+      "",
+      "<!-- AGENTS:START -->",
+      "- 块内正文",
+      "<!-- AGENTS:END -->",
+      "",
+    ].join("\n");
+    const document = parseMarkdownSource(source);
+    const current = source.replace("<!-- AGENTS:START -->\n", "");
+
+    const repaired = repairProtectedRanges(document, current);
+
+    expect(repaired.repaired).toEqual(["AGENTS"]);
+    expect(repaired.unresolved).toEqual([]);
+    expect(repaired.text).toContain("Keep this paragraph");
+    expect(repaired.text.match(/- 同一行正文/gu)).toHaveLength(1);
+    expect(repaired.text.match(/<!-- AGENTS:START -->/gu)).toHaveLength(1);
+    expect(guardProtectedRanges(document, repaired.text)).toBe(true);
   });
 });

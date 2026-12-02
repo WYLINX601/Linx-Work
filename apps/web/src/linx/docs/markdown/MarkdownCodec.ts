@@ -17,6 +17,7 @@ import type { MarkdownInlineHint } from "./MarkdownInlineHints";
 import type { MarkdownDocument } from "./MarkdownDocument";
 import {
   editMarkdownTableCell,
+  escapeTableCellText,
   serializeMarkdownEditor,
   type MarkdownEditorSerialization,
 } from "./MarkdownPatchSerializer";
@@ -136,7 +137,9 @@ function taskToggleChanges(
 
 function collectTaskChecks(node: JSONContent): boolean[] {
   const checks: boolean[] = [];
-  if (node.type === "taskItem") checks.push(node.attrs?.checked === true);
+  if (node.type === "taskItem" && node.attrs?.taskMarker !== false) {
+    checks.push(node.attrs?.checked === true);
+  }
   for (const child of node.content ?? []) checks.push(...collectTaskChecks(child));
   return checks;
 }
@@ -237,7 +240,7 @@ export function serializeMarkdownNode(
     case "orderedList":
       return serializeList(node, block, true);
     case "taskList":
-      return serializeTaskList(node);
+      return serializeTaskList(node, block);
     case "codeBlock":
       return serializeCodeBlock(node);
     case "mermaid":
@@ -580,7 +583,11 @@ function listItemNode(
   if (task) {
     const checked = item.checked === true;
     if (children.length === 0) children.push({ type: "paragraph" });
-    return { type: "taskItem", attrs: { checked }, content: children };
+    return {
+      type: "taskItem",
+      attrs: { checked, taskMarker: isTaskItem(item) },
+      content: children,
+    };
   }
   if (children[0]?.type !== "paragraph") children.unshift({ type: "paragraph" });
   return { type: "listItem", content: children };
@@ -806,9 +813,20 @@ function serializeList(
     .join("\n");
 }
 
-function serializeTaskList(node: JSONContent): string {
+function serializeTaskList(node: JSONContent, block: SourceBlock | undefined): string {
+  const hint = block?.hints.list;
+  const bulletMarker = hint !== undefined && !hint.ordered ? hint.marker : "-";
+  const startValue = hint !== undefined && hint.ordered ? Number.parseInt(hint.marker, 10) : 1;
+  const delimiter = hint !== undefined && hint.ordered ? hint.marker.slice(-1) : ".";
   return (node.content ?? [])
-    .map((item) => serializeListItem(item, item.attrs?.checked === true ? "- [x]" : "- [ ]"))
+    .map((item, index) => {
+      // A plain item inside a mixed list keeps its bullet instead of gaining a checkbox.
+      if (item.attrs?.taskMarker === false) {
+        const marker = hint?.ordered === true ? `${startValue + index}${delimiter}` : bulletMarker;
+        return serializeListItem(item, marker);
+      }
+      return serializeListItem(item, item.attrs?.checked === true ? "- [x]" : "- [ ]");
+    })
     .join("\n");
 }
 
@@ -834,17 +852,30 @@ function indentBlock(text: string, spaces: number): string {
 
 function serializeCodeBlock(node: JSONContent): string {
   const marker = node.attrs?.fenceMarker === "~" ? "~" : "`";
-  const length = Math.max(3, Number(node.attrs?.fenceLength ?? 3));
+  const baseLength = Math.max(3, Number(node.attrs?.fenceLength ?? 3));
   const language = typeof node.attrs?.language === "string" ? node.attrs.language : "";
   const content = (node.content ?? []).map((child) => child.text ?? "").join("");
+  const length = Math.max(baseLength, longestRun(content, marker) + 1);
   return fence(marker.repeat(length), language, content);
 }
 
 function serializeMermaid(node: JSONContent): string {
   const marker = node.attrs?.fenceMarker === "~" ? "~" : "`";
-  const length = Math.max(3, Number(node.attrs?.fenceLength ?? 3));
+  const baseLength = Math.max(3, Number(node.attrs?.fenceLength ?? 3));
   const code = typeof node.attrs?.code === "string" ? node.attrs.code : "";
+  const length = Math.max(baseLength, longestRun(code, marker) + 1);
   return fence(marker.repeat(length), "mermaid", code);
+}
+
+/** The longest run of `character`, so a fence always outlives its own body. */
+function longestRun(text: string, character: string): number {
+  let longest = 0;
+  let run = 0;
+  for (const current of text) {
+    run = current === character ? run + 1 : 0;
+    if (run > longest) longest = run;
+  }
+  return longest;
 }
 
 function fence(boundary: string, info: string, content: string): string {
@@ -886,7 +917,7 @@ function cellTexts(row: JSONContent | undefined, columnCount: number): string[] 
   const cells = row?.content ?? [];
   return Array.from({ length: columnCount }, (_, index) => {
     const cell = cells[index];
-    return serializeInline(cell?.content ?? [], { tableCell: true }).replace(/(?<!\\)\|/gu, "\\|");
+    return escapeTableCellText(serializeInline(cell?.content ?? [], { tableCell: true }));
   });
 }
 

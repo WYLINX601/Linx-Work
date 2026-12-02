@@ -81,4 +81,15 @@ describe("markdownSourceRangeForEditorSelection", () => {
       end: 26,
     });
   });
+
+  it("binds trailing text to its visible occurrence after an equal link destination", () => {
+    const source = "# [x](<same>)same\n";
+    const { serialization, doc } = setup(source);
+    const selection = paragraphSelection(doc, 0, "x".length, "same".length);
+
+    expect(markdownSourceRangeForEditorSelection(doc, selection, serialization, source)).toEqual({
+      start: source.lastIndexOf("same"),
+      end: source.lastIndexOf("same") + "same".length,
+    });
+  });
 });

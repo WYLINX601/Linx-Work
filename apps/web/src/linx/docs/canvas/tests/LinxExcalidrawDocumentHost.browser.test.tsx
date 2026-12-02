@@ -16,6 +16,7 @@ const THREAD_REF = {
 const mocks = vi.hoisted(() => ({
   executeAtomQuery: vi.fn(),
   resolveConflict: vi.fn(async (..._args: unknown[]) => true),
+  setProjectFileQueryData: vi.fn(),
   conflict: null as null | {
     readonly baseContents: string;
     readonly expectedSha256: string | null;
@@ -42,6 +43,7 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
 vi.mock("~/components/files/projectFilesQueryState", () => ({
   getProjectFileConflictReadAtom: (...args: unknown[]) => ({ conflictRead: args }),
   getServerConfirmedProjectFileQueryData: () => null,
+  setProjectFileQueryData: (...args: unknown[]) => mocks.setProjectFileQueryData(...args),
 }));
 
 vi.mock("../LinxExcalidrawSurface", () => ({
@@ -86,6 +88,7 @@ function setup() {
   );
   mocks.resolveConflict.mockReset();
   mocks.resolveConflict.mockResolvedValue(true);
+  mocks.setProjectFileQueryData.mockReset();
   mocks.conflict = {
     baseContents: "base\n",
     expectedSha256: "a".repeat(64),
@@ -152,6 +155,13 @@ it("adopts the exact disk revision the dialog just read", async () => {
       sha256: "c".repeat(64),
       exists: true,
     }),
+  );
+  // The mounted surface shows the host cache, so adopting must refresh it immediately.
+  expect(mocks.setProjectFileQueryData).toHaveBeenCalledWith(
+    ENVIRONMENT_ID,
+    "/workspace",
+    "diagrams/flow.excalidraw",
+    "disk\n",
   );
 });
 

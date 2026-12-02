@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import {
   getProjectFileConflictReadAtom,
   getServerConfirmedProjectFileQueryData,
+  setProjectFileQueryData,
 } from "~/components/files/projectFilesQueryState";
 import { resolveConflict, useFileSaveConflict } from "~/components/files/fileSaveSessions";
 import { m } from "~/i18n/messages";
@@ -65,11 +66,15 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
       );
       return;
     }
-    await resolveConflict(target, "reload_disk", undefined, {
-      contents: result.value.exists === false ? "" : result.value.contents,
+    const contents = result.value.exists === false ? "" : result.value.contents;
+    const resolved = await resolveConflict(target, "reload_disk", undefined, {
+      contents,
       sha256: result.value.sha256 ?? null,
       exists: result.value.exists !== false,
     });
+    // The mounted surface reads its scene from the host's cached contents; without
+    // this update the editor would stay on the pre-conflict draft.
+    if (resolved) setProjectFileQueryData(environmentId, cwd, relativePath, contents);
   };
 
   const keepLocal = async () => {

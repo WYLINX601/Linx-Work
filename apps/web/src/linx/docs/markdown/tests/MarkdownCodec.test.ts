@@ -1,3 +1,5 @@
+import { getSchema } from "@tiptap/core";
+import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -7,6 +9,7 @@ import {
   serializeMarkdownNode,
 } from "../MarkdownCodec.ts";
 import { parseMarkdownDocument } from "../MarkdownDocument.ts";
+import { createMarkdownEditorExtensions } from "../MarkdownEditorExtensions.ts";
 import { ReadonlyMarkdownBlockError } from "../MarkdownPatchSerializer.ts";
 import { MARKDOWN_SAMPLES, markdownSample } from "../MarkdownSamples.ts";
 
@@ -474,6 +477,68 @@ describe("task checkbox offsets", () => {
       "* [x] 第一项\n* [x] 第二项\n* [x] 第三项\n",
     );
   });
+
+  it("toggles the task item, not the next one, in a mixed bullet list", () => {
+    const source = ["* plain", "* [ ] a", "* [ ] b", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    const items = taskList?.content ?? [];
+    const firstTask = items[1];
+    if (taskList === undefined || firstTask === undefined) {
+      throw new Error("Sample has no mixed task list");
+    }
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [
+              items[0]!,
+              { ...firstTask, attrs: { ...firstTask.attrs, checked: true } },
+              ...items.slice(2),
+            ],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe("* plain\n* [x] a\n* [ ] b\n");
+  });
+
+  it("keeps the plain-item marker through the ProseMirror schema", () => {
+    const source = ["* plain", "* [ ] a", "* [ ] b", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const schema = getSchema(createMarkdownEditorExtensions());
+    const editorDoc = ProseMirrorNode.fromJSON(schema, { type: "doc", content });
+    const taskList = editorDoc.child(0);
+    const firstTask = taskList.child(1);
+
+    expect(taskList.child(0).attrs.taskMarker).toBe(false);
+    expect(firstTask.attrs.taskMarker).toBe(true);
+
+    const json = editorDoc.toJSON();
+    const listJson = json.content?.[0];
+    const items = listJson?.content ?? [];
+    const jsonFirstTask = items[1];
+    if (listJson === undefined || jsonFirstTask === undefined) {
+      throw new Error("Schema dropped the mixed task list");
+    }
+    const edited = [
+      {
+        ...listJson,
+        content: [
+          items[0],
+          { ...jsonFirstTask, attrs: { ...jsonFirstTask.attrs, checked: true } },
+          ...items.slice(2),
+        ],
+      },
+    ];
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe("* plain\n* [x] a\n* [ ] b\n");
+  });
 });
 
 describe("markdownJsonEqual", () => {
@@ -495,5 +560,24 @@ describe("serializeMarkdownNode", () => {
         content: [{ type: "text", text: "const a = 2;" }],
       }),
     ).toBe("~~~~ts\nconst a = 2;\n~~~~");
+  });
+
+  it("grows the fence past the longest backtick run in the code body", () => {
+    expect(
+      serializeMarkdownNode({
+        type: "codeBlock",
+        attrs: { language: "md", fenceMarker: "`", fenceLength: 3 },
+        content: [{ type: "text", text: "before\n```\nafter" }],
+      }),
+    ).toBe("````md\nbefore\n```\nafter\n````");
+  });
+
+  it("grows a mermaid fence past a tilde run in its body", () => {
+    expect(
+      serializeMarkdownNode({
+        type: "mermaid",
+        attrs: { code: "graph TD\n~~~\nA --> B", fenceMarker: "~", fenceLength: 3 },
+      }),
+    ).toBe("~~~~mermaid\ngraph TD\n~~~\nA --> B\n~~~~");
   });
 });

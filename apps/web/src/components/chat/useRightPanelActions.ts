@@ -38,6 +38,7 @@ import type { threadPullRequestPanelTarget } from "../pullRequest/pullRequestDet
 import type { useDeviceState } from "../../state/device";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { openDeviceSetupDialog } from "./ChatOverlayHosts";
+import { blockedDraftTargetForSurfaceChange } from "./rightPanelBlockedDraft";
 import { previewEnvironment } from "../../state/preview";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
@@ -66,6 +67,8 @@ interface RightPanelActionsInput {
   readonly pullRequestsSurfaceAvailable: boolean;
   readonly gitCwd: string | null;
   readonly activeProjectCwd: string | null;
+  /** The cwd file surfaces save under: the thread's worktree when it has one. */
+  readonly effectiveCwd: string | null;
   readonly onDiffPanelOpen: (() => void) | undefined;
   readonly closeRightPanelSurface: (surface: RightPanelSurface) => void;
 }
@@ -99,6 +102,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     pullRequestsSurfaceAvailable,
     gitCwd,
     activeProjectCwd,
+    effectiveCwd,
     onDiffPanelOpen,
   } = input;
 
@@ -173,9 +177,51 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().open(activeThreadRef, "device");
   };
   const addDeviceSurfaceStable = useStableCallback(addDeviceSurface);
+  // SPEC §7.4: a protected block keeps its raw draft out of the save session, so leaving
+  // the file is the last moment the user can be told the change is not on disk. The save
+  // session keys on the worktree cwd, exactly like the editor, never the project root.
+  const confirmBlockedDraftExit = (
+    environmentId: ScopedThreadRef["environmentId"],
+    next: { readonly id?: string; readonly relativePath?: string },
+  ): Promise<boolean> | null => {
+    const target = blockedDraftTargetForSurfaceChange({
+      activeSurface: activeRightPanelSurface,
+      environmentId,
+      effectiveCwd,
+      next,
+    });
+    if (target === null) return null;
+    if (!hasBlockedFileDraft(target)) return null;
+    const localApi = readLocalApi();
+    if (localApi === undefined) return null;
+    return localApi.dialogs
+      .confirm(
+        m(
+          msg(
+            "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
+          ),
+        ),
+        { variant: "destructive" },
+      )
+      .then(
+        (confirmed) => confirmed,
+        () => false,
+      );
+  };
   const openFileSurface = (relativePath: string, line?: number) => {
     if (!activeThreadRef || !activeProject) return;
-    useRightPanelStore.getState().openFile(activeThreadRef, relativePath, line);
+    const open = () => useRightPanelStore.getState().openFile(activeThreadRef, relativePath, line);
+    const confirmation = confirmBlockedDraftExit(activeThreadRef.environmentId, { relativePath });
+    if (confirmation === null) {
+      open();
+      return;
+    }
+    void confirmation.then(
+      (confirmed) => {
+        if (confirmed) open();
+      },
+      () => undefined,
+    );
   };
   const openFileSurfaceStable = useStableCallback(openFileSurface);
   const closePreviewPanel = () => {
@@ -240,41 +286,20 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   };
   const activateRightPanelSurface = (surface: RightPanelSurface) => {
     if (!activeThreadRef) return;
-    const activeFile = activeRightPanelSurface;
-    // SPEC §7.4: a protected block keeps its raw draft out of the save session, so leaving the
-    // tab is the last moment the user can be told the change is not on disk.
-    if (
-      activeFile?.kind === "file" &&
-      activeFile.id !== surface.id &&
-      activeFile.attachment === undefined &&
-      activeProjectCwd !== null
-    ) {
-      const blocked = hasBlockedFileDraft({
-        environmentId: activeThreadRef.environmentId,
-        cwd: activeProjectCwd,
-        relativePath: activeFile.relativePath,
-      });
-      const localApi = blocked ? readLocalApi() : undefined;
-      if (localApi !== undefined) {
-        void localApi.dialogs
-          .confirm(
-            m(
-              msg(
-                "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
-              ),
-            ),
-            { variant: "destructive" },
-          )
-          .then(
-            (confirmed) => {
-              if (confirmed) activateRightPanelSurfaceNow(surface);
-            },
-            () => undefined,
-          );
-        return;
-      }
+    const activate = () => activateRightPanelSurfaceNow(surface);
+    const confirmation = confirmBlockedDraftExit(activeThreadRef.environmentId, {
+      id: surface.id,
+    });
+    if (confirmation === null) {
+      activate();
+      return;
     }
-    activateRightPanelSurfaceNow(surface);
+    void confirmation.then(
+      (confirmed) => {
+        if (confirmed) activate();
+      },
+      () => undefined,
+    );
   };
   const activateRightPanelSurfaceStable = useStableCallback(activateRightPanelSurface);
   const toggleRightPanel = () => {

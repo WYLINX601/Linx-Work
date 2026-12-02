@@ -366,6 +366,36 @@ describe("file save sessions", () => {
     expect(h.sessions.getConflict(target)).not.toBeNull();
   });
 
+  it("keeps the conflict visible until keep_local is confirmed", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    const seen: Array<unknown> = [];
+    h.sessions.subscribeConflict(target, (conflict) => seen.push(conflict));
+    let finishWrite!: (result: Awaited<ReturnType<FileSaveSessionDeps["persist"]>>) => void;
+    h.persist.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishWrite = resolve;
+        }),
+    );
+
+    const resolving = h.sessions.resolveConflict(target, "keep_local");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The dialog may not close while the replacement write is still in flight.
+    expect(seen.at(-1)).not.toBeNull();
+    expect(seen).not.toContain(null);
+
+    finishWrite(AsyncResult.success({ sha256: "sha-mine" }));
+    await expect(resolving).resolves.toBe(true);
+    expect(seen.at(-1)).toBeNull();
+  });
+
   it("adopts the disk revision on reload and drops the local draft", async () => {
     using h = setup();
     h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };

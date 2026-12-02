@@ -5,6 +5,7 @@ import {
   createSceneChangeGuard,
   excalidrawWithinWriteLimit,
   exportExcalidrawPngBlob,
+  externalFilesReplaced,
   parseExcalidrawFile,
   readSceneFromApi,
   serializeExcalidrawScene,
@@ -340,6 +341,20 @@ describe("parseExcalidrawFile", () => {
       { "file-1": { id: "file-1", dataURL: "data:image/png;base64,AAAA" } },
     ],
     ["a file without a data URL", { "file-1": { id: "file-1", mimeType: "image/png" } }],
+    [
+      "a file with an empty data URL",
+      { "file-1": { id: "file-1", mimeType: "image/png", dataURL: "   " } },
+    ],
+    [
+      "a file whose id differs from its key",
+      {
+        "file-1": {
+          id: "file-2",
+          mimeType: "image/png",
+          dataURL: "data:image/png;base64,AAAA",
+        },
+      },
+    ],
   ])("rejects %s instead of mounting a damaged scene", (_label, files) => {
     expect(
       parseExcalidrawFile(JSON.stringify({ type: "excalidraw", version: 2, elements: [], files })),
@@ -365,6 +380,37 @@ describe("parseExcalidrawFile", () => {
     expect(
       parseExcalidrawFile(JSON.stringify({ type: "excalidraw", version: 2, elements })),
     ).toEqual({ ok: false, reason: "unsupported_document" });
+  });
+});
+
+describe("externalFilesReplaced", () => {
+  const file = (id: string, dataURL: string, mimeType = "image/png") => ({
+    id,
+    mimeType,
+    dataURL,
+    created: 1,
+  });
+
+  it("detects new bytes for an already mounted fileId", () => {
+    expect(
+      externalFilesReplaced(
+        { "file-1": file("file-1", "data:image/png;base64,AAAA") },
+        { "file-1": file("file-1", "data:image/png;base64,BBBB") },
+      ),
+    ).toBe(true);
+    expect(
+      externalFilesReplaced(
+        { "file-1": file("file-1", "data:image/png;base64,AAAA") },
+        { "file-1": file("file-1", "data:image/png;base64,AAAA", "image/webp") },
+      ),
+    ).toBe(true);
+  });
+
+  it("leaves new ids to addFiles and identical bytes untouched", () => {
+    const existing = file("file-1", "data:image/png;base64,AAAA");
+
+    expect(externalFilesReplaced({}, { "file-1": existing })).toBe(false);
+    expect(externalFilesReplaced({ "file-1": existing }, { "file-1": existing })).toBe(false);
   });
 });
 

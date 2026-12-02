@@ -356,19 +356,24 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         };
         session.revisionKnown = true;
         session.coordinator.resume();
-        notifyConflict(key, null);
         return session.coordinator.flush().then((outcome) => {
           if (outcome === "saved") {
+            // The conflict only clears once the replacement write is confirmed;
+            // closing the dialog over a paused or unavailable flush would hide
+            // that the local draft is still not on disk.
+            notifyConflict(key, null);
             retireIfIdle(key, session);
             return true;
           }
           // The write never settled (`unavailable`) or hit another disk revision
           // (`paused`). Only a confirmed save resolves a conflict; otherwise the
           // dialog stays open over the still-pending draft.
-          if (session.revision.conflict === null) {
-            session.revision = { ...session.revision, conflict };
-            notifyConflict(key, conflict);
+          let restored = session.revision.conflict;
+          if (restored === null) {
+            restored = conflict;
+            session.revision = { ...session.revision, conflict: restored };
           }
+          notifyConflict(key, restored);
           if (outcome === "unavailable") session.coordinator.pause("unavailable");
           return false;
         });

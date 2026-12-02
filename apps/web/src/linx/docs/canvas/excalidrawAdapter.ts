@@ -223,7 +223,31 @@ const isExcalidrawBinaryFileLike = (value: unknown): value is ExcalidrawBinaryFi
   typeof value.id === "string" &&
   value.id.length > 0 &&
   typeof value.mimeType === "string" &&
-  typeof value.dataURL === "string";
+  typeof value.dataURL === "string" &&
+  value.dataURL.trim().length > 0;
+
+/** Files are looked up by their map key, so a mismatched key would mount the wrong image. */
+const isExcalidrawFilesLike = (value: unknown): value is ExcalidrawFilesLike =>
+  isRecord(value) &&
+  Object.entries(value).every(
+    ([key, entry]) => isExcalidrawBinaryFileLike(entry) && entry.id === key,
+  );
+
+/**
+ * Excalidraw's `addFiles` skips an existing `fileId`, so a changed image needs a
+ * remount: this compares only the binaries the new scene reuses by id.
+ */
+export function externalFilesReplaced(
+  current: ExcalidrawFilesLike,
+  next: ExcalidrawFilesLike,
+): boolean {
+  for (const [id, file] of Object.entries(next)) {
+    const existing = current[id];
+    if (existing === undefined) continue;
+    if (existing.dataURL !== file.dataURL || existing.mimeType !== file.mimeType) return true;
+  }
+  return false;
+}
 
 /** Never throws: corrupt or oversized files become a structured failure for the error card. */
 export function parseExcalidrawFile(contents: string): ExcalidrawParseResult {
@@ -246,10 +270,7 @@ export function parseExcalidrawFile(contents: string): ExcalidrawParseResult {
     return { ok: false, reason: "unsupported_document" };
   }
   const filesValue = document.files;
-  if (
-    filesValue !== undefined &&
-    (!isRecord(filesValue) || !Object.values(filesValue).every(isExcalidrawBinaryFileLike))
-  ) {
+  if (filesValue !== undefined && !isExcalidrawFilesLike(filesValue)) {
     return { ok: false, reason: "corrupt" };
   }
   const appState = isRecord(document.appState) ? document.appState : {};

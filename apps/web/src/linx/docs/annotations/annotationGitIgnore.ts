@@ -11,6 +11,27 @@ export interface AnnotationIgnoreProbeDeps {
 
 const REGEX_SPECIAL = /[.*+?^${}()|[\]\\]/gu;
 
+function normalizeIgnoredPath(path: string): string {
+  return path.replace(/^\/+/u, "").replace(/\/+$/u, "");
+}
+
+function ignoredListingMatches(
+  ignoredFiles: ReadonlyArray<string>,
+  sidecarPath: string,
+): string | undefined {
+  const target = normalizeIgnoredPath(sidecarPath);
+  const segments = target.split("/");
+  const ancestors = new Set(
+    segments.slice(0, -1).map((_, index) => segments.slice(0, index + 1).join("/")),
+  );
+  return ignoredFiles.find((path) => {
+    const candidate = normalizeIgnoredPath(path);
+    // Only the sidecar itself or an ancestor directory implies this file is ignored;
+    // a sibling sidecar in the same directory says nothing about this one.
+    return candidate === target || ancestors.has(candidate);
+  });
+}
+
 function globToRegExp(pattern: string): RegExp {
   let source = "^";
   for (let index = 0; index < pattern.length; index += 1) {
@@ -86,9 +107,7 @@ export async function probeAnnotationIgnored(
 ): Promise<GitCheckIgnoreOutput> {
   const ignoredFiles = await deps.listIgnoredFiles();
   if (ignoredFiles !== null) {
-    const listed = ignoredFiles.find(
-      (path) => path === sidecarPath || path.startsWith(".linx/annotations/"),
-    );
+    const listed = ignoredListingMatches(ignoredFiles, sidecarPath);
     if (listed !== undefined) return { exitCode: 0, stdout: `${listed}\tlisted` };
   }
 
