@@ -687,6 +687,36 @@ it("does not adopt a disk version that could not be read", async () => {
   expect(page.getByRole("button", { name: "Use disk version" }).element()).toBeDisabled();
 });
 
+it("keeps the local draft when the disk version exceeds the read limit", async () => {
+  serveRevision(SOURCE, REVISION);
+  mocks.resolveConflict.mockClear();
+  mocks.submitConfirmedProjectFileQueryData.mockClear();
+  mocks.setBlockedFileDraft.mockClear();
+  const localContents = "# Local draft\n";
+  mocks.useFileSaveConflict.mockReturnValue({
+    baseContents: SOURCE,
+    expectedSha256: REVISION,
+    actualSha256: null,
+    localContents,
+  });
+  const readDiskRevision = vi.fn(async () => ({
+    contents: "# Partial disk version\n",
+    sha256: null,
+    truncated: true,
+  }));
+
+  await using _screen = await render(
+    <LinxMarkdownSurface {...baseProps(localContents)} readDiskRevision={readDiskRevision} />,
+  );
+
+  await expect.element(page.getByText(/exceeds the read limit/)).toBeVisible();
+  expect(page.getByRole("button", { name: "Disk version", exact: true }).element()).toBeDisabled();
+  expect(page.getByRole("button", { name: "Use disk version" }).element()).toBeDisabled();
+  expect(mocks.resolveConflict).not.toHaveBeenCalled();
+  expect(mocks.submitConfirmedProjectFileQueryData).not.toHaveBeenCalled();
+  expect(mocks.setBlockedFileDraft).not.toHaveBeenCalledWith(expect.anything(), null);
+});
+
 it("adopts an external clean revision and re-acquires the save session", async () => {
   const revisionTwo = "e".repeat(64);
   serveRevision(SOURCE, REVISION);

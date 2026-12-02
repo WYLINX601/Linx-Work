@@ -59,6 +59,7 @@ vi.mock("~/components/files/projectFilesQueryState", () => ({
   getProjectFileContents: () => undefined,
   getProjectFileQueryAtom: mocks.getProjectFileQueryAtom,
   getServerConfirmedProjectFileQueryData: mocks.getServerConfirmedProjectFileQueryData,
+  useServerConfirmedProjectFileQueryData: mocks.getServerConfirmedProjectFileQueryData,
   setProjectFileQueryData: mocks.setProjectFileQueryData,
   submitConfirmedProjectFileQueryData: vi.fn(),
   useProjectEntriesQuery: () => ({

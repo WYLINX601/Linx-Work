@@ -121,6 +121,26 @@ describe("headingPathAtOffset", () => {
 });
 
 describe("resolveAnnotationAnchor", () => {
+  it("finds the unique full context at the 201st exact match", () => {
+    const documentText = `start text stray\n${"other text end\n".repeat(199)}start text finish\n`;
+    const resolution = resolveAnnotationAnchor(
+      annotation({ prefix: "start ", suffix: " finish" }),
+      documentText,
+    );
+    expect(resolution).toMatchObject({
+      state: "anchored",
+      strategy: "exact+context",
+      startOffset: documentText.lastIndexOf("text"),
+    });
+  });
+
+  it("does not auto-anchor when the candidate limit hides later matches", () => {
+    const documentText = `start text stray\n${"other text end\n".repeat(1023)}start text finish\n`;
+    expect(
+      resolveAnnotationAnchor(annotation({ prefix: "start ", suffix: " finish" }), documentText),
+    ).toMatchObject({ state: "ambiguous" });
+  });
+
   it("anchors a quote that appears once inside the recorded heading section", () => {
     const documentText = [
       "# Guide",

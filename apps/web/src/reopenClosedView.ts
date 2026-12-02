@@ -105,6 +105,32 @@ export async function reopenClosedView(
   const panels = useRightPanelStore.getState();
   const ref = view.threadRef;
 
+  if (
+    view.kind === "panel-tab" &&
+    !options.workspaceAvailable &&
+    (view.surface.kind === "files" || (view.surface.kind === "file" && !view.surface.attachment))
+  )
+    return false;
+  if (
+    view.kind === "panel-tab" &&
+    view.surface.kind === "preview" &&
+    view.surface.resourceId !== null
+  )
+    return false;
+
+  const activeWorkspace = options.activeWorkspace;
+  if (activeWorkspace !== undefined) {
+    const activeHost = rightPanelHostRef(activeWorkspace.threadRef);
+    const samePanel = scopedThreadKey(activeHost) === scopedThreadKey(rightPanelHostRef(ref));
+    const confirmation = confirmBlockedRightPanelDraft({
+      activeSurface: selectActiveRightPanelSurface(panels.byThreadKey, activeHost),
+      environmentId: activeWorkspace.threadRef.environmentId,
+      effectiveCwd: activeWorkspace.cwd,
+      next: samePanel && view.kind === "panel-tab" ? { id: view.surface.id } : {},
+    });
+    if (confirmation !== null && !(await confirmation)) return false;
+  }
+
   if (view.kind === "browser") {
     const url = view.snapshot.navStatus._tag === "Idle" ? undefined : view.snapshot.navStatus.url;
     const result = await openPreviewSession({
@@ -123,26 +149,8 @@ export async function reopenClosedView(
     return true;
   }
   const surface = view.surface;
-  if (
-    !options.workspaceAvailable &&
-    (surface.kind === "files" || (surface.kind === "file" && !surface.attachment))
-  )
-    return false;
-  const activeWorkspace = options.activeWorkspace;
-  if (activeWorkspace !== undefined && (surface.kind === "file" || surface.kind === "files")) {
-    const activeHost = rightPanelHostRef(activeWorkspace.threadRef);
-    const samePanel = scopedThreadKey(activeHost) === scopedThreadKey(rightPanelHostRef(ref));
-    const confirmation = confirmBlockedRightPanelDraft({
-      activeSurface: selectActiveRightPanelSurface(panels.byThreadKey, activeHost),
-      environmentId: activeWorkspace.threadRef.environmentId,
-      effectiveCwd: activeWorkspace.cwd,
-      next: samePanel ? { id: surface.id } : {},
-    });
-    if (confirmation !== null && !(await confirmation)) return false;
-  }
   switch (surface.kind) {
     case "preview":
-      if (surface.resourceId !== null) return false;
       panels.openBrowser(ref, null);
       break;
     case "file":

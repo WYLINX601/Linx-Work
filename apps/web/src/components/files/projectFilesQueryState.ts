@@ -159,11 +159,28 @@ export function getServerConfirmedProjectFileQueryData(
   relativePath: string,
 ): ProjectReadFileResult | null {
   const overlay = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath));
-  if (overlay?.saved && (overlay.data.sha256 !== undefined || overlay.data.exists === false)) {
-    return overlay.data;
-  }
+  const confirmed = confirmedOverlay(overlay);
+  if (confirmed !== null) return confirmed;
   const result = appAtomRegistry.get(getProjectFileQueryAtom(environmentId, cwd, relativePath));
   return Option.getOrUndefined(AsyncResult.value(result)) ?? null;
+}
+
+export function useServerConfirmedProjectFileQueryData(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+): ProjectReadFileResult | null {
+  const overlay = useAtomValue(optimisticFileAtom(environmentId, cwd, relativePath));
+  const result = useAtomValue(getProjectFileQueryAtom(environmentId, cwd, relativePath));
+  return confirmedOverlay(overlay) ?? Option.getOrUndefined(AsyncResult.value(result)) ?? null;
+}
+
+function confirmedOverlay(
+  overlay: { readonly saved: boolean; readonly data: ProjectReadFileResult } | null,
+): ProjectReadFileResult | null {
+  return overlay?.saved && (overlay.data.sha256 !== undefined || overlay.data.exists === false)
+    ? overlay.data
+    : null;
 }
 
 export function getProjectFileContents(

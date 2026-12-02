@@ -4,7 +4,7 @@ import {
   type AnnotationRecord,
 } from "./annotationSchema.ts";
 
-const MAX_ANCHOR_CANDIDATES = 200;
+const MAX_ANCHOR_CANDIDATES = 1024;
 
 export interface AnnotationAnchorSnapshot {
   readonly headingPath: readonly string[];
@@ -151,8 +151,15 @@ function samePath(left: readonly string[], right: readonly string[]): boolean {
 }
 
 export function headingPathAtOffset(documentText: string, offset: number): ReadonlyArray<string> {
+  return headingPathInEntries(headingEntries(documentText), offset);
+}
+
+function headingPathInEntries(
+  entries: ReadonlyArray<HeadingEntry>,
+  offset: number,
+): ReadonlyArray<string> {
   let path: ReadonlyArray<string> = [];
-  for (const entry of headingEntries(documentText)) {
+  for (const entry of entries) {
     if (offset >= entry.lineStart && offset < entry.sectionEnd) path = entry.path;
   }
   return path;
@@ -163,13 +170,13 @@ function findOccurrences(
   exact: string,
   start: number,
   end: number,
-): ReadonlyArray<number> {
+): number[] {
   if (exact.length === 0) return [];
   const occurrences: number[] = [];
   let index = documentText.indexOf(exact, start);
   while (index !== -1 && index + exact.length <= end) {
     occurrences.push(index);
-    if (occurrences.length >= MAX_ANCHOR_CANDIDATES) break;
+    if (occurrences.length > MAX_ANCHOR_CANDIDATES) break;
     index = documentText.indexOf(exact, index + 1);
   }
   return occurrences;
@@ -228,8 +235,9 @@ export function resolveAnnotationAnchor(
     return { state: "orphaned", annotationId: annotation.id };
   }
 
+  const headings = headingEntries(documentText);
   if (annotation.headingPath.length > 0) {
-    const occurrences = headingEntries(documentText)
+    const occurrences = headings
       .filter((entry) => samePath(entry.path, annotation.headingPath))
       .flatMap((entry) =>
         findOccurrences(documentText, annotation.exact, entry.lineStart, entry.sectionEnd),
@@ -247,23 +255,24 @@ export function resolveAnnotationAnchor(
     }
   }
 
-  const candidates = findOccurrences(documentText, annotation.exact, 0, documentText.length).map(
-    (startOffset) => {
-      const endOffset = startOffset + annotation.exact.length;
-      return {
+  const occurrences = findOccurrences(documentText, annotation.exact, 0, documentText.length);
+  const truncated = occurrences.length > MAX_ANCHOR_CANDIDATES;
+  if (truncated) occurrences.pop();
+  const candidates = occurrences.map((startOffset) => {
+    const endOffset = startOffset + annotation.exact.length;
+    return {
+      startOffset,
+      endOffset,
+      score: contextScore(
+        documentText,
         startOffset,
         endOffset,
-        score: contextScore(
-          documentText,
-          startOffset,
-          endOffset,
-          annotation.prefix,
-          annotation.suffix,
-        ),
-        headingPath: headingPathAtOffset(documentText, startOffset),
-      };
-    },
-  );
+        annotation.prefix,
+        annotation.suffix,
+      ),
+      headingPath: headingPathInEntries(headings, startOffset),
+    };
+  });
 
   if (candidates.length === 0) {
     return { state: "orphaned", annotationId: annotation.id };
@@ -284,7 +293,7 @@ export function resolveAnnotationAnchor(
   );
   const top = ranked[0]!;
   const second = ranked[1]!;
-  if (top.score > second.score) {
+  if (!truncated && top.score > second.score) {
     return anchored(annotation.id, top.startOffset, top.endOffset, "exact+context", top.score);
   }
   return { state: "ambiguous", annotationId: annotation.id, candidates: ranked };

@@ -923,11 +923,15 @@ function serializeListItem(item: JSONContent, marker: string, markerWidth = mark
   const blocks = item.content ?? [];
   const [first, ...rest] = blocks;
   const firstText = first === undefined ? "" : serializeMarkdownNode(first);
-  let output = firstText.length === 0 ? marker : `${marker} ${firstText}`;
-  // Continuation blocks belong to this item only when indented to its content
+  // Continuation lines belong to this item only when indented to its content
   // column: the real marker width plus one space (`10. ` is four). A fixed two
   // spaces tore mixed ordered lists into extra top-level lists.
   const indent = markerWidth + 1;
+  const newline = firstText.indexOf("\n");
+  let output = firstText.length === 0 ? marker : `${marker} ${firstText}`;
+  if (newline !== -1) {
+    output = `${marker} ${firstText.slice(0, newline + 1)}${indentBlock(firstText.slice(newline + 1), indent)}`;
+  }
   for (const child of rest) {
     const text = serializeMarkdownNode(child);
     output += (child.type === "paragraph" ? "\n\n" : "\n") + indentBlock(text, indent);
@@ -1073,13 +1077,44 @@ function serializeInline(
   nodes: ReadonlyArray<JSONContent>,
   options: InlineSerializationOptions = {},
 ): string {
-  return nodes.map((node) => serializeInlineNode(node, options)).join("");
+  const inline = nodes.map((node) => ({
+    text: serializeInlineNode(node, options),
+    marks: inlineMarks(node),
+  }));
+  let index = 0;
+  const serializeRun = (depth: number, limit: number): string => {
+    let output = "";
+    while (index < limit) {
+      const item = inline[index]!;
+      const mark = item.marks[depth];
+      if (mark === undefined) {
+        output += item.text;
+        index += 1;
+        continue;
+      }
+      let end = index + 1;
+      while (end < limit && markdownJsonEqual(mark, inline[end]?.marks[depth])) end += 1;
+      output += wrapInlineMark(serializeRun(depth + 1, end), mark);
+    }
+    return output;
+  };
+  return serializeRun(0, inline.length);
+}
+
+const INLINE_MARK_ORDER = ["link", "bold", "italic", "strike", "highlight", "code"];
+
+function inlineMarks(node: JSONContent): JSONContent[] {
+  if (node.type !== "text" && node.type !== "referenceLink") return [];
+  const marks = node.marks ?? [];
+  return INLINE_MARK_ORDER.flatMap((type) => marks.find((mark) => mark.type === type) ?? []);
 }
 
 function serializeInlineNode(node: JSONContent, options: InlineSerializationOptions): string {
   switch (node.type) {
-    case "text":
-      return applyMarks(escapeMarkdownText(node.text ?? ""), node.marks ?? []);
+    case "text": {
+      const text = node.text ?? "";
+      return node.marks?.some((mark) => mark.type === "code") ? text : escapeMarkdownText(text);
+    }
     case "hardBreak":
       return options.tableCell === true ? "<br>" : "\\\n";
     case "wikiLink":
@@ -1087,10 +1122,7 @@ function serializeInlineNode(node: JSONContent, options: InlineSerializationOpti
         ? node.attrs.raw
         : `[[${String(node.attrs?.target ?? "")}]]`;
     case "referenceLink":
-      return applyMarks(
-        typeof node.attrs?.raw === "string" ? node.attrs.raw : "",
-        node.marks ?? [],
-      );
+      return typeof node.attrs?.raw === "string" ? node.attrs.raw : "";
     case "obsidianComment":
       return typeof node.attrs?.raw === "string" ? node.attrs.raw : "%% %%";
     case "footnoteReference":
@@ -1109,21 +1141,26 @@ function serializeInlineNode(node: JSONContent, options: InlineSerializationOpti
   }
 }
 
-function applyMarks(text: string, marks: ReadonlyArray<JSONContent>): string {
-  let output = text;
-  const has = (type: string) => marks.some((mark) => mark.type === type);
-  if (has("code")) output = wrapCode(output);
-  if (has("highlight")) output = `==${output}==`;
-  if (has("strike")) output = `~~${output}~~`;
-  if (has("italic")) output = `*${output}*`;
-  if (has("bold")) output = `**${output}**`;
-  const link = marks.find((mark) => mark.type === "link");
-  if (link !== undefined) {
-    const href = String(link.attrs?.href ?? "");
-    const title = typeof link.attrs?.title === "string" ? ` "${link.attrs.title}"` : "";
-    output = `[${output}](${href}${title})`;
+function wrapInlineMark(text: string, mark: JSONContent): string {
+  switch (mark.type) {
+    case "code":
+      return wrapCode(text);
+    case "highlight":
+      return `==${text}==`;
+    case "strike":
+      return `~~${text}~~`;
+    case "italic":
+      return `*${text}*`;
+    case "bold":
+      return `**${text}**`;
+    case "link": {
+      const href = String(mark.attrs?.href ?? "");
+      const title = typeof mark.attrs?.title === "string" ? ` "${mark.attrs.title}"` : "";
+      return `[${text}](${href}${title})`;
+    }
+    default:
+      return text;
   }
-  return output;
 }
 
 export interface MarkdownInlineSourceOffsets {
@@ -1141,20 +1178,19 @@ export interface MarkdownInlineSourceOffsets {
  * ranges without a global text search.
  */
 export function markdownInlineSourceOffsets(node: JSONContent): MarkdownInlineSourceOffsets {
-  const source = serializeInlineNode(node, {});
+  const text = serializeInlineNode(node, {});
+  const source = inlineMarks(node).reduceRight(wrapInlineMark, text);
   if (node.type !== "text") return { source, textStart: 0, textEnd: source.length };
-  const text = escapeMarkdownText(node.text ?? "");
   const textStart = markdownOpenLength(node, text);
   return { source, textStart, textEnd: textStart + text.length };
 }
 
 /** Length of the escaped Markdown for the first `plainLength` characters of `text`. */
-export function markdownInlineTextPrefixLength(text: string, plainLength: number): number {
-  const end = Math.max(0, Math.min(plainLength, text.length));
-  return escapeMarkdownText(text.slice(0, end)).length;
+export function markdownInlineTextPrefixLength(node: JSONContent, plainLength: number): number {
+  return serializeInlineNode({ ...node, text: node.text?.slice(0, plainLength) ?? "" }, {}).length;
 }
 
-/** Opening wrapper length, in the same order `applyMarks` nests them. */
+/** Opening wrapper length, in the same order the serializer nests them. */
 function markdownOpenLength(node: JSONContent, escapedText: string): number {
   const marks = node.marks ?? [];
   const has = (type: string) => marks.some((mark) => mark.type === type);

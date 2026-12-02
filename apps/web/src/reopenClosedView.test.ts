@@ -209,6 +209,45 @@ describe("reopenClosedView", () => {
     }
   });
 
+  it("keeps an oversized canvas selected when reopening a browser is declined", async () => {
+    useRightPanelStore.getState().openFile(threadRef, "draft.excalidraw");
+    const target = {
+      environmentId: threadRef.environmentId,
+      cwd: "/worktree",
+      relativePath: "draft.excalidraw",
+    };
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const api = localApi.createLocalApi();
+    using _api = vi.spyOn(localApi, "readLocalApi").mockReturnValue({
+      ...api,
+      dialogs: { ...api.dialogs, confirm },
+    });
+    using _runtime = vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
+    const openPreview = vi.fn(async () => AsyncResult.success({ ...snapshot, tabId: "new-tab" }));
+    const view = { kind: "browser", threadRef, snapshot } as const;
+    const options = {
+      openPreview,
+      workspaceAvailable: true,
+      activeWorkspace: { threadRef, cwd: target.cwd },
+    };
+
+    setBlockedFileDraft(target, "oversized draft", { discardOnExit: true });
+    try {
+      await expect(reopenClosedView(view, options)).resolves.toBe(false);
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(openPreview).not.toHaveBeenCalled();
+      expect(
+        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef)
+          .activeSurfaceId,
+      ).toBe("file:draft.excalidraw");
+
+      await expect(reopenClosedView(view, options)).resolves.toBe(true);
+      expect(openPreview).toHaveBeenCalledOnce();
+    } finally {
+      setBlockedFileDraft(target, null);
+    }
+  });
+
   it("does not reopen workspace tabs without an available project", async () => {
     const options = {
       openPreview: vi.fn(),

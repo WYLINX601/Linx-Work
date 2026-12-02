@@ -60,40 +60,43 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${source}$`, "u");
 }
 
-/**
- * Applies the root `.gitignore` to one workspace-relative path. Rules run in order and the
- * last match wins, so a later `!` re-includes a path; a rule without a slash matches any
- * path segment, and one with a slash is anchored at the repository root.
- */
+/** Resolves each parent first because Git does not traverse an excluded directory. */
 export function matchingGitIgnoreRule(gitignore: string, relativePath: string): string | null {
-  const target = relativePath.replace(/^\/+/u, "");
-  const segments = target.split("/");
-  const ancestors = segments.slice(0, -1).map((_, index) => segments.slice(0, index + 1).join("/"));
-  let matched: string | null = null;
-
-  for (const rawLine of gitignore.split(/\r?\n/u)) {
+  const segments = relativePath.replace(/^\/+/u, "").split("/");
+  const rules = gitignore.split(/\r?\n/u).flatMap((rawLine) => {
     const line = rawLine.trim();
-    if (line.length === 0 || line.startsWith("#")) continue;
+    if (line.length === 0 || line.startsWith("#")) return [];
     const negated = line.startsWith("!");
     const rawPattern = (negated ? line.slice(1) : line).trim();
-    if (rawPattern.length === 0) continue;
     const directoryOnly = rawPattern.endsWith("/");
     const anchored = rawPattern.startsWith("/");
     const body = rawPattern.slice(anchored ? 1 : 0).replace(/\/+$/u, "");
-    if (body.length === 0) continue;
+    if (body.length === 0) return [];
+    return [
+      {
+        line,
+        negated,
+        directoryOnly,
+        rooted: anchored || body.includes("/"),
+        pattern: globToRegExp(body),
+      },
+    ];
+  });
 
-    const pattern = globToRegExp(body);
-    const matches =
-      body.includes("/") || anchored
-        ? (directoryOnly ? ancestors : [target, ...ancestors]).some((candidate) =>
-            pattern.test(candidate),
-          )
-        : (directoryOnly ? segments.slice(0, -1) : segments).some((segment) =>
-            pattern.test(segment),
-          );
-    if (matches) matched = negated ? null : line;
+  let path = "";
+  for (const [index, segment] of segments.entries()) {
+    path = index === 0 ? segment : `${path}/${segment}`;
+    const isDirectory = index < segments.length - 1;
+    let matched: string | null = null;
+    for (const rule of rules) {
+      if (rule.directoryOnly && !isDirectory) continue;
+      if (rule.pattern.test(rule.rooted ? path : segment)) {
+        matched = rule.negated ? null : rule.line;
+      }
+    }
+    if (matched !== null) return matched;
   }
-  return matched;
+  return null;
 }
 
 /**

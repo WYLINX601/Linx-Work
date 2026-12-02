@@ -15,8 +15,11 @@ describe("matchingGitIgnoreRule", () => {
     expect(matchingGitIgnoreRule(rule, SIDECAR)).toBe(rule.trim());
   });
 
-  it("lets a later negation re-include the annotations directory", () => {
-    expect(matchingGitIgnoreRule(".linx/\n!.linx/annotations/\n", SIDECAR)).toBeNull();
+  it("only lets a later negation re-include the annotations directory if its parent is included", () => {
+    expect(matchingGitIgnoreRule(".linx/\n!.linx/annotations/\n", SIDECAR)).toBe(".linx/");
+    expect(
+      matchingGitIgnoreRule(".linx/\n!.linx/\n.linx/*\n!.linx/annotations/\n", SIDECAR),
+    ).toBeNull();
   });
 
   it("ignores rules that only match a sibling path", () => {

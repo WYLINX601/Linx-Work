@@ -127,7 +127,7 @@ export function repairProtectedRanges(
 
   const markerLines = sourceLinesOutsideCode(currentText);
   for (const violation of violations) {
-    const replacement = repairReplacement(currentText, markerLines, violation);
+    const replacement = repairReplacement(base.text, currentText, markerLines, violation);
     if (replacement === null) {
       unresolved.push(violation.name);
       continue;
@@ -179,29 +179,31 @@ export function repairProtectedRanges(
 }
 
 function repairReplacement(
+  baseText: string,
   currentText: string,
   markerLines: ReturnType<typeof sourceLinesOutsideCode>,
   violation: MarkdownProtectedViolation,
 ): Replacement | null {
-  // Only a paired range proves both markers are intact; a stray opaque END must
-  // not be trusted as the block boundary.
+  // An intact marker pair can still straddle user text if a marker moved.
   if (
     violation.currentStatus === "protected" &&
     violation.currentStart !== null &&
     violation.currentEnd !== null
   ) {
-    return {
-      start: violation.currentStart,
-      end: violation.currentEnd,
-      text: violation.baseRaw,
-    };
+    return pairedReplacement(
+      baseText,
+      currentText,
+      violation,
+      violation.currentStart,
+      violation.currentEnd,
+    );
   }
 
   const opening = findMarkerLine(markerLines, violation.name, "START");
   if (opening !== null) {
     const closing = findMarkerLine(markerLines, violation.name, "END", opening.end);
     if (closing !== null) {
-      return { start: opening.start, end: closing.end, text: violation.baseRaw };
+      return pairedReplacement(baseText, currentText, violation, opening.start, closing.end);
     }
     // An END marker still exists, but shares its line with bytes outside the block
     // (`<!-- name:END --> trailing`). Its real boundary is unknowable: falling back
@@ -231,6 +233,36 @@ function repairReplacement(
   const inner = firstInnerLineBefore(violation.baseRaw, currentText, closing.start);
   if (inner === null) return null;
   return { start: inner, end: closing.end, text: violation.baseRaw };
+}
+
+function pairedReplacement(
+  baseText: string,
+  currentText: string,
+  violation: MarkdownProtectedViolation,
+  start: number,
+  end: number,
+): Replacement | null {
+  const baseInner = violation.baseRaw
+    .split(/\r?\n/u)
+    .slice(1, -1)
+    .map((line) => line.trim());
+  const currentInner = currentText.slice(start, end).split(/\r?\n/u).slice(1, -1);
+  if (currentInner.length > baseInner.length) return null;
+
+  // A moved marker can capture an outside line without growing the range if an
+  // inner line was also removed. Treat newly captured outside text as ambiguous.
+  const originalInner = new Set(baseInner);
+  const outside = new Set(
+    [
+      ...baseText.slice(0, violation.baseStart).split(/\r?\n/u),
+      ...baseText.slice(violation.baseEnd).split(/\r?\n/u),
+    ].map((line) => line.trim()),
+  );
+  for (const line of currentInner) {
+    const text = line.trim();
+    if (text.length > 0 && !originalInner.has(text) && outside.has(text)) return null;
+  }
+  return { start, end, text: violation.baseRaw };
 }
 
 /** The start of the complete inner block when it sits contiguously before END. */

@@ -64,30 +64,37 @@ function sourceOffsetForPosition(
     if (found !== null) return false;
     if (!node.isInline) return true;
     const absolute = contentStart + nodePosition;
-    const offsets = markdownInlineSourceOffsets(node.toJSON() as JSONContent);
+    const json = node.toJSON() as JSONContent;
+    const offsets = markdownInlineSourceOffsets(json);
     if (node.isText) {
       // Matching only inside mdast text nodes keeps a link destination such as
       // `(same)` from capturing a selection whose visible text quotes `same`.
       const needle = offsets.source.slice(offsets.textStart, offsets.textEnd);
       const index = visibleIndexOf(source, needle, cursor, visibleRanges);
-      if (index !== -1) cursor = index - offsets.textStart + offsets.source.length;
+      if (index !== -1) cursor = index + needle.length;
       if (position < absolute || position > absolute + node.nodeSize) return true;
       // A start boundary at the end of this text belongs to the following inline
       // node (for example the inner text of a bold span), not to its trailing edge.
       if (position === absolute + node.nodeSize && edge === "start") return true;
       if (index === -1) return false;
-      const prefix = markdownInlineTextPrefixLength(node.text ?? "", position - absolute);
+      const prefix = markdownInlineTextPrefixLength(json, position - absolute);
       found = range.start + index + prefix;
       return false;
     }
-    const index = source.indexOf(offsets.source, cursor);
-    if (index !== -1) cursor = index + offsets.source.length;
+    // A marked inline atom may share delimiters with neighboring text.
+    let spelling = offsets.source;
+    let index = source.indexOf(spelling, cursor);
+    if (index === -1 && node.marks.length > 0) {
+      spelling = markdownInlineSourceOffsets({ ...json, marks: [] }).source;
+      index = source.indexOf(spelling, cursor);
+    }
+    if (index !== -1) cursor = index + spelling.length;
     if (position === absolute) {
       if (index !== -1) found = range.start + index + offsets.textStart;
       return false;
     }
     if (position === absolute + node.nodeSize) {
-      if (index !== -1) found = range.start + index + offsets.textEnd;
+      if (index !== -1) found = range.start + index + spelling.length;
       return false;
     }
     return true;

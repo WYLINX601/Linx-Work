@@ -15,6 +15,7 @@ const THREAD_REF = {
 
 const mocks = vi.hoisted(() => ({
   executeAtomQuery: vi.fn(),
+  useServerConfirmedProjectFileQueryData: vi.fn(),
   resolveConflict: vi.fn(async (..._args: unknown[]) => true),
   setProjectFileQueryData: vi.fn(),
   clearProjectFileQueryData: vi.fn(),
@@ -44,7 +45,7 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
   getProjectFileConflictReadAtom: (...args: unknown[]) => ({ conflictRead: args }),
-  getServerConfirmedProjectFileQueryData: () => null,
+  useServerConfirmedProjectFileQueryData: mocks.useServerConfirmedProjectFileQueryData,
   setProjectFileQueryData: (...args: unknown[]) => mocks.setProjectFileQueryData(...args),
   clearProjectFileQueryData: (...args: unknown[]) => mocks.clearProjectFileQueryData(...args),
   submitConfirmedProjectFileQueryData: (...args: unknown[]) =>
@@ -63,16 +64,18 @@ vi.mock("../../markdown/FileRevisionConflictDialog", () => ({
     notice,
     onAdoptDisk,
     onKeepLocal,
+    adoptDisabled,
   }: {
     readonly open: boolean;
     readonly notice?: string | null;
     readonly onAdoptDisk: () => void | Promise<void>;
     readonly onKeepLocal: () => void | Promise<void>;
+    readonly adoptDisabled?: boolean;
   }) =>
     open ? (
       <div>
         <p role="status">{notice ?? "no-notice"}</p>
-        <button type="button" onClick={() => void onAdoptDisk()}>
+        <button type="button" disabled={adoptDisabled} onClick={() => void onAdoptDisk()}>
           Use disk version
         </button>
         <button type="button" onClick={() => void onKeepLocal()}>
@@ -83,6 +86,7 @@ vi.mock("../../markdown/FileRevisionConflictDialog", () => ({
 }));
 
 function setup() {
+  mocks.useServerConfirmedProjectFileQueryData.mockReset().mockReturnValue(null);
   mocks.executeAtomQuery.mockReset();
   mocks.executeAtomQuery.mockResolvedValue(
     AsyncResult.success({
@@ -142,6 +146,45 @@ it("keeps the local draft when the disk read fails while adopting it", async () 
   expect(mocks.resolveConflict).not.toHaveBeenCalled();
 });
 
+it.each([true, false])(
+  "keeps the local canvas draft when the disk version exceeds the read limit (on dialog open: %s)",
+  async (initiallyTruncated) => {
+    setup();
+    if (!initiallyTruncated) {
+      mocks.executeAtomQuery.mockResolvedValueOnce(
+        AsyncResult.success({
+          relativePath: target.relativePath,
+          exists: true,
+          contents: "complete canvas",
+          byteLength: 15,
+          truncated: false,
+          sha256: "c".repeat(64),
+        }),
+      );
+    }
+    mocks.executeAtomQuery.mockResolvedValue(
+      AsyncResult.success({
+        relativePath: target.relativePath,
+        exists: true,
+        contents: "partial canvas",
+        byteLength: 10 * 1024 * 1024,
+        truncated: true,
+      }),
+    );
+
+    await using screen = await render(host());
+    const adopt = screen.getByRole("button", { name: "Use disk version" });
+    if (!initiallyTruncated) await userEvent.click(adopt);
+    await vi.waitFor(() =>
+      expect(screen.getByRole("status").element().textContent).toContain("exceeds the read limit"),
+    );
+    expect(adopt.element()).toBeDisabled();
+    expect(mocks.resolveConflict).not.toHaveBeenCalled();
+    expect(mocks.clearProjectFileQueryData).not.toHaveBeenCalled();
+    expect(mocks.submitConfirmedProjectFileQueryData).not.toHaveBeenCalled();
+  },
+);
+
 it("adopts the exact disk revision the dialog just read", async () => {
   setup();
   mocks.executeAtomQuery.mockResolvedValue(
@@ -189,6 +232,33 @@ it("adopts the exact disk revision the dialog just read", async () => {
   expect(
     screen.container.querySelector("[data-linx-canvas-surface]")?.getAttribute("data-document-sha"),
   ).toBe("c".repeat(64));
+});
+
+it("passes through a later confirmed digest for the same adopted canvas text", async () => {
+  setup();
+  const adopted = {
+    relativePath: target.relativePath,
+    exists: true,
+    contents: "disk\n",
+    byteLength: 5,
+    truncated: false,
+    sha256: "c".repeat(64),
+  };
+  mocks.executeAtomQuery.mockResolvedValue(AsyncResult.success(adopted));
+  mocks.submitConfirmedProjectFileQueryData.mockImplementation(() => {
+    mocks.useServerConfirmedProjectFileQueryData.mockReturnValue(adopted);
+  });
+
+  await using screen = await render(host());
+  await userEvent.click(screen.getByRole("button", { name: "Use disk version" }));
+  await vi.waitFor(() => expect(mocks.submitConfirmedProjectFileQueryData).toHaveBeenCalled());
+
+  const withBom = { ...adopted, byteLength: 8, sha256: "d".repeat(64) };
+  mocks.useServerConfirmedProjectFileQueryData.mockReturnValue(withBom);
+  await screen.rerender(host(withBom.contents));
+  expect(
+    screen.container.querySelector("[data-linx-canvas-surface]")?.getAttribute("data-document-sha"),
+  ).toBe(withBom.sha256);
 });
 
 it("keeps the conflict dialog open when keep_local cannot write", async () => {

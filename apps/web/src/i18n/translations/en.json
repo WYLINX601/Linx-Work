@@ -13127,6 +13127,7 @@
   "e03c205ed0a9f3e9": "Re-anchor to selection",
   "d98d023bf614e957": "The disk version could not be read, so your local draft is still here. Try again.",
   "f8b3b33631f21b11": "The canvas could not be saved over the disk version. Your local edits are still here; try again.",
+  "7e39c3514283d9be": "The disk file exceeds the read limit. Save a copy of your draft or open the disk file in an external editor.",
   "2f5dd98ad46c9ef2": "Save this canvas once before sending a snapshot so the image records its revision.",
   "4d71886b68d9e87e": "Wait for the canvas to finish saving before sending a snapshot, so the image matches the revision it records.",
   "67d981e4fdc63663": "The exported PNG is larger than the 10 MiB attachment limit.",

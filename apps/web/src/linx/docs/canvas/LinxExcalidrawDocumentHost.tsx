@@ -5,8 +5,8 @@ import { useEffect, useState } from "react";
 import {
   clearProjectFileQueryData,
   getProjectFileConflictReadAtom,
-  getServerConfirmedProjectFileQueryData,
   submitConfirmedProjectFileQueryData,
+  useServerConfirmedProjectFileQueryData,
 } from "~/components/files/projectFilesQueryState";
 import { resolveConflict, useFileSaveConflict } from "~/components/files/fileSaveSessions";
 import { m } from "~/i18n/messages";
@@ -15,14 +15,6 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { FileRevisionConflictDialog } from "../markdown/FileRevisionConflictDialog";
 import type { LinxDocPreviewProps } from "../types";
 import { LinxExcalidrawSurface } from "./LinxExcalidrawSurface";
-
-function serverContents(
-  relativePath: string,
-  environmentId: LinxDocPreviewProps["environmentId"],
-  cwd: string,
-): string {
-  return getServerConfirmedProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? "";
-}
 
 /**
  * Hosts the Excalidraw surface and raises the revision dialog when its required-revision save
@@ -33,10 +25,15 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
   const { environmentId, cwd, relativePath } = props;
   const target = { environmentId, cwd, relativePath };
   const conflict = useFileSaveConflict(target);
-  const [diskContents, setDiskContents] = useState("");
-  // The bytes and digest of the one disk read that was adopted. The surface must
-  // pair them until its contents prop catches up, even if a refresh has already
-  // moved the regular query cache to a newer revision.
+  const [diskRead, setDiskRead] = useState<{
+    readonly forConflict: NonNullable<typeof conflict>;
+    readonly contents: string;
+    readonly truncated: boolean;
+  } | null>(null);
+  const currentDisk = diskRead !== null && diskRead.forConflict === conflict ? diskRead : null;
+  const diskTooLarge = currentDisk?.truncated === true;
+  // The adopted digest bridges the handoff to the regular query when that query
+  // does not yet confirm the bytes the preview is displaying.
   const [adoptedRevision, setAdoptedRevision] = useState<{
     readonly contents: string;
     readonly sha256: string | null;
@@ -53,7 +50,12 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
       { label: "linx.canvas.conflictRead", refresh: true },
     ).then((result) => {
       if (cancelled || result._tag !== "Success") return;
-      setDiskContents(result.value.exists === false ? "" : result.value.contents);
+      setDiskRead({
+        forConflict: conflict,
+        contents:
+          result.value.exists === false || result.value.truncated ? "" : result.value.contents,
+        truncated: result.value.truncated,
+      });
     });
     return () => {
       cancelled = true;
@@ -61,6 +63,7 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
   }, [conflict, environmentId, cwd, relativePath]);
 
   const adoptDisk = async () => {
+    if (conflict === null || diskTooLarge) return;
     setAdoptNotice(null);
     const result = await executeAtomQuery(
       appAtomRegistry,
@@ -72,6 +75,10 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
       setAdoptNotice(
         m(msg("The disk version could not be read, so your local draft is still here. Try again.")),
       );
+      return;
+    }
+    if (result.value.truncated) {
+      setDiskRead({ forConflict: conflict, contents: "", truncated: true });
       return;
     }
     const contents = result.value.exists === false ? "" : result.value.contents;
@@ -113,21 +120,38 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
 
   const saveCopy = (copyPath: string) => resolveConflict(target, "save_copy", copyPath);
 
+  const serverRevision = useServerConfirmedProjectFileQueryData(environmentId, cwd, relativePath);
+  const documentSha256 =
+    serverRevision?.contents === props.contents &&
+    !serverRevision.truncated &&
+    serverRevision.sha256 !== undefined
+      ? serverRevision.sha256
+      : adoptedRevision?.contents === props.contents
+        ? adoptedRevision.sha256
+        : undefined;
+
   return (
     <>
       <LinxExcalidrawSurface
         {...props}
-        {...(adoptedRevision !== null && adoptedRevision.contents === props.contents
-          ? { documentSha256: adoptedRevision.sha256 }
-          : {})}
+        {...(documentSha256 !== undefined ? { documentSha256 } : {})}
       />
       <FileRevisionConflictDialog
         open={conflict !== null}
         filePath={relativePath}
-        baseContents={conflict?.baseContents ?? serverContents(relativePath, environmentId, cwd)}
+        baseContents={conflict?.baseContents ?? ""}
         localContents={conflict?.localContents ?? ""}
-        diskContents={diskContents}
-        notice={adoptNotice}
+        diskContents={currentDisk?.contents ?? ""}
+        adoptDisabled={diskTooLarge}
+        notice={
+          diskTooLarge
+            ? m(
+                msg(
+                  "The disk file exceeds the read limit. Save a copy of your draft or open the disk file in an external editor.",
+                ),
+              )
+            : adoptNotice
+        }
         onAdoptDisk={adoptDisk}
         onKeepLocal={keepLocal}
         onSaveCopy={saveCopy}

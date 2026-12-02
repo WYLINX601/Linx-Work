@@ -185,6 +185,19 @@ describe("repairProtectedRanges", () => {
     });
   });
 
+  it.each(["", "controlled\n"])(
+    "leaves the draft untouched when END moves past body text with retained inner text %j",
+    (inner) => {
+      const source = "<!-- DOC:START -->\ncontrolled\n<!-- DOC:END -->\n\nBody text.\n";
+      const draft = `<!-- DOC:START -->\n${inner}Body text.\n<!-- DOC:END -->\n`;
+      expect(repairProtectedRanges(parseMarkdownSource(source), draft)).toEqual({
+        text: draft,
+        repaired: [],
+        unresolved: ["DOC"],
+      });
+    },
+  );
+
   it("restores an edited block while keeping edits outside it", () => {
     const source = markdownSample("agents-controlled").markdown;
     const current = source

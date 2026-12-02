@@ -61,12 +61,13 @@ export function FileRevisionConflictDialog({
   const [busy, setBusy] = useState<"adopt" | "keep" | "copy" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const showDiskComparison = comparison === "disk" && !adoptDisabled;
   const diff = open
     ? parseDiffFromFile(
         { name: filePath, contents: baseContents },
         {
           name: filePath,
-          contents: comparison === "local" ? localContents : diskContents,
+          contents: showDiskComparison ? diskContents : localContents,
         },
       )
     : null;
@@ -114,8 +115,8 @@ export function FileRevisionConflictDialog({
               <Button
                 type="button"
                 size="sm"
-                variant={comparison === "local" ? "secondary" : "ghost"}
-                aria-pressed={comparison === "local"}
+                variant={showDiskComparison ? "ghost" : "secondary"}
+                aria-pressed={!showDiskComparison}
                 onClick={() => setComparison("local")}
               >
                 {m(msg("Local changes"))}
@@ -123,8 +124,9 @@ export function FileRevisionConflictDialog({
               <Button
                 type="button"
                 size="sm"
-                variant={comparison === "disk" ? "secondary" : "ghost"}
-                aria-pressed={comparison === "disk"}
+                variant={showDiskComparison ? "secondary" : "ghost"}
+                aria-pressed={showDiskComparison}
+                disabled={adoptDisabled}
                 onClick={() => setComparison("disk")}
               >
                 {m(msg("Disk version"))}

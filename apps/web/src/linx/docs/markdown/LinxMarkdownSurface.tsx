@@ -68,6 +68,8 @@ import { markdownWritability, type MarkdownReadOnlyReason } from "./MarkdownSynt
 export interface MarkdownDiskRevision {
   readonly contents: string;
   readonly sha256: string | null;
+  readonly exists?: boolean;
+  readonly truncated?: boolean;
 }
 
 export interface LinxMarkdownSurfaceProps extends LinxDocPreviewProps {
@@ -102,14 +104,9 @@ interface CachedSelectionDocument {
   readonly document: MarkdownDocument;
 }
 
-interface ConflictDiskSnapshot {
-  readonly contents: string;
-  readonly sha256: string | null;
-}
-
 type ConflictDiskState =
   | { readonly kind: "loading" }
-  | { readonly kind: "ready"; readonly disk: ConflictDiskSnapshot }
+  | { readonly kind: "ready"; readonly disk: MarkdownDiskRevision }
   | { readonly kind: "failed" };
 
 /**
@@ -255,6 +252,8 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     return {
       contents: result.value.exists === false ? "" : result.value.contents,
       sha256: result.value.sha256 ?? null,
+      exists: result.value.exists !== false,
+      truncated: result.value.truncated,
     };
   });
 
@@ -277,10 +276,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       if (cancelled) return;
       setConflictDiskState({
         forConflict: sessionConflict,
-        status:
-          disk === null
-            ? { kind: "failed" }
-            : { kind: "ready", disk: { contents: disk.contents, sha256: disk.sha256 } },
+        status: disk === null ? { kind: "failed" } : { kind: "ready", disk },
       });
     });
     return () => {
@@ -722,8 +718,12 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const adoptDisk = async () => {
     if (sessionConflict === null) return;
     const disk = conflictDisk?.kind === "ready" ? conflictDisk.disk : null;
-    if (disk === null) return;
-    const diskRevision = { ...disk, exists: disk.sha256 !== null };
+    if (disk === null || disk.truncated === true) return;
+    const diskRevision = {
+      contents: disk.contents,
+      sha256: disk.sha256,
+      exists: disk.exists ?? disk.sha256 !== null,
+    };
     const resolved = await resolveFileSaveConflict(target, "reload_disk", undefined, diskRevision);
     if (!resolved) {
       setNotice(m(msg("The document could not be reloaded from disk. Try again.")));
@@ -910,9 +910,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
         filePath={relativePath}
         baseContents={sessionConflict?.baseContents ?? ""}
         localContents={sessionConflict?.localContents ?? ""}
-        diskContents={conflictDisk?.kind === "ready" ? conflictDisk.disk.contents : ""}
+        diskContents={
+          conflictDisk?.kind === "ready" && conflictDisk.disk.truncated !== true
+            ? conflictDisk.disk.contents
+            : ""
+        }
         notice={conflictDiskNotice(conflictDisk)}
-        adoptDisabled={conflictDisk?.kind !== "ready"}
+        adoptDisabled={conflictDisk?.kind !== "ready" || conflictDisk.disk.truncated === true}
         onAdoptDisk={adoptDisk}
         onKeepLocal={keepLocal}
         onSaveCopy={saveCopy}
@@ -950,7 +954,16 @@ function conflictDiskNotice(state: ConflictDiskState | null): string | null {
     case "failed":
       return m(msg("The disk version could not be read. Keep local or save a copy."));
     case "ready":
-      return state.disk.sha256 === null ? m(msg("The file was deleted on disk.")) : null;
+      if (state.disk.truncated === true) {
+        return m(
+          msg(
+            "The disk file exceeds the read limit. Save a copy of your draft or open the disk file in an external editor.",
+          ),
+        );
+      }
+      return (state.disk.exists ?? state.disk.sha256 !== null)
+        ? null
+        : m(msg("The file was deleted on disk."));
   }
 }
 

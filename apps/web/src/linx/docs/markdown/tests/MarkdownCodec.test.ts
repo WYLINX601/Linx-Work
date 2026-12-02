@@ -331,6 +331,29 @@ describe("editor block patches", () => {
     );
   });
 
+  it.each([
+    ["> **a [one\n> two][ref]** EDIT\n\n[ref]: https://example.com\n", [0, 0], 2],
+    ["10. ```js\n    run()\n    ```\n11. [ ] EDIT\n", [0, 1, 0], 0],
+    ["EDIT `a_b`\n", [0], 0],
+  ] as const)("preserves inline and block structure when editing %s", (source, path, textIndex) => {
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const schema = getSchema(createMarkdownEditorExtensions());
+    const edited = ProseMirrorNode.fromJSON(schema, { type: "doc", content }).toJSON().content;
+    let paragraph = { content: edited };
+    for (const index of path) paragraph = paragraph.content[index];
+    const text = paragraph.content[textIndex];
+    expect(text.text).toContain("EDIT");
+    text.text = text.text.replace("EDIT", "UPDATED");
+
+    const result = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(result).toBe(source.replace("EDIT", "UPDATED"));
+    const reparsed = buildMarkdownEditorContent(parseMarkdownDocument(result)).content;
+    const actual = ProseMirrorNode.fromJSON(schema, { type: "doc", content: reparsed });
+    const expected = ProseMirrorNode.fromJSON(schema, { type: "doc", content: edited });
+    expect(actual.firstChild?.content.toJSON()).toEqual(expected.firstChild?.content.toJSON());
+  });
+
   it("keeps reference-style links and images inside an edited paragraph", () => {
     const source = [
       "开头 [全引用][ref] 与 [折叠][] 还有 [短引用] 以及 ![图片][img] 结尾。",
