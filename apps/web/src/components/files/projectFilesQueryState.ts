@@ -12,6 +12,7 @@ import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useEffect } from "react";
 
 import { m, type MessageResolver } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -212,6 +213,13 @@ function errorMessage(cause: unknown, resolve: MessageResolver): string | null {
 
 const isProjectReadFileError = Schema.is(ProjectReadFileError);
 
+// A dropped connection or a reconnect in progress is not the file disappearing. Keeping the
+// last server-confirmed read here lets a mounted editor stay mounted with its undo history.
+const lastServerFileReads = new Map<string, ProjectReadFileResult>();
+const MAX_RETAINED_FILE_READS = 32;
+const retainedReadKey = (environmentId: EnvironmentId, cwd: string, relativePath: string): string =>
+  `${environmentId}\u0000${cwd}\u0000${relativePath}`;
+
 /** `revision` is the workspace mutation id; a new one refetches the listing. */
 export function useProjectEntriesQuery(
   environmentId: EnvironmentId,
@@ -296,7 +304,27 @@ export function useProjectFileQuery(
   const optimisticFile = relativePath === null ? null : optimisticResult;
   const cause = failureCause(result);
   const readError = isProjectReadFileError(cause) ? cause : null;
-  const data = canReadFiles ? (optimisticFile?.data ?? (isMissing ? null : readData)) : null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the retention map mirrors the external query cache for a later outage.
+  useEffect(() => {
+    if (readData === null || relativePath === null) return;
+    const key = retainedReadKey(environmentId, cwd, relativePath);
+    lastServerFileReads.delete(key);
+    lastServerFileReads.set(key, readData);
+    if (lastServerFileReads.size > MAX_RETAINED_FILE_READS) {
+      const oldest = lastServerFileReads.keys().next().value;
+      if (oldest !== undefined) lastServerFileReads.delete(oldest);
+    }
+  }, [environmentId, cwd, relativePath, readData]);
+  const transientReadLoss = !canReadFiles && (fileAccess.isPending || fileAccess.error !== null);
+  const retainedRead =
+    transientReadLoss && relativePath !== null
+      ? (lastServerFileReads.get(retainedReadKey(environmentId, cwd, relativePath)) ?? null)
+      : null;
+  const data = canReadFiles
+    ? (optimisticFile?.data ?? (isMissing ? null : readData))
+    : transientReadLoss
+      ? (optimisticFile?.data ?? retainedRead)
+      : null;
   const isNotFile = readError?.failure === "path_not_file";
 
   return {
@@ -308,7 +336,9 @@ export function useProjectFileQuery(
           ? isMissing && !optimisticFile
             ? resolve(msg("''{path}'' does not exist.", { path: relativePath }))
             : errorMessage(cause, resolve)
-          : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
+          : retainedRead !== null
+            ? null
+            : (fileAccess.error ?? resolve(msg("This connection cannot read host files."))),
     isPending: isQueryEnabled && (fileAccess.isPending || result.waiting),
     readError,
     isNotFile,

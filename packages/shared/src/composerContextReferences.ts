@@ -419,20 +419,22 @@ export function projectComposerContextForProvider(input: {
   records: ReadonlyArray<ComposerContextRecord>;
 }): string {
   const occurrences = collectComposerContextReferences(input.text);
-  if (occurrences.length === 0) return expandAssistantCitationsForProvider(input.text);
   const recordsById = new Map<ComposerContextId, ComposerContextRecord | undefined>();
   for (const record of input.records) {
     recordsById.set(record.contextId, recordsById.has(record.contextId) ? undefined : record);
   }
-  const body = expandAssistantCitationsForProvider(
-    replaceComposerContextReferences(input.text, (occurrence) =>
-      formatComposerContextProviderMarker(
-        recordsById.get(occurrence.contextId)?.kind ?? occurrence.kind,
-        occurrence.label,
-        occurrence.contextId,
-      ),
-    ),
-  );
+  const body =
+    occurrences.length === 0
+      ? expandAssistantCitationsForProvider(input.text)
+      : expandAssistantCitationsForProvider(
+          replaceComposerContextReferences(input.text, (occurrence) =>
+            formatComposerContextProviderMarker(
+              recordsById.get(occurrence.contextId)?.kind ?? occurrence.kind,
+              occurrence.label,
+              occurrence.contextId,
+            ),
+          ),
+        );
   const seen = new Set<ComposerContextId>();
   const entries: string[] = [];
   for (const occurrence of occurrences) {
@@ -445,6 +447,16 @@ export function projectComposerContextForProvider(input: {
       record,
     );
     entries.push(entry);
+  }
+  // A canvas snapshot image carries its document source but no inline marker (the composer
+  // attaches it directly), so the provider would lose the revision provenance. Project those
+  // records too, as long as their id is unambiguous.
+  for (const record of input.records) {
+    if ("payload" in record) continue;
+    if (record.kind !== "image" || record.documentSource === undefined) continue;
+    if (seen.has(record.contextId) || recordsById.get(record.contextId) !== record) continue;
+    seen.add(record.contextId);
+    entries.push(formatEnvelopeEntry(record.kind, record.contextId, record));
   }
   if (entries.length === 0) return body;
   return `${body}\n\n<${CONTEXT_ENVELOPE_TAG} version="1">\n${entries.join("\n")}\n</${CONTEXT_ENVELOPE_TAG}>`;

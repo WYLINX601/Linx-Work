@@ -204,6 +204,34 @@ describe("provider projection", () => {
     expect(projected).toContain("- font-size: 12px → 20px");
   });
 
+  it("projects a snapshot image's document source even without an inline reference", () => {
+    const revision = "a".repeat(64);
+    const snapshot: ComposerContextRecord = {
+      ...image,
+      contextId: ctx("ctx_snap"),
+      documentSource: {
+        kind: "workspace-document-snapshot",
+        relativePath: "diagrams/flow.excalidraw",
+        documentRevision: revision,
+        exportFormat: "excalidraw-png",
+        capturedAt: "2026-12-01T09:30:00.000Z",
+      },
+    };
+    const projected = projectComposerContextForProvider({
+      text: "Here is the diagram.",
+      records: [snapshot],
+    });
+
+    expect(projected).toContain('<context kind="image" id="ctx_snap">');
+    expect(projected).toContain("documentSourcePath: diagrams/flow.excalidraw");
+    expect(projected).toContain(`documentRevision: ${revision}`);
+    expect(projected).toContain("exportFormat: excalidraw-png");
+    expect(projected).toContain("capturedAt: 2026-12-01T09:30:00.000Z");
+
+    // An ordinary attachment without a document source keeps the previous payload.
+    expect(projectComposerContextForProvider({ text: "shot", records: [image] })).toBe("shot");
+  });
+
   it("expands assistant citations with and without context references", () => {
     const citation = serializeAssistantCitation({
       version: 1,

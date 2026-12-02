@@ -426,6 +426,93 @@ describe("file save sessions", () => {
     expect(h.sessions.hasPendingOrConflict(target)).toBe(false);
   });
 
+  it("keeps a conflicted draft after the last editor closes so reopening cannot overwrite the disk", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    const release = h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.sessions.getConflict(target)).not.toBeNull();
+
+    h.state.unsaved = "local edit";
+    release();
+    await vi.runAllTimersAsync();
+
+    // The tab is gone, but its conflict, draft and original baseline must survive.
+    expect(h.sessions.getConflict(target)).not.toBeNull();
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+
+    // The disk moved on while the tab was closed; reopening must not replay the old draft over it.
+    h.persist.mockClear();
+    h.state.server = { contents: "new disk edit", sha256: "sha-disk-2", exists: true };
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    await vi.runAllTimersAsync();
+
+    expect(h.persist).not.toHaveBeenCalled();
+    expect(h.sessions.getConflict(target)).toMatchObject({
+      expectedSha256: "sha-base",
+      actualSha256: "sha-disk",
+      localContents: "local edit",
+    });
+  });
+
+  it("keeps a conflicted draft across a tab switch to another file and back", async () => {
+    using h = setup();
+    const other = { ...target, relativePath: "other.txt" };
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    const releaseTarget = h.sessions.acquire(target, h.onPendingChange, {
+      revisionPolicy: "required",
+    });
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+
+    // Switching tabs releases the first file and mounts the second.
+    h.state.unsaved = "local edit";
+    releaseTarget();
+    const releaseOther = h.sessions.acquire(other, h.onPendingChange);
+    h.sessions.change(other, "other edit");
+    await vi.runAllTimersAsync();
+    releaseOther();
+    await vi.runAllTimersAsync();
+
+    // Switching back reacquires the first file; its conflict is still there and nothing is written.
+    h.persist.mockClear();
+    h.state.server = { contents: "new disk edit", sha256: "sha-disk-2", exists: true };
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    await vi.runAllTimersAsync();
+
+    expect(h.persist).not.toHaveBeenCalled();
+    expect(h.sessions.getConflict(target)).not.toBeNull();
+  });
+
+  it("retains a draft across a disconnect and resumes it after write access returns", async () => {
+    using h = setup();
+    const release = h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.state.writable = false;
+    h.sessions.change(target, "draft written offline");
+    h.state.unsaved = "draft written offline";
+    await vi.runAllTimersAsync();
+    expect(h.persist).not.toHaveBeenCalled();
+
+    // The tab closes while the connection is down; the draft and its baseline stay.
+    release();
+    await vi.runAllTimersAsync();
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+
+    // Reopening while still offline does not write; regaining access resumes the draft.
+    h.persist.mockClear();
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    await vi.runAllTimersAsync();
+    expect(h.persist).not.toHaveBeenCalled();
+
+    h.state.writable = true;
+    for (const onWritable of h.state.onWritable) onWritable();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.writes()).toEqual([[target, "draft written offline", "sha-base"]]);
+  });
+
   it("flushes every session and reports pending or conflicted files", async () => {
     using h = setup();
     const other = { ...target, relativePath: "other.txt" };

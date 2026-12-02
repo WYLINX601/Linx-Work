@@ -16,6 +16,9 @@ import {
 const state = vi.hoisted(() => ({
   file: null as ProjectReadFileResult | null,
   optimistic: null as ProjectReadFileResult | null,
+  canReadFiles: true,
+  readPending: false,
+  readError: null as string | null,
   writeFile: vi.fn(),
   assetUrl: { _tag: "Loading" } as import("~/assets/assetUrls").AssetUrlState,
   assetResources: [] as Array<import("@t3tools/contracts").AssetResource>,
@@ -36,7 +39,11 @@ vi.mock(import("~/state/session"), async (original) => ({
 }));
 vi.mock(import("~/state/filesystem"), async (original) => ({
   ...(await original()),
-  useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
+  useFilesystemReadAccess: () => ({
+    canReadFiles: state.canReadFiles,
+    isPending: state.readPending,
+    error: state.readError,
+  }),
 }));
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
@@ -181,6 +188,9 @@ function setup() {
   localStorage.setItem(keys[1]!, "true");
   state.file = null;
   state.optimistic = null;
+  state.canReadFiles = true;
+  state.readPending = false;
+  state.readError = null;
   state.assetUrl = { _tag: "Loading" };
   state.assetResources = [];
   state.openedBrowserUrls = [];
@@ -202,6 +212,7 @@ function markdownPreview(
   truncated: boolean,
   contents = "- [ ] Keep the rest of this file\n",
   relativePath = "tasks.md",
+  revealLine: number | null = null,
 ) {
   state.file = {
     relativePath,
@@ -211,10 +222,14 @@ function markdownPreview(
     sha256: MARKDOWN_REVISION,
     exists: true,
   };
-  return filePreview(relativePath);
+  return filePreview(relativePath, null, revealLine);
 }
 
-function filePreview(relativePath: string, workspaceMutationId: string | null = null) {
+function filePreview(
+  relativePath: string,
+  workspaceMutationId: string | null = null,
+  revealLine: number | null = null,
+) {
   return (
     <FilePreviewPanel
       environmentId={environmentId}
@@ -226,8 +241,8 @@ function filePreview(relativePath: string, workspaceMutationId: string | null = 
       keybindings={[]}
       availableEditors={[]}
       openInShortcutEnabled={false}
-      revealLine={null}
-      revealRequestId={0}
+      revealLine={revealLine}
+      revealRequestId={revealLine === null ? 0 : 1}
       onOpenFile={vi.fn()}
       onNavigateFolder={vi.fn()}
       folderTrail={undefined}
@@ -426,8 +441,10 @@ describe("source file scroll", () => {
 
       const lines = Array.from({ length: 400 }, (_, index) => `line ${index + 1} markdown content`);
       const contents = `${lines.join("\n")}\n`;
+      // Markdown now always opens in the controlled docs surface; this drag test covers the
+      // generic source editor, so it uses a plain text file with the same line shape.
       state.file = {
-        relativePath: "notes.md",
+        relativePath: "notes.txt",
         contents,
         byteLength: contents.length,
         truncated: false,
@@ -435,7 +452,7 @@ describe("source file scroll", () => {
 
       await using screen = await render(
         <div style={{ width: 560, height: 400, display: "flex", flexDirection: "column" }}>
-          {filePreview("notes.md")}
+          {filePreview("notes.txt")}
         </div>,
       );
 
@@ -639,6 +656,98 @@ describe("rendered Markdown task saves", () => {
     await vi.waitFor(() =>
       expect(screen.container.querySelector("[data-linx-markdown-surface]")).not.toBeNull(),
     );
+  });
+
+  it("saves a source-preference edit through the controlled surface with its revision digest", async () => {
+    using _settings = setup();
+    localStorage.setItem("t3code.renderMarkdown", "false");
+    await using screen = await render(markdownPreview(false));
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector("[data-linx-markdown-surface]")).not.toBeNull(),
+    );
+    expect(
+      screen.container
+        .querySelector("[data-linx-markdown-surface]")
+        ?.getAttribute("data-linx-markdown-mode"),
+    ).toBe("source");
+    const textarea = screen.container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="linx-markdown-source"]',
+    );
+    expect(
+      textarea,
+      "the outer source entry did not open the controlled raw source",
+    ).not.toBeNull();
+
+    using _timers = fakeTimers();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(textarea, "Edited source");
+      textarea!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(state.writeFile).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      input: {
+        cwd: "/workspace",
+        relativePath: "tasks.md",
+        contents: "Edited source",
+        expectedSha256: MARKDOWN_REVISION,
+      },
+    });
+  });
+
+  it("opens a line link on the requested line of the controlled raw source", async () => {
+    using _settings = setup();
+    await using screen = await render(
+      markdownPreview(false, "first line\nsecond line\nthird line\n", "tasks.md", 2),
+    );
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector("[data-linx-markdown-surface]")).not.toBeNull(),
+    );
+    expect(
+      screen.container
+        .querySelector("[data-linx-markdown-surface]")
+        ?.getAttribute("data-linx-markdown-mode"),
+    ).toBe("source");
+    const textarea = screen.container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="linx-markdown-source"]',
+    );
+    await vi.waitFor(() => expect(textarea?.selectionStart).toBe("first line\n".length));
+  });
+
+  it("keeps a mounted Markdown editor through a transient read outage", async () => {
+    using _settings = setup();
+    await using screen = await render(markdownPreview(false));
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector("[data-linx-markdown-surface]")).not.toBeNull(),
+    );
+    const mounted = screen.container.querySelector("[data-linx-markdown-surface]");
+
+    state.canReadFiles = false;
+    state.readPending = true;
+    await screen.rerender(filePreview("tasks.md"));
+    expect(
+      screen.container.querySelector("[data-linx-markdown-surface]"),
+      "a reconnect in progress unmounted the editor",
+    ).toBe(mounted);
+
+    state.readPending = false;
+    state.readError = "This environment is not connected.";
+    await screen.rerender(filePreview("tasks.md"));
+    expect(
+      screen.container.querySelector("[data-linx-markdown-surface]"),
+      "an offline environment unmounted the editor",
+    ).toBe(mounted);
+
+    // An explicit revocation is different: the cached file is dropped and the error shows.
+    state.canReadFiles = false;
+    state.readError = null;
+    state.file = null;
+    state.optimistic = null;
+    await screen.rerender(filePreview("tasks.md"));
+    expect(screen.container.querySelector("[data-linx-markdown-surface]")).toBeNull();
+    await expect.element(screen.getByText("This connection cannot read host files.")).toBeVisible();
   });
 });
 

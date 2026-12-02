@@ -18,6 +18,8 @@ const REVISION = "b".repeat(64);
 const mocks = vi.hoisted(() => ({
   changeFileSaveSession: vi.fn(),
   useFileSaveSession: vi.fn(),
+  setProjectFileQueryData: vi.fn(),
+  serializeOverride: null as null | ((scene: unknown, options?: unknown) => string),
   uploadPendingAttachment: vi.fn(),
   releaseAttachmentUpload: vi.fn(),
   getServerConfirmedProjectFileQueryData: vi.fn(),
@@ -33,7 +35,20 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
   getServerConfirmedProjectFileQueryData: mocks.getServerConfirmedProjectFileQueryData,
+  setProjectFileQueryData: mocks.setProjectFileQueryData,
 }));
+
+vi.mock("../excalidrawAdapter", async (original) => {
+  const actual = await original<typeof import("../excalidrawAdapter")>();
+  return {
+    ...actual,
+    serializeExcalidrawScene: (
+      scene: Parameters<typeof actual.serializeExcalidrawScene>[0],
+      options?: Parameters<typeof actual.serializeExcalidrawScene>[1],
+    ) =>
+      mocks.serializeOverride?.(scene, options) ?? actual.serializeExcalidrawScene(scene, options),
+  };
+});
 
 vi.mock("~/lib/attachmentUploadQueue", async () => {
   const Effect = await import("effect/Effect");
@@ -124,6 +139,8 @@ const textElement = (): ExcalidrawElement =>
 function setup() {
   mocks.changeFileSaveSession.mockClear();
   mocks.useFileSaveSession.mockClear();
+  mocks.setProjectFileQueryData.mockClear();
+  mocks.serializeOverride = null;
   mocks.uploadPendingAttachment.mockClear();
   mocks.releaseAttachmentUpload.mockClear();
   mocks.getServerConfirmedProjectFileQueryData.mockReset();
@@ -136,6 +153,7 @@ function setup() {
 async function renderSurface(
   contents: string,
   onApiReady?: (api: ExcalidrawImperativeAPI) => void,
+  options: { readonly truncated?: boolean } = {},
 ) {
   return render(
     <div style={{ height: 600 }}>
@@ -148,6 +166,7 @@ async function renderSurface(
         workspaceMutationId={null}
         canWriteFiles
         onPendingChange={() => undefined}
+        {...(options.truncated === true ? { truncated: true } : {})}
         {...(onApiReady === undefined ? {} : { onApiReady })}
       />
     </div>,
@@ -239,6 +258,14 @@ it("lazily mounts the editor and persists only semantic scene changes", async ()
   await vi.waitFor(() => expect(mocks.changeFileSaveSession).toHaveBeenCalledTimes(saves + 1), {
     timeout: 5_000,
   });
+  // The optimistic cache must carry the same bytes the save session writes; the confirm
+  // step compares against it and otherwise leaves the file pending forever.
+  expect(mocks.setProjectFileQueryData).toHaveBeenCalledWith(
+    ENVIRONMENT_ID,
+    "/workspace",
+    "diagrams/flow.excalidraw",
+    mocks.changeFileSaveSession.mock.calls.at(-1)?.[1],
+  );
 
   // An unsaved scene must not produce a snapshot that pins the previous revision.
   const pendingListener = mocks.useFileSaveSession.mock.calls[0]?.[1] as (
@@ -251,6 +278,44 @@ it("lazily mounts the editor and persists only semantic scene changes", async ()
   expect(snapshotButton().hasAttribute("disabled")).toBe(true);
   await act(async () => pendingListener("diagrams/flow.excalidraw", false));
   expect(snapshotButton().hasAttribute("disabled")).toBe(false);
+});
+
+it("refuses to write a scene larger than the 10 MiB read ceiling", async () => {
+  setup();
+  mocks.serializeOverride = () => "x".repeat(10 * 1024 * 1024 + 1);
+  let api: ExcalidrawImperativeAPI | null = null;
+
+  // The surface is a bare editor host; no route or router is involved.
+  await using screen = await renderSurface(initialContents, (ready) => {
+    api = ready;
+  });
+
+  await vi.waitFor(() => expect(api).not.toBeNull(), { timeout: 5_000 });
+  const excalidraw = api as ExcalidrawImperativeAPI | null;
+  if (excalidraw === null) throw new Error("expected the Excalidraw API");
+  await act(async () => {
+    excalidraw.updateScene({ appState: { viewBackgroundColor: "#101010" } });
+  });
+
+  await vi.waitFor(() =>
+    expect(screen.container.querySelector("[data-linx-canvas-write-error]")).not.toBeNull(),
+  );
+  expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
+  expect(mocks.setProjectFileQueryData).not.toHaveBeenCalled();
+});
+
+it("keeps the editor closed when the read was truncated at the byte ceiling", async () => {
+  setup();
+
+  // The surface is a bare editor host; no route or router is involved.
+  await using screen = await renderSurface(initialContents, undefined, { truncated: true });
+
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  expect(screen.getByRole("alert").element().getAttribute("data-linx-canvas-error")).toBe(
+    "truncated",
+  );
+  expect(screen.container.querySelector(".excalidraw")).toBeNull();
+  expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
 });
 
 it("offers the external app only when the environment supports it", async () => {

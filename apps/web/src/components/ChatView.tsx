@@ -358,6 +358,7 @@ import { useIncrementalTimelineEntries } from "../hooks/useIncrementalTimelineEn
 import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import {
   flushAll as flushAllFileSaveSessions,
+  hasBlockedFileDraft as hasBlockedFileSaveDraft,
   hasPendingOrConflict as hasPendingFileSaveWork,
 } from "./files/fileSaveSessions";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
@@ -1907,7 +1908,7 @@ export default function ChatView(props: ChatViewProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the browser's unload event is an external system; pending document saves must raise the native confirmation before the tab closes.
   useEffect(() => {
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!hasPendingFileSaveWork()) return;
+      if (!hasPendingFileSaveWork() && !hasBlockedFileSaveDraft()) return;
       event.preventDefault();
       event.returnValue = "";
       void flushAllFileSaveSessions();
@@ -2236,7 +2237,9 @@ export default function ChatView(props: ChatViewProps) {
     closeAllSurfaces: closeAllRightPanelSurfacesStable,
   } = useRightPanelSurfaceClose({
     threadRef: activeThreadRef,
-    cwd: activeProjectCwd,
+    // File surfaces open under the thread's worktree when it has one; save sessions key on
+    // that same root, so closing must look them up there rather than at the project root.
+    cwd: activeWorkspaceRoot ?? null,
     terminalLabelsById: activeTerminalLabelsById,
   });
   const closeRightPanelSurfaceStable = closeRightPanelSurface;

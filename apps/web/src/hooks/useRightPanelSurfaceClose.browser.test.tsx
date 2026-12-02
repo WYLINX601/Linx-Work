@@ -15,6 +15,9 @@ const fixture = vi.hoisted(() => ({
 }));
 const fileSave = vi.hoisted(() => ({
   pending: new Set<string>(),
+  blocked: new Set<string>(),
+  outcomes: new Map<string, "saved" | "paused" | "unavailable">(),
+  targets: [] as Array<{ readonly cwd: string; readonly relativePath: string }>,
   conflicts: new Map<
     string,
     {
@@ -80,15 +83,27 @@ vi.mock("../state/preview", () => ({ previewEnvironment: { close: {} } }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { delete: {} } }));
 vi.mock("../state/shell", () => ({ environmentShell: { stateValueAtom: () => null } }));
 vi.mock("../components/files/fileSaveSessions", () => ({
-  flush: async (target: { readonly relativePath: string }) => {
+  flush: async (target: { readonly cwd: string; readonly relativePath: string }) => {
     fileSave.flushed.push(target.relativePath);
+    fileSave.targets.push({ cwd: target.cwd, relativePath: target.relativePath });
     fileSave.pending.delete(target.relativePath);
-    return "saved";
+    const outcome = fileSave.outcomes.get(target.relativePath) ?? "saved";
+    if (outcome === "paused") {
+      fileSave.conflicts.set(target.relativePath, {
+        baseContents: "base",
+        expectedSha256: "sha-base",
+        actualSha256: "sha-disk",
+        localContents: "local",
+      });
+    }
+    return outcome;
   },
   getFileSaveConflict: (target: { readonly relativePath: string }) =>
     fileSave.conflicts.get(target.relativePath) ?? null,
   hasPendingOrConflict: (target: { readonly relativePath: string }) =>
     fileSave.pending.has(target.relativePath) || fileSave.conflicts.has(target.relativePath),
+  hasBlockedFileDraft: (target: { readonly relativePath: string }) =>
+    fileSave.blocked.has(target.relativePath),
 }));
 vi.mock("../localApi", () => ({
   readLocalApi: () => ({
@@ -110,6 +125,9 @@ function setup(mode: "single" | "all") {
   fixture.failClose = false;
   fixture.confirmFileClose = async () => true;
   fileSave.pending.clear();
+  fileSave.blocked.clear();
+  fileSave.outcomes.clear();
+  fileSave.targets = [];
   fileSave.conflicts.clear();
   fileSave.flushed = [];
   fileSave.prompts = [];
@@ -199,11 +217,11 @@ it.each([
   },
 );
 
-function fileHarness(threadRef: ScopedThreadRef) {
+function fileHarness(threadRef: ScopedThreadRef, cwd = "/workspace") {
   function Harness() {
     const { closeSurface } = useRightPanelSurfaceClose({
       threadRef,
-      cwd: "/workspace",
+      cwd,
       terminalLabelsById: new Map(),
     });
     const close = () => {
@@ -291,4 +309,72 @@ it("closes a conflicted file tab after the user confirms", async () => {
       selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
     ).toHaveLength(0),
   );
+});
+
+it("flushes the file session under the thread's worktree root", async () => {
+  setup("single");
+  fileSave.pending.add("notes/today.md");
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef, "/workspace/.worktrees/feature");
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() =>
+    expect(fileSave.targets).toEqual([
+      { cwd: "/workspace/.worktrees/feature", relativePath: "notes/today.md" },
+    ]),
+  );
+});
+
+it("keeps the tab open when the release flush reveals a conflict", async () => {
+  setup("single");
+  fileSave.pending.add("notes/today.md");
+  fileSave.outcomes.set("notes/today.md", "paused");
+  fixture.confirmFileClose = async () => false;
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  expect(fileSave.flushed).toEqual(["notes/today.md"]);
+  expect(
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+  ).toHaveLength(1);
+});
+
+it("keeps the tab open when the connection makes the save unavailable", async () => {
+  setup("single");
+  fileSave.pending.add("notes/today.md");
+  fileSave.outcomes.set("notes/today.md", "unavailable");
+  fixture.confirmFileClose = async () => false;
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  expect(
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+  ).toHaveLength(1);
+});
+
+it("asks before closing a tab whose protected block blocks its draft", async () => {
+  setup("single");
+  fileSave.blocked.add("notes/today.md");
+  fixture.confirmFileClose = async () => false;
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  expect(fileSave.flushed).toEqual([]);
+  expect(
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+  ).toHaveLength(1);
 });

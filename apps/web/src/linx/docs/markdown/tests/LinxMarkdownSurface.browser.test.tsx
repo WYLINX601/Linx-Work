@@ -15,6 +15,7 @@ const SOURCE = "# 标题\n\n第一段。\n\n第二段。\n";
 const mocks = vi.hoisted(() => ({
   changeFileSaveSession: vi.fn(),
   useFileSaveSession: vi.fn(),
+  setBlockedFileDraft: vi.fn(),
   setProjectFileQueryData: vi.fn(),
   clearProjectFileQueryData: vi.fn(),
   getProjectFileQueryAtom: vi.fn(() => ({})),
@@ -25,6 +26,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("~/components/files/fileSaveSessions", () => ({
   useFileSaveSession: mocks.useFileSaveSession,
   changeFileSaveSession: mocks.changeFileSaveSession,
+  setBlockedFileDraft: mocks.setBlockedFileDraft,
   resolveConflict: vi.fn(),
   syncExternalCleanRevision: vi.fn(),
 }));
@@ -319,6 +321,30 @@ it("switches between WYSIWYG and raw source without unmounting the editor", asyn
   expect(editor.view.dom.isConnected).toBe(true);
 });
 
+it("follows a host source preference and reveals a requested line", async () => {
+  serveRevision(SOURCE, REVISION);
+  await using screen = await render(
+    <LinxMarkdownSurface
+      {...baseProps()}
+      renderMarkdown={false}
+      revealLine={3}
+      revealRequestId={1}
+    />,
+  );
+
+  await expect.element(screen.getByTestId("linx-markdown-source")).toBeVisible();
+  const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
+  await vi.waitFor(() => expect(textarea.selectionStart).toBe(SOURCE.indexOf("第一段")));
+
+  // Turning the host's rendered preference back on returns to WYSIWYG in place.
+  await screen.rerender(
+    <LinxMarkdownSurface {...baseProps()} renderMarkdown revealLine={3} revealRequestId={1} />,
+  );
+  await vi.waitFor(() =>
+    expect(screen.container.querySelector('[data-testid="linx-markdown-source"]')).toBeNull(),
+  );
+});
+
 it("opens the conflict dialog when a stalled save meets a changed disk and keeps local on request", async () => {
   const otherRevision = "f".repeat(64);
   serveRevision(SOURCE, REVISION);
@@ -389,6 +415,9 @@ it("blocks raw-source writes that damage a protected block and restores it", asy
   const source =
     "# 项目说明\n\n<!-- AGENTS:START -->\n- 使用中文回复\n<!-- AGENTS:END -->\n\n以上约定由维护者管理。\n";
   serveRevision(source, REVISION);
+  mocks.setBlockedFileDraft.mockClear();
+  mocks.setProjectFileQueryData.mockClear();
+  const target = { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "notes/today.md" };
   const { screen } = await mountEditor(source);
   await userEvent.click(screen.getByRole("button", { name: "</>" }));
   const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
@@ -409,9 +438,18 @@ it("blocks raw-source writes that damage a protected block and restores it", asy
 
   await expect.element(screen.getByTestId("linx-markdown-protected-warning")).toBeVisible();
   expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
+  // The blocked draft must be visible to the tab-close and beforeunload guards.
+  expect(mocks.setBlockedFileDraft).toHaveBeenLastCalledWith(target, expect.stringContaining("坏"));
+  expect(mocks.setProjectFileQueryData).toHaveBeenCalledWith(
+    ENVIRONMENT_ID,
+    "/repo",
+    "notes/today.md",
+    expect.stringContaining("坏"),
+  );
 
   await userEvent.click(screen.getByTestId("linx-markdown-restore-protected").element());
   await vi.waitFor(() => expect(lastSavedMarkdown()).toBe(`${source}维护者改写的说明。`));
+  expect(mocks.setBlockedFileDraft).toHaveBeenLastCalledWith(target, null);
   await vi.waitFor(() =>
     expect(
       screen.container.querySelector('[data-testid="linx-markdown-protected-warning"]'),

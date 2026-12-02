@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import {
   EXCALIDRAW_MAX_FILE_BYTES,
   createSceneChangeGuard,
+  excalidrawWithinWriteLimit,
   exportExcalidrawPngBlob,
   parseExcalidrawFile,
   readSceneFromApi,
@@ -263,6 +264,41 @@ describe("parseExcalidrawFile", () => {
     if (!parsed.ok) throw new Error(`expected a parsed scene, got ${parsed.reason}`);
     expect(parsed.scene.files).toEqual({});
     expect(parsed.scene.appState).toEqual({ viewBackgroundColor: null, gridSize: null });
+  });
+
+  it.each([
+    ["a null element", [null]],
+    ["a scalar element", [42]],
+    [
+      "an element without an id",
+      [{ type: "rectangle", version: 1, versionNonce: 1, isDeleted: false }],
+    ],
+    [
+      "an element with an empty type",
+      [{ id: "rect-1", type: "", version: 1, versionNonce: 1, isDeleted: false }],
+    ],
+    [
+      "an element without a version",
+      [{ id: "rect-1", type: "rectangle", versionNonce: 1, isDeleted: false }],
+    ],
+  ])("rejects %s instead of mounting a damaged scene", (_label, elements) => {
+    expect(
+      parseExcalidrawFile(JSON.stringify({ type: "excalidraw", version: 2, elements })),
+    ).toEqual({ ok: false, reason: "unsupported_document" });
+  });
+});
+
+describe("excalidrawWithinWriteLimit", () => {
+  it("accepts a scene at the read ceiling and refuses one past it", () => {
+    expect(excalidrawWithinWriteLimit("x".repeat(EXCALIDRAW_MAX_FILE_BYTES))).toBe(true);
+    expect(excalidrawWithinWriteLimit("x".repeat(EXCALIDRAW_MAX_FILE_BYTES + 1))).toBe(false);
+  });
+
+  it("counts UTF-8 bytes rather than UTF-16 code units", () => {
+    // Each CJK character is three bytes; this stays under the limit in code units.
+    const multibyte = "中".repeat(EXCALIDRAW_MAX_FILE_BYTES / 2 + 1);
+    expect(multibyte.length).toBeLessThan(EXCALIDRAW_MAX_FILE_BYTES);
+    expect(excalidrawWithinWriteLimit(multibyte)).toBe(false);
   });
 });
 

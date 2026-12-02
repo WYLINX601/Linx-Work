@@ -11,6 +11,7 @@ import { agentControlledBrowserCloseConfirmation } from "../components/ChatView.
 import {
   flush as flushFileSaveSession,
   getFileSaveConflict,
+  hasBlockedFileDraft,
   hasPendingOrConflict,
   type FileSaveTarget,
 } from "../components/files/fileSaveSessions";
@@ -123,6 +124,12 @@ export function useRightPanelSurfaceClose(input: {
       relativePath: surface.relativePath,
     };
   };
+  const confirmDraftLoss = async (message: string): Promise<boolean> => {
+    const localApi = readLocalApi();
+    return localApi === undefined
+      ? true
+      : localApi.dialogs.confirm(message, { variant: "destructive" });
+  };
   // A conflicted draft is never flushed; the user confirms closing, and the draft
   // stays in the optimistic store until the tab reopens.
   const prepareFileCloses = async (toClose: readonly RightPanelSurface[]): Promise<boolean> => {
@@ -133,26 +140,22 @@ export function useRightPanelSurfaceClose(input: {
     if (targets.length === 0) return true;
     const conflicted = targets.filter((target) => getFileSaveConflict(target) !== null);
     if (conflicted.length > 0) {
-      const localApi = readLocalApi();
-      if (localApi !== undefined) {
-        const confirmed = await localApi.dialogs.confirm(
-          conflicted.length === 1
-            ? m(
-                msg(
-                  "This file has unsaved changes that conflict with the disk version. Close the tab anyway? Your draft is kept until you reopen it.",
-                ),
-              )
-            : m(
-                msg(
-                  "Some files have unsaved changes that conflict with their disk versions. Close the tabs anyway? Your drafts are kept until you reopen them.",
-                ),
+      const confirmed = await confirmDraftLoss(
+        conflicted.length === 1
+          ? m(
+              msg(
+                "This file has unsaved changes that conflict with the disk version. Close the tab anyway? Your draft is kept until you reopen it.",
               ),
-          { variant: "destructive" },
-        );
-        if (!confirmed) return false;
-      }
+            )
+          : m(
+              msg(
+                "Some files have unsaved changes that conflict with their disk versions. Close the tabs anyway? Your drafts are kept until you reopen them.",
+              ),
+            ),
+      );
+      if (!confirmed) return false;
     }
-    await Promise.all(
+    const flushed = await Promise.all(
       targets
         .filter((target) => hasPendingOrConflict(target))
         .map(async (target) => {
@@ -162,7 +165,7 @@ export function useRightPanelSurfaceClose(input: {
           });
           const outcome = await Promise.race([flushFileSaveSession(target), timeout]);
           if (timer !== null) clearTimeout(timer);
-          if (outcome !== "timeout") return;
+          if (outcome !== "timeout") return { target, outcome };
           toastManager.add({
             type: "warning",
             title: m(
@@ -171,8 +174,37 @@ export function useRightPanelSurfaceClose(input: {
               ),
             ),
           });
+          return { target, outcome };
         }),
     );
+    // A release flush can fail after the pre-check: it may hit a revision conflict or lose
+    // the connection. Both leave a draft behind, so closing still needs the user's word.
+    const conflictsAfterFlush = targets.filter(
+      (target) => !conflicted.includes(target) && getFileSaveConflict(target) !== null,
+    );
+    const unavailable = flushed.filter((entry) => entry.outcome === "unavailable");
+    const blocked = targets.filter((target) => hasBlockedFileDraft(target));
+    if (conflictsAfterFlush.length > 0 || unavailable.length > 0 || blocked.length > 0) {
+      const message =
+        conflictsAfterFlush.length > 0
+          ? m(
+              msg(
+                "This file changed on disk while it was being saved. Close the tab anyway? Your draft is kept until you reopen it.",
+              ),
+            )
+          : unavailable.length > 0
+            ? m(
+                msg(
+                  "This file could not be saved because the connection is unavailable. Close the tab anyway? Your draft is kept until you reopen it.",
+                ),
+              )
+            : m(
+                msg(
+                  "A protected block prevents these changes from being saved. Close the tab anyway? Your draft is kept until you reopen it.",
+                ),
+              );
+      if (!(await confirmDraftLoss(message))) return false;
+    }
     return true;
   };
   // The active surface closes last so the panel does not flash through it.

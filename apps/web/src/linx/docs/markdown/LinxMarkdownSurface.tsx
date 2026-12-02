@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import {
   changeFileSaveSession,
   resolveConflict as resolveFileSaveConflict,
+  setBlockedFileDraft,
   syncExternalCleanRevision,
   useFileSaveSession,
 } from "~/components/files/fileSaveSessions";
@@ -126,6 +127,9 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     canWriteFiles,
     onPendingChange,
     documentSha256,
+    renderMarkdown,
+    revealLine,
+    revealRequestId,
     extraExtensions,
     rightRailSlot,
     onEditorReady,
@@ -136,7 +140,9 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   } = props;
 
   const [typography, setTypography] = useDocTypographyPreferences();
-  const [mode, setMode] = useState<MarkdownSurfaceMode>("wysiwyg");
+  const [mode, setMode] = useState<MarkdownSurfaceMode>(() =>
+    renderMarkdown === false ? "source" : "wysiwyg",
+  );
   const [baseDocument, setBaseDocument] = useState<MarkdownDocument>(() =>
     parseMarkdownDocument(contents),
   );
@@ -177,6 +183,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const lastCleanRef = useRef({ contents, sha256 });
   const probeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editorRef = useRef<Editor | null>(null);
+  const sourceRef = useRef<HTMLTextAreaElement | null>(null);
 
   const entries = useProjectEntriesQuery(environmentId, cwd, undefined, workspaceMutationId);
   const wikiTargets = (entries.data?.entries ?? [])
@@ -396,6 +403,42 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     onDestroy: () => handleEditorReady(null),
   });
 
+  // The host's render/source control follows the raw preference without remounting the
+  // editor, so undo history and the required-revision save session survive the switch.
+  // The adjustment runs during render because the control changed outside this component.
+  const [hostRendered, setHostRendered] = useState(renderMarkdown !== false);
+  if ((renderMarkdown !== false) !== hostRendered) {
+    setHostRendered(renderMarkdown !== false);
+    setMode(renderMarkdown !== false ? "wysiwyg" : "source");
+  }
+
+  // A line-number link can only land on the raw source. The textarea mounts once the host
+  // preference switches to source; its ref callback scrolls the requested line into view.
+  const handledRevealRef = useRef<string | null>(null);
+  const attachSource = (node: HTMLTextAreaElement | null) => {
+    sourceRef.current = node;
+    if (node === null || revealLine == null) return;
+    const request = `${revealLine}:${revealRequestId ?? 0}`;
+    if (handledRevealRef.current === request) return;
+    handledRevealRef.current = request;
+    const text = markdownTextRef.current;
+    let offset = 0;
+    let line = 1;
+    while (line < revealLine && offset < text.length) {
+      const newline = text.indexOf("\n", offset);
+      if (newline === -1) {
+        offset = text.length;
+        break;
+      }
+      offset = newline + 1;
+      line += 1;
+    }
+    node.focus();
+    node.setSelectionRange(offset, offset);
+    const lineHeight = Number.parseFloat(getComputedStyle(node).lineHeight) || 20;
+    node.scrollTop = Math.max(0, (line - 1) * lineHeight - node.clientHeight / 2);
+  };
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Tiptap owns editability outside React; the editor stays mounted through a WS drop.
   useEffect(() => {
     if (editor === null) return;
@@ -470,10 +513,15 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     const guard = evaluateProtectedRanges(guardBaseRef.current.source, next);
     if (guard.ok) {
       setGuardWarning(null);
+      setBlockedFileDraft(target, null);
       setProjectFileQueryData(environmentId, cwd, relativePath, next);
       changeFileSaveSession(target, next);
       return;
     }
+    // Keep the draft visible and closable, but never let the save session adopt it around
+    // the protected-block guard; the tab close and page unload guards can still see it.
+    setBlockedFileDraft(target, next);
+    setProjectFileQueryData(environmentId, cwd, relativePath, next);
     setGuardWarning({ violations: guard.violations, unresolved: false });
   };
 
@@ -482,9 +530,12 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     markdownTextRef.current = repaired.text;
     setMarkdownText(repaired.text);
     if (repaired.unresolved.length > 0) {
+      setBlockedFileDraft(target, repaired.text);
+      setProjectFileQueryData(environmentId, cwd, relativePath, repaired.text);
       setGuardWarning({ violations: guardWarning?.violations ?? [], unresolved: true });
       return;
     }
+    setBlockedFileDraft(target, null);
     setGuardWarning(null);
     setProjectFileQueryData(environmentId, cwd, relativePath, repaired.text);
     changeFileSaveSession(target, repaired.text);
@@ -537,6 +588,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const adoptDisk = async () => {
     if (conflict === null) return;
     clearProjectFileQueryData(environmentId, cwd, relativePath);
+    setBlockedFileDraft(target, null);
     const next = parseMarkdownDocument(conflict.diskContents);
     setBaseDocument(next);
     guardBaseRef.current = next;
@@ -672,6 +724,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
           </div>
           {mode === "source" ? (
             <textarea
+              ref={attachSource}
               className="linx-md-source min-h-0 flex-1"
               data-testid="linx-markdown-source"
               aria-label={m(msg("Raw Markdown source"))}

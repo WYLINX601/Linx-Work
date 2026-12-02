@@ -11,9 +11,13 @@ import { resolveLinxDocView } from "./viewRegistry";
 export function LinxDocPreviewDispatch(props: LinxDocPreviewProps) {
   const view = resolveLinxDocView(props.relativePath);
   if (view === null) return null;
+  // Every Markdown entry the host offers (eye/source toggle, line links, a saved source
+  // preference) reaches this surface with the host's render preference already false; the
+  // controlled raw source keeps the required-revision save session and protected ranges.
+  const viewProps = props.renderMarkdown === false ? { ...props, renderMarkdown: false } : props;
   return (
     <Fragment key={`${props.environmentId}\u0000${props.cwd}\u0000${props.relativePath}`}>
-      {view.render(props)}
+      {view.render(viewProps)}
     </Fragment>
   );
 }

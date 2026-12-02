@@ -28,7 +28,12 @@ import { vi } from "vite-plus/test";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFSP>();
-  return { ...actual, realpath: vi.fn(actual.realpath), open: vi.fn(actual.open) };
+  return {
+    ...actual,
+    realpath: vi.fn(actual.realpath),
+    open: vi.fn(actual.open),
+    rename: vi.fn(actual.rename),
+  };
 });
 
 const injectShortReads = Effect.fn("injectShortReads")(function* (target: string) {
@@ -1114,6 +1119,80 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         const stat = yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, "doc.md")));
         expect(stat.mode & 0o777).toBe(0o640);
         expect((yield* fileSystem.readDirectory(cwd)).sort()).toEqual(["doc.md"]);
+      }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "keeps group and other write bits that the process umask would narrow",
+      () =>
+        Effect.gen(function* () {
+          const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* makeTempDir;
+          const previousUmask = process.umask(0o022);
+          yield* Effect.addFinalizer(() => Effect.sync(() => process.umask(previousUmask)));
+
+          for (const [relativePath, mode] of [
+            ["shared.md", 0o664],
+            ["group.md", 0o775],
+          ] as const) {
+            yield* writeTextFile(cwd, relativePath, "base\n");
+            yield* Effect.promise(() => NodeFSP.chmod(path.join(cwd, relativePath), mode));
+            const revision = yield* workspaceFileSystem.readFile({ cwd, relativePath });
+
+            yield* workspaceFileSystem.writeFile({
+              cwd,
+              relativePath,
+              contents: "updated\n",
+              expectedSha256: revision.sha256,
+            });
+
+            const stat = yield* Effect.promise(() => NodeFSP.stat(path.join(cwd, relativePath)));
+            expect(stat.mode & 0o777).toBe(mode);
+          }
+        }),
+    );
+
+    it.effect("re-checks the target revision before a Windows rename retry", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.make.pipe(
+          Effect.provide(layerKnownWorkspacesTest),
+          Effect.provideService(HostProcess.Platform, "win32" as NodeJS.Platform),
+        );
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "doc.md", "base\n");
+        const revision = yield* workspaceFileSystem.readFile({ cwd, relativePath: "doc.md" });
+
+        const native = yield* Effect.promise(() =>
+          vi.importActual<typeof NodeFSP>("node:fs/promises"),
+        );
+        const rename = vi.mocked(NodeFSP.rename).mockImplementation(async () => {
+          // Another writer replaces the target while the failed rename waits to retry.
+          await NodeFSP.writeFile(path.join(cwd, "doc.md"), "writer b\n");
+          throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => rename.mockImplementation(native.rename)),
+        );
+
+        const error = yield* workspaceFileSystem
+          .writeFile({
+            cwd,
+            relativePath: "doc.md",
+            contents: "mine\n",
+            expectedSha256: revision.sha256,
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileRevisionConflictError);
+        expect(error).toMatchObject({
+          expectedSha256: revision.sha256,
+          actualSha256: sha256Of("writer b\n"),
+        });
+        expect(rename).toHaveBeenCalledTimes(1);
+        expect(yield* fileSystem.readFileString(path.join(cwd, "doc.md"))).toBe("writer b\n");
       }),
     );
 

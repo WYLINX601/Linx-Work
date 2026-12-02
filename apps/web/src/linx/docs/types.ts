@@ -8,6 +8,13 @@ export interface LinxDocPreviewProps {
   readonly relativePath: string;
   readonly threadRef: ScopedThreadRef;
   readonly contents: string;
+  /** The read stopped at the server's byte ceiling; an editor must not mount on partial bytes. */
+  readonly truncated?: boolean;
+  /** The host's Markdown render preference. False opens the controlled raw source. */
+  readonly renderMarkdown?: boolean;
+  /** A line link from chat or search; the raw source is the only exact line view. */
+  readonly revealLine?: number | null;
+  readonly revealRequestId?: number;
   readonly workspaceMutationId: string | null;
   /**
    * Write access can flicker when the WebSocket reconnects. A mounted editor stays mounted and

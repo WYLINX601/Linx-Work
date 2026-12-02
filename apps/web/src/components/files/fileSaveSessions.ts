@@ -98,7 +98,8 @@ interface FileSaveSession {
   readonly coordinator: FileSaveCoordinator<FileSaveWriteResult, unknown>;
   /** Lease count per listener; surfaces may share one listener. */
   readonly listeners: Map<FilePendingListener, number>;
-  readonly unsubscribeWritable: () => void;
+  unsubscribeWritable: () => void;
+  writableSubscribed: boolean;
   revisionPolicy: FileSaveRevisionPolicy;
   revision: FileRevisionState;
   /** False until a digest anchors a required save; an older server cannot provide one. */
@@ -137,6 +138,9 @@ function revisionFromServer(server: FileServerRevision | null): {
 export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   const sessions = new Map<string, FileSaveSession>();
   const conflictListeners = new Map<string, Set<FileSaveConflictListener>>();
+  // Raw-source drafts the protected-block guard refused to save: they must still block a
+  // silent close, yet never reach the save session, which would write them around the guard.
+  const blockedDrafts = new Map<string, string>();
 
   const notifyConflict = (key: string, conflict: FileRevisionConflict | null) => {
     for (const listener of conflictListeners.get(key) ?? []) listener(conflict);
@@ -148,9 +152,30 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   const recover = (target: FileSaveTarget, session: FileSaveSession) => {
     // A conflict is only resolved by the user, never by a reconnection.
     if (session.revision.conflict !== null) return;
+    if (blockedDrafts.has(fileSaveKey(target))) return;
     if (!canPersistNow(target, session)) return;
     const unsaved = deps.readUnsaved(target);
     if (unsaved !== null) session.coordinator.change(unsaved);
+  };
+
+  const stopWatchingWritable = (session: FileSaveSession) => {
+    if (!session.writableSubscribed) return;
+    session.unsubscribeWritable();
+    session.writableSubscribed = false;
+  };
+
+  /** A session with nothing left to save disappears; one holding a draft or conflict stays. */
+  const retireIfIdle = (key: string, session: FileSaveSession) => {
+    if (
+      session.leases > 0 ||
+      session.coordinator.unconfirmedContents !== null ||
+      session.revision.conflict !== null
+    ) {
+      return;
+    }
+    notifyConflict(key, null);
+    if (sessions.get(key) === session) sessions.delete(key);
+    stopWatchingWritable(session);
   };
 
   const create = (
@@ -205,26 +230,30 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         if (!session.flushingOnRelease) return;
         session.flushingOnRelease = false;
         if (session.leases === 0) {
-          notifyConflict(key, null);
-          if (sessions.get(key) === session) sessions.delete(key);
-          session.unsubscribeWritable();
+          // A closed tab keeps an unsaved draft, its baseline digest and any conflict. Only the
+          // user's explicit resolution or a confirmed write retires them; dropping them here
+          // would let a reopen replay the stale draft over a newer disk revision.
+          retireIfIdle(key, session);
+          stopWatchingWritable(session);
         } else if (coordinator.unconfirmedContents !== null) {
           // A surface rejoined while the release flush failed; retry it once.
           recover(target, session);
         }
       },
     });
-    const unsubscribeWritable = deps.subscribeWritable(target, () => recover(target, session));
+    let unsubscribeWritable = () => {};
     session = {
       coordinator,
       listeners,
-      unsubscribeWritable,
+      unsubscribeWritable: () => unsubscribeWritable(),
+      writableSubscribed: true,
       revisionPolicy: options.revisionPolicy ?? "legacy",
       revision: server.revision,
       revisionKnown: server.known,
       leases: 0,
       flushingOnRelease: false,
     };
+    unsubscribeWritable = deps.subscribeWritable(target, () => recover(target, session));
     return session;
   };
 
@@ -236,6 +265,8 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     const key = fileSaveKey(target);
     const existing = sessions.get(key);
     const session = existing ?? create(key, target, options);
+    // A retained session (closed tab with a draft or conflict) re-subscribes on reopening.
+    const rejoining = existing !== undefined && session.leases === 0;
     sessions.set(key, session);
     if (existing && options.revisionPolicy === "required" && !session.revisionKnown) {
       session.revisionPolicy = "required";
@@ -247,9 +278,20 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     }
     session.leases += 1;
     session.listeners.set(onPendingChange, (session.listeners.get(onPendingChange) ?? 0) + 1);
-    if (!existing) recover(target, session);
-    else if (session.coordinator.unconfirmedContents !== null) {
-      onPendingChange(target.relativePath, true);
+    if (!existing) {
+      recover(target, session);
+    } else {
+      if (rejoining && !session.writableSubscribed) {
+        session.unsubscribeWritable = deps.subscribeWritable(target, () =>
+          recover(target, session),
+        );
+        session.writableSubscribed = true;
+      }
+      if (session.coordinator.unconfirmedContents !== null) {
+        onPendingChange(target.relativePath, true);
+      }
+      // A release flush still in flight owns the write; only a settled session needs recovery.
+      if (rejoining && !session.flushingOnRelease) recover(target, session);
     }
 
     let released = false;
@@ -287,6 +329,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       session.coordinator.discard();
       session.coordinator.resume();
       notifyConflict(key, null);
+      retireIfIdle(key, session);
       return Promise.resolve(true);
     }
     if (conflict === null || conflict === undefined) {
@@ -303,7 +346,10 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         session.revisionKnown = true;
         session.coordinator.resume();
         notifyConflict(key, null);
-        return session.coordinator.flush().then((outcome) => outcome !== "paused");
+        return session.coordinator.flush().then((outcome) => {
+          if (outcome !== "paused") retireIfIdle(key, session);
+          return outcome !== "paused";
+        });
       }
       case "save_copy": {
         if (copyPath === undefined) return Promise.resolve(false);
@@ -373,6 +419,15 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     },
     getConflict(target: FileSaveTarget): FileRevisionConflict | null {
       return sessions.get(fileSaveKey(target))?.revision.conflict ?? null;
+    },
+    /** Records or clears a draft the protected-block guard refused to save. */
+    setBlockedDraft(target: FileSaveTarget, contents: string | null): void {
+      const key = fileSaveKey(target);
+      if (contents === null) blockedDrafts.delete(key);
+      else blockedDrafts.set(key, contents);
+    },
+    hasBlockedDraft(target?: FileSaveTarget): boolean {
+      return target === undefined ? blockedDrafts.size > 0 : blockedDrafts.has(fileSaveKey(target));
     },
     resolveConflict,
   };
@@ -495,6 +550,15 @@ export function hasPendingOrConflict(target?: FileSaveTarget): boolean {
 
 export function getFileSaveConflict(target: FileSaveTarget): FileRevisionConflict | null {
   return fileSaveSessions.getConflict(target);
+}
+
+/** Keeps a protected-block-blocked raw-source draft visible to tab close and page unload. */
+export function setBlockedFileDraft(target: FileSaveTarget, contents: string | null): void {
+  fileSaveSessions.setBlockedDraft(target, contents);
+}
+
+export function hasBlockedFileDraft(target?: FileSaveTarget): boolean {
+  return fileSaveSessions.hasBlockedDraft(target);
 }
 
 /** Tracks the live conflict of a file's save session, for dialogs and close guards. */

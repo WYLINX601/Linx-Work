@@ -5,9 +5,11 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { ComposerImageAttachment } from "~/composerDraftStore";
+import { attachmentContextRecord } from "~/lib/composerContextRecords";
 
 import {
   deliverExcalidrawSnapshot,
@@ -95,6 +97,39 @@ describe("deliverExcalidrawSnapshot", () => {
         capturedAt: CAPTURED_AT,
       },
     });
+  });
+
+  it("projects the snapshot's document source into the provider payload without an inline reference", async () => {
+    const { deps, added } = createDeps();
+
+    const delivered = await deliverExcalidrawSnapshot(
+      {
+        environmentId: ENVIRONMENT_ID,
+        threadRef: THREAD_REF,
+        relativePath: "diagrams/flow.excalidraw",
+        documentRevision: REVISION,
+        png: pngBlob(),
+      },
+      deps,
+    );
+    expect(delivered.ok).toBe(true);
+    const record = attachmentContextRecord({
+      attachment: added[0]!,
+      attachmentId: "attachment-1",
+    });
+
+    // The composer never inserts an inline marker for a directly attached snapshot, so the
+    // projection itself must carry the document source to the provider.
+    const projected = projectComposerContextForProvider({
+      text: "Here is the canvas.",
+      records: [record],
+    });
+
+    expect(projected).toContain('<context kind="image"');
+    expect(projected).toContain("documentSourcePath: diagrams/flow.excalidraw");
+    expect(projected).toContain(`documentRevision: ${REVISION}`);
+    expect(projected).toContain("exportFormat: excalidraw-png");
+    expect(projected).toContain(`capturedAt: ${CAPTURED_AT}`);
   });
 
   it("fails without uploading when the export exceeds the provider image limit", async () => {

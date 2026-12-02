@@ -16,7 +16,7 @@ const authorizationMocks = vi.hoisted(() => ({
   sessionAtom: null as Atom.Atom<
     AsyncResult.AsyncResult<Pick<AuthSessionState, "authenticated" | "scopes">, Error>
   > | null,
-  phase: "connected" as "connected" | "offline",
+  phase: "connected" as "connected" | "connecting" | "reconnecting" | "offline",
 }));
 
 vi.mock("~/state/session", () => ({
@@ -156,6 +156,40 @@ describe("project query refresh", () => {
       expect(entries.data).toBeNull();
       expect(entries.error).toBe("This connection cannot read host files.");
       expect(entries.isPending).toBe(false);
+    } finally {
+      registry.dispose();
+      atomHooks.registry = null;
+    }
+  });
+
+  it("keeps the last contents while the connection is transiently unavailable", () => {
+    const registry = AtomRegistry.make();
+    atomHooks.registry = registry;
+    projectMocks.readFile.mockReturnValue(Atom.make(AsyncResult.success(file("cached contents"))));
+    projectMocks.optimisticFile.mockReturnValue(Atom.make(null));
+    try {
+      const read = () => {
+        reactHooks.beginRender();
+        return useProjectFileQuery(environmentId, "/repo", "src/preview.ts");
+      };
+
+      expect(read().data?.contents).toBe("cached contents");
+
+      // A reconnect is in progress: reads pause, but the file did not disappear.
+      authorizationMocks.sessionAtom = null;
+      authorizationMocks.phase = "reconnecting";
+      const reconnecting = read();
+      expect(reconnecting.data?.contents).toBe("cached contents");
+      expect(reconnecting.error).toBeNull();
+
+      // An explicit revocation still surfaces the error and drops the retained contents.
+      authorizationMocks.sessionAtom = Atom.make(
+        AsyncResult.success({ authenticated: true, scopes: [] }),
+      );
+      authorizationMocks.phase = "connected";
+      const revoked = read();
+      expect(revoked.data).toBeNull();
+      expect(revoked.error).toBe("This connection cannot read host files.");
     } finally {
       registry.dispose();
       atomHooks.registry = null;

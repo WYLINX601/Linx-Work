@@ -174,6 +174,8 @@ export const WorkspaceFileSystemError = Schema.Union([
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
+const isRevisionConflictError = Schema.is(WorkspaceFileRevisionConflictError);
+
 export interface WorkspaceWriteBytesInput {
   readonly cwd: string;
   readonly relativePath: string;
@@ -313,7 +315,12 @@ async function withPathLock<T>(target: string, run: () => Promise<T>): Promise<T
   }
 }
 
-async function renameWithWindowsRetry(from: string, to: string): Promise<void> {
+async function renameWithWindowsRetry(
+  from: string,
+  to: string,
+  platform: NodeJS.Platform,
+  beforeRetry: () => Promise<void>,
+): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
       await NodeFSP.rename(from, to);
@@ -321,12 +328,15 @@ async function renameWithWindowsRetry(from: string, to: string): Promise<void> {
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (
-        HostProcess.Platform.defaultValue() !== "win32" ||
+        platform !== "win32" ||
         (code !== "EBUSY" && code !== "EPERM") ||
         attempt >= RENAME_RETRY_DELAYS_MS.length
       ) {
         throw error;
       }
+      // The retry will replace the target again; a writer that moved it during the
+      // failed rename must surface as a revision conflict instead of being overwritten.
+      await beforeRetry();
       const delay = RENAME_RETRY_DELAYS_MS[attempt];
       if (delay === undefined) throw error;
       await new Promise((resolve) => setTimeout(resolve, delay));
@@ -423,6 +433,7 @@ async function casWriteFile(
   target: WriteTarget,
   contents: string,
   expectedSha256: string,
+  platform: NodeJS.Platform,
 ): Promise<{ sha256: string; byteLength: number; mtimeMs: number }> {
   return withPathLock(target.realTargetPath, async () => {
     const current = await readExistingRevision(target);
@@ -460,6 +471,15 @@ async function casWriteFile(
         .catch((error: unknown) =>
           Promise.reject(writeOperationError(target, "write-file", error, tempPath)),
         );
+      // open(2) applies the process umask to a creation mode, which narrows group and
+      // other bits on files that were wider; chmod the handle to the exact original mode.
+      if (platform !== "win32") {
+        await tempHandle
+          .chmod(current.mode & 0o777)
+          .catch((error: unknown) =>
+            Promise.reject(writeOperationError(target, "write-file", error, tempPath)),
+          );
+      }
       await tempHandle.close().catch(() => undefined);
       handle = null;
 
@@ -467,9 +487,15 @@ async function casWriteFile(
       if (recheck === null || recheck.sha256 !== expectedSha256) {
         throw revisionConflict(target, expectedSha256, recheck?.sha256 ?? null);
       }
-      await renameWithWindowsRetry(tempPath, target.realTargetPath).catch((error: unknown) =>
-        Promise.reject(writeOperationError(target, "write-file", error, tempPath)),
-      );
+      await renameWithWindowsRetry(tempPath, target.realTargetPath, platform, async () => {
+        const retried = await readExistingRevision(target);
+        if (retried === null || retried.sha256 !== expectedSha256) {
+          throw revisionConflict(target, expectedSha256, retried?.sha256 ?? null);
+        }
+      }).catch((error: unknown) => {
+        if (isRevisionConflictError(error)) throw error;
+        throw writeOperationError(target, "write-file", error, tempPath);
+      });
       const stat = await NodeFSP.stat(target.realTargetPath).catch((error: unknown) =>
         Promise.reject(writeOperationError(target, "stat", error)),
       );
@@ -494,6 +520,7 @@ export const make = Effect.gen(function* () {
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const platform = yield* HostProcess.Platform;
 
   const toHostPath = (requestedPath: string) =>
     toHostDrivePath(requestedPath).pipe(
@@ -969,7 +996,7 @@ export const make = Effect.gen(function* () {
     if (typeof input.expectedSha256 === "string") {
       const expectedSha256 = input.expectedSha256;
       const written = yield* attempt(() =>
-        casWriteFile(writeTarget, input.contents, expectedSha256),
+        casWriteFile(writeTarget, input.contents, expectedSha256, platform),
       );
       return { relativePath: target.relativePath, ...written };
     }

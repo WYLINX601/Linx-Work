@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("~/components/files/fileSaveSessions", () => ({
   useFileSaveSession: mocks.useFileSaveSession,
   changeFileSaveSession: mocks.changeFileSaveSession,
+  setBlockedFileDraft: vi.fn(),
   resolveConflict: vi.fn(),
   syncExternalCleanRevision: vi.fn(),
 }));

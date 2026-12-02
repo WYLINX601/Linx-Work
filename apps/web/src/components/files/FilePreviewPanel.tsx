@@ -1382,7 +1382,7 @@ export default function FilePreviewPanel({
   const showsRawText =
     previewPath !== null &&
     file.data !== null &&
-    !(isMarkdown && renderMarkdown) &&
+    (!isMarkdown || file.data.truncated) &&
     !renderMermaid &&
     !(tableDelimiter && renderTable) &&
     !renderBrowserFile &&
@@ -1392,7 +1392,7 @@ export default function FilePreviewPanel({
     attachment === undefined &&
     !isHostFile &&
     file.data !== null &&
-    (!isMarkdown || (!file.data.truncated && renderMarkdown))
+    (!isMarkdown || !file.data.truncated)
       ? resolveLinxDocView(previewPath)
       : null;
   const mayOpenEditor =
@@ -1405,7 +1405,7 @@ export default function FilePreviewPanel({
     !isDocument &&
     !renderBrowserFile &&
     !renderMermaid &&
-    !(isMarkdown && renderMarkdown) &&
+    !isMarkdown &&
     !(tableDelimiter && renderTable);
   const copyableContents =
     previewPath !== null &&
@@ -1571,7 +1571,7 @@ export default function FilePreviewPanel({
     })();
   };
 
-  if (attachment === undefined && !canReadFiles) {
+  if (attachment === undefined && !canReadFiles && file.data === null) {
     if (fileAccess.isPending) {
       return (
         <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
@@ -1739,8 +1739,12 @@ export default function FilePreviewPanel({
               relativePath={relativePath}
               threadRef={threadRef}
               contents={file.data?.contents ?? ""}
+              truncated={file.data?.truncated === true}
+              renderMarkdown={renderMarkdown}
+              revealLine={revealLine}
+              revealRequestId={revealRequestId}
               workspaceMutationId={workspaceMutationId}
-              canWriteFiles={canWriteFiles}
+              canWriteFiles={canWriteFiles && canReadFiles}
               onPendingChange={onPendingChange}
             />
           ) : isFolder ? null : relativePath && attachment ? (

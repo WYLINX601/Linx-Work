@@ -143,7 +143,17 @@ export function serializeExcalidrawScene(
   });
 }
 
-export type ExcalidrawParseFailureReason = "too_large" | "invalid_json" | "unsupported_document";
+export type ExcalidrawParseFailureReason =
+  | "too_large"
+  | "invalid_json"
+  | "unsupported_document"
+  | "truncated";
+
+/** A write past the read ceiling would produce a file the app cannot open again. */
+export function excalidrawWithinWriteLimit(serialized: string): boolean {
+  if (serialized.length > EXCALIDRAW_MAX_FILE_BYTES) return false;
+  return new TextEncoder().encode(serialized).byteLength <= EXCALIDRAW_MAX_FILE_BYTES;
+}
 
 export interface ParsedExcalidrawScene {
   readonly elements: readonly ExcalidrawElementLike[];
@@ -157,6 +167,22 @@ export type ExcalidrawParseResult =
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * A scene element Excalidraw can mount. Null, scalars and objects missing the fields the
+ * editor dereferences (`id`, `type`, version counters) are corruption, not an empty canvas.
+ */
+const isExcalidrawElementLike = (value: unknown): value is ExcalidrawElementLike =>
+  isRecord(value) &&
+  typeof value.id === "string" &&
+  value.id.length > 0 &&
+  typeof value.type === "string" &&
+  value.type.length > 0 &&
+  typeof value.version === "number" &&
+  Number.isFinite(value.version) &&
+  typeof value.versionNonce === "number" &&
+  Number.isFinite(value.versionNonce) &&
+  typeof value.isDeleted === "boolean";
 
 /** Never throws: corrupt or oversized files become a structured failure for the error card. */
 export function parseExcalidrawFile(contents: string): ExcalidrawParseResult {
@@ -175,11 +201,14 @@ export function parseExcalidrawFile(contents: string): ExcalidrawParseResult {
   if (!isRecord(document) || document.type !== "excalidraw" || !Array.isArray(document.elements)) {
     return { ok: false, reason: "unsupported_document" };
   }
+  if (!document.elements.every(isExcalidrawElementLike)) {
+    return { ok: false, reason: "unsupported_document" };
+  }
   const appState = isRecord(document.appState) ? document.appState : {};
   return {
     ok: true,
     scene: {
-      elements: document.elements as unknown as readonly ExcalidrawElementLike[],
+      elements: document.elements,
       files: isRecord(document.files) ? (document.files as unknown as ExcalidrawFilesLike) : {},
       appState: {
         viewBackgroundColor:

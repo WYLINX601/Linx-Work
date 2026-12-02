@@ -13,6 +13,7 @@ import {
   syncExternalCleanRevision,
   useFileSaveSession,
 } from "~/components/files/fileSaveSessions";
+import { setProjectFileQueryData } from "~/components/files/projectFilesQueryState";
 import { Button } from "~/components/ui/button";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { m } from "~/i18n/messages";
@@ -21,6 +22,7 @@ import type { LinxDocPreviewProps } from "../types";
 import { useCanvasExternalOpen } from "./canvasExternalOpen";
 import {
   createSceneChangeGuard,
+  excalidrawWithinWriteLimit,
   exportExcalidrawPngBlob,
   parseExcalidrawFile,
   readSceneFromApi,
@@ -119,6 +121,15 @@ function errorCardCopy(reason: ExcalidrawParseFailureReason): {
           ),
         ),
       };
+    case "truncated":
+      return {
+        title: m(msg("This canvas could not be read in full")),
+        description: m(
+          msg(
+            "Linx opens Excalidraw files up to 10 MiB. This read stopped at the limit, so the editor stays closed and the file on disk is untouched.",
+          ),
+        ),
+      };
   }
 }
 
@@ -191,6 +202,7 @@ export function LinxExcalidrawSurface({
   relativePath,
   threadRef,
   contents,
+  truncated,
   canWriteFiles,
   onPendingChange,
   onApiReady,
@@ -199,7 +211,9 @@ export function LinxExcalidrawSurface({
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const [snapshotStatus, setSnapshotStatus] = useState<SnapshotStatus>({ kind: "idle" });
   const [pendingChanges, setPendingChanges] = useState(false);
-  const parsed = parseExcalidrawFile(contents);
+  const [writeBlocked, setWriteBlocked] = useState(false);
+  const parsed: ReturnType<typeof parseExcalidrawFile> =
+    truncated === true ? { ok: false, reason: "truncated" } : parseExcalidrawFile(contents);
 
   const handleApiReady = useStableCallback((ready: ExcalidrawImperativeAPI) => {
     setApi(ready);
@@ -225,10 +239,18 @@ export function LinxExcalidrawSurface({
   ) => {
     const decision = guard.evaluate({ elements, files, appState });
     if (!decision.changed) return;
-    changeFileSaveSession(
-      { environmentId, cwd, relativePath },
-      serializeExcalidrawScene({ elements, files, appState }),
-    );
+    const serialized = serializeExcalidrawScene({ elements, files, appState });
+    // A file past the read ceiling could never be opened again; keep the edit in the
+    // editor only, and say so instead of writing an unreadable canvas.
+    if (!excalidrawWithinWriteLimit(serialized)) {
+      setWriteBlocked(true);
+      return;
+    }
+    setWriteBlocked(false);
+    // The optimistic cache is what the confirm step compares against; without it a
+    // successful write looks like another editor's newer draft and pending never clears.
+    setProjectFileQueryData(environmentId, cwd, relativePath, serialized);
+    changeFileSaveSession({ environmentId, cwd, relativePath }, serialized);
   };
 
   // The host hands over the server revision after an external clean update. Never replace the
@@ -332,6 +354,19 @@ export function LinxExcalidrawSurface({
             className="max-w-64 text-xs text-destructive"
           >
             {snapshotFailureMessage(snapshotStatus.reason)}
+          </span>
+        ) : null}
+        {writeBlocked ? (
+          <span
+            role="status"
+            data-linx-canvas-write-error
+            className="max-w-64 text-xs text-destructive"
+          >
+            {m(
+              msg(
+                "This canvas is larger than the 10 MiB save limit, so changes are not being written to disk.",
+              ),
+            )}
           </span>
         ) : null}
         <Button
