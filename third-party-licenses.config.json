@@ -382,6 +382,16 @@
       }
     },
     {
+      "name": "format",
+      "version": "0.2.2",
+      "license": "MIT",
+      "sourceUrl": "https://github.com/samsonjs/format",
+      "generatedNotice": {
+        "licenseId": "MIT",
+        "copyrights": ["Copyright (c) Sami Samhuri <sami@samhuri.net>"]
+      }
+    },
+    {
       "name": "@bufbuild/protobuf",
       "version": "1.10.0",
       "generatedNotices": [

@@ -1,0 +1,300 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  buildMarkdownEditorContent,
+  markdownJsonEqual,
+  serializeMarkdownEditorContent,
+  serializeMarkdownNode,
+} from "../MarkdownCodec.ts";
+import { parseMarkdownDocument } from "../MarkdownDocument.ts";
+import { MARKDOWN_SAMPLES, markdownSample } from "../MarkdownSamples.ts";
+
+describe("editor content", () => {
+  it("round-trips every benchmark sample byte for byte when nothing is edited", () => {
+    for (const sample of MARKDOWN_SAMPLES) {
+      const document = parseMarkdownDocument(sample.markdown);
+      const { content, baseNodes } = buildMarkdownEditorContent(document);
+
+      expect(serializeMarkdownEditorContent(document, content, baseNodes).markdown).toBe(
+        sample.markdown,
+      );
+    }
+  });
+
+  it("stays byte-identical over one hundred no-op serializations", () => {
+    for (const sample of MARKDOWN_SAMPLES) {
+      const document = parseMarkdownDocument(sample.markdown);
+      const { content, baseNodes } = buildMarkdownEditorContent(document);
+
+      for (let index = 0; index < 100; index += 1) {
+        expect(serializeMarkdownEditorContent(document, content, baseNodes).markdown).toBe(
+          sample.markdown,
+        );
+      }
+    }
+  });
+
+  it("maps protected and opaque spans to read-only atom nodes", () => {
+    const protectedTypes = buildMarkdownEditorContent(
+      parseMarkdownDocument(markdownSample("agents-controlled").markdown),
+    ).content.map((node) => node.type);
+    expect(protectedTypes).toContain("protectedBlock");
+
+    const rawTypes = buildMarkdownEditorContent(
+      parseMarkdownDocument(markdownSample("raw-html").markdown),
+    ).content.map((node) => node.type);
+    expect(rawTypes.filter((type) => type === "opaqueBlock").length).toBeGreaterThanOrEqual(2);
+    expect(rawTypes).toContain("htmlComment");
+  });
+
+  it("builds GFM tables, task lists and mermaid nodes", () => {
+    const table = buildMarkdownEditorContent(
+      parseMarkdownDocument(markdownSample("gfm-table").markdown),
+    ).content.find((node) => node.type === "linxTable");
+    expect(table?.attrs?.align).toEqual(["left", "center", "right"]);
+
+    const tasks = buildMarkdownEditorContent(
+      parseMarkdownDocument(markdownSample("nested-lists").markdown),
+    ).content.find((node) => node.type === "taskList");
+    expect(tasks).toBeDefined();
+
+    const mermaid = buildMarkdownEditorContent(
+      parseMarkdownDocument(["```mermaid", "graph TD", "  A --> B", "```", ""].join("\n")),
+    ).content.find((node) => node.type === "mermaid");
+    expect(mermaid?.attrs?.code).toBe("graph TD\n  A --> B");
+  });
+
+  it("keeps frontmatter raw so keys, comments and unknown YAML survive edits elsewhere", () => {
+    const document = parseMarkdownDocument(markdownSample("yaml-frontmatter").markdown);
+    const { content } = buildMarkdownEditorContent(document);
+    const frontmatter = content.find((node) => node.type === "frontmatter");
+
+    expect(frontmatter?.attrs?.raw).toContain("title: 发布计划 # 保留行内注释");
+  });
+
+  it("keeps callout type, title and body separate", () => {
+    const source = ["> [!WARNING] 小心", "> 正文第一段。", ">", "> 正文第二段。", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const callout = content[0];
+
+    expect(callout?.type).toBe("callout");
+    expect(callout?.attrs?.calloutType).toBe("warning");
+    expect(callout?.attrs?.title).toBe("小心");
+    expect(serializeMarkdownEditorContent(document, content, baseNodes).markdown).toBe(source);
+  });
+
+  it("parses highlight, wikilink and obsidian comment hints into dedicated inline nodes", () => {
+    const source = "这是 ==高亮== 与 [[目标|别名]]，还有 %%私有%% 内容。\n";
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const paragraph = content[0];
+    const types = (paragraph?.content ?? []).map((node) =>
+      node.type === "text" ? (node.marks?.[0]?.type ?? "text") : node.type,
+    );
+
+    expect(types).toContain("highlight");
+    expect(types).toContain("wikiLink");
+    expect(types).toContain("obsidianComment");
+    expect(serializeMarkdownEditorContent(document, content, baseNodes).markdown).toBe(source);
+  });
+});
+
+describe("editor block patches", () => {
+  it("rewrites only the block whose JSON changed", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const target = content.find(
+      (node) =>
+        node.type === "paragraph" &&
+        (node.content ?? []).some((child) => child.text?.includes("以上约定")),
+    );
+    if (target === undefined) throw new Error("Sample has no paragraph to edit");
+
+    const edited = content.map((node) =>
+      node === target ? { ...node, content: [{ type: "text", text: "维护者已更新约定。" }] } : node,
+    );
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe(source.replace("以上约定由维护者管理。", "维护者已更新约定。"));
+    const reparsed = parseMarkdownDocument(serialized);
+    expect(reparsed.blocks.some((block) => block.raw === "维护者已更新约定。")).toBe(true);
+  });
+
+  it("treats deep-cloned nodes as unchanged and reuses the original bytes", () => {
+    const source = markdownSample("gfm-table").markdown;
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const cloned = content.map((node) => structuredClone(node));
+
+    expect(serializeMarkdownEditorContent(document, cloned, baseNodes).markdown).toBe(source);
+  });
+
+  it("keeps the alignment row and untouched cells when one table cell changes", () => {
+    const source = markdownSample("gfm-table").markdown;
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const edited = content.map((node) => {
+      if (node.type !== "linxTable") return node;
+      const rows = node.content ?? [];
+      return {
+        ...node,
+        content: rows.map((row, rowIndex) =>
+          rowIndex !== 1
+            ? row
+            : {
+                ...row,
+                content: (row.content ?? []).map((cell, columnIndex) =>
+                  columnIndex === 1
+                    ? { ...cell, content: [{ type: "text", text: "已完成" }] }
+                    : cell,
+                ),
+              },
+        ),
+      };
+    });
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toContain("| 文档 | 已完成 | 支持 `a\\|b` 字面量 |");
+    expect(serialized).toContain("| :--- | :---: | ---: |");
+    expect(serialized).toBe(source.replace("| 文档 | 进行中 |", "| 文档 | 已完成 |"));
+  });
+
+  it("inserts a new block after its anchor without touching the other blocks", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const anchorIndex = content.findIndex(
+      (node) =>
+        node.type === "paragraph" &&
+        (node.content ?? []).some((child) => child.text?.includes("以上约定")),
+    );
+    const inserted = [
+      ...content.slice(0, anchorIndex + 1),
+      { type: "paragraph", content: [{ type: "text", text: "新增段落。" }] },
+      ...content.slice(anchorIndex + 1),
+    ];
+    const serialized = serializeMarkdownEditorContent(document, inserted, baseNodes).markdown;
+
+    expect(serialized).toContain("以上约定由维护者管理。\n\n新增段落。\n");
+  });
+
+  it("removes a block when it disappears from the editor", () => {
+    const source = "第一段。\n\n第二段。\n\n第三段。\n";
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const withoutSecond = content.filter(
+      (node) => !(node.content ?? []).some((child) => child.text === "第二段。"),
+    );
+    const serialized = serializeMarkdownEditorContent(document, withoutSecond, baseNodes).markdown;
+
+    expect(serialized).toBe("第一段。\n\n第三段。\n");
+  });
+
+  it("flips a task checkbox with one character through the shared helper", () => {
+    const source = markdownSample("nested-lists").markdown;
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    if (taskList === undefined) throw new Error("Sample has no task list");
+    const items = taskList.content ?? [];
+    const firstItem = items[0];
+    if (firstItem === undefined) throw new Error("Task list has no items");
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [
+              { ...firstItem, attrs: { ...firstItem.attrs, checked: true } },
+              ...items.slice(1),
+            ],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe(source.replace("- [ ] 顶层待办", "- [x] 顶层待办"));
+    expect(serialized).toHaveLength(source.length);
+  });
+
+  it("flips a nested task checkbox at its own marker", () => {
+    const source = markdownSample("nested-lists").markdown;
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    const firstItem = taskList?.content?.[0];
+    const nested = firstItem?.content?.find((node) => node.type === "taskList");
+    const nestedItems = nested?.content ?? [];
+    const firstNested = nestedItems[0];
+    const secondNested = nestedItems[1];
+    if (
+      taskList === undefined ||
+      firstItem === undefined ||
+      nested === undefined ||
+      firstNested === undefined ||
+      secondNested === undefined
+    ) {
+      throw new Error("Sample has no nested task list");
+    }
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [
+              {
+                ...firstItem,
+                content: (firstItem.content ?? []).map((child) =>
+                  child === nested
+                    ? {
+                        ...nested,
+                        content: [
+                          firstNested,
+                          { ...secondNested, attrs: { ...secondNested.attrs, checked: true } },
+                        ],
+                      }
+                    : child,
+                ),
+              },
+              ...(taskList.content ?? []).slice(1),
+            ],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe(source.replace("- [ ] 子任务待办", "- [x] 子任务待办"));
+  });
+
+  it("refuses to serialize a changed protected block", () => {
+    const document = parseMarkdownDocument(markdownSample("agents-controlled").markdown);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const edited = content.map((node) =>
+      node.type === "protectedBlock" ? { ...node, attrs: { ...node.attrs, raw: "改写" } } : node,
+    );
+
+    expect(() => serializeMarkdownEditorContent(document, edited, baseNodes)).toThrow(/read-only/u);
+  });
+});
+
+describe("markdownJsonEqual", () => {
+  it("ignores key order but compares arrays positionally", () => {
+    expect(
+      markdownJsonEqual({ type: "x", attrs: { a: 1, b: 2 } }, { attrs: { b: 2, a: 1 }, type: "x" }),
+    ).toBe(true);
+    expect(markdownJsonEqual([1, 2], [2, 1])).toBe(false);
+    expect(markdownJsonEqual({ a: undefined }, {})).toBe(true);
+  });
+});
+
+describe("serializeMarkdownNode", () => {
+  it("keeps fence hints for edited code blocks", () => {
+    expect(
+      serializeMarkdownNode({
+        type: "codeBlock",
+        attrs: { language: "ts", fenceMarker: "~", fenceLength: 4 },
+        content: [{ type: "text", text: "const a = 2;" }],
+      }),
+    ).toBe("~~~~ts\nconst a = 2;\n~~~~");
+  });
+});

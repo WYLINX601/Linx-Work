@@ -1,0 +1,62 @@
+import type { Extension, Extensions } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+
+import { CalloutNode } from "./nodes/CalloutNode";
+import { FencedCodeBlock } from "./nodes/FencedCodeBlock";
+import { FootnoteDefinitionNode, FootnoteReferenceNode } from "./nodes/FootnoteNode";
+import { FrontmatterNode } from "./nodes/FrontmatterNode";
+import { LinxTable, LinxTableCell, LinxTableRow } from "./nodes/GfmTable";
+import { HighlightMark } from "./nodes/HighlightMark";
+import { HtmlCommentNode } from "./nodes/HtmlCommentNode";
+import { MarkdownBlockIdentity } from "./nodes/MarkdownBlockIdentity";
+import { MarkdownImageNode } from "./nodes/MarkdownImageNode";
+import { MarkdownTaskItem, MarkdownTaskList } from "./nodes/MarkdownTaskListSupport";
+import { MermaidNode } from "./nodes/MermaidNode";
+import { ObsidianCommentNode } from "./nodes/ObsidianCommentNode";
+import { OpaqueBlockNode } from "./nodes/OpaqueBlockNode";
+import { ProtectedBlockNode } from "./nodes/ProtectedBlockNode";
+import { WikiLinkNode } from "./nodes/WikiLinkNode";
+
+export interface MarkdownEditorExtensionOptions {
+  /** Stage 3 annotation surfaces append their plugins here. */
+  readonly extraExtensions?: ReadonlyArray<Extension>;
+  readonly onOpenWikiLink?: ((target: string) => void) | null;
+  readonly getWikiSuggestions?: (() => ReadonlyArray<string>) | null;
+}
+
+export function createMarkdownEditorExtensions(
+  options: MarkdownEditorExtensionOptions = {},
+): Extensions {
+  return [
+    StarterKit.configure({
+      codeBlock: false,
+      underline: false,
+      trailingNode: false,
+      link: { openOnClick: false, autolink: false, linkOnPaste: false },
+      heading: { levels: [1, 2, 3, 4, 5, 6] },
+    }),
+    FencedCodeBlock,
+    MarkdownTaskList,
+    MarkdownTaskItem,
+    MarkdownBlockIdentity,
+    FrontmatterNode,
+    HtmlCommentNode,
+    ProtectedBlockNode,
+    OpaqueBlockNode,
+    ObsidianCommentNode,
+    WikiLinkNode.configure({
+      onOpen: options.onOpenWikiLink ?? null,
+      getSuggestions: options.getWikiSuggestions ?? null,
+    }),
+    FootnoteDefinitionNode,
+    FootnoteReferenceNode,
+    HighlightMark,
+    MermaidNode,
+    CalloutNode,
+    MarkdownImageNode,
+    LinxTable,
+    LinxTableRow,
+    LinxTableCell,
+    ...(options.extraExtensions ?? []),
+  ];
+}

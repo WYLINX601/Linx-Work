@@ -1,0 +1,954 @@
+import type { JSONContent } from "@tiptap/core";
+import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
+import type {
+  AlignType,
+  Blockquote,
+  Code,
+  List,
+  ListItem,
+  PhrasingContent,
+  RootContent,
+  Table,
+  TableCell,
+  TableRow,
+} from "mdast";
+
+import type { MarkdownInlineHint } from "./MarkdownInlineHints";
+import type { MarkdownDocument } from "./MarkdownDocument";
+import {
+  editMarkdownTableCell,
+  serializeMarkdownEditor,
+  type MarkdownEditorSerialization,
+} from "./MarkdownPatchSerializer";
+import type { MarkdownSourceDocument, SourceBlock } from "./MarkdownSourceMap";
+
+export const MARKDOWN_BLOCK_ID_ATTRIBUTE = "blockId";
+export const MARKDOWN_BLOCK_NODE_TYPES = [
+  "paragraph",
+  "heading",
+  "blockquote",
+  "bulletList",
+  "orderedList",
+  "taskList",
+  "codeBlock",
+  "linxTable",
+  "callout",
+  "frontmatter",
+  "htmlComment",
+  "protectedBlock",
+  "opaqueBlock",
+  "mermaid",
+  "footnoteDefinition",
+  "horizontalRule",
+] as const;
+const BLOCK_NODE_TYPE_SET: ReadonlySet<string> = new Set(MARKDOWN_BLOCK_NODE_TYPES);
+export interface MarkdownEditorContent {
+  readonly content: ReadonlyArray<JSONContent>;
+  /** The exact node built from each base block, used to detect real edits. */
+  readonly baseNodes: ReadonlyMap<string, JSONContent>;
+}
+
+export interface MarkdownNodeSerializationOptions {
+  readonly block?: SourceBlock | undefined;
+  readonly baseNode?: JSONContent | undefined;
+}
+
+interface InlineContext {
+  readonly block: SourceBlock;
+  readonly hints: ReadonlyArray<MarkdownInlineHint>;
+}
+
+const CALLOUT_MARKER = /^\[!([A-Za-z][\w-]*)\]([+-]?)[ \t]*(.*)$/u;
+const WIKILINK_BODY = /^\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]$/u;
+const CONTROLLED_START = /<!--\s*([A-Za-z][A-Za-z0-9_.-]*)\s*:START\s*-->/u;
+const MERMAID_LANGUAGES = new Set(["mermaid", "mmd"]);
+
+/** Builds the Tiptap document for a parsed document, one top-level node per block. */
+export function buildMarkdownEditorContent(document: MarkdownDocument): MarkdownEditorContent {
+  const content: JSONContent[] = [];
+  const baseNodes = new Map<string, JSONContent>();
+  for (const block of document.blocks) {
+    const node = withBlockId(
+      withNestedBlockIds(editorNodeForBlock(document.source, block)),
+      block.id,
+    );
+    content.push(node);
+    baseNodes.set(block.id, node);
+  }
+  return { content, baseNodes };
+}
+
+/**
+ * Compares the editor's top-level nodes with the nodes built from the base
+ * document and rewrites only blocks whose JSON actually changed. Unchanged
+ * blocks are copied from the base source by the patch serializer.
+ */
+export function serializeMarkdownEditorContent(
+  document: MarkdownDocument,
+  content: ReadonlyArray<JSONContent>,
+  baseNodes: ReadonlyMap<string, JSONContent>,
+): MarkdownEditorSerialization {
+  const blocksById = new Map(document.blocks.map((block) => [block.id, block]));
+  const snapshots = content.map((node) => {
+    const blockId = blockIdOf(node);
+    const block = blockId === null ? undefined : blocksById.get(blockId);
+    const base = blockId === null ? undefined : baseNodes.get(blockId);
+    const changed = base === undefined || !markdownJsonEqual(node, base);
+    if (!changed) return { blockId, changed, markdown: "" };
+    const toggle = block !== undefined && base !== undefined ? singleTaskToggle(node, base) : null;
+    const taskText =
+      toggle === null || block === undefined
+        ? null
+        : toggledTaskBlockText(document, block, toggle.index, toggle.checked);
+    return {
+      blockId,
+      changed,
+      markdown: taskText ?? serializeMarkdownNode(node, { block, baseNode: base }),
+    };
+  });
+  return serializeMarkdownEditor(document.source, snapshots);
+}
+
+interface TaskToggle {
+  readonly index: number;
+  readonly checked: boolean;
+}
+
+function singleTaskToggle(current: JSONContent, base: JSONContent): TaskToggle | null {
+  if (current.type !== "taskList" || base.type !== "taskList") return null;
+  if (!markdownJsonEqual(stripTaskChecked(current), stripTaskChecked(base))) return null;
+  const currentChecks = collectTaskChecks(current);
+  const baseChecks = collectTaskChecks(base);
+  if (currentChecks.length !== baseChecks.length) return null;
+  let changedIndex: number | null = null;
+  for (let index = 0; index < currentChecks.length; index += 1) {
+    if (currentChecks[index] === baseChecks[index]) continue;
+    if (changedIndex !== null) return null;
+    changedIndex = index;
+  }
+  if (changedIndex === null) return null;
+  return { index: changedIndex, checked: currentChecks[changedIndex] === true };
+}
+
+function collectTaskChecks(node: JSONContent): boolean[] {
+  const checks: boolean[] = [];
+  if (node.type === "taskItem") checks.push(node.attrs?.checked === true);
+  for (const child of node.content ?? []) checks.push(...collectTaskChecks(child));
+  return checks;
+}
+
+function stripTaskChecked(node: JSONContent): JSONContent {
+  return {
+    ...node,
+    ...(node.attrs !== undefined
+      ? { attrs: { ...node.attrs, ...(node.type === "taskItem" ? { checked: undefined } : {}) } }
+      : {}),
+    ...(node.content !== undefined ? { content: node.content.map(stripTaskChecked) } : {}),
+    ...(node.marks !== undefined
+      ? {
+          marks: node.marks.map((mark) =>
+            mark.attrs !== undefined ? { ...mark, attrs: { ...mark.attrs } } : mark,
+          ),
+        }
+      : {}),
+  };
+}
+
+/**
+ * A checkbox click edits one character through the shared helper, so the
+ * surrounding list bytes and its indentation never move.
+ */
+function toggledTaskBlockText(
+  document: MarkdownDocument,
+  block: SourceBlock,
+  index: number,
+  checked: boolean,
+): string | null {
+  const matches = [...block.raw.matchAll(/\[[ xX]\]/gu)];
+  const match = matches[index];
+  if (match === undefined || match.index === undefined) return null;
+  const updated = setMarkdownTaskChecked(document.text, block.start + match.index, checked);
+  return updated.slice(block.start, block.end);
+}
+
+/** Serializes one top-level editor node back to Markdown. */
+export function serializeMarkdownNode(
+  node: JSONContent,
+  options: MarkdownNodeSerializationOptions = {},
+): string {
+  const block = options.block;
+  switch (node.type) {
+    case "paragraph":
+      return serializeInline(node.content ?? []);
+    case "heading": {
+      const level = Math.min(Math.max(Number(node.attrs?.level ?? 1), 1), 6);
+      const text = serializeInline(node.content ?? []);
+      return text.length === 0 ? `${"#".repeat(level)}` : `${"#".repeat(level)} ${text}`;
+    }
+    case "blockquote":
+      return quoteBlock(serializeChildBlocks(node.content ?? []));
+    case "callout":
+      return serializeCallout(node);
+    case "bulletList":
+      return serializeList(node, block, false);
+    case "orderedList":
+      return serializeList(node, block, true);
+    case "taskList":
+      return serializeTaskList(node);
+    case "codeBlock":
+      return serializeCodeBlock(node);
+    case "mermaid":
+      return serializeMermaid(node);
+    case "linxTable":
+      return serializeTable(node, options);
+    case "frontmatter":
+    case "htmlComment":
+    case "protectedBlock":
+    case "opaqueBlock":
+    case "footnoteDefinition":
+      return typeof node.attrs?.raw === "string" ? node.attrs.raw : "";
+    case "horizontalRule":
+      return "---";
+    default:
+      return block?.raw ?? "";
+  }
+}
+
+export function markdownJsonEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  if (typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((value, index) => markdownJsonEqual(value, right[index]));
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord).filter((key) => leftRecord[key] !== undefined);
+  const rightKeys = Object.keys(rightRecord).filter((key) => rightRecord[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key) => key in rightRecord && markdownJsonEqual(leftRecord[key], rightRecord[key]),
+  );
+}
+
+function editorNodeForBlock(source: MarkdownSourceDocument, block: SourceBlock): JSONContent {
+  const ast = block.ast;
+  if (ast === null) {
+    if (block.kind === "protected") {
+      return {
+        type: "protectedBlock",
+        attrs: { raw: block.raw, name: protectedName(block.raw) },
+      };
+    }
+    return { type: "opaqueBlock", attrs: { raw: block.raw } };
+  }
+
+  switch (ast.type) {
+    case "yaml":
+      return { type: "frontmatter", attrs: { raw: block.raw } };
+    case "html":
+      return block.type === "htmlComment"
+        ? { type: "htmlComment", attrs: { raw: block.raw } }
+        : { type: "opaqueBlock", attrs: { raw: block.raw } };
+    case "paragraph":
+      return { type: "paragraph", content: inlineContent(ast.children, block) };
+    case "heading":
+      return {
+        type: "heading",
+        attrs: { level: ast.depth },
+        content: inlineContent(ast.children, block),
+      };
+    case "blockquote":
+      return blockquoteNode(ast, block, source);
+    case "list":
+      return listNode(ast, block, source);
+    case "code":
+      return codeNode(ast, block);
+    case "table":
+      return tableNode(ast, block);
+    case "footnoteDefinition":
+      return {
+        type: "footnoteDefinition",
+        attrs: { label: ast.identifier, raw: block.raw },
+      };
+    case "thematicBreak":
+      return { type: "horizontalRule" };
+    default:
+      return { type: "opaqueBlock", attrs: { raw: block.raw } };
+  }
+}
+
+function withBlockId(node: JSONContent, blockId: string): JSONContent {
+  return { ...node, attrs: { ...node.attrs, [MARKDOWN_BLOCK_ID_ATTRIBUTE]: blockId } };
+}
+
+/** Tiptap materializes the global `blockId` attribute on nested blocks too. */
+function withNestedBlockIds(node: JSONContent): JSONContent {
+  const withChildren: JSONContent =
+    node.content === undefined ? node : { ...node, content: node.content.map(withNestedBlockIds) };
+  if (node.type === undefined || !BLOCK_NODE_TYPE_SET.has(node.type)) return withChildren;
+  return {
+    ...withChildren,
+    attrs: { ...node.attrs, [MARKDOWN_BLOCK_ID_ATTRIBUTE]: null },
+  };
+}
+
+function blockIdOf(node: JSONContent): string | null {
+  const value = node.attrs?.[MARKDOWN_BLOCK_ID_ATTRIBUTE];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function protectedName(raw: string): string {
+  return CONTROLLED_START.exec(raw)?.[1] ?? "protected";
+}
+
+function inlineContent(
+  children: ReadonlyArray<PhrasingContent>,
+  block: SourceBlock,
+): JSONContent[] {
+  return inlineNodes(children, { block, hints: block.inlineHints }, []);
+}
+
+interface MarkdownJsonMark {
+  readonly type: string;
+  readonly attrs?: Readonly<Record<string, unknown>>;
+}
+
+function inlineNodes(
+  children: ReadonlyArray<PhrasingContent>,
+  context: InlineContext,
+  marks: ReadonlyArray<MarkdownJsonMark>,
+): JSONContent[] {
+  const nodes: JSONContent[] = [];
+  for (const child of children) {
+    switch (child.type) {
+      case "text": {
+        const start = child.position?.start.offset ?? context.block.start;
+        nodes.push(...textNodes(child.value, start, context.hints, marks));
+        break;
+      }
+      case "strong":
+        nodes.push(...inlineNodes(child.children, context, [...marks, { type: "bold" }]));
+        break;
+      case "emphasis":
+        nodes.push(...inlineNodes(child.children, context, [...marks, { type: "italic" }]));
+        break;
+      case "delete":
+        nodes.push(...inlineNodes(child.children, context, [...marks, { type: "strike" }]));
+        break;
+      case "inlineCode":
+        nodes.push({ type: "text", text: child.value, marks: [...marks, { type: "code" }] });
+        break;
+      case "link": {
+        const linkMark: MarkdownJsonMark = {
+          type: "link",
+          attrs: {
+            href: child.url,
+            ...(child.title !== null && child.title !== undefined ? { title: child.title } : {}),
+          },
+        };
+        nodes.push(...inlineNodes(child.children, context, [...marks, linkMark]));
+        break;
+      }
+      case "break":
+        nodes.push({ type: "hardBreak" });
+        break;
+      case "footnoteReference":
+        nodes.push({
+          type: "footnoteReference",
+          attrs: {
+            label: child.identifier,
+            raw: `[^${child.label ?? child.identifier}]`,
+          },
+        });
+        break;
+      case "image":
+        nodes.push({
+          type: "image",
+          attrs: {
+            src: child.url,
+            alt: child.alt ?? "",
+            ...(child.title !== null && child.title !== undefined ? { title: child.title } : {}),
+          },
+        });
+        break;
+      case "html":
+        nodes.push(
+          ...textNodes(child.value, child.position?.start.offset ?? context.block.start, [], marks),
+        );
+        break;
+      default:
+        break;
+    }
+  }
+  return nodes;
+}
+
+function textNodes(
+  value: string,
+  start: number,
+  hints: ReadonlyArray<MarkdownInlineHint>,
+  marks: ReadonlyArray<MarkdownJsonMark>,
+): JSONContent[] {
+  const end = start + value.length;
+  const applicable = hints
+    .filter(
+      (hint) =>
+        hint.kind !== "callout" && hint.start >= start && hint.end <= end && hint.end > hint.start,
+    )
+    .sort((left, right) => left.start - right.start || left.end - right.end);
+
+  const nodes: JSONContent[] = [];
+  let cursor = 0;
+  const pushText = (text: string) => {
+    if (text.length === 0) return;
+    nodes.push(
+      marks.length === 0 ? { type: "text", text } : { type: "text", text, marks: [...marks] },
+    );
+  };
+
+  for (const hint of applicable) {
+    const hintStart = hint.start - start;
+    const hintEnd = hint.end - start;
+    if (hintStart < cursor || hintEnd > value.length) continue;
+    pushText(value.slice(cursor, hintStart));
+    const raw = value.slice(hintStart, hintEnd);
+    switch (hint.kind) {
+      case "highlight": {
+        const inner = raw.slice(2, -2);
+        if (inner.length > 0) {
+          nodes.push({
+            type: "text",
+            text: inner,
+            marks: [...marks, { type: "highlight" }],
+          });
+        }
+        break;
+      }
+      case "wikilink": {
+        const body = WIKILINK_BODY.exec(raw);
+        if (body?.[1] !== undefined) {
+          nodes.push({
+            type: "wikiLink",
+            attrs: {
+              target: body[1].trim(),
+              alias: body[2]?.trim() ?? null,
+              raw,
+            },
+          });
+        } else {
+          pushText(raw);
+        }
+        break;
+      }
+      case "obsidian-comment":
+        nodes.push({ type: "obsidianComment", attrs: { raw } });
+        break;
+      default:
+        pushText(raw);
+        break;
+    }
+    cursor = hintEnd;
+  }
+  pushText(value.slice(cursor));
+  return nodes;
+}
+
+function blockquoteNode(
+  node: Blockquote,
+  block: SourceBlock,
+  source: MarkdownSourceDocument,
+): JSONContent {
+  const callout = calloutFromBlockquote(node);
+  if (callout !== null) {
+    const content: JSONContent[] = [];
+    const first = node.children[0];
+    if (first?.type === "paragraph") {
+      const stripped = stripInlinePrefix(
+        inlineContent(first.children, block),
+        callout.headerLength,
+      );
+      content.push({ type: "paragraph", content: stripped });
+      const rest = node.children.slice(1).map((child) => blockNode(child, block, source));
+      content.push(...rest);
+    } else {
+      content.push(...node.children.map((child) => blockNode(child, block, source)));
+    }
+    return {
+      type: "callout",
+      attrs: {
+        calloutType: callout.type,
+        title: callout.title,
+        fold: callout.fold,
+      },
+      content,
+    };
+  }
+  return {
+    type: "blockquote",
+    content: node.children.map((child) => blockNode(child, block, source)),
+  };
+}
+
+function calloutFromBlockquote(
+  node: Blockquote,
+): { type: string; title: string; fold: string; headerLength: number } | null {
+  const first = node.children[0];
+  if (first?.type !== "paragraph") return null;
+  const text = mdastInlineText(first.children);
+  const firstLine = text.split("\n")[0] ?? "";
+  const marker = CALLOUT_MARKER.exec(firstLine);
+  if (marker?.[1] === undefined) return null;
+  const headerLength = text.includes("\n") ? firstLine.length + 1 : text.length;
+  return {
+    type: marker[1].toLowerCase(),
+    title: (marker[3] ?? "").trim(),
+    fold: marker[2] ?? "",
+    headerLength,
+  };
+}
+
+function listNode(node: List, block: SourceBlock, source: MarkdownSourceDocument): JSONContent {
+  const task = node.children.some(isTaskItem);
+  const content = node.children.map((item) => listItemNode(item, task, block, source));
+  if (task) return { type: "taskList", content };
+  return {
+    type: node.ordered === true ? "orderedList" : "bulletList",
+    attrs:
+      node.ordered === true
+        ? { start: typeof node.start === "number" ? node.start : 1, type: null }
+        : {},
+    content,
+  };
+}
+
+function isTaskItem(item: ListItem): boolean {
+  return typeof item.checked === "boolean";
+}
+
+function listItemNode(
+  item: ListItem,
+  task: boolean,
+  block: SourceBlock,
+  source: MarkdownSourceDocument,
+): JSONContent {
+  const children = item.children.map((child) => blockNode(child, block, source));
+  if (task) {
+    const checked = item.checked === true;
+    if (children.length === 0) children.push({ type: "paragraph" });
+    return { type: "taskItem", attrs: { checked }, content: children };
+  }
+  if (children[0]?.type !== "paragraph") children.unshift({ type: "paragraph" });
+  return { type: "listItem", content: children };
+}
+
+function codeNode(node: Code, block: SourceBlock): JSONContent {
+  const fence = block.hints.fence;
+  const language = node.lang ?? "";
+  if (MERMAID_LANGUAGES.has(language.toLowerCase())) {
+    return {
+      type: "mermaid",
+      attrs: {
+        code: node.value,
+        fenceMarker: fence?.marker ?? "`",
+        fenceLength: fence?.length ?? 3,
+      },
+    };
+  }
+  return {
+    type: "codeBlock",
+    attrs: {
+      language,
+      fenceMarker: fence?.marker ?? "`",
+      fenceLength: fence?.length ?? 3,
+    },
+    content: node.value.length === 0 ? [] : [{ type: "text", text: node.value }],
+  };
+}
+
+function tableNode(node: Table, block: SourceBlock): JSONContent {
+  const align = normalizeAlign(node.align);
+  return {
+    type: "linxTable",
+    attrs: { align },
+    content: node.children.map((row) => tableRowNode(row, align, block)),
+  };
+}
+
+function tableRowNode(
+  row: TableRow,
+  align: ReadonlyArray<AlignType>,
+  block: SourceBlock,
+): JSONContent {
+  return {
+    type: "linxTableRow",
+    content: row.children.map((cell, columnIndex) =>
+      tableCellNode(cell, columnIndex, align, block),
+    ),
+  };
+}
+
+function tableCellNode(
+  cell: TableCell,
+  columnIndex: number,
+  align: ReadonlyArray<AlignType>,
+  block: SourceBlock,
+): JSONContent {
+  return {
+    type: "linxTableCell",
+    attrs: { align: align[columnIndex] ?? null },
+    content: inlineContent(cell.children, block),
+  };
+}
+
+function normalizeAlign(
+  align: ReadonlyArray<AlignType> | null | undefined,
+): ReadonlyArray<AlignType> {
+  return (align ?? []).map((value) => value ?? null);
+}
+
+function blockNode(
+  node: RootContent,
+  block: SourceBlock,
+  source: MarkdownSourceDocument,
+): JSONContent {
+  switch (node.type) {
+    case "paragraph":
+      return { type: "paragraph", content: inlineContent(node.children, block) };
+    case "heading":
+      return {
+        type: "heading",
+        attrs: { level: node.depth },
+        content: inlineContent(node.children, block),
+      };
+    case "blockquote":
+      return blockquoteNode(node, block, source);
+    case "list":
+      return listNode(node, block, source);
+    case "code":
+      return codeNode(node, block);
+    case "table":
+      return tableNode(node, block);
+    case "thematicBreak":
+      return { type: "horizontalRule" };
+    default: {
+      const raw = rawSlice(source, node, block);
+      if (node.type === "footnoteDefinition") {
+        return { type: "footnoteDefinition", attrs: { label: node.identifier, raw } };
+      }
+      return { type: "opaqueBlock", attrs: { raw } };
+    }
+  }
+}
+
+function rawSlice(
+  source: MarkdownSourceDocument,
+  node: RootContent,
+  fallback: SourceBlock,
+): string {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (typeof start !== "number" || typeof end !== "number") return fallback.raw;
+  return source.text.slice(start, end);
+}
+
+function mdastInlineText(nodes: ReadonlyArray<PhrasingContent>): string {
+  let text = "";
+  for (const node of nodes) {
+    switch (node.type) {
+      case "text":
+      case "inlineCode":
+        text += node.value;
+        break;
+      case "emphasis":
+      case "strong":
+      case "delete":
+      case "link":
+      case "linkReference":
+        text += mdastInlineText(node.children);
+        break;
+      case "image":
+      case "imageReference":
+        text += node.alt ?? "";
+        break;
+      case "break":
+        text += "\n";
+        break;
+      case "footnoteReference":
+        text += `[^${node.identifier}]`;
+        break;
+      default:
+        break;
+    }
+  }
+  return text;
+}
+
+function stripInlinePrefix(nodes: ReadonlyArray<JSONContent>, count: number): JSONContent[] {
+  let remaining = Math.max(0, count);
+  const stripped: JSONContent[] = [];
+  for (const node of nodes) {
+    if (remaining === 0) {
+      stripped.push(node);
+      continue;
+    }
+    if (node.type !== "text") {
+      stripped.push(node);
+      continue;
+    }
+    const text = node.text ?? "";
+    if (text.length <= remaining) {
+      remaining -= text.length;
+      continue;
+    }
+    stripped.push({ ...node, text: text.slice(remaining) });
+    remaining = 0;
+  }
+  return stripped;
+}
+
+function serializeChildBlocks(nodes: ReadonlyArray<JSONContent>): string {
+  return nodes.map((node) => serializeMarkdownNode(node)).join("\n\n");
+}
+
+function quoteBlock(text: string): string {
+  if (text.length === 0) return ">";
+  return text
+    .split("\n")
+    .map((line) => (line.length === 0 ? ">" : `> ${line}`))
+    .join("\n");
+}
+
+function serializeCallout(node: JSONContent): string {
+  const type = String(node.attrs?.calloutType ?? "note");
+  const title = typeof node.attrs?.title === "string" ? node.attrs.title : "";
+  const fold = typeof node.attrs?.fold === "string" ? node.attrs.fold : "";
+  const header = `> [!${type.toUpperCase()}]${fold}${title.length > 0 ? ` ${title}` : ""}`;
+  const body = serializeChildBlocks(node.content ?? []);
+  if (body.length === 0) return header;
+  return `${header}\n${quoteBlock(body)}`;
+}
+
+function serializeList(
+  node: JSONContent,
+  block: SourceBlock | undefined,
+  ordered: boolean,
+): string {
+  const items = node.content ?? [];
+  const hint = block?.hints.list;
+  const bulletMarker = hint !== undefined && !hint.ordered ? hint.marker : "-";
+  const startValue =
+    typeof node.attrs?.start === "number"
+      ? node.attrs.start
+      : hint !== undefined && hint.ordered
+        ? Number.parseInt(hint.marker, 10)
+        : 1;
+  const delimiter = hint !== undefined && hint.ordered ? hint.marker.slice(-1) : ".";
+  return items
+    .map((item, index) => {
+      const marker = ordered ? `${startValue + index}${delimiter}` : bulletMarker;
+      return serializeListItem(item, marker);
+    })
+    .join("\n");
+}
+
+function serializeTaskList(node: JSONContent): string {
+  return (node.content ?? [])
+    .map((item) => serializeListItem(item, item.attrs?.checked === true ? "- [x]" : "- [ ]"))
+    .join("\n");
+}
+
+function serializeListItem(item: JSONContent, marker: string): string {
+  const blocks = item.content ?? [];
+  const [first, ...rest] = blocks;
+  const firstText = first === undefined ? "" : serializeMarkdownNode(first);
+  let output = firstText.length === 0 ? marker : `${marker} ${firstText}`;
+  for (const child of rest) {
+    const text = serializeMarkdownNode(child);
+    output += `\n${indentBlock(text, 2)}`;
+  }
+  return output;
+}
+
+function indentBlock(text: string, spaces: number): string {
+  const indent = " ".repeat(spaces);
+  return text
+    .split("\n")
+    .map((line) => (line.length === 0 ? line : `${indent}${line}`))
+    .join("\n");
+}
+
+function serializeCodeBlock(node: JSONContent): string {
+  const marker = node.attrs?.fenceMarker === "~" ? "~" : "`";
+  const length = Math.max(3, Number(node.attrs?.fenceLength ?? 3));
+  const language = typeof node.attrs?.language === "string" ? node.attrs.language : "";
+  const content = (node.content ?? []).map((child) => child.text ?? "").join("");
+  return fence(marker.repeat(length), language, content);
+}
+
+function serializeMermaid(node: JSONContent): string {
+  const marker = node.attrs?.fenceMarker === "~" ? "~" : "`";
+  const length = Math.max(3, Number(node.attrs?.fenceLength ?? 3));
+  const code = typeof node.attrs?.code === "string" ? node.attrs.code : "";
+  return fence(marker.repeat(length), "mermaid", code);
+}
+
+function fence(boundary: string, info: string, content: string): string {
+  const body = content.replace(/\r\n|\n/gu, "\n");
+  const trimmed = body.endsWith("\n") ? body.slice(0, -1) : body;
+  return `${boundary}${info}\n${trimmed}\n${boundary}`;
+}
+
+function serializeTable(node: JSONContent, options: MarkdownNodeSerializationOptions): string {
+  const rows = node.content ?? [];
+  const align = Array.isArray(node.attrs?.align)
+    ? (node.attrs.align as ReadonlyArray<AlignType>)
+    : [];
+  const singleCell = singleCellChange(node, options.baseNode);
+  if (singleCell !== null && options.block !== undefined) {
+    const text = singleCell.text;
+    if (!/[\r\n]/u.test(text)) {
+      return editMarkdownTableCell(options.block, {
+        row: singleCell.row,
+        column: singleCell.column,
+        text,
+      });
+    }
+  }
+
+  const lines: string[] = [];
+  const header = rows[0];
+  const columnCount = Math.max(header?.content?.length ?? 0, align.length);
+  const headerCells = cellTexts(header, columnCount);
+  lines.push(formatTableRow(headerCells));
+  lines.push(formatDelimiter(align, columnCount));
+  for (const row of rows.slice(1)) {
+    lines.push(formatTableRow(cellTexts(row, columnCount)));
+  }
+  return lines.join("\n");
+}
+
+function cellTexts(row: JSONContent | undefined, columnCount: number): string[] {
+  const cells = row?.content ?? [];
+  return Array.from({ length: columnCount }, (_, index) => {
+    const cell = cells[index];
+    return serializeInline(cell?.content ?? []).replace(/(?<!\\)\|/gu, "\\|");
+  });
+}
+
+function formatTableRow(cells: ReadonlyArray<string>): string {
+  return `| ${cells.join(" | ")} |`;
+}
+
+function formatDelimiter(align: ReadonlyArray<AlignType>, columnCount: number): string {
+  const cells = Array.from({ length: columnCount }, (_, index) => {
+    switch (align[index]) {
+      case "left":
+        return ":---";
+      case "center":
+        return ":---:";
+      case "right":
+        return "---:";
+      default:
+        return "---";
+    }
+  });
+  return formatTableRow(cells);
+}
+
+function singleCellChange(
+  node: JSONContent,
+  baseNode: JSONContent | undefined,
+): { readonly row: number; readonly column: number; readonly text: string } | null {
+  if (baseNode?.type !== "linxTable") return null;
+  const rows = node.content ?? [];
+  const baseRows = baseNode.content ?? [];
+  if (rows.length !== baseRows.length) return null;
+  let changed: { row: number; column: number } | null = null;
+  for (let row = 0; row < rows.length; row += 1) {
+    const cells = rows[row]?.content ?? [];
+    const baseCells = baseRows[row]?.content ?? [];
+    if (cells.length !== baseCells.length) return null;
+    for (let column = 0; column < cells.length; column += 1) {
+      const cell = cells[column];
+      const baseCell = baseCells[column];
+      if (markdownJsonEqual(cell, baseCell)) continue;
+      if (changed !== null) return null;
+      changed = { row, column };
+    }
+  }
+  if (changed === null) return null;
+  const cell = rows[changed.row]?.content?.[changed.column];
+  return {
+    row: changed.row,
+    column: changed.column,
+    text: serializeInline(cell?.content ?? []),
+  };
+}
+
+function serializeInline(nodes: ReadonlyArray<JSONContent>): string {
+  return nodes.map((node) => serializeInlineNode(node)).join("");
+}
+
+function serializeInlineNode(node: JSONContent): string {
+  switch (node.type) {
+    case "text":
+      return applyMarks(escapeMarkdownText(node.text ?? ""), node.marks ?? []);
+    case "hardBreak":
+      return "\\\n";
+    case "wikiLink":
+      return typeof node.attrs?.raw === "string"
+        ? node.attrs.raw
+        : `[[${String(node.attrs?.target ?? "")}]]`;
+    case "obsidianComment":
+      return typeof node.attrs?.raw === "string" ? node.attrs.raw : "%% %%";
+    case "footnoteReference":
+      return typeof node.attrs?.raw === "string"
+        ? node.attrs.raw
+        : `[^${String(node.attrs?.label ?? "")}]`;
+    case "image": {
+      const alt = String(node.attrs?.alt ?? "");
+      const src = String(node.attrs?.src ?? "");
+      const title = typeof node.attrs?.title === "string" ? ` "${node.attrs.title}"` : "";
+      return `![${alt}](${src}${title})`;
+    }
+    default:
+      if (node.content !== undefined) return serializeInline(node.content);
+      return node.text ?? "";
+  }
+}
+
+function applyMarks(text: string, marks: ReadonlyArray<JSONContent>): string {
+  let output = text;
+  const has = (type: string) => marks.some((mark) => mark.type === type);
+  if (has("code")) output = wrapCode(output);
+  if (has("highlight")) output = `==${output}==`;
+  if (has("strike")) output = `~~${output}~~`;
+  if (has("italic")) output = `*${output}*`;
+  if (has("bold")) output = `**${output}**`;
+  const link = marks.find((mark) => mark.type === "link");
+  if (link !== undefined) {
+    const href = String(link.attrs?.href ?? "");
+    const title = typeof link.attrs?.title === "string" ? ` "${link.attrs.title}"` : "";
+    output = `[${output}](${href}${title})`;
+  }
+  return output;
+}
+
+function wrapCode(text: string): string {
+  const longest = Math.max(0, ...(text.match(/`+/gu) ?? []).map((run) => run.length));
+  const boundary = "`".repeat(longest + 1);
+  const padded = text.startsWith("`") || text.endsWith("`") ? ` ${text} ` : text;
+  return `${boundary}${padded}${boundary}`;
+}
+
+function escapeMarkdownText(text: string): string {
+  return text
+    .replace(/\\/gu, "\\\\")
+    .replace(/`/gu, "\\`")
+    .replace(/([*_[\]])/gu, "\\$1")
+    .replace(/^(\s*)(#{1,6}\s)/gmu, "$1\\$2")
+    .replace(/^(\s*)([-+*]\s)/gmu, "$1\\$2")
+    .replace(/^(\s*)(\d{1,9}[.)]\s)/gmu, "$1\\$2");
+}

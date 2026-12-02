@@ -1,0 +1,339 @@
+import { setMarkdownTaskChecked } from "@t3tools/shared/markdownTaskEdits";
+
+import type { MarkdownSourceDocument, SourceBlock } from "./MarkdownSourceMap";
+
+// @effect-diagnostics-next-line extendsNativeError:off -- Pure codec; this error never crosses an Effect failure channel.
+export class ReadonlyMarkdownBlockError extends Error {
+  readonly blockId: string;
+
+  constructor(blockId: string) {
+    super(`Markdown block is read-only: ${blockId}`);
+    this.name = "ReadonlyMarkdownBlockError";
+    this.blockId = blockId;
+  }
+}
+
+export interface MarkdownBlockEdit {
+  readonly blockId: string;
+  /** Replacement source for that block only. Untouched text keeps its bytes. */
+  readonly text: string;
+}
+
+export interface MarkdownTableCellEdit {
+  /** 0 is the header row; body rows start at 1. */
+  readonly row: number;
+  readonly column: number;
+  readonly text: string;
+}
+
+interface TableCellSlice {
+  readonly start: number;
+  readonly end: number;
+}
+
+interface TableRowSlices {
+  readonly cells: ReadonlyArray<TableCellSlice>;
+}
+
+/**
+ * Splices edited blocks into the original source. Everything outside an edited
+ * block, including whitespace between blocks and the BOM, comes from the
+ * original text, so untouched blocks cannot drift.
+ */
+export function serializeMarkdownDocument(
+  doc: MarkdownSourceDocument,
+  edits: ReadonlyArray<MarkdownBlockEdit> = [],
+): string {
+  if (edits.length === 0) return doc.source;
+
+  const byId = new Map(doc.blocks.map((block) => [block.id, block]));
+  const resolved = edits.map((edit) => {
+    const block = byId.get(edit.blockId);
+    if (!block) throw new Error(`Unknown markdown block: ${edit.blockId}`);
+    if (!block.editable) throw new ReadonlyMarkdownBlockError(edit.blockId);
+    return { block, text: withBlockNewline(block, edit.text) };
+  });
+  resolved.sort((left, right) => left.block.start - right.block.start);
+
+  let cursor = 0;
+  let output = "";
+  for (const { block, text } of resolved) {
+    if (block.start < cursor) {
+      throw new Error(`Overlapping markdown block edits at ${block.id}`);
+    }
+    output += doc.text.slice(cursor, block.start) + text;
+    cursor = block.end;
+  }
+  output += doc.text.slice(cursor);
+  return `${doc.bom ? "\uFEFF" : ""}${output}`;
+}
+
+/** Rebuilds one GFM table block with a single cell replaced. */
+export function editMarkdownTableCell(block: SourceBlock, edit: MarkdownTableCellEdit): string {
+  if (block.type !== "table" || !block.hints.table) {
+    throw new Error(`Block is not a GFM table: ${block.id}`);
+  }
+  if (/[\r\n]/u.test(edit.text)) {
+    throw new Error("A table cell cannot contain a line break");
+  }
+
+  const lines = block.raw.split(/\r?\n/u);
+  const lineIndex = edit.row === 0 ? 0 : edit.row + 1;
+  const line = lines[lineIndex];
+  if (line === undefined) throw new Error(`Table row out of range: ${edit.row}`);
+
+  const row = tableRowSlices(line);
+  const cell = row.cells[edit.column];
+  if (!cell) throw new Error(`Table column out of range: ${edit.column}`);
+
+  const current = line.slice(cell.start, cell.end);
+  const leading = /^\s*/u.exec(current)?.[0] ?? "";
+  const trailing = /\s*$/u.exec(current)?.[0] ?? "";
+  const replacement = `${leading}${escapeTableCellText(edit.text)}${trailing}`;
+  lines[lineIndex] = line.slice(0, cell.start) + replacement + line.slice(cell.end);
+
+  return lines.join(block.hints.newline === "crlf" ? "\r\n" : "\n");
+}
+
+/** Rebuilds a fenced code block, keeping its fence character, length, and info string. */
+export function replaceCodeBlockContent(block: SourceBlock, content: string): string {
+  const fence = block.hints.fence;
+  if (block.type !== "code" || !fence) {
+    throw new Error(`Block is not a fenced code block: ${block.id}`);
+  }
+
+  const newline = block.hints.newline === "crlf" ? "\r\n" : "\n";
+  const normalized = content.replace(/\r\n|\n/gu, newline);
+  for (const line of normalized.split("\n")) {
+    const candidate = line.endsWith("\r") ? line.slice(0, -1) : line;
+    if (closesFence(candidate, fence.marker, fence.length)) {
+      throw new Error("Code content closes the fence early");
+    }
+  }
+
+  const open = `${fence.marker.repeat(fence.length)}${fence.info}`;
+  const close = fence.marker.repeat(fence.length);
+  const body = normalized === "" ? "" : `${normalized}${newline}`;
+  return `${open}${newline}${body}${close}`;
+}
+
+/**
+ * Single-click task toggle. The single-character edit stays in the shared
+ * helper used by native checkbox taps, so the document needs no block rewrite.
+ */
+export function applyTaskCheckbox(
+  doc: MarkdownSourceDocument,
+  blockId: string,
+  checked: boolean,
+): string {
+  const block = doc.blocks.find((candidate) => candidate.id === blockId);
+  if (!block) throw new Error(`Unknown markdown block: ${blockId}`);
+  if (!block.editable) return doc.source;
+
+  const offset = taskMarkerOffset(block);
+  if (offset === null) return doc.source;
+
+  const text = setMarkdownTaskChecked(doc.text, block.start + offset, checked);
+  if (text === doc.text) return doc.source;
+  return `${doc.bom ? "\uFEFF" : ""}${text}`;
+}
+
+function taskMarkerOffset(block: SourceBlock): number | null {
+  const match = /^[ \t]*(?:[-+*]|\d{1,9}[.)])\s+(\[[ xX]\])/mu.exec(block.raw);
+  if (!match?.[1] || match.index === undefined) return null;
+  return match.index + match[0].length - match[1].length;
+}
+
+function withBlockNewline(block: SourceBlock, text: string): string {
+  if (text === block.raw) return block.raw;
+  return block.hints.newline === "crlf"
+    ? text.replace(/\r\n|\n/gu, "\r\n")
+    : text.replace(/\r\n/gu, "\n");
+}
+
+function tableRowSlices(line: string): TableRowSlices {
+  const boundaries = tableBoundaries(line, true) ?? tableBoundaries(line, false) ?? [];
+  const segments: TableCellSlice[] = [];
+  let from = 0;
+  for (const boundary of boundaries) {
+    segments.push({ start: from, end: boundary });
+    from = boundary + 1;
+  }
+  segments.push({ start: from, end: line.length });
+
+  const first = boundaries[0];
+  if (first !== undefined && line.slice(0, first).trim() === "") segments.shift();
+  const last = boundaries.at(-1);
+  if (last !== undefined && line.slice(last + 1).trim() === "") segments.pop();
+  return { cells: segments };
+}
+
+/** Pipe positions outside escapes and inline code. Null when a code span never closes. */
+function tableBoundaries(line: string, trackCode: boolean): number[] | null {
+  const boundaries: number[] = [];
+  let codeRun = 0;
+  let index = 0;
+  while (index < line.length) {
+    const character = line[index];
+    if (character === "\\") {
+      index += 2;
+      continue;
+    }
+    if (trackCode && character === "`") {
+      let run = 1;
+      while (line[index + run] === "`") run += 1;
+      if (codeRun === 0) codeRun = run;
+      else if (codeRun === run) codeRun = 0;
+      index += run;
+      continue;
+    }
+    if (character === "|" && codeRun === 0) boundaries.push(index);
+    index += 1;
+  }
+  return trackCode && codeRun !== 0 ? null : boundaries;
+}
+
+function escapeTableCellText(text: string): string {
+  return text.replace(/(?<!\\)\|/gu, "\\|");
+}
+
+function closesFence(line: string, marker: "`" | "~", length: number): boolean {
+  const trimmed = line.replace(/^ {0,3}/u, "").trimEnd();
+  if (trimmed.length < length) return false;
+  for (let index = 0; index < trimmed.length; index += 1) {
+    if (trimmed[index] !== marker) return false;
+  }
+  return true;
+}
+
+export interface MarkdownEditorBlockSnapshot {
+  /** The base block this editor node came from; null marks a block the user added. */
+  readonly blockId: string | null;
+  /** Serialized replacement; ignored when the node is unchanged. */
+  readonly markdown: string;
+  readonly changed: boolean;
+}
+
+export interface MarkdownEditorBlockRange {
+  readonly blockId: string | null;
+  /** UTF-16 offsets into the serialized text, BOM excluded. */
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface MarkdownEditorSerialization {
+  readonly markdown: string;
+  readonly blockRanges: ReadonlyArray<MarkdownEditorBlockRange>;
+}
+
+interface SpliceOperation {
+  readonly start: number;
+  readonly end: number;
+  readonly text: string;
+}
+
+/**
+ * Rewrites the source from a whole-editor snapshot. Every unchanged original
+ * block is copied from the base source (its raw bytes, including the whitespace
+ * between blocks); only changed, removed, and added blocks are spliced.
+ */
+export function serializeMarkdownEditor(
+  doc: MarkdownSourceDocument,
+  snapshots: ReadonlyArray<MarkdownEditorBlockSnapshot>,
+): MarkdownEditorSerialization {
+  const byId = new Map(doc.blocks.map((block) => [block.id, block]));
+  const present = new Set<string>();
+  const emittedText: string[] = [];
+  const operations: SpliceOperation[] = [];
+
+  for (const snapshot of snapshots) {
+    if (snapshot.blockId === null) {
+      emittedText.push(withDocumentNewline(doc, snapshot.markdown));
+      continue;
+    }
+    const block = byId.get(snapshot.blockId);
+    if (block === undefined) throw new Error(`Unknown markdown block: ${snapshot.blockId}`);
+    if (snapshot.changed && !block.editable) throw new ReadonlyMarkdownBlockError(snapshot.blockId);
+    present.add(block.id);
+    const text = withBlockNewline(block, snapshot.markdown);
+    if (snapshot.changed && text !== block.raw) {
+      operations.push({ start: block.start, end: block.end, text });
+      emittedText.push(text);
+    } else {
+      emittedText.push(block.raw);
+    }
+  }
+
+  for (const block of doc.blocks) {
+    if (present.has(block.id)) continue;
+    let start = block.start;
+    let end = block.end;
+    const next = doc.blocks[block.index + 1];
+    const previous = doc.blocks[block.index - 1];
+    if (next !== undefined) {
+      end = next.start;
+    } else if (previous !== undefined) {
+      start = previous.end;
+    }
+    operations.push({ start, end, text: "" });
+  }
+
+  // New blocks attach after the nearest preceding original block, so their
+  // position survives edits to other blocks.
+  const insertions = new Map<string | null, string[]>();
+  let anchor: string | null = null;
+  for (const snapshot of snapshots) {
+    if (snapshot.blockId !== null) {
+      anchor = snapshot.blockId;
+      continue;
+    }
+    const group = insertions.get(anchor) ?? [];
+    group.push(withDocumentNewline(doc, snapshot.markdown));
+    insertions.set(anchor, group);
+  }
+  for (const [anchorId, texts] of insertions) {
+    const joined = texts.join("\n\n");
+    if (anchorId === null) {
+      if (joined.length === 0) continue;
+      operations.push({
+        start: 0,
+        end: 0,
+        text: doc.text.length === 0 ? joined : `${joined}\n\n`,
+      });
+      continue;
+    }
+    const block = byId.get(anchorId);
+    if (block === undefined) continue;
+    operations.push({ start: block.end, end: block.end, text: `\n\n${joined}` });
+  }
+
+  operations.sort((left, right) => left.start - right.start || left.end - right.end);
+  let output = "";
+  let cursor = 0;
+  for (const operation of operations) {
+    if (operation.start < cursor) {
+      throw new Error(`Overlapping markdown editor edits at ${operation.start}`);
+    }
+    output += doc.text.slice(cursor, operation.start) + operation.text;
+    cursor = Math.max(cursor, operation.end);
+  }
+  output += doc.text.slice(cursor);
+
+  const blockRanges: MarkdownEditorBlockRange[] = [];
+  let searchFrom = 0;
+  for (let index = 0; index < snapshots.length; index += 1) {
+    const snapshot = snapshots[index];
+    const text = emittedText[index];
+    if (snapshot === undefined || text === undefined) continue;
+    const start = output.indexOf(text, searchFrom);
+    if (start === -1) continue;
+    blockRanges.push({ blockId: snapshot.blockId, start, end: start + text.length });
+    searchFrom = start + text.length;
+  }
+
+  return { markdown: `${doc.bom ? "﻿" : ""}${output}`, blockRanges };
+}
+
+function withDocumentNewline(doc: MarkdownSourceDocument, text: string): string {
+  return doc.newline === "crlf" ? text.replace(/\r\n|\n/gu, "\r\n") : text.replace(/\r\n/gu, "\n");
+}
