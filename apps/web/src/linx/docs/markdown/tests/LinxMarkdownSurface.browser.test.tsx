@@ -25,6 +25,8 @@ const mocks = vi.hoisted(() => ({
 vi.mock("~/components/files/fileSaveSessions", () => ({
   useFileSaveSession: mocks.useFileSaveSession,
   changeFileSaveSession: mocks.changeFileSaveSession,
+  resolveConflict: vi.fn(),
+  syncExternalCleanRevision: vi.fn(),
 }));
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
@@ -48,7 +50,8 @@ vi.mock("~/components/files/projectFilesQueryState", () => ({
   }),
 }));
 
-vi.mock("~/state/session", () => ({
+vi.mock("~/state/session", async (original) => ({
+  ...(await original()),
   useEnvironmentScope: () => true,
   readEnvironmentScope: () => true,
   sessionHasScope: () => true,

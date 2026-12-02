@@ -8,7 +8,11 @@ import type {
 import { msg } from "gt-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
-import { changeFileSaveSession, useFileSaveSession } from "~/components/files/fileSaveSessions";
+import {
+  changeFileSaveSession,
+  syncExternalCleanRevision,
+  useFileSaveSession,
+} from "~/components/files/fileSaveSessions";
 import { Button } from "~/components/ui/button";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { m } from "~/i18n/messages";
@@ -251,7 +255,14 @@ export function LinxExcalidrawSurface({
       // The disk revision replaces the scene; it must not enter the local undo stack.
       captureUpdate: "NEVER",
     });
-  }, [contents, api, guard]);
+    const revision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
+    if (revision !== null) {
+      syncExternalCleanRevision(
+        { environmentId, cwd, relativePath },
+        { contents, sha256: revision },
+      );
+    }
+  }, [contents, api, guard, environmentId, cwd, relativePath]);
 
   const handleSnapshot = async () => {
     if (api === null || snapshotStatus.kind === "sending") return;

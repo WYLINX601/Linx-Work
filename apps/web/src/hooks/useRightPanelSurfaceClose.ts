@@ -6,7 +6,15 @@ import {
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+import { msg } from "gt-react";
 import { agentControlledBrowserCloseConfirmation } from "../components/ChatView.logic";
+import {
+  flush as flushFileSaveSession,
+  getFileSaveConflict,
+  hasPendingOrConflict,
+  type FileSaveTarget,
+} from "../components/files/fileSaveSessions";
+import { toastManager } from "../components/ui/toast";
 import { closePreviewSession } from "../components/preview/closePreviewSession";
 import { useThreadTerminalActions } from "../components/terminal/useThreadTerminalActions";
 import { m } from "../i18n/messages";
@@ -28,15 +36,19 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useStableCallback } from "./useStableCallback";
 
+const FILE_CLOSE_FLUSH_TIMEOUT_MS = 3_000;
+
 /**
  * Closing releases preview and terminal sessions, and deletes a side chat that never ran.
- * Agent-driven browsers and terminal tabs require confirmation.
+ * Agent-driven browsers and terminal tabs require confirmation; a file tab with unsaved work
+ * flushes first, and a revision conflict asks before closing.
  */
 export function useRightPanelSurfaceClose(input: {
   readonly threadRef: ScopedThreadRef | null;
+  readonly cwd: string | null;
   readonly terminalLabelsById: ReadonlyMap<string, string>;
 }) {
-  const { threadRef, terminalLabelsById } = input;
+  const { threadRef, cwd, terminalLabelsById } = input;
   const closePreview = useAtomCommand(previewEnvironment.close, "preview close");
   const deleteThread = useAtomCommand(threadEnvironment.delete, "side chat delete");
   const canOperatePreview = useEnvironmentScope(
@@ -102,6 +114,67 @@ export function useRightPanelSurfaceClose(input: {
       () => undefined,
     );
   };
+  const saveTargetFor = (surface: RightPanelSurface): FileSaveTarget | null => {
+    if (threadRef === null || cwd === null) return null;
+    if (surface.kind !== "file" || surface.attachment !== undefined) return null;
+    return {
+      environmentId: threadRef.environmentId,
+      cwd,
+      relativePath: surface.relativePath,
+    };
+  };
+  // A conflicted draft is never flushed; the user confirms closing, and the draft
+  // stays in the optimistic store until the tab reopens.
+  const prepareFileCloses = async (toClose: readonly RightPanelSurface[]): Promise<boolean> => {
+    const targets = toClose.flatMap((surface) => {
+      const target = saveTargetFor(surface);
+      return target === null ? [] : [target];
+    });
+    if (targets.length === 0) return true;
+    const conflicted = targets.filter((target) => getFileSaveConflict(target) !== null);
+    if (conflicted.length > 0) {
+      const localApi = readLocalApi();
+      if (localApi !== undefined) {
+        const confirmed = await localApi.dialogs.confirm(
+          conflicted.length === 1
+            ? m(
+                msg(
+                  "This file has unsaved changes that conflict with the disk version. Close the tab anyway? Your draft is kept until you reopen it.",
+                ),
+              )
+            : m(
+                msg(
+                  "Some files have unsaved changes that conflict with their disk versions. Close the tabs anyway? Your drafts are kept until you reopen them.",
+                ),
+              ),
+          { variant: "destructive" },
+        );
+        if (!confirmed) return false;
+      }
+    }
+    await Promise.all(
+      targets
+        .filter((target) => hasPendingOrConflict(target))
+        .map(async (target) => {
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const timeout = new Promise<"timeout">((resolve) => {
+            timer = setTimeout(() => resolve("timeout"), FILE_CLOSE_FLUSH_TIMEOUT_MS);
+          });
+          const outcome = await Promise.race([flushFileSaveSession(target), timeout]);
+          if (timer !== null) clearTimeout(timer);
+          if (outcome !== "timeout") return;
+          toastManager.add({
+            type: "warning",
+            title: m(
+              msg(
+                "The file is still saving. Your draft is kept and resumes when you reopen the tab.",
+              ),
+            ),
+          });
+        }),
+    );
+    return true;
+  };
   // The active surface closes last so the panel does not flash through it.
   const finishClose = (toClose: readonly RightPanelSurface[]) => {
     if (!threadRef) return;
@@ -129,26 +202,29 @@ export function useRightPanelSurfaceClose(input: {
     terminalLabelsById.get(terminalId) ?? getTerminalLabel(terminalId, m);
   const closeSurfaces = (toClose: readonly RightPanelSurface[]) => {
     if (!threadRef) return;
-    closeAfterAgentBrowserConfirmation(toClose, () => {
-      const labels = readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope)
-        ? toClose.flatMap((surface) =>
-            surface.kind === "terminal" ? surface.terminalIds.map(labelFor) : [],
-          )
-        : [];
-      const [first, ...rest] = labels;
-      if (first === undefined) {
-        finishClose(toClose);
-        return;
-      }
-      void confirmTerminalClose([first, ...rest]).then((confirmed) => {
-        if (confirmed) finishClose(toClose);
+    void prepareFileCloses(toClose).then((proceed) => {
+      if (!proceed) return;
+      closeAfterAgentBrowserConfirmation(toClose, () => {
+        const labels = readEnvironmentScope(threadRef.environmentId, AuthTerminalOperateScope)
+          ? toClose.flatMap((surface) =>
+              surface.kind === "terminal" ? surface.terminalIds.map(labelFor) : [],
+            )
+          : [];
+        const [first, ...rest] = labels;
+        if (first === undefined) {
+          finishClose(toClose);
+          return;
+        }
+        void confirmTerminalClose([first, ...rest]).then((confirmed) => {
+          if (confirmed) finishClose(toClose);
+        });
       });
     });
   };
 
   const closeSurface = useStableCallback((surface: RightPanelSurface) => {
     if (!threadRef) return;
-    if (surface.kind === "preview") {
+    if (surface.kind === "preview" || surface.kind === "file" || surface.kind === "files") {
       closeSurfaces([surface]);
       return;
     }

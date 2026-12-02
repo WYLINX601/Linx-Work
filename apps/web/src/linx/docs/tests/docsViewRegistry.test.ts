@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import type { LinxDocViewDefinition } from "../types";
 import { linxDocViews, resolveLinxDocView } from "../viewRegistry";
@@ -8,23 +8,24 @@ function view(id: string, match: (relativePath: string) => boolean): LinxDocView
 }
 
 describe("linx doc view registry", () => {
-  afterEach(() => {
-    linxDocViews.length = 0;
-  });
-
-  it("resolves the first registered surface that matches a path", () => {
-    linxDocViews.push(
-      view("markdown", (path) => path.endsWith(".md")),
-      view("canvas", (path) => path.endsWith(".excalidraw")),
-    );
-
-    expect(resolveLinxDocView("notes/readme.md")?.id).toBe("markdown");
-    expect(resolveLinxDocView("canvas/flow.excalidraw")?.id).toBe("canvas");
+  it("routes Markdown, Excalidraw and externally owned canvas formats", () => {
+    expect(resolveLinxDocView("notes/readme.md")?.id).toBe("linx-markdown");
+    expect(resolveLinxDocView("notes/guide.MDX")?.id).toBe("linx-markdown");
+    expect(resolveLinxDocView("canvas/flow.excalidraw")?.id).toBe("linx-excalidraw");
+    expect(resolveLinxDocView("canvas/flow.canvas")?.id).toBe("linx-unsupported-canvas");
+    expect(resolveLinxDocView("data/books.base")?.id).toBe("linx-unsupported-canvas");
+    // The plugin's Markdown wrapper must not fall into the Markdown surface.
+    expect(resolveLinxDocView("canvas/flow.excalidraw.md")?.id).toBe("linx-unsupported-canvas");
     expect(resolveLinxDocView("notes/readme.txt")).toBeNull();
   });
 
-  it("keeps every file on the existing surfaces while nothing is registered", () => {
-    expect(resolveLinxDocView("notes/readme.md")).toBeNull();
-    expect(resolveLinxDocView("canvas/flow.excalidraw")).toBeNull();
+  it("resolves the first matching surface so a registered view can take precedence", () => {
+    const original = [...linxDocViews];
+    linxDocViews.unshift(view("custom", (path) => path.endsWith(".md")));
+    try {
+      expect(resolveLinxDocView("notes/readme.md")?.id).toBe("custom");
+    } finally {
+      linxDocViews.splice(0, linxDocViews.length, ...original);
+    }
   });
 });

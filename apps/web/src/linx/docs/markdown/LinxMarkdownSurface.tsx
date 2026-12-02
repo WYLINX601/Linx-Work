@@ -7,7 +7,12 @@ import { msg } from "gt-react";
 import { AlertTriangle, Wifi, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { changeFileSaveSession, useFileSaveSession } from "~/components/files/fileSaveSessions";
+import {
+  changeFileSaveSession,
+  resolveConflict as resolveFileSaveConflict,
+  syncExternalCleanRevision,
+  useFileSaveSession,
+} from "~/components/files/fileSaveSessions";
 import {
   clearProjectFileQueryData,
   getProjectFileQueryAtom,
@@ -187,6 +192,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const [extensions] = useState(() =>
     createMarkdownEditorExtensions({
       ...(extraExtensions === undefined ? {} : { extraExtensions }),
+      imageContext: {
+        environmentId,
+        threadRef,
+        cwd,
+        relativePath,
+        workspaceMutationId,
+      },
       onOpenWikiLink: handleWikiLinkOpen,
       getWikiSuggestions,
     }),
@@ -410,6 +422,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       );
       baseShaRef.current = revision.sha256;
       lastCleanRef.current = { contents: revision.contents, sha256: revision.sha256 };
+      syncExternalCleanRevision(
+        { environmentId, cwd, relativePath },
+        {
+          contents: revision.contents,
+          sha256: revision.sha256,
+        },
+      );
       setSessionEpoch((epoch) => epoch + 1);
       return;
     }
@@ -529,6 +548,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     );
     baseShaRef.current = conflict.actualSha256;
     lastCleanRef.current = { contents: conflict.diskContents, sha256: conflict.actualSha256 };
+    await resolveFileSaveConflict(target, "reload_disk");
     setConflict(null);
     setSessionEpoch((epoch) => epoch + 1);
   };
@@ -538,6 +558,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     setProjectFileQueryData(environmentId, cwd, relativePath, markdownTextRef.current);
     baseShaRef.current = conflict.actualSha256;
     lastCleanRef.current = { contents: conflict.diskContents, sha256: conflict.actualSha256 };
+    await resolveFileSaveConflict(target, "keep_local");
     setConflict(null);
     setSessionEpoch((epoch) => epoch + 1);
   };

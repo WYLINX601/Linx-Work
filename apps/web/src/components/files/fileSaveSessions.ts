@@ -6,7 +6,7 @@ import {
 import { type AtomCommandResult, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
@@ -37,10 +37,14 @@ export interface FileSaveSessionOptions {
 }
 
 export interface FileRevisionConflict {
+  /** The revision both sides started from, for the three-way conflict view. */
+  readonly baseContents: string;
   readonly expectedSha256: string | null;
   readonly actualSha256: string | null;
   readonly localContents: string;
 }
+
+export type FileSaveConflictListener = (conflict: FileRevisionConflict | null) => void;
 
 export interface FileRevisionState {
   readonly baseContents: string;
@@ -132,6 +136,11 @@ function revisionFromServer(server: FileServerRevision | null): {
  */
 export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   const sessions = new Map<string, FileSaveSession>();
+  const conflictListeners = new Map<string, Set<FileSaveConflictListener>>();
+
+  const notifyConflict = (key: string, conflict: FileRevisionConflict | null) => {
+    for (const listener of conflictListeners.get(key) ?? []) listener(conflict);
+  };
 
   const canPersistNow = (target: FileSaveTarget, session: FileSaveSession) =>
     deps.canPersist(target) && (session.revisionPolicy !== "required" || session.revisionKnown);
@@ -180,16 +189,23 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       onFailure: (result, contents) => {
         const conflict = deps.isRevisionConflict(result);
         if (conflict === null) return;
+        const revisionConflict: FileRevisionConflict = {
+          baseContents: session.revision.baseContents,
+          ...conflict,
+          localContents: contents,
+        };
         session.revision = {
           ...session.revision,
-          conflict: { ...conflict, localContents: contents },
+          conflict: revisionConflict,
         };
         coordinator.pause("revision_conflict");
+        notifyConflict(key, revisionConflict);
       },
       onSettled: () => {
         if (!session.flushingOnRelease) return;
         session.flushingOnRelease = false;
         if (session.leases === 0) {
+          notifyConflict(key, null);
           if (sessions.get(key) === session) sessions.delete(key);
           session.unsubscribeWritable();
         } else if (coordinator.unconfirmedContents !== null) {
@@ -257,21 +273,26 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     resolution: FileConflictResolution,
     copyPath?: string,
   ): Promise<boolean> => {
-    const session = sessions.get(fileSaveKey(target));
+    const key = fileSaveKey(target);
+    const session = sessions.get(key);
     const conflict = session?.revision.conflict;
-    if (session === undefined || conflict === null || conflict === undefined) {
+    if (session === undefined) return Promise.resolve(false);
+    if (resolution === "reload_disk") {
+      // An explicit reload also drops a draft the probe flagged, even when the
+      // write itself never reached the server to record a conflict.
+      const server = revisionFromServer(deps.readServerRevision(target));
+      deps.discardUnsaved(target);
+      session.revision = server.revision;
+      session.revisionKnown = server.known;
+      session.coordinator.discard();
+      session.coordinator.resume();
+      notifyConflict(key, null);
+      return Promise.resolve(true);
+    }
+    if (conflict === null || conflict === undefined) {
       return Promise.resolve(false);
     }
     switch (resolution) {
-      case "reload_disk": {
-        const server = revisionFromServer(deps.readServerRevision(target));
-        deps.discardUnsaved(target);
-        session.revision = server.revision;
-        session.revisionKnown = server.known;
-        session.coordinator.discard();
-        session.coordinator.resume();
-        return Promise.resolve(true);
-      }
       case "keep_local": {
         // The disk revision the user chose to replace anchors the next write.
         session.revision = {
@@ -281,6 +302,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         };
         session.revisionKnown = true;
         session.coordinator.resume();
+        notifyConflict(key, null);
         return session.coordinator.flush().then((outcome) => outcome !== "paused");
       }
       case "save_copy": {
@@ -334,6 +356,23 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       if (target === undefined) return [...sessions.values()].some(check);
       const session = sessions.get(fileSaveKey(target));
       return session !== undefined && check(session);
+    },
+    /** Reports the current conflict and every later change until released. */
+    subscribeConflict(target: FileSaveTarget, listener: FileSaveConflictListener): () => void {
+      const key = fileSaveKey(target);
+      const listeners = conflictListeners.get(key) ?? new Set<FileSaveConflictListener>();
+      listeners.add(listener);
+      conflictListeners.set(key, listeners);
+      listener(sessions.get(key)?.revision.conflict ?? null);
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && conflictListeners.get(key) === listeners) {
+          conflictListeners.delete(key);
+        }
+      };
+    },
+    getConflict(target: FileSaveTarget): FileRevisionConflict | null {
+      return sessions.get(fileSaveKey(target))?.revision.conflict ?? null;
     },
     resolveConflict,
   };
@@ -421,4 +460,53 @@ export function useFileSaveSession(
 
 export function changeFileSaveSession(target: FileSaveTarget, contents: string): void {
   fileSaveSessions.change(target, contents);
+}
+
+/** Adopts an external disk revision only while the file has no local draft or conflict. */
+export function syncExternalCleanRevision(
+  target: FileSaveTarget,
+  external: { readonly contents: string; readonly sha256: string },
+): void {
+  fileSaveSessions.syncExternalCleanRevision(target, external);
+}
+
+/** Resolves a paused conflict: adopt disk, keep local, or write a create-only copy. */
+export function resolveConflict(
+  target: FileSaveTarget,
+  resolution: FileConflictResolution,
+  copyPath?: string,
+): Promise<boolean> {
+  return fileSaveSessions.resolveConflict(target, resolution, copyPath);
+}
+
+/** Writes the session's newest draft now and resolves once it settles. */
+export function flush(target: FileSaveTarget): Promise<FileSaveFlushOutcome> {
+  return fileSaveSessions.flush(target);
+}
+
+/** Writes every open session's newest draft; used by page unload handling. */
+export function flushAll(): Promise<ReadonlyArray<FileSaveFlushOutcome>> {
+  return fileSaveSessions.flushAll();
+}
+
+export function hasPendingOrConflict(target?: FileSaveTarget): boolean {
+  return fileSaveSessions.hasPendingOrConflict(target);
+}
+
+export function getFileSaveConflict(target: FileSaveTarget): FileRevisionConflict | null {
+  return fileSaveSessions.getConflict(target);
+}
+
+/** Tracks the live conflict of a file's save session, for dialogs and close guards. */
+export function useFileSaveConflict(target: FileSaveTarget): FileRevisionConflict | null {
+  const { environmentId, cwd, relativePath } = target;
+  const [conflict, setConflict] = useState<FileRevisionConflict | null>(() =>
+    getFileSaveConflict({ environmentId, cwd, relativePath }),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the save session is an external store; a conflict can arrive after a write settles.
+  useEffect(
+    () => fileSaveSessions.subscribeConflict({ environmentId, cwd, relativePath }, setConflict),
+    [environmentId, cwd, relativePath],
+  );
+  return conflict;
 }

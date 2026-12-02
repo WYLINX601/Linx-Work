@@ -392,6 +392,40 @@ describe("file save sessions", () => {
     expect(h.writes().at(-1)).toEqual([target, "dirty again", "sha-1"]);
   });
 
+  it("notifies conflict subscribers with the base revision and clears on reload", async () => {
+    using h = setup();
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    h.persist.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    const listener = vi.fn();
+    h.sessions.subscribeConflict(target, listener);
+    expect(listener).toHaveBeenLastCalledWith(null);
+
+    h.sessions.change(target, "local edit");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listener).toHaveBeenLastCalledWith({
+      baseContents: "base",
+      expectedSha256: "sha-base",
+      actualSha256: "sha-disk",
+      localContents: "local edit",
+    });
+
+    await h.sessions.resolveConflict(target, "reload_disk");
+    expect(listener).toHaveBeenLastCalledWith(null);
+  });
+
+  it("adopts the disk revision on an explicit reload without a recorded conflict", async () => {
+    using h = setup();
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "local edit");
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(true);
+
+    h.state.server = { contents: "disk edit", sha256: "sha-disk", exists: true };
+    await expect(h.sessions.resolveConflict(target, "reload_disk")).resolves.toBe(true);
+    expect(h.discardUnsaved).toHaveBeenCalledWith(target);
+    expect(h.sessions.hasPendingOrConflict(target)).toBe(false);
+  });
+
   it("flushes every session and reports pending or conflicted files", async () => {
     using h = setup();
     const other = { ...target, relativePath: "other.txt" };

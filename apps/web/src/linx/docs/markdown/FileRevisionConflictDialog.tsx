@@ -69,11 +69,11 @@ export function FileRevisionConflictDialog({
     if (busy !== null) return;
     setBusy(action);
     setError(null);
-    try {
-      await task();
-    } finally {
-      setBusy(null);
-    }
+    await Promise.resolve()
+      .then(task)
+      .finally(() => {
+        setBusy(null);
+      });
   };
 
   const handleSaveCopy = () =>

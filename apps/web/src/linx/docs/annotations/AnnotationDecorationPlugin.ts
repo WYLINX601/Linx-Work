@@ -19,8 +19,19 @@ export interface AnnotationSpanSource {
 }
 
 export interface AnnotationDecorationOptions {
-  readonly getSpans: () => ReadonlyArray<AnnotationSpan>;
+  /** Optional custom span source; without it the extension resolves sources from its storage. */
+  readonly getSpans?: () => ReadonlyArray<AnnotationSpan>;
   readonly onSelect?: (annotationId: string) => void;
+}
+
+export interface AnnotationDecorationStorage {
+  sources: ReadonlyArray<AnnotationSpanSource>;
+}
+
+declare module "@tiptap/core" {
+  interface Storage {
+    linxAnnotationDecoration: AnnotationDecorationStorage;
+  }
 }
 
 export const annotationDecorationPluginKey = new PluginKey<DecorationSet>(
@@ -141,7 +152,8 @@ export function findAnnotationSpanAtPosition(
 }
 
 export function createAnnotationDecorationPlugin(options: AnnotationDecorationOptions): Plugin {
-  const rebuild = (doc: ProseMirrorNode) => buildDecorations(doc, options.getSpans());
+  const getSpans = options.getSpans ?? (() => []);
+  const rebuild = (doc: ProseMirrorNode) => buildDecorations(doc, getSpans());
 
   return new Plugin({
     key: annotationDecorationPluginKey,
@@ -155,7 +167,7 @@ export function createAnnotationDecorationPlugin(options: AnnotationDecorationOp
     props: {
       decorations: (state) => annotationDecorationPluginKey.getState(state) ?? null,
       handleClick: (_view, position) => {
-        const span = findAnnotationSpanAtPosition(options.getSpans(), position);
+        const span = findAnnotationSpanAtPosition(getSpans(), position);
         if (span === null) return false;
         options.onSelect?.(span.id);
         // The click still places the caret; annotations only observe it.
@@ -176,9 +188,10 @@ declare module "@tiptap/core" {
 export const AnnotationDecorationPlugin = Extension.create<AnnotationDecorationOptions>({
   name: "linxAnnotationDecoration",
   addOptions() {
-    return {
-      getSpans: () => [],
-    };
+    return {};
+  },
+  addStorage() {
+    return { sources: [] as ReadonlyArray<AnnotationSpanSource> };
   },
   addCommands() {
     return {
@@ -194,6 +207,17 @@ export const AnnotationDecorationPlugin = Extension.create<AnnotationDecorationO
     };
   },
   addProseMirrorPlugins() {
-    return [createAnnotationDecorationPlugin(this.options)];
+    const extension = this;
+    return [
+      createAnnotationDecorationPlugin({
+        getSpans: () =>
+          extension.options.getSpans !== undefined
+            ? extension.options.getSpans()
+            : resolveAnnotationSpans(extension.editor.state.doc, extension.storage.sources),
+        ...(extension.options.onSelect === undefined
+          ? {}
+          : { onSelect: extension.options.onSelect }),
+      }),
+    ];
   },
 });

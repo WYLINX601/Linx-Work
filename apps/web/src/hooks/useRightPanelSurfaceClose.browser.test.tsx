@@ -8,9 +8,24 @@ import { useRightPanelSurfaceClose } from "./useRightPanelSurfaceClose";
 
 const fixture = vi.hoisted(() => ({
   confirm: (_labels: readonly string[]): Promise<boolean> => Promise.resolve(false),
+  confirmFileClose: (_message: string): Promise<boolean> => Promise.resolve(true),
   allowed: new Set<string>(),
   sessions: new Map<string, string>(),
   failClose: false,
+}));
+const fileSave = vi.hoisted(() => ({
+  pending: new Set<string>(),
+  conflicts: new Map<
+    string,
+    {
+      baseContents: string;
+      expectedSha256: string | null;
+      actualSha256: string | null;
+      localContents: string;
+    }
+  >(),
+  flushed: [] as string[],
+  prompts: [] as string[],
 }));
 vi.mock("../lib/terminalCloseConfirm", () => ({
   confirmTerminalClose: (labels: readonly string[]) => fixture.confirm(labels),
@@ -64,6 +79,27 @@ vi.mock("../state/terminal", () => ({ terminalEnvironment: { open: {}, close: {}
 vi.mock("../state/preview", () => ({ previewEnvironment: { close: {} } }));
 vi.mock("../state/threads", () => ({ threadEnvironment: { delete: {} } }));
 vi.mock("../state/shell", () => ({ environmentShell: { stateValueAtom: () => null } }));
+vi.mock("../components/files/fileSaveSessions", () => ({
+  flush: async (target: { readonly relativePath: string }) => {
+    fileSave.flushed.push(target.relativePath);
+    fileSave.pending.delete(target.relativePath);
+    return "saved";
+  },
+  getFileSaveConflict: (target: { readonly relativePath: string }) =>
+    fileSave.conflicts.get(target.relativePath) ?? null,
+  hasPendingOrConflict: (target: { readonly relativePath: string }) =>
+    fileSave.pending.has(target.relativePath) || fileSave.conflicts.has(target.relativePath),
+}));
+vi.mock("../localApi", () => ({
+  readLocalApi: () => ({
+    dialogs: {
+      confirm: (message: string) => {
+        fileSave.prompts.push(message);
+        return fixture.confirmFileClose(message);
+      },
+    },
+  }),
+}));
 vi.mock("@t3tools/client-runtime/state/runtime", () => ({
   isAtomCommandInterrupted: () => false,
 }));
@@ -72,6 +108,11 @@ function setup(mode: "single" | "all") {
   fixture.allowed = new Set(["environment-a", "environment-b"]);
   fixture.sessions = new Map();
   fixture.failClose = false;
+  fixture.confirmFileClose = async () => true;
+  fileSave.pending.clear();
+  fileSave.conflicts.clear();
+  fileSave.flushed = [];
+  fileSave.prompts = [];
   useRightPanelStore.setState({ byThreadKey: {} });
   useTerminalUiStateStore.setState({ terminalUiStateByThreadKey: {} });
   const original: ScopedThreadRef = {
@@ -96,6 +137,7 @@ function setup(mode: "single" | "all") {
   function Harness({ threadRef }: { threadRef: ScopedThreadRef }) {
     const { closeSurface, closeAllSurfaces } = useRightPanelSurfaceClose({
       threadRef,
+      cwd: "/workspace",
       terminalLabelsById: new Map(),
     });
     return (
@@ -156,3 +198,97 @@ it.each([
     ).toHaveLength(1);
   },
 );
+
+function fileHarness(threadRef: ScopedThreadRef) {
+  function Harness() {
+    const { closeSurface } = useRightPanelSurfaceClose({
+      threadRef,
+      cwd: "/workspace",
+      terminalLabelsById: new Map(),
+    });
+    const close = () => {
+      const surface = selectThreadRightPanelState(
+        useRightPanelStore.getState().byThreadKey,
+        threadRef,
+      ).surfaces[0];
+      if (surface !== undefined) closeSurface(surface);
+    };
+    return (
+      <button type="button" onClick={close}>
+        Close file
+      </button>
+    );
+  }
+  return Harness;
+}
+
+function openFileTab(relativePath: string) {
+  const ref: ScopedThreadRef = {
+    environmentId: EnvironmentId.make("environment-a"),
+    threadId: ThreadId.make("thread-a"),
+  };
+  useRightPanelStore.setState({ byThreadKey: {} });
+  useRightPanelStore.getState().openFile(ref, relativePath);
+  return ref;
+}
+
+it("flushes a pending file session before closing its tab", async () => {
+  setup("single");
+  fileSave.pending.add("notes/today.md");
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.flushed).toEqual(["notes/today.md"]));
+  await vi.waitFor(() =>
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+    ).toHaveLength(0),
+  );
+});
+
+it("keeps a conflicted file tab open when the close confirmation is declined", async () => {
+  setup("single");
+  fileSave.conflicts.set("notes/today.md", {
+    baseContents: "base",
+    expectedSha256: "sha-base",
+    actualSha256: "sha-disk",
+    localContents: "local",
+  });
+  fixture.confirmFileClose = async () => false;
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  expect(fileSave.flushed).toEqual([]);
+  expect(
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+  ).toHaveLength(1);
+});
+
+it("closes a conflicted file tab after the user confirms", async () => {
+  setup("single");
+  fileSave.conflicts.set("notes/today.md", {
+    baseContents: "base",
+    expectedSha256: "sha-base",
+    actualSha256: "sha-disk",
+    localContents: "local",
+  });
+  const threadRef = openFileTab("notes/today.md");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  await vi.waitFor(() =>
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+    ).toHaveLength(0),
+  );
+});

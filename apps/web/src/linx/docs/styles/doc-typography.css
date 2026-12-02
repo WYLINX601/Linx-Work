@@ -219,3 +219,14 @@
 .linx-md-wikilink-suggestions button:hover {
   background: var(--accent);
 }
+
+.linx-doc-surface .linx-md-image {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.375rem;
+}
+
+.linx-doc-surface .linx-md-image-node-selected .linx-md-image {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}

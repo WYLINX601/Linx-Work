@@ -157,6 +157,7 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
   }),
   getOptimisticProjectFileQueryData: () => state.optimistic,
   getUnsavedProjectFileQueryData: () => null,
+  getServerConfirmedProjectFileQueryData: () => state.file,
   setProjectFileQueryData: (
     _environmentId: EnvironmentId,
     _cwd: string,
@@ -172,6 +173,7 @@ import FilePreviewPanel from "./FilePreviewPanel";
 
 const environmentId = EnvironmentId.make("markdown-preview-test");
 const threadRef = { environmentId, threadId: ThreadId.make("thread") };
+const MARKDOWN_REVISION = "a".repeat(64);
 function setup() {
   const keys = ["t3code.fileExplorerOpen", "t3code.renderMarkdown"];
   const previous = keys.map((key) => localStorage.getItem(key));
@@ -206,6 +208,8 @@ function markdownPreview(
     contents,
     byteLength: truncated ? 1_200_000 : contents.length,
     truncated,
+    sha256: MARKDOWN_REVISION,
+    exists: true,
   };
   return filePreview(relativePath);
 }
@@ -603,6 +607,12 @@ describe("rendered Markdown task saves", () => {
   it("still toggles and saves tasks from a complete read", async () => {
     using _settings = setup();
     await using screen = await render(markdownPreview(false));
+    await vi.waitFor(() =>
+      expect(
+        screen.container.querySelector("[data-linx-markdown-surface]"),
+        "Markdown did not default to the WYSIWYG surface",
+      ).not.toBeNull(),
+    );
     // The virtualized list mounts its pieces after measuring the viewport.
     await expect.element(screen.getByRole("checkbox")).toBeInTheDocument();
     using _timers = fakeTimers();
@@ -617,8 +627,18 @@ describe("rendered Markdown task saves", () => {
         cwd: "/workspace",
         relativePath: "tasks.md",
         contents: "- [x] Keep the rest of this file\n",
+        expectedSha256: MARKDOWN_REVISION,
       },
     });
+  });
+
+  it("renders the WYSIWYG surface when no markdown preference is stored", async () => {
+    using _settings = setup();
+    localStorage.removeItem("t3code.renderMarkdown");
+    await using screen = await render(markdownPreview(false));
+    await vi.waitFor(() =>
+      expect(screen.container.querySelector("[data-linx-markdown-surface]")).not.toBeNull(),
+    );
   });
 });
 
@@ -714,15 +734,27 @@ describe("rendered Markdown select all", () => {
       </>,
     );
     const expectFileOnlySelection = async () => {
-      await userEvent.keyboard(
-        isMacPlatform(navigator.platform) ? "{Meta>}a{/Meta}" : "{Control>}a{/Control}",
-      );
-      const selection = window.getSelection()?.toString() ?? "";
-      expect(selection).toContain("Rendered file body.");
-      expect(selection).not.toContain("Transcript text from the chat thread.");
+      const editor = screen.container.querySelector<HTMLElement>(".linx-md-editor");
+      expect(editor).not.toBeNull();
+      editor!.focus();
+      // ProseMirror's contenteditable scopes the browser's select-all to the editor.
+      await act(async () => {
+        const range = document.createRange();
+        range.selectNodeContents(editor!);
+        const selection = window.getSelection();
+        selection?.removeAllRanges();
+        selection?.addRange(range);
+      });
+      await vi.waitFor(() => {
+        const selection = window.getSelection()?.toString() ?? "";
+        expect(selection).toContain("Rendered file body.");
+        expect(selection).not.toContain("Transcript text from the chat thread.");
+      });
     };
 
-    await userEvent.click(screen.getByText("Rendered file body."));
+    const editor = screen.container.querySelector<HTMLElement>(".linx-md-editor");
+    expect(editor).not.toBeNull();
+    await userEvent.click(editor!);
     await expectFileOnlySelection();
     // A toggled checkbox keeps focus on an input inside the preview.
     await userEvent.click(screen.getByRole("checkbox"));

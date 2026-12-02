@@ -9,7 +9,7 @@ import { LinxTable, LinxTableCell, LinxTableRow } from "./nodes/GfmTable";
 import { HighlightMark } from "./nodes/HighlightMark";
 import { HtmlCommentNode } from "./nodes/HtmlCommentNode";
 import { MarkdownBlockIdentity } from "./nodes/MarkdownBlockIdentity";
-import { MarkdownImageNode } from "./nodes/MarkdownImageNode";
+import { MarkdownImageNode, type MarkdownImageContext } from "./nodes/MarkdownImageNode";
 import { MarkdownTaskItem, MarkdownTaskList } from "./nodes/MarkdownTaskListSupport";
 import { MermaidNode } from "./nodes/MermaidNode";
 import { ObsidianCommentNode } from "./nodes/ObsidianCommentNode";
@@ -20,6 +20,8 @@ import { WikiLinkNode } from "./nodes/WikiLinkNode";
 export interface MarkdownEditorExtensionOptions {
   /** Stage 3 annotation surfaces append their plugins here. */
   readonly extraExtensions?: ReadonlyArray<Extension>;
+  /** The document's workspace identity, so relative images resolve through signed asset URLs. */
+  readonly imageContext?: MarkdownImageContext | null;
   readonly onOpenWikiLink?: ((target: string) => void) | null;
   readonly getWikiSuggestions?: (() => ReadonlyArray<string>) | null;
 }
@@ -53,7 +55,7 @@ export function createMarkdownEditorExtensions(
     HighlightMark,
     MermaidNode,
     CalloutNode,
-    MarkdownImageNode,
+    MarkdownImageNode.configure({ context: options.imageContext ?? null }),
     LinxTable,
     LinxTableRow,
     LinxTableCell,

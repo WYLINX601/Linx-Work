@@ -1330,7 +1330,7 @@ export default function FilePreviewPanel({
   });
   const [renderMarkdownPreferred, setRenderMarkdownPreferred] = useLocalStorage(
     RENDER_MARKDOWN_STORAGE_KEY,
-    false,
+    true,
     Schema.Boolean,
   );
   const [renderBrowserFilePreferred, setRenderBrowserFilePreferred] = useLocalStorage(
@@ -1388,7 +1388,11 @@ export default function FilePreviewPanel({
     !renderBrowserFile &&
     !isDocument;
   const linxDocView =
-    previewPath !== null && attachment === undefined && file.data !== null
+    previewPath !== null &&
+    attachment === undefined &&
+    !isHostFile &&
+    file.data !== null &&
+    (!isMarkdown || (!file.data.truncated && renderMarkdown))
       ? resolveLinxDocView(previewPath)
       : null;
   const mayOpenEditor =
