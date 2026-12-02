@@ -158,6 +158,10 @@ export function getServerConfirmedProjectFileQueryData(
   cwd: string,
   relativePath: string,
 ): ProjectReadFileResult | null {
+  const overlay = appAtomRegistry.get(optimisticFileAtom(environmentId, cwd, relativePath));
+  if (overlay?.saved && (overlay.data.sha256 !== undefined || overlay.data.exists === false)) {
+    return overlay.data;
+  }
   const result = appAtomRegistry.get(getProjectFileQueryAtom(environmentId, cwd, relativePath));
   return Option.getOrUndefined(AsyncResult.value(result)) ?? null;
 }

@@ -1,12 +1,15 @@
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentId, ProjectId, ScopedThreadRef } from "@t3tools/contracts";
 
 import type { OpenPreviewMutation } from "./browser/openFileInPreview";
 import type { ClosedView, ClosedViewEntry } from "./closedViewStore";
 import type { PullRequestListPreferences } from "./components/pullRequest/pullRequestListPreferences";
+import { confirmBlockedRightPanelDraft } from "./components/chat/rightPanelBlockedDraft";
 import { openPreviewSession } from "./components/preview/openPreviewSession";
 import {
   rightPanelHostRef,
   type RightPanelSurface,
+  selectActiveRightPanelSurface,
   selectThreadRightPanelState,
   type ThreadRightPanelState,
   useRightPanelStore,
@@ -96,6 +99,7 @@ export async function reopenClosedView(
   options: {
     openPreview: OpenPreviewMutation;
     workspaceAvailable: boolean;
+    activeWorkspace?: { readonly threadRef: ScopedThreadRef; readonly cwd: string | null };
   },
 ): Promise<boolean> {
   const panels = useRightPanelStore.getState();
@@ -124,6 +128,18 @@ export async function reopenClosedView(
     (surface.kind === "files" || (surface.kind === "file" && !surface.attachment))
   )
     return false;
+  const activeWorkspace = options.activeWorkspace;
+  if (activeWorkspace !== undefined && (surface.kind === "file" || surface.kind === "files")) {
+    const activeHost = rightPanelHostRef(activeWorkspace.threadRef);
+    const samePanel = scopedThreadKey(activeHost) === scopedThreadKey(rightPanelHostRef(ref));
+    const confirmation = confirmBlockedRightPanelDraft({
+      activeSurface: selectActiveRightPanelSurface(panels.byThreadKey, activeHost),
+      environmentId: activeWorkspace.threadRef.environmentId,
+      effectiveCwd: activeWorkspace.cwd,
+      next: samePanel ? { id: surface.id } : {},
+    });
+    if (confirmation !== null && !(await confirmation)) return false;
+  }
   switch (surface.kind) {
     case "preview":
       if (surface.resourceId !== null) return false;

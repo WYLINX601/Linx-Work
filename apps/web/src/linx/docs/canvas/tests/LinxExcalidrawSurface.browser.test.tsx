@@ -655,6 +655,60 @@ it("remounts the editor when an external revision replaces a referenced image's 
   });
 });
 
+it("keeps the adopted digest when replacing image bytes remounts the editor", async () => {
+  setup();
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({ sha256: "a".repeat(64) });
+  const image = {
+    ...rectangle(),
+    id: "image-1",
+    type: "image",
+    fileId: "file-1",
+  } as unknown as ExcalidrawElement;
+  const scene = (dataURL: string) =>
+    serializeExcalidrawScene({
+      elements: [image],
+      files: { "file-1": { id: "file-1", mimeType: "image/png", dataURL, created: 1 } },
+      appState: { viewBackgroundColor: "#ffffff", gridSize: null },
+    });
+  const apis: ExcalidrawImperativeAPI[] = [];
+
+  await using screen = await render(
+    surfaceElement(scene("data:image/png;base64,AAAA"), (ready) => {
+      apis.push(ready);
+    }),
+    { router: false },
+  );
+
+  await vi.waitFor(() => expect(apis.length).toBeGreaterThan(0), { timeout: 5_000 });
+  await vi.waitFor(() => expect(apis[0]?.getFiles()["file-1"]?.dataURL).toContain("AAAA"), {
+    timeout: 5_000,
+  });
+
+  const adopted = scene("data:image/png;base64,BBBB");
+  const adoptedSha = "b".repeat(64);
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({ sha256: "c".repeat(64) });
+  await screen.rerender(
+    surfaceElement(adopted, (ready) => apis.push(ready), { documentSha256: adoptedSha }),
+  );
+
+  // `addFiles` would skip the existing id; the new mount must carry the new bytes.
+  await vi.waitFor(() => expect(apis.length).toBeGreaterThan(1), { timeout: 5_000 });
+  await vi.waitFor(() => expect(apis.at(-1)?.getFiles()["file-1"]?.dataURL).toContain("BBBB"), {
+    timeout: 5_000,
+  });
+  await act(async () => {});
+  expect(mocks.syncExternalCleanRevision.mock.calls).toEqual([
+    [
+      {
+        environmentId: ENVIRONMENT_ID,
+        cwd: "/workspace",
+        relativePath: "diagrams/flow.excalidraw",
+      },
+      { contents: adopted, sha256: adoptedSha },
+    ],
+  ]);
+});
+
 it("adopts a same-scene external revision digest so its next save is not a self-conflict", async () => {
   setup();
   mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({

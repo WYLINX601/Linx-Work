@@ -29,7 +29,11 @@ export interface AnnotationRailConflict {
 export type AnnotationRailStatus =
   | { readonly kind: "loading" }
   | { readonly kind: "ready" }
-  | { readonly kind: "conflict"; readonly conflict: AnnotationRailConflict }
+  | {
+      readonly kind: "conflict";
+      readonly conflict: AnnotationRailConflict;
+      readonly errorMessage?: string;
+    }
   | { readonly kind: "invalid"; readonly message: string }
   | { readonly kind: "error"; readonly message: string };
 
@@ -156,6 +160,9 @@ export function AnnotationRail({
               ),
             )}
           </p>
+          {status.errorMessage === undefined ? null : (
+            <p className="text-xs text-destructive">{status.errorMessage}</p>
+          )}
           <div className="flex flex-wrap gap-2">
             <Button
               type="button"

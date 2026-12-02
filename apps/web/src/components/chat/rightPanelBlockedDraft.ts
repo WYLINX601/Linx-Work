@@ -1,7 +1,15 @@
 import type { EnvironmentId } from "@t3tools/contracts";
+import { msg } from "gt-react";
+
+import { m } from "../../i18n/messages";
+import { readLocalApi } from "../../localApi";
 
 import type { RightPanelSurface } from "../../rightPanelStore";
-import type { FileSaveTarget } from "../files/fileSaveSessions";
+import {
+  hasBlockedFileDraft,
+  hasDiscardableBlockedFileDraft,
+  type FileSaveTarget,
+} from "../files/fileSaveSessions";
 
 /**
  * The save-session target a panel transition would leave behind with a blocked
@@ -27,4 +35,28 @@ export function blockedDraftTargetForSurfaceChange(input: {
     cwd: effectiveCwd,
     relativePath: activeSurface.relativePath,
   };
+}
+
+export function confirmBlockedRightPanelDraft(
+  input: Parameters<typeof blockedDraftTargetForSurfaceChange>[0],
+): Promise<boolean> | null {
+  const target = blockedDraftTargetForSurfaceChange(input);
+  if (target === null || !hasBlockedFileDraft(target)) return null;
+  const localApi = readLocalApi();
+  if (localApi === undefined) return null;
+  const message = hasDiscardableBlockedFileDraft(target)
+    ? m(
+        msg(
+          "This canvas is larger than the 10 MiB save limit. Switching tabs will discard its unsaved changes.",
+        ),
+      )
+    : m(
+        msg(
+          "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
+        ),
+      );
+  return localApi.dialogs.confirm(message, { variant: "destructive" }).then(
+    (confirmed) => confirmed,
+    () => false,
+  );
 }

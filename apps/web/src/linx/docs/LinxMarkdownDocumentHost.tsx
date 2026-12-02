@@ -386,14 +386,21 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
     if (handle === null) return;
     void handle.resolveConflict(resolution).then((result) => {
       if (!result.ok) {
-        if (result.reason === "conflict" && result.conflict !== undefined) {
+        if (resolution === "keep_local" && result.conflict !== undefined) {
           setStatus(railConflict(result.conflict));
         } else {
-          setStatus({ kind: "error", message: result.message });
+          setStatus((current) =>
+            current.kind === "conflict" ? { ...current, errorMessage: result.message } : current,
+          );
         }
         return;
       }
-      if (result.action === "save_copy") return;
+      if (result.action === "save_copy") {
+        setStatus((current) =>
+          current.kind === "conflict" ? { kind: "conflict", conflict: current.conflict } : current,
+        );
+        return;
+      }
       latestSidecarRef.current = result.sidecar;
       sidecarRef.current = result.sidecar;
       setSidecar(result.sidecar);

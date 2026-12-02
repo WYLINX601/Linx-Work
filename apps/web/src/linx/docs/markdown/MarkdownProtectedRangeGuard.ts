@@ -1,4 +1,4 @@
-import { scanProtectedRanges } from "./MarkdownProtectedRanges";
+import { scanProtectedRanges, sourceLinesOutsideCode } from "./MarkdownProtectedRanges";
 import type { MarkdownSourceDocument } from "./MarkdownSourceMap";
 
 export type MarkdownProtectedViolationStatus = "modified" | "missing";
@@ -125,8 +125,9 @@ export function repairProtectedRanges(
   const repaired: string[] = [];
   const unresolved: string[] = [];
 
+  const markerLines = sourceLinesOutsideCode(currentText);
   for (const violation of violations) {
-    const replacement = repairReplacement(currentText, violation);
+    const replacement = repairReplacement(currentText, markerLines, violation);
     if (replacement === null) {
       unresolved.push(violation.name);
       continue;
@@ -135,7 +136,7 @@ export function repairProtectedRanges(
     repaired.push(violation.name);
   }
 
-  if (replacements.length === 0) return { text: currentText, repaired, unresolved };
+  if (unresolved.length > 0) return { text: currentText, repaired: [], unresolved };
 
   replacements.sort((left, right) => left.start - right.start || left.end - right.end);
   const merged: Replacement[] = [];
@@ -169,9 +170,9 @@ export function repairProtectedRanges(
   if (!verification.ok) {
     const stillDamaged = new Set(verification.violations.map((violation) => violation.name));
     return {
-      text,
-      repaired: repaired.filter((name) => !stillDamaged.has(name)),
-      unresolved: [...new Set([...unresolved, ...stillDamaged])],
+      text: currentText,
+      repaired: [],
+      unresolved: [...stillDamaged],
     };
   }
   return { text, repaired, unresolved };
@@ -179,6 +180,7 @@ export function repairProtectedRanges(
 
 function repairReplacement(
   currentText: string,
+  markerLines: ReturnType<typeof sourceLinesOutsideCode>,
   violation: MarkdownProtectedViolation,
 ): Replacement | null {
   // Only a paired range proves both markers are intact; a stray opaque END must
@@ -195,16 +197,16 @@ function repairReplacement(
     };
   }
 
-  const opening = findMarkerLine(currentText, violation.name, "START", 0, true);
+  const opening = findMarkerLine(markerLines, violation.name, "START");
   if (opening !== null) {
-    const closing = findMarkerLine(currentText, violation.name, "END", opening.end, true);
+    const closing = findMarkerLine(markerLines, violation.name, "END", opening.end);
     if (closing !== null) {
       return { start: opening.start, end: closing.end, text: violation.baseRaw };
     }
     // An END marker still exists, but shares its line with bytes outside the block
     // (`<!-- name:END --> trailing`). Its real boundary is unknowable: falling back
     // to the inner lines would insert a second END and leave the first one behind.
-    if (markerLineExists(currentText, violation.name, "END")) return null;
+    if (markerLineExists(markerLines, violation.name, "END")) return null;
     // The END marker is gone. End the repair at the last surviving inner line that
     // provably belongs to this block: everything after it, including lines the user
     // wrote after the block, stays untouched.
@@ -218,13 +220,13 @@ function repairReplacement(
   // A START marker that shares its line with leading body text (`prefix <!-- name:START -->`)
   // is not a boundary: replacing that whole line would delete the user's text. The same
   // applies to the missing-START path below, which would otherwise insert a second START.
-  if (markerLineExists(currentText, violation.name, "START")) return null;
+  if (markerLineExists(markerLines, violation.name, "START")) return null;
 
   // The START marker is gone but an END marker may still mark the block's tail.
   // Rewind only to the first inner line when the block's complete inner content
   // survives immediately before END; searching further back would let an identical
   // body line elsewhere capture the repair and delete unrelated paragraphs.
-  const closing = findMarkerLine(currentText, violation.name, "END", 0, true);
+  const closing = findMarkerLine(markerLines, violation.name, "END");
   if (closing === null) return null;
   const inner = firstInnerLineBefore(violation.baseRaw, currentText, closing.start);
   if (inner === null) return null;
@@ -253,41 +255,26 @@ interface LineMarker {
 }
 
 function findMarkerLine(
-  text: string,
+  lines: ReturnType<typeof sourceLinesOutsideCode>,
   name: string,
   kind: "START" | "END",
   from = 0,
-  tolerant = false,
 ): LineMarker | null {
-  const pattern = tolerant ? markerPattern(name, kind) : null;
-  let offset = Math.max(0, from);
-  while (offset <= text.length) {
-    const newline = text.indexOf("\n", offset);
-    const end = newline === -1 ? text.length : newline;
-    const line = text.slice(offset, end).replace(/\r$/u, "");
-    const marker = CONTROLLED_MARKER_LINE.exec(line);
-    if (marker?.[1] === name && marker[2] === kind) {
-      return { start: offset, end };
+  const pattern = markerPattern(name, kind);
+  for (const { text, start, end } of lines) {
+    if (start < from) continue;
+    const marker = CONTROLLED_MARKER_LINE.exec(text);
+    if (marker?.[1] === name && marker[2] === kind) return { start, end };
+
+    const inline = pattern.exec(text);
+    if (inline === null) continue;
+    const before = text.slice(0, inline.index);
+    const after = text.slice(inline.index + inline[0].length);
+    // A marker joined to surrounding body text makes the boundary ambiguous.
+    if (before.trim().length > 0 || (kind === "END" && after.trim().length > 0)) {
+      return null;
     }
-    if (pattern !== null) {
-      const inline = pattern.exec(line);
-      if (inline !== null) {
-        const before = line.slice(0, inline.index);
-        const after = line.slice(inline.index + inline[0].length);
-        // An END marker sharing its line with body text is not a boundary: the
-        // trailing bytes belong outside the block. A START marker with leading
-        // text is equally ambiguous. Stop instead of trusting a later same-name
-        // marker beyond the ambiguous one.
-        if (kind === "END") {
-          if (before.trim().length > 0 || after.trim().length > 0) return null;
-        } else if (before.trim().length > 0) {
-          return null;
-        }
-        return { start: offset, end };
-      }
-    }
-    if (newline === -1) break;
-    offset = newline + 1;
+    return { start, end };
   }
   return null;
 }
@@ -297,19 +284,13 @@ function markerPattern(name: string, kind: "START" | "END"): RegExp {
   return new RegExp(`<!--\\s*${escaped}\\s*:\\s*${kind}\\s*-->`, "u");
 }
 
-/** Whether a marker for this name and kind appears on any line, whatever surrounds it. */
-function markerLineExists(text: string, name: string, kind: "START" | "END"): boolean {
+function markerLineExists(
+  lines: ReturnType<typeof sourceLinesOutsideCode>,
+  name: string,
+  kind: "START" | "END",
+): boolean {
   const pattern = markerPattern(name, kind);
-  let offset = 0;
-  while (offset <= text.length) {
-    const newline = text.indexOf("\n", offset);
-    const end = newline === -1 ? text.length : newline;
-    const line = text.slice(offset, end).replace(/\r$/u, "");
-    if (pattern.test(line)) return true;
-    if (newline === -1) break;
-    offset = newline + 1;
-  }
-  return false;
+  return lines.some(({ text }) => pattern.test(text));
 }
 
 /**

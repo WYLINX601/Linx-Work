@@ -235,7 +235,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         const revisionConflict: FileRevisionConflict = {
           baseContents: session.revision.baseContents,
           ...conflict,
-          localContents: contents,
+          localContents: coordinator.unconfirmedContents ?? contents,
         };
         session.revision = {
           ...session.revision,
@@ -399,7 +399,11 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       case "save_copy": {
         if (copyPath === undefined) return Promise.resolve(false);
         return deps
-          .saveCopy(target, copyPath, conflict.localContents)
+          .saveCopy(
+            target,
+            copyPath,
+            session.coordinator.unconfirmedContents ?? conflict.localContents,
+          )
           .then((result) => result._tag === "Success");
       }
     }

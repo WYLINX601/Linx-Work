@@ -149,6 +149,42 @@ describe("evaluateProtectedRanges", () => {
 });
 
 describe("repairProtectedRanges", () => {
+  it.each([true, false])(
+    "ignores fenced example markers when the real END is joined: %s",
+    (joined) => {
+      const example = [
+        "~~~md",
+        "<!-- DOC:START -->",
+        "example",
+        "<!-- DOC:END -->",
+        "~~~",
+        "",
+      ].join("\n");
+      const source = example + "\n<!-- DOC:START -->\ncontrolled\n<!-- DOC:END -->\n\nbody\n";
+      const current = source.replace(
+        "controlled\n<!-- DOC:END -->\n\nbody",
+        joined ? "controlled\n<!-- DOC:END --> body" : "controlled\nbody",
+      );
+      expect(repairProtectedRanges(parseMarkdownSource(source), current)).toEqual(
+        joined
+          ? { text: current, repaired: [], unresolved: ["DOC"] }
+          : { text: source.replace("\n\nbody", "\nbody"), repaired: ["DOC"], unresolved: [] },
+      );
+    },
+  );
+
+  it("rolls back a repairable block when a later block is unresolved", () => {
+    const source =
+      "<!-- FIRST:START -->\none\n<!-- FIRST:END -->\n\n" +
+      "<!-- SECOND:START -->\ntwo\n<!-- SECOND:END -->\n\nbody\n";
+    const current = source.replace("one\n", "edited\n").replace("-->\n\nbody", "--> body");
+    expect(repairProtectedRanges(parseMarkdownSource(source), current)).toEqual({
+      text: current,
+      repaired: [],
+      unresolved: ["SECOND"],
+    });
+  });
+
   it("restores an edited block while keeping edits outside it", () => {
     const source = markdownSample("agents-controlled").markdown;
     const current = source

@@ -1,3 +1,4 @@
+import { AsyncResult } from "effect/reactivity";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -36,6 +37,7 @@ vi.mock("~/state/projects", () => ({ projectEnvironment: environment }));
 
 import {
   getProjectFileQueryAtom,
+  getServerConfirmedProjectFileQueryData,
   optimisticFileAtom,
   submitConfirmedProjectFileQueryData,
 } from "./projectFilesQueryState";
@@ -78,4 +80,23 @@ describe("submitConfirmedProjectFileQueryData", () => {
     // `saved: false` overlay would keep the adopted bytes forever.
     expect(registry.refreshed).toEqual([queryAtom]);
   });
+});
+
+it("uses a confirmed adoption while the regular query still holds the previous revision", () => {
+  registry.values.clear();
+  const path = "notes/today.md";
+  const query = getProjectFileQueryAtom(ENVIRONMENT_ID, "/workspace", path);
+  const overlay = optimisticFileAtom(ENVIRONMENT_ID, "/workspace", path);
+  const previous = { relativePath: path, contents: "A", sha256: "a".repeat(64) };
+  registry.values.set(query, AsyncResult.success(previous));
+  submitConfirmedProjectFileQueryData(ENVIRONMENT_ID, "/workspace", path, "B", "b".repeat(64));
+  expect(getServerConfirmedProjectFileQueryData(ENVIRONMENT_ID, "/workspace", path)).toMatchObject({
+    contents: "B",
+    sha256: "b".repeat(64),
+  });
+
+  const next = { ...previous, contents: "C", sha256: "c".repeat(64) };
+  registry.values.set(query, AsyncResult.success(next));
+  registry.values.delete(overlay);
+  expect(getServerConfirmedProjectFileQueryData(ENVIRONMENT_ID, "/workspace", path)).toEqual(next);
 });

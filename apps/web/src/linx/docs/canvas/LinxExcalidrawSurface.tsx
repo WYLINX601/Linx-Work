@@ -301,20 +301,15 @@ export function LinxExcalidrawSurface({
   // scene while a local draft is unsaved: the save session owns conflict resolution.
   const lastContentsRef = useRef(contents);
   const baseShaRef = useRef(readCanvasDocumentRevision(environmentId, cwd, relativePath));
-  // Read during render so a revision-only change (for example an external tool
-  // adding a UTF-8 BOM) reruns the effect even when the decoded contents match.
-  const documentRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
+  const queryRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes an external clean disk revision into the mounted Excalidraw instance, which owns its scene outside React.
   useEffect(() => {
-    const queryRevision = readCanvasDocumentRevision(environmentId, cwd, relativePath);
     const contentsChanged = contents !== lastContentsRef.current;
-    // An adopting host passes the digest read with these exact bytes. It wins over
-    // the query cache, which a concurrent refresh may already have moved to a newer
-    // revision; pairing those bytes with the newer digest would corrupt the session.
+    // The adopted digest describes these exact bytes, including during API replacement.
     const revision =
-      contentsChanged && documentSha256 !== undefined && documentSha256 !== null
-        ? documentSha256
-        : queryRevision;
+      documentSha256 === undefined
+        ? readCanvasDocumentRevision(environmentId, cwd, relativePath)
+        : documentSha256;
     const revisionChanged = revision !== null && revision !== baseShaRef.current;
     if (!contentsChanged && !revisionChanged) return;
     if (pendingRef.current || writeBlockedRef.current) {
@@ -365,8 +360,8 @@ export function LinxExcalidrawSurface({
         { contents, sha256: revision },
       );
     }
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- documentRevision is read during render only so a digest-only external change reruns this sync effect.
-  }, [contents, documentRevision, documentSha256, api, guard, environmentId, cwd, relativePath]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- queryRevision reruns the effect for a digest-only external change.
+  }, [contents, queryRevision, documentSha256, api, guard, environmentId, cwd, relativePath]);
 
   // A blocked oversized draft must stop guarding once the surface is gone.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the external blocked-draft registry entry when this surface unmounts.

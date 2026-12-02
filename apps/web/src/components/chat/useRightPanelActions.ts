@@ -27,8 +27,6 @@ import {
 import { requestWorkspaceContentFocus, requestWorkspaceFocus } from "../../lib/workspaceFocus";
 import { setActivePreviewTab } from "../../previewStateStore";
 import { isBrowserSettingsReadError } from "../../browser/openFileInPreview";
-import { hasBlockedFileDraft, hasDiscardableBlockedFileDraft } from "../files/fileSaveSessions";
-import { readLocalApi } from "../../localApi";
 import { addBrowserSurface } from "../preview/addBrowserSurface";
 import { focusActivePanelTerminal, focusTerminal } from "../../lib/terminalFocus";
 import { subscribePreviewAction } from "../preview/previewActionBus";
@@ -38,7 +36,7 @@ import type { threadPullRequestPanelTarget } from "../pullRequest/pullRequestDet
 import type { useDeviceState } from "../../state/device";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { openDeviceSetupDialog } from "./ChatOverlayHosts";
-import { blockedDraftTargetForSurfaceChange } from "./rightPanelBlockedDraft";
+import { confirmBlockedRightPanelDraft } from "./rightPanelBlockedDraft";
 import { previewEnvironment } from "../../state/preview";
 import type { ChatFileAttachment } from "../../types";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -108,39 +106,16 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   } = input;
 
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
-  // SPEC §7.4: a protected block keeps its raw draft out of the save session, so leaving
-  // the file is the last moment the user can be told the change is not on disk. The save
-  // session keys on the worktree cwd, exactly like the editor, never the project root.
   const confirmBlockedDraftExit = (
     environmentId: ScopedThreadRef["environmentId"],
     next: { readonly id?: string; readonly relativePath?: string },
-  ): Promise<boolean> | null => {
-    const target = blockedDraftTargetForSurfaceChange({
+  ) =>
+    confirmBlockedRightPanelDraft({
       activeSurface: activeRightPanelSurface,
       environmentId,
       effectiveCwd,
       next,
     });
-    if (target === null) return null;
-    if (!hasBlockedFileDraft(target)) return null;
-    const localApi = readLocalApi();
-    if (localApi === undefined) return null;
-    const message = hasDiscardableBlockedFileDraft(target)
-      ? m(
-          msg(
-            "This canvas is larger than the 10 MiB save limit. Switching tabs will discard its unsaved changes.",
-          ),
-        )
-      : m(
-          msg(
-            "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
-          ),
-        );
-    return localApi.dialogs.confirm(message, { variant: "destructive" }).then(
-      (confirmed) => confirmed,
-      () => false,
-    );
-  };
   /** Every surface switch passes through the blocked-draft confirmation first. */
   const switchSurface = (
     environmentId: ScopedThreadRef["environmentId"],

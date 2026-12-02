@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   setBlockedFileDraft: vi.fn(),
   setProjectFileQueryData: vi.fn(),
   clearProjectFileQueryData: vi.fn(),
+  submitConfirmedProjectFileQueryData: vi.fn(),
   getProjectFileQueryAtom: vi.fn(() => ({})),
   getServerConfirmedProjectFileQueryData: vi.fn(),
   syncExternalCleanRevision: vi.fn(),
@@ -43,6 +44,7 @@ vi.mock("~/components/files/fileSaveSessions", () => ({
 
 vi.mock("~/components/files/projectFilesQueryState", () => ({
   clearProjectFileQueryData: mocks.clearProjectFileQueryData,
+  submitConfirmedProjectFileQueryData: mocks.submitConfirmedProjectFileQueryData,
   getProjectFileConflictReadAtom: mocks.getProjectFileQueryAtom,
   getProjectFileQueryAtom: mocks.getProjectFileQueryAtom,
   getServerConfirmedProjectFileQueryData: mocks.getServerConfirmedProjectFileQueryData,
@@ -606,6 +608,46 @@ it("opens the conflict dialog from the save session conflict and keeps it on a s
   await vi.waitFor(() => expect(readDiskRevision.mock.calls.length).toBeGreaterThanOrEqual(2));
 });
 
+it("publishes the adopted disk revision before reacquiring the Markdown save session", async () => {
+  serveRevision(SOURCE, REVISION);
+  mocks.resolveConflict.mockClear();
+  mocks.submitConfirmedProjectFileQueryData.mockClear();
+  const disk = { contents: "# Disk\n\nAdopted revision.\n", sha256: "b".repeat(64) };
+  const target = { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "notes/today.md" };
+  mocks.useFileSaveConflict.mockReturnValue({
+    baseContents: SOURCE,
+    expectedSha256: REVISION,
+    actualSha256: disk.sha256,
+    localContents: "# Local\n",
+  });
+  await using screen = await render(
+    <LinxMarkdownSurface {...baseProps()} readDiskRevision={async () => disk} />,
+  );
+  const firstListener = mocks.useFileSaveSession.mock.lastCall?.[1];
+  const submittedAtReacquire = vi.fn();
+  mocks.useFileSaveSession.mockImplementation((_target, listener) => {
+    if (listener !== firstListener) {
+      submittedAtReacquire(mocks.submitConfirmedProjectFileQueryData.mock.lastCall);
+    }
+  });
+  try {
+    await pressDialogButton("Use disk version");
+    await vi.waitFor(() => expect(submittedAtReacquire).toHaveBeenCalled());
+    expect(submittedAtReacquire.mock.calls).toEqual(
+      expect.arrayContaining([
+        [[ENVIRONMENT_ID, "/repo", "notes/today.md", disk.contents, disk.sha256, true]],
+      ]),
+    );
+    expect(mocks.resolveConflict).toHaveBeenCalledWith(target, "reload_disk", undefined, {
+      ...disk,
+      exists: true,
+    });
+    await expect.element(screen.getByText("Adopted revision.")).toBeVisible();
+  } finally {
+    mocks.useFileSaveSession.mockImplementation(() => undefined);
+  }
+});
+
 it("keeps the conflict dialog for a file deleted on disk", async () => {
   serveRevision(SOURCE, REVISION);
   mocks.useFileSaveConflict.mockReturnValue({
@@ -825,6 +867,39 @@ it("blocks raw-source writes that damage a protected block and restores it", asy
       screen.container.querySelector('[data-testid="linx-markdown-protected-warning"]'),
     ).toBeNull(),
   );
+});
+
+it("keeps the entire raw draft when a real marker is joined to body text after a fenced example", async () => {
+  const source = [
+    "~~~md",
+    "<!-- DOC:START -->",
+    "example",
+    "<!-- DOC:END -->",
+    "~~~",
+    "",
+    "<!-- DOC:START -->",
+    "controlled",
+    "<!-- DOC:END -->",
+    "",
+    "body",
+    "",
+  ].join("\n");
+  const current = source.replace("<!-- DOC:END -->\n\nbody", "<!-- DOC:END --> body");
+  serveRevision(source, REVISION);
+  await using mounted = await mountEditor(current);
+  const { screen } = mounted;
+  const textarea = screen.getByTestId("linx-markdown-source");
+  await expect.element(textarea).toHaveValue(current);
+  mocks.setBlockedFileDraft.mockClear();
+  mocks.setProjectFileQueryData.mockClear();
+  mocks.changeFileSaveSession.mockClear();
+
+  await userEvent.click(screen.getByTestId("linx-markdown-restore-protected"));
+  await expect.element(screen.getByText(/could not be restored automatically/u)).toBeVisible();
+  await expect.element(textarea).toHaveValue(current);
+  expect(mocks.setBlockedFileDraft).not.toHaveBeenCalled();
+  expect(mocks.setProjectFileQueryData).not.toHaveBeenCalled();
+  expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
 });
 
 it("refuses a select-all deletion that would remove a protected block", async () => {

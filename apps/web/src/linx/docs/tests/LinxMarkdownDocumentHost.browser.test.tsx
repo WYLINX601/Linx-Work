@@ -1,6 +1,12 @@
 import type { Editor } from "@tiptap/core";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectWriteFileError,
+  ThreadId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -283,6 +289,61 @@ it("warns when the root .gitignore ignores .linx", async () => {
       ),
     )
     .toBeVisible();
+});
+
+it("keeps all annotation recovery actions available after a failed copy and lets the user retry", async () => {
+  setup({
+    sidecar: {
+      version: 1,
+      documentPath: "notes/today.md",
+      annotations: [
+        {
+          id: "annotation",
+          body: "Existing note",
+          headingPath: ["Guide"],
+          approxCharOffset: SOURCE.indexOf("target"),
+          exact: "target",
+          prefix: "Alpha ",
+          suffix: " text beta.",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+    },
+  });
+  mocks.runAtomCommand
+    .mockResolvedValueOnce(
+      AsyncResult.failure(
+        Cause.fail(
+          new ProjectWriteFileError({
+            cwd: "/repo",
+            failure: "revision_conflict",
+            relativePath: SIDECAR_PATH,
+            expectedSha256: "e".repeat(64),
+            actualSha256: "f".repeat(64),
+          }),
+        ),
+      ),
+    )
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("offline"))));
+  await using screen = await render(host(() => undefined));
+  await userEvent.click(screen.getByRole("button", { name: "Delete annotation" }));
+  await expect.element(screen.getByText("Annotations changed on disk")).toBeVisible();
+
+  await userEvent.click(screen.getByRole("button", { name: "Save copy" }));
+  await expect.element(screen.getByText("The annotation file could not be saved.")).toBeVisible();
+  for (const name of ["Reload from disk", "Keep local", "Save copy"]) {
+    await expect.element(screen.getByRole("button", { name })).toBeEnabled();
+  }
+
+  await userEvent.click(screen.getByRole("button", { name: "Save copy" }));
+  await vi.waitFor(() => expect(mocks.writes).toHaveLength(1));
+  expect(mocks.writes[0]?.relativePath).toMatch(/\.copy-\d+\.json$/u);
+  expect(mocks.writes[0]?.expectedSha256).toBeNull();
+  await expect
+    .element(screen.getByText("The annotation file could not be saved."))
+    .not.toBeInTheDocument();
+  await expect.element(screen.getByText("Annotations changed on disk")).toBeVisible();
 });
 
 it("decorates the duplicate quote the heading path anchors to", async () => {

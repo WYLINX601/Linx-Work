@@ -18,10 +18,10 @@ import {
   useFileSaveSession,
 } from "~/components/files/fileSaveSessions";
 import {
-  clearProjectFileQueryData,
   getProjectFileConflictReadAtom,
   getServerConfirmedProjectFileQueryData,
   setProjectFileQueryData,
+  submitConfirmedProjectFileQueryData,
   useProjectEntriesQuery,
 } from "~/components/files/projectFilesQueryState";
 import { Button } from "~/components/ui/button";
@@ -643,14 +643,12 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
 
   const handleRepairProtected = () => {
     const repaired = repairProtectedRanges(guardBaseDocument.source, markdownTextRef.current);
-    markdownTextRef.current = repaired.text;
-    setMarkdownText(repaired.text);
     if (repaired.unresolved.length > 0) {
-      setBlockedFileDraft(target, repaired.text);
-      setProjectFileQueryData(environmentId, cwd, relativePath, repaired.text);
       setGuardWarning({ violations: guardWarning?.violations ?? [], unresolved: true });
       return;
     }
+    markdownTextRef.current = repaired.text;
+    setMarkdownText(repaired.text);
     setBlockedFileDraft(target, null);
     setGuardWarning(null);
     setProjectFileQueryData(environmentId, cwd, relativePath, repaired.text);
@@ -725,25 +723,30 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     if (sessionConflict === null) return;
     const disk = conflictDisk?.kind === "ready" ? conflictDisk.disk : null;
     if (disk === null) return;
-    clearProjectFileQueryData(environmentId, cwd, relativePath);
-    setBlockedFileDraft(target, null);
-    const next = parseMarkdownDocument(disk.contents);
-    setBaseDocument(next);
-    setGuardBaseDocument(next);
-    markdownTextRef.current = disk.contents;
-    setMarkdownText(disk.contents);
-    baseShaRef.current = disk.sha256;
-    lastCleanRef.current = { contents: disk.contents, sha256: disk.sha256 };
-    const resolved = await resolveFileSaveConflict(target, "reload_disk", undefined, {
-      contents: disk.contents,
-      sha256: disk.sha256,
-      // A deleted file reads as empty with no digest; keep that distinct from an empty file.
-      exists: disk.sha256 !== null,
-    });
+    const diskRevision = { ...disk, exists: disk.sha256 !== null };
+    const resolved = await resolveFileSaveConflict(target, "reload_disk", undefined, diskRevision);
     if (!resolved) {
       setNotice(m(msg("The document could not be reloaded from disk. Try again.")));
       return;
     }
+    submitConfirmedProjectFileQueryData(
+      environmentId,
+      cwd,
+      relativePath,
+      diskRevision.contents,
+      diskRevision.sha256,
+      diskRevision.exists,
+    );
+    setBlockedFileDraft(target, null);
+    setGuardWarning(null);
+    const next = parseMarkdownDocument(disk.contents);
+    setBaseDocument(next);
+    setGuardBaseDocument(next);
+    guardBaseConfirmedRef.current = true;
+    markdownTextRef.current = disk.contents;
+    setMarkdownText(disk.contents);
+    baseShaRef.current = disk.sha256;
+    lastCleanRef.current = disk;
     setSessionEpoch((epoch) => epoch + 1);
   };
 

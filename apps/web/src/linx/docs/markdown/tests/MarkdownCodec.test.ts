@@ -306,6 +306,31 @@ describe("editor block patches", () => {
     expect(serialized).toContain("\n    - 子项\n");
   });
 
+  it.each([
+    ["10. [ ] Before\n\n    Second paragraph\n11. Plain\n", 3],
+    [
+      "> Before [multi\n> line][ref] and ![alt\n> text][img]\n\n[ref]: https://example.com\n[img]: image.png\n",
+      2,
+    ],
+    [
+      "> Before **[bold][ref]** and *[italic][ref]* and [**inner**][ref]\n\n[ref]: https://example.com\n",
+      2,
+    ],
+  ] as const)("preserves nested Markdown when editing the first text: %s", (source, depth) => {
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const schema = getSchema(createMarkdownEditorExtensions());
+    const editorDoc = ProseMirrorNode.fromJSON(schema, { type: "doc", content });
+    const edited = editorDoc.toJSON().content;
+    let first = edited[0];
+    for (let i = 0; i < depth; i += 1) first = first.content[0];
+    first.text = first.text.replace("Before", "Edited");
+
+    expect(serializeMarkdownEditorContent(document, edited, baseNodes).markdown).toBe(
+      source.replace("Before", "Edited"),
+    );
+  });
+
   it("keeps reference-style links and images inside an edited paragraph", () => {
     const source = [
       "开头 [全引用][ref] 与 [折叠][] 还有 [短引用] 以及 ![图片][img] 结尾。",

@@ -23,6 +23,8 @@ const MARKDOWN_PROCESSOR = unified().use(remarkParse).use(remarkFrontmatter, ["y
 const CONTROLLED_MARKER = /^ {0,3}<!--\s*([A-Za-z][A-Za-z0-9_.-]*)\s*:(START|END)\s*-->\s*$/u;
 
 interface SourceLine {
+  /** End of the physical line before LF (including CR for CRLF). */
+  readonly end: number;
   /** Line content without the trailing `\r\n` / `\n`. */
   readonly text: string;
   /** Offset of the line content in the source text. */
@@ -51,6 +53,7 @@ function sourceLines(text: string): SourceLine[] {
     lines.push({
       text: rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine,
       start: offset,
+      end: contentEnd,
     });
     if (newline === -1) break;
     offset = newline + 1;
@@ -95,20 +98,18 @@ function codeBlockLineNumbers(text: string): ReadonlySet<number> {
   return lines;
 }
 
+export function sourceLinesOutsideCode(text: string): SourceLine[] {
+  const codeBlockLines = codeBlockLineNumbers(text);
+  return sourceLines(text).filter((_line, index) => !codeBlockLines.has(index + 1));
+}
+
 export function scanProtectedRanges(text: string): MarkdownProtectedRange[] {
   const ranges: MutableRange[] = [];
   const stack: OpenMarker[] = [];
-  const codeLines = codeBlockLineNumbers(text);
   let opaqueFrom: number | null = null;
   let opaqueName = "";
 
-  const lines = sourceLines(text);
-  for (const [index, line] of lines.entries()) {
-    // A fence inside a list ends with the list item; a lexical `fence` flag kept
-    // scanning past the list and hid every later top-level marker. The CommonMark
-    // parser knows the real code-block extent, including that list boundary.
-    if (codeLines.has(index + 1)) continue;
-
+  for (const line of sourceLinesOutsideCode(text)) {
     const marker = CONTROLLED_MARKER.exec(line.text);
     if (!marker?.[1] || !marker[2]) continue;
     const name = marker[1];

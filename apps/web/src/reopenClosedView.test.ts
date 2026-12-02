@@ -7,6 +7,8 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
+import { setBlockedFileDraft } from "./components/files/fileSaveSessions";
+import * as localApi from "./localApi";
 import * as previewRuntime from "./browser/previewRuntime";
 import { type ClosedViewEntry, useClosedViewStore } from "./closedViewStore";
 import { __setClientSettingsForTests } from "./hooks/useSettings";
@@ -155,6 +157,57 @@ describe("reopenClosedView", () => {
       }
     },
   );
+
+  it("keeps the blocked workspace draft selected when reopening an attachment is declined", async () => {
+    const panels = useRightPanelStore.getState();
+    panels.openAttachment(threadRef, {
+      type: "file",
+      id: "report",
+      name: "report.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 42,
+    });
+    panels.closeSurface(threadRef, "attachment:report");
+    panels.openFile(threadRef, "draft.excalidraw");
+    const target = {
+      environmentId: threadRef.environmentId,
+      cwd: "/worktree",
+      relativePath: "draft.excalidraw",
+    };
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const api = localApi.createLocalApi();
+    using _api = vi.spyOn(localApi, "readLocalApi").mockReturnValue({
+      ...api,
+      dialogs: { ...api.dialogs, confirm },
+    });
+    const entry = useClosedViewStore.getState().entries[0]!;
+    const options = {
+      openPreview: vi.fn(),
+      workspaceAvailable: true,
+      activeWorkspace: { threadRef, cwd: target.cwd },
+    };
+
+    setBlockedFileDraft(target, "oversized draft", { discardOnExit: true });
+    try {
+      await expect(reopenClosedView(entry, options)).resolves.toBe(false);
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(
+        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef),
+      ).toMatchObject({
+        activeSurfaceId: "file:draft.excalidraw",
+        surfaces: [{ id: "file:draft.excalidraw" }],
+      });
+      expect(useClosedViewStore.getState().entries).toContainEqual(entry);
+
+      await expect(reopenClosedView(entry, options)).resolves.toBe(true);
+      expect(
+        selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef)
+          .activeSurfaceId,
+      ).toBe("attachment:report");
+    } finally {
+      setBlockedFileDraft(target, null);
+    }
+  });
 
   it("does not reopen workspace tabs without an available project", async () => {
     const options = {

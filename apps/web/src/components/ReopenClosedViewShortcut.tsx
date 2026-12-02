@@ -143,7 +143,26 @@ export function ReopenClosedViewShortcut() {
     const thread = globalPullRequests || globalIssues ? null : readThreadShell(ref);
     const owner = thread ?? drafts.getDraftThreadByRef(ref);
     const project = owner ? readProject(scopeProjectRef(ref.environmentId, owner.projectId)) : null;
-    if (!(await reopenClosedView(restore, { openPreview, workspaceAvailable: project !== null }))) {
+    const activeThread = threadRef === null ? null : readThreadShell(threadRef);
+    const activeOwner =
+      activeThread ?? (threadRef === null ? null : drafts.getDraftThreadByRef(threadRef));
+    const activeProject =
+      activeOwner === null || threadRef === null
+        ? null
+        : readProject(scopeProjectRef(threadRef.environmentId, activeOwner.projectId));
+    const reopened = await reopenClosedView(restore, {
+      openPreview,
+      workspaceAvailable: project !== null,
+      ...(threadRef === null
+        ? {}
+        : {
+            activeWorkspace: {
+              threadRef,
+              cwd: activeThread?.worktreePath ?? activeProject?.workspaceRoot ?? null,
+            },
+          }),
+    });
+    if (!reopened) {
       useClosedViewStore.getState().defer(restore.id);
       return;
     }

@@ -57,6 +57,7 @@ export interface MarkdownNodeSerializationOptions {
 interface InlineContext {
   readonly block: SourceBlock;
   readonly hints: ReadonlyArray<MarkdownInlineHint>;
+  readonly quoteDepth: number;
 }
 
 const CALLOUT_MARKER = /^\[!([A-Za-z][\w-]*)\]([+-]?)[ \t]*(.*)$/u;
@@ -357,8 +358,9 @@ function protectedName(raw: string): string {
 function inlineContent(
   children: ReadonlyArray<PhrasingContent>,
   block: SourceBlock,
+  quoteDepth = 0,
 ): JSONContent[] {
-  return inlineNodes(children, { block, hints: block.inlineHints }, []);
+  return inlineNodes(children, { block, hints: block.inlineHints, quoteDepth }, []);
 }
 
 interface MarkdownJsonMark {
@@ -432,9 +434,10 @@ function inlineNodes(
         nodes.push({
           type: "referenceLink",
           attrs: {
-            raw: inlineRaw(child, context.block) || reconstructReference(child),
+            raw: inlineRaw(child, context) || reconstructReference(child),
             image: child.type === "imageReference",
           },
+          ...(marks.length === 0 ? {} : { marks: [...marks] }),
         });
         break;
       case "html":
@@ -523,6 +526,7 @@ function blockquoteNode(
   node: Blockquote,
   block: SourceBlock,
   source: MarkdownSourceDocument,
+  quoteDepth = 1,
 ): JSONContent {
   const callout = calloutFromBlockquote(node);
   if (callout !== null) {
@@ -530,14 +534,16 @@ function blockquoteNode(
     const first = node.children[0];
     if (first?.type === "paragraph") {
       const stripped = stripInlinePrefix(
-        inlineContent(first.children, block),
+        inlineContent(first.children, block, quoteDepth),
         callout.headerLength,
       );
       content.push({ type: "paragraph", content: stripped });
-      const rest = node.children.slice(1).map((child) => blockNode(child, block, source));
+      const rest = node.children
+        .slice(1)
+        .map((child) => blockNode(child, block, source, quoteDepth));
       content.push(...rest);
     } else {
-      content.push(...node.children.map((child) => blockNode(child, block, source)));
+      content.push(...node.children.map((child) => blockNode(child, block, source, quoteDepth)));
     }
     return {
       type: "callout",
@@ -551,7 +557,7 @@ function blockquoteNode(
   }
   return {
     type: "blockquote",
-    content: node.children.map((child) => blockNode(child, block, source)),
+    content: node.children.map((child) => blockNode(child, block, source, quoteDepth)),
   };
 }
 
@@ -573,9 +579,14 @@ function calloutFromBlockquote(
   };
 }
 
-function listNode(node: List, block: SourceBlock, source: MarkdownSourceDocument): JSONContent {
+function listNode(
+  node: List,
+  block: SourceBlock,
+  source: MarkdownSourceDocument,
+  quoteDepth = 0,
+): JSONContent {
   const task = node.children.some(isTaskItem);
-  const content = node.children.map((item) => listItemNode(item, task, block, source));
+  const content = node.children.map((item) => listItemNode(item, task, block, source, quoteDepth));
   if (task) return { type: "taskList", content };
   return {
     type: node.ordered === true ? "orderedList" : "bulletList",
@@ -596,8 +607,9 @@ function listItemNode(
   task: boolean,
   block: SourceBlock,
   source: MarkdownSourceDocument,
+  quoteDepth: number,
 ): JSONContent {
-  const children = item.children.map((child) => blockNode(child, block, source));
+  const children = item.children.map((child) => blockNode(child, block, source, quoteDepth));
   if (task) {
     const checked = item.checked === true;
     if (children.length === 0) children.push({ type: "paragraph" });
@@ -704,20 +716,21 @@ function blockNode(
   node: RootContent,
   block: SourceBlock,
   source: MarkdownSourceDocument,
+  quoteDepth: number,
 ): JSONContent {
   switch (node.type) {
     case "paragraph":
-      return { type: "paragraph", content: inlineContent(node.children, block) };
+      return { type: "paragraph", content: inlineContent(node.children, block, quoteDepth) };
     case "heading":
       return {
         type: "heading",
         attrs: { level: node.depth },
-        content: inlineContent(node.children, block),
+        content: inlineContent(node.children, block, quoteDepth),
       };
     case "blockquote":
-      return blockquoteNode(node, block, source);
+      return blockquoteNode(node, block, source, quoteDepth + 1);
     case "list":
-      return listNode(node, block, source);
+      return listNode(node, block, source, quoteDepth);
     case "code":
       return codeNode(node, block);
     case "table":
@@ -745,12 +758,15 @@ function rawSlice(
   return source.text.slice(start, end);
 }
 
-/** The exact source bytes of an inline node inside its block. */
-function inlineRaw(node: PhrasingContent, block: SourceBlock): string {
+function inlineRaw(node: PhrasingContent, { block, quoteDepth }: InlineContext): string {
   const start = node.position?.start.offset;
   const end = node.position?.end.offset;
   if (typeof start !== "number" || typeof end !== "number") return "";
-  return block.raw.slice(start - block.start, end - block.start);
+  const raw = block.raw.slice(start - block.start, end - block.start);
+  if (quoteDepth === 0 || !raw.includes("\n")) return raw;
+  // quoteBlock() writes the enclosing quote markers on each line.
+  const prefix = new RegExp("(\r?\n)(?:[ \t]*>[ \t]?){1," + quoteDepth + "}", "gu");
+  return raw.replace(prefix, "$1");
 }
 
 /** A best-effort spelling when the parser did not record source positions. */
@@ -914,7 +930,7 @@ function serializeListItem(item: JSONContent, marker: string, markerWidth = mark
   const indent = markerWidth + 1;
   for (const child of rest) {
     const text = serializeMarkdownNode(child);
-    output += `\n${indentBlock(text, indent)}`;
+    output += (child.type === "paragraph" ? "\n\n" : "\n") + indentBlock(text, indent);
   }
   return output;
 }
@@ -1071,7 +1087,10 @@ function serializeInlineNode(node: JSONContent, options: InlineSerializationOpti
         ? node.attrs.raw
         : `[[${String(node.attrs?.target ?? "")}]]`;
     case "referenceLink":
-      return typeof node.attrs?.raw === "string" ? node.attrs.raw : "";
+      return applyMarks(
+        typeof node.attrs?.raw === "string" ? node.attrs.raw : "",
+        node.marks ?? [],
+      );
     case "obsidianComment":
       return typeof node.attrs?.raw === "string" ? node.attrs.raw : "%% %%";
     case "footnoteReference":

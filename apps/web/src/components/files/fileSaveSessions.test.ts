@@ -431,6 +431,24 @@ describe("file save sessions", () => {
     expect(h.writes().at(-1)).toEqual([target, "next edit", "sha-disk-2"]);
   });
 
+  it("copies the latest draft queued behind a conflicted write", async () => {
+    using h = setup();
+    const write = Promise.withResolvers<Awaited<ReturnType<FileSaveSessionDeps["persist"]>>>();
+    h.persist.mockReturnValueOnce(write.promise);
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.change(target, "v1");
+    const flushed = h.sessions.flush(target);
+    expect(h.writes()).toEqual([[target, "v1", "sha-base"]]);
+    h.sessions.change(target, "v2");
+    h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
+    write.resolve(AsyncResult.failure(Cause.fail(new Error("conflict"))));
+    await expect(flushed).resolves.toBe("paused");
+
+    expect(h.sessions.getConflict(target)?.localContents).toBe("v2");
+    await expect(h.sessions.resolveConflict(target, "save_copy", "copy.txt")).resolves.toBe(true);
+    expect(h.saveCopy).toHaveBeenCalledWith(target, "copy.txt", "v2");
+  });
+
   it("writes a conflicted draft to a create-only copy", async () => {
     using h = setup();
     h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };
