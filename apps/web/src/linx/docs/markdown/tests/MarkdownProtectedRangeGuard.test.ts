@@ -198,6 +198,58 @@ describe("repairProtectedRanges", () => {
     },
   );
 
+  it("leaves the draft untouched when END moves past an edited outside line while an inner line is deleted", () => {
+    const source = [
+      "<!-- managed:START -->",
+      "managed A",
+      "managed B",
+      "<!-- managed:END -->",
+      "outside old",
+      "tail",
+      "",
+    ].join("\n");
+    const draft = [
+      "<!-- managed:START -->",
+      "managed A",
+      "outside revised",
+      "<!-- managed:END -->",
+      "tail",
+      "",
+    ].join("\n");
+
+    expect(repairProtectedRanges(parseMarkdownSource(source), draft)).toEqual({
+      text: draft,
+      repaired: [],
+      unresolved: ["managed"],
+    });
+  });
+
+  it("leaves the draft untouched when START moves before an edited outside line while an inner line is deleted", () => {
+    const source = [
+      "lead",
+      "outside old",
+      "<!-- managed:START -->",
+      "managed A",
+      "managed B",
+      "<!-- managed:END -->",
+      "",
+    ].join("\n");
+    const draft = [
+      "lead",
+      "<!-- managed:START -->",
+      "outside revised",
+      "managed B",
+      "<!-- managed:END -->",
+      "",
+    ].join("\n");
+
+    expect(repairProtectedRanges(parseMarkdownSource(source), draft)).toEqual({
+      text: draft,
+      repaired: [],
+      unresolved: ["managed"],
+    });
+  });
+
   it("restores an edited block while keeping edits outside it", () => {
     const source = markdownSample("agents-controlled").markdown;
     const current = source

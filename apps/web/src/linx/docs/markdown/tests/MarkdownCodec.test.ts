@@ -717,6 +717,81 @@ describe("task checkbox offsets", () => {
 
     expect(serialized).toBe("* plain\n* [x] a\n* [ ] b\n");
   });
+
+  it("preserves significant leading and trailing spaces in inline code when editing the same paragraph", () => {
+    const source = "Before `  a_b  ` EDIT\n";
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const paragraph = content[0];
+    if (paragraph === undefined) throw new Error("Missing paragraph");
+
+    const edited = [
+      {
+        ...paragraph,
+        content: (paragraph.content ?? []).map((child) =>
+          child.type === "text" && child.text?.includes("EDIT")
+            ? { ...child, text: child.text.replace("EDIT", "UPDATED") }
+            : child,
+        ),
+      },
+    ];
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe("Before `  a_b  ` UPDATED\n");
+
+    const reparsed = buildMarkdownEditorContent(parseMarkdownDocument(serialized)).content[0];
+    const codeNode = (reparsed?.content ?? []).find((child) =>
+      child.marks?.some((mark) => mark.type === "code"),
+    );
+    expect(codeNode?.text).toBe(" a_b ");
+  });
+
+  it("keeps all-space inline code spans unpadded", () => {
+    const source = "Before ` ` EDIT\n";
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const paragraph = content[0];
+    if (paragraph === undefined) throw new Error("Missing paragraph");
+
+    const edited = [
+      {
+        ...paragraph,
+        content: (paragraph.content ?? []).map((child) =>
+          child.type === "text" && child.text?.includes("EDIT")
+            ? { ...child, text: child.text.replace("EDIT", "UPDATED") }
+            : child,
+        ),
+      },
+    ];
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe("Before ` ` UPDATED\n");
+  });
+
+  it("wraps link destinations containing spaces in angle brackets when editing the same paragraph", () => {
+    const source = "Before [text](<a b.md>) EDIT\n";
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const paragraph = content[0];
+    if (paragraph === undefined) throw new Error("Missing paragraph");
+
+    const edited = [
+      {
+        ...paragraph,
+        content: (paragraph.content ?? []).map((child) =>
+          child.type === "text" && child.text?.includes("EDIT")
+            ? { ...child, text: child.text.replace("EDIT", "UPDATED") }
+            : child,
+        ),
+      },
+    ];
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe("Before [text](<a b.md>) UPDATED\n");
+
+    const reparsed = buildMarkdownEditorContent(parseMarkdownDocument(serialized)).content[0];
+    const linkNode = (reparsed?.content ?? []).find((child) =>
+      child.marks?.some((mark) => mark.type === "link"),
+    );
+    expect(linkNode?.marks?.find((mark) => mark.type === "link")?.attrs?.href).toBe("a b.md");
+  });
 });
 
 describe("markdownJsonEqual", () => {

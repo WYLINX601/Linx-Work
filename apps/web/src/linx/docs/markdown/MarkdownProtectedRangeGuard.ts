@@ -235,6 +235,13 @@ function repairReplacement(
   return { start: inner, end: closing.end, text: violation.baseRaw };
 }
 
+function nonEmptyTrimmedLines(text: string): ReadonlyArray<string> {
+  return text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
 function pairedReplacement(
   baseText: string,
   currentText: string,
@@ -249,19 +256,44 @@ function pairedReplacement(
   const currentInner = currentText.slice(start, end).split(/\r?\n/u).slice(1, -1);
   if (currentInner.length > baseInner.length) return null;
 
+  const baseBeforeLines = nonEmptyTrimmedLines(baseText.slice(0, violation.baseStart));
+  const baseAfterLines = nonEmptyTrimmedLines(baseText.slice(violation.baseEnd));
+  const currentBeforeLines = nonEmptyTrimmedLines(currentText.slice(0, start));
+  const currentAfterLines = nonEmptyTrimmedLines(currentText.slice(end));
+
   // A moved marker can capture an outside line without growing the range if an
   // inner line was also removed. Treat newly captured outside text as ambiguous.
   const originalInner = new Set(baseInner);
-  const outside = new Set(
-    [
-      ...baseText.slice(0, violation.baseStart).split(/\r?\n/u),
-      ...baseText.slice(violation.baseEnd).split(/\r?\n/u),
-    ].map((line) => line.trim()),
-  );
+  const outside = new Set([...baseBeforeLines, ...baseAfterLines]);
   for (const line of currentInner) {
     const text = line.trim();
     if (text.length > 0 && !originalInner.has(text) && outside.has(text)) return null;
   }
+
+  // When both sides of a marker boundary changed at once (the adjacent inner line
+  // and the adjacent outside line both no longer match baseline), the boundary is
+  // unprovable: the marker may have moved past edited outside text.
+  const baseInnerNonEmpty = baseInner.filter((line) => line.length > 0);
+  const currentInnerNonEmpty = currentInner
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const baseLastBefore = baseBeforeLines.at(-1);
+  if (
+    baseLastBefore !== undefined &&
+    currentBeforeLines.at(-1) !== baseLastBefore &&
+    currentInnerNonEmpty[0] !== baseInnerNonEmpty[0]
+  ) {
+    return null;
+  }
+  const baseFirstAfter = baseAfterLines[0];
+  if (
+    baseFirstAfter !== undefined &&
+    currentAfterLines[0] !== baseFirstAfter &&
+    currentInnerNonEmpty.at(-1) !== baseInnerNonEmpty.at(-1)
+  ) {
+    return null;
+  }
+
   return { start, end, text: violation.baseRaw };
 }
 

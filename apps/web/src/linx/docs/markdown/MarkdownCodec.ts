@@ -1131,7 +1131,7 @@ function serializeInlineNode(node: JSONContent, options: InlineSerializationOpti
         : `[^${String(node.attrs?.label ?? "")}]`;
     case "image": {
       const alt = String(node.attrs?.alt ?? "");
-      const src = String(node.attrs?.src ?? "");
+      const src = formatMarkdownDestination(String(node.attrs?.src ?? ""));
       const title = typeof node.attrs?.title === "string" ? ` "${node.attrs.title}"` : "";
       return `![${alt}](${src}${title})`;
     }
@@ -1139,6 +1139,27 @@ function serializeInlineNode(node: JSONContent, options: InlineSerializationOpti
       if (node.content !== undefined) return serializeInline(node.content, options);
       return node.text ?? "";
   }
+}
+
+function hasBalancedParens(value: string): boolean {
+  let depth = 0;
+  for (const character of value) {
+    if (character === "(") {
+      depth += 1;
+    } else if (character === ")") {
+      if (depth === 0) return false;
+      depth -= 1;
+    }
+  }
+  return depth === 0;
+}
+
+function formatMarkdownDestination(destination: string): string {
+  if (destination.length === 0) return "";
+  if (!/[\s\u0000-\u001F\u007F<>]/u.test(destination) && hasBalancedParens(destination)) {
+    return destination;
+  }
+  return `<${destination.replace(/[<>]/gu, "\\$&")}>`;
 }
 
 function wrapInlineMark(text: string, mark: JSONContent): string {
@@ -1154,7 +1175,7 @@ function wrapInlineMark(text: string, mark: JSONContent): string {
     case "bold":
       return `**${text}**`;
     case "link": {
-      const href = String(mark.attrs?.href ?? "");
+      const href = formatMarkdownDestination(String(mark.attrs?.href ?? ""));
       const title = typeof mark.attrs?.title === "string" ? ` "${mark.attrs.title}"` : "";
       return `[${text}](${href}${title})`;
     }
@@ -1203,15 +1224,21 @@ function markdownOpenLength(node: JSONContent, escapedText: string): number {
   if (has("code")) {
     const longest = Math.max(0, ...(escapedText.match(/`+/gu) ?? []).map((run) => run.length));
     length += longest + 1;
-    if (escapedText.startsWith("`") || escapedText.endsWith("`")) length += 1;
+    if (needsCodeSpanPadding(escapedText)) length += 1;
   }
   return length;
+}
+
+function needsCodeSpanPadding(text: string): boolean {
+  if (text.length === 0) return false;
+  if (text.startsWith("`") || text.endsWith("`")) return true;
+  return text.startsWith(" ") && text.endsWith(" ") && /[^ ]/u.test(text);
 }
 
 function wrapCode(text: string): string {
   const longest = Math.max(0, ...(text.match(/`+/gu) ?? []).map((run) => run.length));
   const boundary = "`".repeat(longest + 1);
-  const padded = text.startsWith("`") || text.endsWith("`") ? ` ${text} ` : text;
+  const padded = needsCodeSpanPadding(text) ? ` ${text} ` : text;
   return `${boundary}${padded}${boundary}`;
 }
 

@@ -32,10 +32,58 @@ function ignoredListingMatches(
   });
 }
 
+function parseCharClass(
+  pattern: string,
+  startIndex: number,
+): { readonly regex: string; readonly endIndex: number } | null {
+  let index = startIndex + 1;
+  if (index >= pattern.length) return null;
+  let negated = false;
+  if (pattern[index] === "!" || pattern[index] === "^") {
+    negated = true;
+    index += 1;
+  }
+  let content = "";
+  let first = true;
+  while (index < pattern.length) {
+    const ch = pattern[index] ?? "";
+    if (ch === "]" && !first) {
+      return {
+        regex: `(?!/)[${negated ? "^" : ""}${content}]`,
+        endIndex: index,
+      };
+    }
+    first = false;
+    if (ch === "\\" && index + 1 < pattern.length) {
+      const escaped = pattern[index + 1] ?? "";
+      content +=
+        escaped === "\\" || escaped === "]" || escaped === "-" || escaped === "^"
+          ? `\\${escaped}`
+          : escaped;
+      index += 2;
+      continue;
+    }
+    if (ch === "]") {
+      content += "\\]";
+    } else if (ch === "\\") {
+      content += "\\\\";
+    } else {
+      content += ch;
+    }
+    index += 1;
+  }
+  return null;
+}
+
 function globToRegExp(pattern: string): RegExp {
   let source = "^";
   for (let index = 0; index < pattern.length; index += 1) {
     const character = pattern[index] ?? "";
+    if (character === "\\" && index + 1 < pattern.length) {
+      source += (pattern[index + 1] ?? "").replace(REGEX_SPECIAL, "\\$&");
+      index += 1;
+      continue;
+    }
     if (character === "*") {
       if (pattern[index + 1] === "*") {
         // `**/` also matches zero directories, so `**/.linx` catches a root-level `.linx`.
@@ -55,9 +103,21 @@ function globToRegExp(pattern: string): RegExp {
       source += "[^/]";
       continue;
     }
+    if (character === "[") {
+      const parsed = parseCharClass(pattern, index);
+      if (parsed !== null) {
+        source += parsed.regex;
+        index = parsed.endIndex;
+        continue;
+      }
+    }
     source += character.replace(REGEX_SPECIAL, "\\$&");
   }
-  return new RegExp(`${source}$`, "u");
+  try {
+    return new RegExp(`${source}$`, "u");
+  } catch {
+    return new RegExp(`^${pattern.replace(REGEX_SPECIAL, "\\$&")}$`, "u");
+  }
 }
 
 /** Resolves each parent first because Git does not traverse an excluded directory. */
