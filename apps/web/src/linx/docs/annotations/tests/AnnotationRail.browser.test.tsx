@@ -145,6 +145,38 @@ it("creates an annotation from the current editor selection", async () => {
   expect(onCreate).toHaveBeenCalledWith({ body: "Looks wrong", selection: SELECTION });
 });
 
+it("disables every annotation write while the baseline is loading", async () => {
+  const onCreate = vi.fn();
+  const onDelete = vi.fn();
+  const onReanchor = vi.fn();
+
+  await using screen = await render(
+    <AnnotationRail
+      documentPath={DOCUMENT_PATH}
+      documentText={DOCUMENT_TEXT}
+      items={[anchoredItem("a1"), orphanedItem("a2")]}
+      selection={SELECTION}
+      status={{ kind: "loading" }}
+      onCreate={onCreate}
+      onDelete={onDelete}
+      onReanchor={onReanchor}
+    />,
+    { router: false },
+  );
+
+  const textarea = screen.getByRole("textbox");
+  await userEvent.type(textarea, "Too early");
+  expect(screen.getByRole("button", { name: "Add annotation" }).element()).toBeDisabled();
+  for (const button of screen.getByRole("button", { name: "Delete annotation" }).elements()) {
+    expect(button).toBeDisabled();
+  }
+  expect(screen.getByRole("button", { name: "Re-anchor to selection" }).element()).toBeDisabled();
+
+  expect(onCreate).not.toHaveBeenCalled();
+  expect(onDelete).not.toHaveBeenCalled();
+  expect(onReanchor).not.toHaveBeenCalled();
+});
+
 it("shows ambiguous candidates and re-anchors only on an explicit choice", async () => {
   const onReanchor = vi.fn();
   const item = ambiguousItem("a2");

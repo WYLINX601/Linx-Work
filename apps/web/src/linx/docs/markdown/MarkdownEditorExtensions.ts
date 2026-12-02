@@ -16,6 +16,7 @@ import { ObsidianCommentNode } from "./nodes/ObsidianCommentNode";
 import { OpaqueBlockNode } from "./nodes/OpaqueBlockNode";
 import { ProtectedBlockNode } from "./nodes/ProtectedBlockNode";
 import { WikiLinkNode } from "./nodes/WikiLinkNode";
+import { MarkdownReadonlyBlockGuard } from "./MarkdownReadonlyBlockGuard";
 
 export interface MarkdownEditorExtensionOptions {
   /** Stage 3 annotation surfaces append their plugins here. */
@@ -41,6 +42,7 @@ export function createMarkdownEditorExtensions(
     MarkdownTaskList,
     MarkdownTaskItem,
     MarkdownBlockIdentity,
+    MarkdownReadonlyBlockGuard,
     FrontmatterNode,
     HtmlCommentNode,
     ProtectedBlockNode,

@@ -7,6 +7,7 @@ import {
   serializeMarkdownNode,
 } from "../MarkdownCodec.ts";
 import { parseMarkdownDocument } from "../MarkdownDocument.ts";
+import { ReadonlyMarkdownBlockError } from "../MarkdownPatchSerializer.ts";
 import { MARKDOWN_SAMPLES, markdownSample } from "../MarkdownSamples.ts";
 
 describe("editor content", () => {
@@ -274,6 +275,172 @@ describe("editor block patches", () => {
     );
 
     expect(() => serializeMarkdownEditorContent(document, edited, baseNodes)).toThrow(/read-only/u);
+  });
+
+  it("refuses a snapshot that deletes a protected block outright", () => {
+    const document = parseMarkdownDocument(markdownSample("agents-controlled").markdown);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const withoutProtected = content.filter((node) => node.type !== "protectedBlock");
+    const protectedId = content.find((node) => node.type === "protectedBlock")?.attrs?.blockId;
+
+    expect(() => serializeMarkdownEditorContent(document, withoutProtected, baseNodes)).toThrow(
+      ReadonlyMarkdownBlockError,
+    );
+    try {
+      serializeMarkdownEditorContent(document, withoutProtected, baseNodes);
+    } catch (error) {
+      expect(error).toMatchObject({ blockId: protectedId });
+    }
+  });
+
+  it("refuses a snapshot that drops an opaque block", () => {
+    const document = parseMarkdownDocument(markdownSample("raw-html").markdown);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const opaque = content.find((node) => node.type === "opaqueBlock");
+    if (opaque === undefined) throw new Error("Sample has no opaque block");
+
+    expect(() =>
+      serializeMarkdownEditorContent(
+        document,
+        content.filter((node) => node !== opaque),
+        baseNodes,
+      ),
+    ).toThrow(ReadonlyMarkdownBlockError);
+  });
+
+  it("refuses a snapshot that duplicates or reorders controlled blocks", () => {
+    const source = [
+      "<!-- A:START -->",
+      "inner",
+      "<!-- A:END -->",
+      "",
+      "<div>opaque</div>",
+      "",
+    ].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const [first, second] = content;
+    if (first === undefined || second === undefined) throw new Error("Missing controlled blocks");
+
+    expect(() =>
+      serializeMarkdownEditorContent(document, [first, first, second], baseNodes),
+    ).toThrow(ReadonlyMarkdownBlockError);
+    expect(() => serializeMarkdownEditorContent(document, [second, first], baseNodes)).toThrow(
+      ReadonlyMarkdownBlockError,
+    );
+  });
+});
+
+describe("GFM table cells", () => {
+  it("restores <br> as a hard break and writes it back without splitting the row", () => {
+    const source = ["| 名称 | 说明 |", "| --- | --- |", "| 甲 | 第一行<br>第二行 |", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const table = content.find((node) => node.type === "linxTable");
+    const cell = table?.content?.[1]?.content?.[1];
+
+    expect(cell?.content).toEqual([
+      { type: "text", text: "第一行" },
+      { type: "hardBreak" },
+      { type: "text", text: "第二行" },
+    ]);
+
+    const edited = content.map((node) =>
+      node !== table
+        ? node
+        : {
+            ...node,
+            content: (node.content ?? []).map((row, rowIndex) =>
+              rowIndex !== 1
+                ? row
+                : {
+                    ...row,
+                    content: (row.content ?? []).map((value, columnIndex) =>
+                      columnIndex !== 1
+                        ? value
+                        : {
+                            ...value,
+                            content: [
+                              { type: "text", text: "第一行" },
+                              { type: "hardBreak" },
+                              { type: "text", text: "第三行" },
+                            ],
+                          },
+                    ),
+                  },
+            ),
+          },
+    );
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized.split("\n")).toEqual([
+      "| 名称 | 说明 |",
+      "| --- | --- |",
+      "| 甲 | 第一行<br>第三行 |",
+      "",
+    ]);
+    const reparsed = parseMarkdownDocument(serialized);
+    const reparsedTable = reparsed.blocks.find((block) => block.type === "table");
+    expect(reparsedTable?.hints.table?.columnCount).toBe(2);
+    expect(serialized).not.toMatch(/\|[^\n]*\n[^\n|]*第二行/u);
+  });
+});
+
+describe("task checkbox offsets", () => {
+  it("toggles the real marker when an earlier item contains a literal [x]", () => {
+    const source = ["- [x] 第一项正文包含 [x] 字面量", "- [ ] 第二项", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    const items = taskList?.content ?? [];
+    const firstItem = items[0];
+    const secondItem = items[1];
+    if (taskList === undefined || firstItem === undefined || secondItem === undefined) {
+      throw new Error("Sample has no task list");
+    }
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [firstItem, { ...secondItem, attrs: { ...secondItem.attrs, checked: true } }],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+    expect(serialized).toBe(source.replace("- [ ] 第二项", "- [x] 第二项"));
+    expect(serialized).toContain("- [x] 第一项正文包含 [x] 字面量");
+  });
+
+  it("keeps consecutive flips on their own items after re-parsing", () => {
+    const source = ["- [x] 正文 [x] 字面量", "- [ ] 第二项", "- [ ] 第三项", ""].join("\n");
+    let current = source;
+    let expected = source;
+
+    for (const [target, index] of [
+      ["- [ ] 第二项", 1],
+      ["- [ ] 第三项", 2],
+    ] as const) {
+      const document = parseMarkdownDocument(current);
+      const { content, baseNodes } = buildMarkdownEditorContent(document);
+      const taskList = content.find((node) => node.type === "taskList");
+      const items = taskList?.content ?? [];
+      const edited = content.map((node) =>
+        node !== taskList
+          ? node
+          : {
+              ...node,
+              content: items.map((item, itemIndex) =>
+                itemIndex === index ? { ...item, attrs: { ...item.attrs, checked: true } } : item,
+              ),
+            },
+      );
+      current = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+      expected = expected.replace(target, target.replace("[ ]", "[x]"));
+      expect(current).toBe(expected);
+    }
+
+    expect(current).toContain("- [x] 正文 [x] 字面量");
   });
 });
 

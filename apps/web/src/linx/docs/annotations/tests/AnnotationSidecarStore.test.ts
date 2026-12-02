@@ -387,6 +387,56 @@ describe("annotation sidecar writes", () => {
     expect(writes).toHaveLength(1);
     expect(files.get(SIDECAR_PATH)?.sha256).toBe("sha-disk");
   });
+
+  it("refuses a save that started before an existing sidecar finished loading", async () => {
+    const diskSidecar: AnnotationSidecar = {
+      version: 1,
+      documentPath: DOCUMENT_PATH,
+      annotations: [annotation("disk")],
+    };
+    const { handle, files, writes } = setup({
+      initialFiles: {
+        [SIDECAR_PATH]: {
+          contents: serializeAnnotationSidecar(diskSidecar),
+          sha256: "sha-disk",
+        },
+      },
+    });
+
+    // The read resolves, but the caller never adopted its baseline; writing the local list
+    // with the disk digest here would replace the on-disk annotations with an empty list.
+    const saved = await handle.saveAnnotations([annotation("local")]);
+
+    expect(saved).toMatchObject({ ok: false, reason: "baseline_unloaded" });
+    expect(writes).toHaveLength(0);
+    expect(files.get(SIDECAR_PATH)?.sha256).toBe("sha-disk");
+  });
+
+  it("creates a missing sidecar without a prior load", async () => {
+    const { handle, writes } = setup();
+
+    const saved = await handle.saveAnnotations([annotation("first")]);
+
+    expect(saved).toMatchObject({ ok: true, sha256: "sha-1" });
+    expect(writes[0]).toMatchObject({ expectedSha256: null });
+  });
+
+  it("turns a concurrent first creation into a conflict", async () => {
+    const { store, handle } = setup();
+    await handle.load();
+    const otherTab = store.open({ cwd: "/workspace", documentPath: DOCUMENT_PATH });
+    await otherTab.load();
+
+    const first = await handle.saveAnnotations([annotation("first")]);
+    const second = await otherTab.saveAnnotations([annotation("second")]);
+
+    expect(first.ok).toBe(true);
+    expect(second).toMatchObject({
+      ok: false,
+      reason: "conflict",
+      conflict: { expectedSha256: null, actualSha256: "sha-1" },
+    });
+  });
 });
 
 describe("annotation sidecar conflict resolutions", () => {

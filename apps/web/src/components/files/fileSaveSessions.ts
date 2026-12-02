@@ -420,6 +420,17 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     getConflict(target: FileSaveTarget): FileRevisionConflict | null {
       return sessions.get(fileSaveKey(target))?.revision.conflict ?? null;
     },
+    /** The last confirmed revision: its bytes and digest stay paired. */
+    getConfirmedRevision(
+      target: FileSaveTarget,
+    ): { readonly contents: string; readonly sha256: string | null } | null {
+      const session = sessions.get(fileSaveKey(target));
+      if (session === undefined) return null;
+      return {
+        contents: session.revision.baseContents,
+        sha256: session.revision.expectedSha256,
+      };
+    },
     /** Records or clears a draft the protected-block guard refused to save. */
     setBlockedDraft(target: FileSaveTarget, contents: string | null): void {
       const key = fileSaveKey(target);
@@ -550,6 +561,13 @@ export function hasPendingOrConflict(target?: FileSaveTarget): boolean {
 
 export function getFileSaveConflict(target: FileSaveTarget): FileRevisionConflict | null {
   return fileSaveSessions.getConflict(target);
+}
+
+/** The last confirmed contents and digest, used to bind derived records to one revision. */
+export function getConfirmedFileRevision(
+  target: FileSaveTarget,
+): { readonly contents: string; readonly sha256: string | null } | null {
+  return fileSaveSessions.getConfirmedRevision(target);
 }
 
 /** Keeps a protected-block-blocked raw-source draft visible to tab close and page unload. */

@@ -4,6 +4,8 @@ import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contract
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
+import { useComposerDraftStore } from "~/composerDraftStore";
+
 import { act, render } from "../../../../../test/render";
 import { LinxMarkdownSurface, type LinxMarkdownSurfaceProps } from "../LinxMarkdownSurface";
 
@@ -15,6 +17,10 @@ const SOURCE = "# 标题\n\n第一段。\n\n第二段。\n";
 const mocks = vi.hoisted(() => ({
   changeFileSaveSession: vi.fn(),
   useFileSaveSession: vi.fn(),
+  useFileSaveConflict: vi.fn<() => unknown>(() => null),
+  flush: vi.fn<() => Promise<string>>(async () => "saved"),
+  getConfirmedFileRevision: vi.fn(),
+  resolveConflict: vi.fn(async () => true),
   setBlockedFileDraft: vi.fn(),
   setProjectFileQueryData: vi.fn(),
   clearProjectFileQueryData: vi.fn(),
@@ -25,9 +31,12 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("~/components/files/fileSaveSessions", () => ({
   useFileSaveSession: mocks.useFileSaveSession,
+  useFileSaveConflict: mocks.useFileSaveConflict,
   changeFileSaveSession: mocks.changeFileSaveSession,
+  flush: mocks.flush,
+  getConfirmedFileRevision: mocks.getConfirmedFileRevision,
+  resolveConflict: mocks.resolveConflict,
   setBlockedFileDraft: mocks.setBlockedFileDraft,
-  resolveConflict: vi.fn(),
   syncExternalCleanRevision: vi.fn(),
 }));
 
@@ -80,7 +89,15 @@ vi.mock("../../assets/importWorkspaceImage", () => ({
   importWorkspaceImage: mocks.importWorkspaceImage,
 }));
 
+function resetSessionMocks(): void {
+  mocks.useFileSaveConflict.mockReturnValue(null);
+  mocks.resolveConflict.mockResolvedValue(true);
+  mocks.getConfirmedFileRevision.mockReturnValue(null);
+  mocks.flush.mockResolvedValue("saved");
+}
+
 function serveRevision(contents: string, sha256: string): void {
+  resetSessionMocks();
   mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
     relativePath: "notes/today.md",
     contents,
@@ -138,7 +155,23 @@ function lastSavedMarkdown(): string | undefined {
   return calls.at(-1)?.[1] as string | undefined;
 }
 
+function pendingListener(): (path: string, pending: boolean) => void {
+  return mocks.useFileSaveSession.mock.calls.at(-1)?.[1] as (
+    path: string,
+    pending: boolean,
+  ) => void;
+}
+
+async function pressDialogButton(name: string): Promise<void> {
+  const button = page.getByRole("button", { name });
+  await act(() => {
+    button.element().focus();
+  });
+  await userEvent.keyboard("{Enter}");
+}
+
 it("renders the document in WYSIWYG mode and saves a block patch", async () => {
+  resetSessionMocks();
   mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
     relativePath: "notes/today.md",
     contents: SOURCE,
@@ -207,6 +240,7 @@ it("reports the selection with its heading path and can add it to the composer",
     sha256: REVISION,
     exists: true,
   });
+  mocks.getConfirmedFileRevision.mockReturnValue({ contents: SOURCE, sha256: REVISION });
   const onSelectionChange = vi.fn();
   let ready: Editor | null = null;
   await using screen = await render(
@@ -248,6 +282,181 @@ it("reports the selection with its heading path and can add it to the composer",
 
   await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
   await expect.element(screen.getByText("Selection added to the composer.")).toBeVisible();
+  const record = useComposerDraftStore
+    .getState()
+    .getComposerDraft(THREAD_REF)
+    ?.documentSelections.at(-1);
+  expect(record).toMatchObject({
+    startOffset: SOURCE.indexOf("第一段。"),
+    endOffset: SOURCE.indexOf("第一段。") + "第一段。".length,
+    contentSnapshot: "第一段。",
+    documentRevision: REVISION,
+  });
+});
+
+it("binds a duplicate-text selection to its own occurrence", async () => {
+  const source = "# 标题\n\n重复文本。\n\n重复文本。\n";
+  serveRevision(source, REVISION);
+  mocks.getConfirmedFileRevision.mockReturnValue({ contents: source, sha256: REVISION });
+  let ready: Editor | null = null;
+  await using screen = await render(
+    <LinxMarkdownSurface
+      {...baseProps(source)}
+      onEditorReady={(editor) => {
+        ready = editor;
+      }}
+    />,
+  );
+  const editor = await vi.waitFor(() => {
+    expect(ready).not.toBeNull();
+    return ready as Editor;
+  });
+
+  let seen = 0;
+  let from = 0;
+  let to = 0;
+  editor.state.doc.forEach((node, position) => {
+    if (node.type.name !== "paragraph" || node.textContent !== "重复文本。") return;
+    seen += 1;
+    if (seen === 2) {
+      from = position + 1;
+      to = from + "重复文本。".length;
+    }
+  });
+  await act(async () => {
+    editor.commands.setTextSelection({ from, to });
+  });
+  await vi.waitFor(() =>
+    expect(screen.getByRole("button", { name: "Add selection to composer" })).toBeDefined(),
+  );
+  const selectionsBefore =
+    useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length ?? 0;
+  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+  await vi.waitFor(() =>
+    expect(
+      useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length,
+    ).toBe(selectionsBefore + 1),
+  );
+
+  const second = source.lastIndexOf("重复文本。");
+  const record = useComposerDraftStore
+    .getState()
+    .getComposerDraft(THREAD_REF)
+    ?.documentSelections.at(-1);
+  expect(record).toMatchObject({
+    startOffset: second,
+    endOffset: second + "重复文本。".length,
+    contentSnapshot: "重复文本。",
+    documentRevision: REVISION,
+  });
+});
+
+it("flushes an unsaved draft before binding the selection to a revision", async () => {
+  const saved = "# 标题\n\n第一段。补充\n\n第二段。\n";
+  const savedRevision = "d".repeat(64);
+  serveRevision(SOURCE, REVISION);
+  mocks.getConfirmedFileRevision.mockReturnValue({ contents: saved, sha256: savedRevision });
+  mocks.flush.mockResolvedValue("saved");
+  let ready: Editor | null = null;
+  await using screen = await render(
+    <LinxMarkdownSurface
+      {...baseProps()}
+      onEditorReady={(editor) => {
+        ready = editor;
+      }}
+    />,
+  );
+  const editor = await vi.waitFor(() => {
+    expect(ready).not.toBeNull();
+    return ready as Editor;
+  });
+
+  const paragraph = screen.getByText("第一段。").element();
+  await userEvent.click(paragraph);
+  await userEvent.keyboard("{End}");
+  await cdp().send("Input.insertText", { text: "补充" });
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toBe(saved));
+  await act(async () => {
+    pendingListener()("notes/today.md", true);
+  });
+
+  let from = 0;
+  let to = 0;
+  editor.state.doc.descendants((node, position) => {
+    if (node.type.name === "paragraph" && node.textContent.startsWith("第一段。")) {
+      from = position + 1;
+      to = from + node.textContent.length;
+      return false;
+    }
+    return true;
+  });
+  await act(async () => {
+    editor.commands.setTextSelection({ from, to });
+  });
+  await vi.waitFor(() =>
+    expect(screen.getByRole("button", { name: "Add selection to composer" })).toBeDefined(),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+
+  await vi.waitFor(() => expect(mocks.flush).toHaveBeenCalled());
+  await vi.waitFor(() =>
+    expect(
+      useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.at(-1),
+    ).toMatchObject({
+      contentSnapshot: "第一段。补充",
+      documentRevision: savedRevision,
+    }),
+  );
+});
+
+it("refuses to bind a selection when the draft cannot be confirmed", async () => {
+  serveRevision(SOURCE, REVISION);
+  mocks.flush.mockResolvedValue("paused");
+  let ready: Editor | null = null;
+  await using screen = await render(
+    <LinxMarkdownSurface
+      {...baseProps()}
+      onEditorReady={(editor) => {
+        ready = editor;
+      }}
+    />,
+  );
+  const editor = await vi.waitFor(() => {
+    expect(ready).not.toBeNull();
+    return ready as Editor;
+  });
+  const paragraph = screen.getByText("第一段。").element();
+  await userEvent.click(paragraph);
+  await userEvent.keyboard("{End}");
+  await cdp().send("Input.insertText", { text: "补充" });
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toBe("# 标题\n\n第一段。补充\n\n第二段。\n"));
+  await act(async () => {
+    pendingListener()("notes/today.md", true);
+  });
+
+  let from = 0;
+  let to = 0;
+  editor.state.doc.descendants((node, position) => {
+    if (node.type.name === "paragraph" && node.textContent.startsWith("第一段。")) {
+      from = position + 1;
+      to = from + node.textContent.length;
+      return false;
+    }
+    return true;
+  });
+  await act(async () => {
+    editor.commands.setTextSelection({ from, to });
+  });
+  const selectionsBefore =
+    useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length ?? 0;
+  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+
+  await expect
+    .element(screen.getByText("Save the document before adding this selection to the composer."))
+    .toBeVisible();
+  expect(
+    useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length ?? 0,
+  ).toBe(selectionsBefore);
 });
 
 it("offers workspace files after [[ and inserts the chosen wiki link", async () => {
@@ -345,45 +554,93 @@ it("follows a host source preference and reveals a requested line", async () => 
   );
 });
 
-it("opens the conflict dialog when a stalled save meets a changed disk and keeps local on request", async () => {
+it("opens the conflict dialog from the save session conflict and keeps it on a second conflict", async () => {
   const otherRevision = "f".repeat(64);
+  const diskAfterSecondConflict = "# 标题\n\n第二次写入时的磁盘版本。\n";
   serveRevision(SOURCE, REVISION);
+  let conflict: unknown = null;
+  mocks.useFileSaveConflict.mockImplementation(() => conflict);
+  mocks.resolveConflict.mockResolvedValue(false);
+  const readDiskRevision = vi.fn(async () => ({
+    contents: diskAfterSecondConflict,
+    sha256: otherRevision,
+  }));
   let ready: Editor | null = null;
-  await using _screen = await render(
-    <LinxMarkdownSurface
-      {...baseProps()}
-      conflictProbeDelayMs={0}
-      readDiskRevision={async () => ({
-        contents: "# 标题\n\n别人改写的段落。\n",
-        sha256: otherRevision,
-      })}
-      onEditorReady={(editor) => {
-        ready = editor;
-      }}
-    />,
-  );
+  const props = {
+    ...baseProps(),
+    readDiskRevision,
+    onEditorReady: (editor: Editor | null) => {
+      ready = editor;
+    },
+  };
+  await using screen = await render(<LinxMarkdownSurface {...props} />);
   await vi.waitFor(() => expect(ready).not.toBeNull());
-  const listener = mocks.useFileSaveSession.mock.calls.at(-1)?.[1] as (
-    path: string,
-    pending: boolean,
-  ) => void;
-  await act(async () => {
-    listener("notes/today.md", true);
-  });
+
+  conflict = {
+    baseContents: SOURCE,
+    expectedSha256: REVISION,
+    actualSha256: otherRevision,
+    localContents: "# 标题\n\n本地草稿。\n\n第二段。\n",
+  };
+  await screen.rerender(<LinxMarkdownSurface {...props} />);
 
   await expect
     .element(page.getByRole("heading", { name: "This document changed on disk" }))
     .toBeVisible();
-  expect(mocks.useFileSaveSession.mock.calls.at(-1)?.[1]).toBe(listener);
+  await vi.waitFor(() => expect(readDiskRevision).toHaveBeenCalled());
 
-  const keepLocal = page.getByRole("button", { name: "Keep local version" });
-  await act(() => {
-    keepLocal.element().focus();
-  });
-  await userEvent.keyboard("{Enter}");
+  // The second CAS rejection keeps the real session paused, so the dialog must stay
+  // and show the newest disk version instead of closing over a blocked save.
+  await pressDialogButton("Keep local version");
   await vi.waitFor(() =>
-    expect(mocks.useFileSaveSession.mock.calls.at(-1)?.[1]).not.toBe(listener),
+    expect(mocks.resolveConflict).toHaveBeenCalledWith(
+      expect.objectContaining({ relativePath: "notes/today.md" }),
+      "keep_local",
+    ),
   );
+  await expect
+    .element(page.getByRole("heading", { name: "This document changed on disk" }))
+    .toBeVisible();
+  await vi.waitFor(() => expect(readDiskRevision.mock.calls.length).toBeGreaterThanOrEqual(2));
+});
+
+it("keeps the conflict dialog for a file deleted on disk", async () => {
+  serveRevision(SOURCE, REVISION);
+  mocks.useFileSaveConflict.mockReturnValue({
+    baseContents: SOURCE,
+    expectedSha256: REVISION,
+    actualSha256: null,
+    localContents: "# 标题\n\n本地草稿。\n",
+  });
+  const readDiskRevision = vi.fn(async () => ({ contents: "", sha256: null }));
+  await using screen = await render(
+    <LinxMarkdownSurface {...baseProps()} readDiskRevision={readDiskRevision} />,
+  );
+
+  await expect
+    .element(page.getByRole("heading", { name: "This document changed on disk" }))
+    .toBeVisible();
+  await expect.element(screen.getByText("The file was deleted on disk.")).toBeVisible();
+  expect(page.getByRole("button", { name: "Use disk version" }).element()).not.toBeDisabled();
+});
+
+it("does not adopt a disk version that could not be read", async () => {
+  serveRevision(SOURCE, REVISION);
+  mocks.useFileSaveConflict.mockReturnValue({
+    baseContents: SOURCE,
+    expectedSha256: REVISION,
+    actualSha256: "f".repeat(64),
+    localContents: "# 标题\n\n本地草稿。\n",
+  });
+  const readDiskRevision = vi.fn(async () => null);
+  await using screen = await render(
+    <LinxMarkdownSurface {...baseProps()} readDiskRevision={readDiskRevision} />,
+  );
+
+  await expect
+    .element(screen.getByText("The disk version could not be read. Keep local or save a copy."))
+    .toBeVisible();
+  expect(page.getByRole("button", { name: "Use disk version" }).element()).toBeDisabled();
 });
 
 it("adopts an external clean revision and re-acquires the save session", async () => {
@@ -455,6 +712,76 @@ it("blocks raw-source writes that damage a protected block and restores it", asy
       screen.container.querySelector('[data-testid="linx-markdown-protected-warning"]'),
     ).toBeNull(),
   );
+});
+
+it("refuses a select-all deletion that would remove a protected block", async () => {
+  const source = [
+    "# 项目说明",
+    "",
+    "<!-- AGENTS:START -->",
+    "- 使用中文回复",
+    "<!-- AGENTS:END -->",
+    "",
+    "以上约定由维护者管理。",
+    "",
+  ].join("\n");
+  serveRevision(source, REVISION);
+  const { editor } = await mountEditor(source);
+  mocks.changeFileSaveSession.mockClear();
+  const before = JSON.stringify(editor.getJSON());
+
+  await act(async () => {
+    editor.commands.selectAll();
+    editor.commands.deleteSelection();
+  });
+
+  expect(JSON.stringify(editor.getJSON())).toBe(before);
+  expect(editor.getJSON().content?.map((node) => node.type)).toContain("protectedBlock");
+  expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
+});
+
+it("splits a paragraph with Enter and saves without a duplicated block id", async () => {
+  serveRevision(SOURCE, REVISION);
+  await using mounted = await mountEditor();
+  const { screen, editor } = mounted;
+  const paragraph = screen.getByText("第一段。").element();
+  await userEvent.click(paragraph);
+  await userEvent.keyboard("{End}");
+  await userEvent.keyboard("{Enter}");
+  await cdp().send("Input.insertText", { text: "新段落。" });
+
+  await vi.waitFor(() =>
+    expect(lastSavedMarkdown()).toBe("# 标题\n\n第一段。\n\n新段落。\n\n第二段。\n"),
+  );
+  const blockIds = editor
+    .getJSON()
+    .content?.map((node) => node.attrs?.blockId)
+    .filter((blockId): blockId is string => typeof blockId === "string");
+  expect(new Set(blockIds).size).toBe(blockIds?.length);
+});
+
+it("saves after deleting consecutive paragraphs", async () => {
+  const source = "# 标题\n\n第一段。\n\n第二段。\n";
+  serveRevision(source, REVISION);
+  await using mounted = await mountEditor(source);
+  const { editor } = mounted;
+  const range: { from: number | null; to: number | null } = { from: null, to: null };
+  editor.state.doc.forEach((node, position) => {
+    if (node.textContent === "第一段。") range.from = position + 1;
+    if (node.textContent === "第二段。") range.to = position + 1 + node.textContent.length;
+  });
+  if (range.from === null || range.to === null) throw new Error("Missing paragraphs");
+  const selectionRange = { from: range.from, to: range.to };
+
+  await act(async () => {
+    editor.commands.setTextSelection(selectionRange);
+    editor.commands.deleteSelection();
+  });
+
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toBeDefined());
+  expect(lastSavedMarkdown()).not.toContain("第一段。");
+  expect(lastSavedMarkdown()).not.toContain("第二段。");
+  expect(lastSavedMarkdown()).toContain("# 标题");
 });
 
 it("keeps the mounted editor and its undo stack through a WebSocket drop", async () => {

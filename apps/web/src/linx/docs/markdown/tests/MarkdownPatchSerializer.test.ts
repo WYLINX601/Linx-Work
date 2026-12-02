@@ -9,6 +9,7 @@ import {
   ReadonlyMarkdownBlockError,
   replaceCodeBlockContent,
   serializeMarkdownDocument,
+  serializeMarkdownEditor,
 } from "../MarkdownPatchSerializer";
 
 const agents = () => markdownSample("agents-controlled").markdown;
@@ -202,6 +203,29 @@ describe("TaskList single-click", () => {
     if (!block) throw new Error("Sample has no protected block");
 
     expect(applyTaskCheckbox(doc, block.id, true)).toBe(source);
+  });
+});
+
+describe("editor snapshots", () => {
+  it("removes consecutive trailing blocks as one deletion run", () => {
+    const doc = parseMarkdownSource("第一段。\n\n第二段。\n\n第三段。\n");
+    const [first] = doc.blocks;
+    if (first === undefined) throw new Error("Missing block");
+    const snapshots = [{ blockId: first.id, markdown: first.raw, changed: false }];
+
+    expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe("第一段。\n");
+  });
+
+  it("removes consecutive blocks in the middle without overlapping splices", () => {
+    const doc = parseMarkdownSource("一。\n\n二。\n\n三。\n\n四。\n");
+    const kept = doc.blocks.filter((block) => block.raw === "一。" || block.raw === "四。");
+    const snapshots = kept.map((block) => ({
+      blockId: block.id,
+      markdown: block.raw,
+      changed: false,
+    }));
+
+    expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe("一。\n\n四。\n");
   });
 });
 

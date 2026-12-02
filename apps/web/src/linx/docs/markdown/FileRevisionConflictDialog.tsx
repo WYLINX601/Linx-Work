@@ -27,6 +27,10 @@ export interface FileRevisionConflictDialogProps {
   readonly baseContents: string;
   readonly localContents: string;
   readonly diskContents: string;
+  /** Explains a disk version that is missing, still loading, or unreadable. */
+  readonly notice?: string | null;
+  /** A disk version that could not be read must not be adopted. */
+  readonly adoptDisabled?: boolean;
   readonly onAdoptDisk: () => void | Promise<void>;
   readonly onKeepLocal: () => void | Promise<void>;
   /** Resolves false when the copy could not be created (for example it exists). */
@@ -45,6 +49,8 @@ export function FileRevisionConflictDialog({
   baseContents,
   localContents,
   diskContents,
+  notice = null,
+  adoptDisabled = false,
   onAdoptDisk,
   onKeepLocal,
   onSaveCopy,
@@ -99,6 +105,11 @@ export function FileRevisionConflictDialog({
         </DialogHeader>
         <DialogPanel className="min-h-0">
           <div className="flex flex-col gap-3">
+            {notice === null ? null : (
+              <p role="status" className="text-xs text-muted-foreground">
+                {notice}
+              </p>
+            )}
             <div className="flex items-center gap-2">
               <Button
                 type="button"
@@ -155,7 +166,7 @@ export function FileRevisionConflictDialog({
             type="button"
             size="sm"
             variant="outline"
-            disabled={busy !== null}
+            disabled={busy !== null || adoptDisabled}
             onClick={() => void run("adopt", onAdoptDisk)}
           >
             {m(msg("Use disk version"))}

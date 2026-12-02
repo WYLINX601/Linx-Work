@@ -9,9 +9,12 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import {
   changeFileSaveSession,
+  flush as flushFileSaveSession,
+  getConfirmedFileRevision,
   resolveConflict as resolveFileSaveConflict,
   setBlockedFileDraft,
   syncExternalCleanRevision,
+  useFileSaveConflict,
   useFileSaveSession,
 } from "~/components/files/fileSaveSessions";
 import {
@@ -52,12 +55,19 @@ import {
   repairProtectedRanges,
   type MarkdownProtectedViolation,
 } from "./MarkdownProtectedRangeGuard";
-import { decideMarkdownSaveProbe, type MarkdownDiskRevision } from "./MarkdownSaveController";
+import { resetMarkdownEditorContent } from "./MarkdownReadonlyBlockGuard";
+import { markdownSourceRangeForEditorSelection } from "./MarkdownSelectionMapping";
 import {
   markdownSelectionSnapshot,
   type MarkdownSelectionSnapshot,
 } from "./MarkdownSelectionContext";
 import { markdownWritability, type MarkdownReadOnlyReason } from "./MarkdownSyntaxPolicy";
+
+/** One read of the file on disk, used to review a conflict before resolving it. */
+export interface MarkdownDiskRevision {
+  readonly contents: string;
+  readonly sha256: string | null;
+}
 
 export interface LinxMarkdownSurfaceProps extends LinxDocPreviewProps {
   /** Server digest from the host; falls back to the server-confirmed read query. */
@@ -73,20 +83,12 @@ export interface LinxMarkdownSurfaceProps extends LinxDocPreviewProps {
     readonly relativePath: string;
     readonly heading: string | null;
   }) => void;
-  /** Tests shorten the stalled-save probe; production waits for a slow network. */
-  readonly conflictProbeDelayMs?: number;
+  /** Tests read the disk version through this hook; production reads the file query. */
   readonly readDiskRevision?: (target: {
     readonly environmentId: LinxDocPreviewProps["environmentId"];
     readonly cwd: string;
     readonly relativePath: string;
   }) => Promise<MarkdownDiskRevision | null>;
-}
-
-interface MarkdownConflictState {
-  readonly baseContents: string;
-  readonly localContents: string;
-  readonly diskContents: string;
-  readonly actualSha256: string;
 }
 
 interface GuardWarning {
@@ -99,7 +101,15 @@ interface CachedSelectionDocument {
   readonly document: MarkdownDocument;
 }
 
-const DEFAULT_CONFLICT_PROBE_DELAY_MS = 4_000;
+interface ConflictDiskSnapshot {
+  readonly contents: string;
+  readonly sha256: string | null;
+}
+
+type ConflictDiskState =
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly disk: ConflictDiskSnapshot }
+  | { readonly kind: "failed" };
 
 /**
  * The Markdown document surface: WYSIWYG by default, a raw-source escape hatch,
@@ -135,7 +145,6 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     onEditorReady,
     onSelectionChange,
     onOpenDocumentLink,
-    conflictProbeDelayMs,
     readDiskRevision,
   } = props;
 
@@ -149,10 +158,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const [markdownText, setMarkdownText] = useState(contents);
   const [sessionEpoch, setSessionEpoch] = useState(0);
   const [partialPending, setPartialPending] = useState(false);
-  const [conflict, setConflict] = useState<MarkdownConflictState | null>(null);
   const [guardWarning, setGuardWarning] = useState<GuardWarning | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selection, setSelection] = useState<MarkdownSelectionSnapshot | null>(null);
+  const [conflictDiskState, setConflictDiskState] = useState<{
+    readonly forConflict: NonNullable<ReturnType<typeof useFileSaveConflict>>;
+    readonly status: ConflictDiskState;
+  } | null>(null);
 
   const serverRevision = readServerRevision(environmentId, cwd, relativePath);
   const sha256 = documentSha256 !== undefined ? documentSha256 : serverRevision.sha256;
@@ -181,7 +193,6 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const pendingRef = useRef(false);
   const baseShaRef = useRef<string | null>(sha256);
   const lastCleanRef = useRef({ contents, sha256 });
-  const probeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const editorRef = useRef<Editor | null>(null);
   const sourceRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -225,33 +236,35 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     };
   });
 
-  const runConflictProbe = useStableCallback(async () => {
-    if (!pendingRef.current || !writable || conflict !== null) return;
-    const disk = await readDisk();
-    const decision = decideMarkdownSaveProbe({
-      baseSha256: baseShaRef.current,
-      localContents: markdownTextRef.current,
-      disk,
-    });
-    if (decision.kind === "conflict" && disk !== null) {
-      setConflict({
-        baseContents: lastCleanRef.current.contents,
-        localContents: markdownTextRef.current,
-        diskContents: disk.contents,
-        actualSha256: decision.actualSha256,
-      });
-      return;
-    }
-    if (decision.kind === "retry") setSessionEpoch((epoch) => epoch + 1);
-  });
+  // The conflict dialog follows the file's real save session: a CAS rejection pauses the
+  // session and notifies here, including a deleted file (actualSha256 null). A separate
+  // timer used to guess at conflicts and could disagree with the paused session.
+  const sessionConflict = useFileSaveConflict(target);
+  const conflictDisk: ConflictDiskState | null =
+    sessionConflict === null
+      ? null
+      : conflictDiskState?.forConflict === sessionConflict
+        ? conflictDiskState.status
+        : { kind: "loading" };
 
-  const scheduleProbe = useStableCallback(() => {
-    if (probeTimerRef.current !== null) clearTimeout(probeTimerRef.current);
-    probeTimerRef.current = setTimeout(() => {
-      probeTimerRef.current = null;
-      void runConflictProbe();
-    }, conflictProbeDelayMs ?? DEFAULT_CONFLICT_PROBE_DELAY_MS);
-  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the disk version is an external system read when a conflict appears.
+  useEffect(() => {
+    if (sessionConflict === null) return;
+    let cancelled = false;
+    void readDisk().then((disk) => {
+      if (cancelled) return;
+      setConflictDiskState({
+        forConflict: sessionConflict,
+        status:
+          disk === null
+            ? { kind: "failed" }
+            : { kind: "ready", disk: { contents: disk.contents, sha256: disk.sha256 } },
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionConflict, readDisk]);
 
   const handlePendingChange = useStableCallback(
     (path: string, pending: boolean, _sessionEpoch: number) => {
@@ -259,14 +272,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       pendingRef.current = pending;
       setPartialPending(pending);
       onPendingChange(path, pending);
-      if (pending) {
-        scheduleProbe();
-        return;
-      }
-      if (probeTimerRef.current !== null) {
-        clearTimeout(probeTimerRef.current);
-        probeTimerRef.current = null;
-      }
+      if (pending) return;
       const revision = readServerRevision(environmentId, cwd, relativePath);
       if (revision.sha256 !== null) baseShaRef.current = revision.sha256;
       lastCleanRef.current = {
@@ -329,7 +335,22 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       cached = { text, document: parseMarkdownDocument(text) };
       selectionDocRef.current = cached;
     }
-    const range = editorSelectionRange(editor, serializationRef.current, text);
+    // No serialization map exists before the first edit; derive it from the editor
+    // instead of falling back to a whole-document text search.
+    const serialization =
+      serializationRef.current ??
+      serializeMarkdownEditorContent(
+        baseDocument,
+        editor.getJSON().content ?? [],
+        editorContent.baseNodes,
+      );
+    serializationRef.current = serialization;
+    const range = markdownSourceRangeForEditorSelection(
+      editor.state.doc,
+      { from: selectionState.from, to: selectionState.to },
+      serialization,
+      text,
+    );
     if (range === null) {
       setSelection(null);
       onSelectionChange?.(null);
@@ -447,7 +468,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies a server-confirmed disk revision from the host query, which lives outside React.
   useEffect(() => {
-    if (conflict !== null || pendingRef.current) return;
+    if (sessionConflict !== null || pendingRef.current) return;
     const revision = readServerRevision(environmentId, cwd, relativePath);
     // A stale query answer still carries the save session's base digest; only a
     // different digest can be an external revision.
@@ -459,10 +480,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       guardBaseRef.current = next;
       markdownTextRef.current = revision.contents;
       setMarkdownText(revision.contents);
-      editor?.commands.setContent(
-        { type: "doc", content: [...buildMarkdownEditorContent(next).content] },
-        { emitUpdate: false },
-      );
+      resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);
       baseShaRef.current = revision.sha256;
       lastCleanRef.current = { contents: revision.contents, sha256: revision.sha256 };
       syncExternalCleanRevision(
@@ -478,29 +496,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     // The write was confirmed (or the disk already matched); adopt the new base.
     baseShaRef.current = revision.sha256;
     lastCleanRef.current = { contents: markdownText, sha256: revision.sha256 };
-  }, [contents, editor, environmentId, cwd, relativePath, conflict, markdownText]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- re-arms the stalled-save probe when write access returns while a draft is pending.
-  useEffect(() => {
-    if (writable && pendingRef.current) scheduleProbe();
-  }, [writable, scheduleProbe]);
-
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears the conflict-probe timer when the surface unmounts.
-  useEffect(
-    () => () => {
-      if (probeTimerRef.current !== null) clearTimeout(probeTimerRef.current);
-    },
-    [],
-  );
+  }, [contents, editor, environmentId, cwd, relativePath, sessionConflict, markdownText]);
 
   const toggleMode = () => {
     if (mode === "source") {
       const next = parseMarkdownDocument(markdownTextRef.current);
       setBaseDocument(next);
-      editor?.commands.setContent(
-        { type: "doc", content: [...buildMarkdownEditorContent(next).content] },
-        { emitUpdate: false },
-      );
+      resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);
       setMode("wysiwyg");
       return;
     }
@@ -562,12 +564,32 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
         .run();
   };
 
-  const handleAddSelectionToComposer = () => {
+  const handleAddSelectionToComposer = async () => {
     if (selection === null) return;
-    const revision = baseShaRef.current ?? sha256;
-    if (revision === null) {
+    // A selection is only meaningful against a confirmed revision. Flush first so the
+    // offsets, the frozen quote, and the digest all describe the same bytes.
+    if (pendingRef.current || sessionConflict !== null || guardWarning !== null) {
+      const outcome = await flushFileSaveSession(target);
+      if (outcome !== "saved") {
+        setNotice(m(msg("Save the document before adding this selection to the composer.")));
+        return;
+      }
+    }
+    const confirmed = getConfirmedFileRevision(target);
+    const contents = confirmed?.contents ?? null;
+    const revision = confirmed?.sha256 ?? null;
+    if (
+      contents === null ||
+      revision === null ||
+      contents !== markdownTextRef.current ||
+      contents.slice(selection.startOffset, selection.endOffset) !== selection.quote
+    ) {
       setNotice(
-        m(msg("The server did not return a document revision, so this selection cannot be added.")),
+        m(
+          msg(
+            "The saved document no longer matches this selection. Select the text again to add it.",
+          ),
+        ),
       );
       return;
     }
@@ -586,33 +608,44 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   };
 
   const adoptDisk = async () => {
-    if (conflict === null) return;
+    if (sessionConflict === null) return;
+    const disk = conflictDisk?.kind === "ready" ? conflictDisk.disk : null;
+    if (disk === null) return;
     clearProjectFileQueryData(environmentId, cwd, relativePath);
     setBlockedFileDraft(target, null);
-    const next = parseMarkdownDocument(conflict.diskContents);
+    const next = parseMarkdownDocument(disk.contents);
     setBaseDocument(next);
     guardBaseRef.current = next;
-    markdownTextRef.current = conflict.diskContents;
-    setMarkdownText(conflict.diskContents);
-    editor?.commands.setContent(
-      { type: "doc", content: [...buildMarkdownEditorContent(next).content] },
-      { emitUpdate: false },
-    );
-    baseShaRef.current = conflict.actualSha256;
-    lastCleanRef.current = { contents: conflict.diskContents, sha256: conflict.actualSha256 };
-    await resolveFileSaveConflict(target, "reload_disk");
-    setConflict(null);
+    markdownTextRef.current = disk.contents;
+    setMarkdownText(disk.contents);
+    resetMarkdownEditorContent(editor ?? null, buildMarkdownEditorContent(next).content);
+    baseShaRef.current = disk.sha256;
+    lastCleanRef.current = { contents: disk.contents, sha256: disk.sha256 };
+    const resolved = await resolveFileSaveConflict(target, "reload_disk");
+    if (!resolved) {
+      setNotice(m(msg("The document could not be reloaded from disk. Try again.")));
+      return;
+    }
     setSessionEpoch((epoch) => epoch + 1);
   };
 
   const keepLocal = async () => {
-    if (conflict === null) return;
+    if (sessionConflict === null) return;
     setProjectFileQueryData(environmentId, cwd, relativePath, markdownTextRef.current);
-    baseShaRef.current = conflict.actualSha256;
-    lastCleanRef.current = { contents: conflict.diskContents, sha256: conflict.actualSha256 };
-    await resolveFileSaveConflict(target, "keep_local");
-    setConflict(null);
-    setSessionEpoch((epoch) => epoch + 1);
+    const resolved = await resolveFileSaveConflict(target, "keep_local");
+    if (!resolved) {
+      // The write hit another disk revision. Keep the dialog open and refresh the
+      // version it is showing, rather than closing over a still-paused session.
+      const disk = await readDisk();
+      if (disk !== null) {
+        setConflictDiskState({ forConflict: sessionConflict, status: { kind: "ready", disk } });
+      }
+      return;
+    }
+    const confirmed = getConfirmedFileRevision(target);
+    const sha256 = confirmed?.sha256 ?? sessionConflict.actualSha256;
+    baseShaRef.current = sha256;
+    lastCleanRef.current = { contents: markdownTextRef.current, sha256 };
   };
 
   const saveCopy = async (copyPath: string): Promise<boolean> => {
@@ -622,7 +655,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       input: {
         cwd,
         relativePath: copyPath.trim(),
-        contents: conflict?.localContents ?? markdownTextRef.current,
+        contents: markdownTextRef.current,
         expectedSha256: null,
       },
     });
@@ -752,11 +785,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       </div>
       <FileRevisionConflictDialog
         key={relativePath}
-        open={conflict !== null}
+        open={sessionConflict !== null}
         filePath={relativePath}
-        baseContents={conflict?.baseContents ?? ""}
-        localContents={conflict?.localContents ?? ""}
-        diskContents={conflict?.diskContents ?? ""}
+        baseContents={sessionConflict?.baseContents ?? ""}
+        localContents={sessionConflict?.localContents ?? ""}
+        diskContents={conflictDisk?.kind === "ready" ? conflictDisk.disk.contents : ""}
+        notice={conflictDiskNotice(conflictDisk)}
+        adoptDisabled={conflictDisk?.kind !== "ready"}
         onAdoptDisk={adoptDisk}
         onKeepLocal={keepLocal}
         onSaveCopy={saveCopy}
@@ -786,36 +821,16 @@ function readServerRevision(
   };
 }
 
-function editorSelectionRange(
-  editor: Editor,
-  serialization: MarkdownEditorSerialization | null,
-  markdown: string,
-): { readonly start: number; readonly end: number } | null {
-  const selection = editor.state.selection;
-  if (selection.empty) return null;
-  const quote = editor.state.doc.textBetween(selection.from, selection.to, "\n");
-  if (quote.trim().length === 0) return null;
-
-  let index = 0;
-  let topLevelIndex = -1;
-  editor.state.doc.forEach((node, offset) => {
-    if (selection.from >= offset && selection.from <= offset + node.nodeSize) {
-      topLevelIndex = index;
-    }
-    index += 1;
-  });
-  const range = serialization?.blockRanges[topLevelIndex];
-  if (range === undefined) {
-    const search = markdown.indexOf(quote);
-    return search === -1 ? null : { start: search, end: search + quote.length };
+function conflictDiskNotice(state: ConflictDiskState | null): string | null {
+  if (state === null) return null;
+  switch (state.kind) {
+    case "loading":
+      return m(msg("Reading the disk version..."));
+    case "failed":
+      return m(msg("The disk version could not be read. Keep local or save a copy."));
+    case "ready":
+      return state.disk.sha256 === null ? m(msg("The file was deleted on disk.")) : null;
   }
-  const blockText = markdown.slice(range.start, range.end);
-  const within = blockText.indexOf(quote);
-  const start = within === -1 ? range.start : range.start + within;
-  return {
-    start,
-    end: Math.min(markdown.length, start + quote.length),
-  };
 }
 
 function filesFromTransfer(transfer: DataTransfer | null): File[] {

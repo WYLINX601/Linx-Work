@@ -177,6 +177,10 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   const [editor, setEditor] = useState<Editor | null>(null);
   const editorRef = useRef<Editor | null>(null);
   const latestSidecarRef = useRef<AnnotationSidecar | null>(null);
+  /** The newest in-memory sidecar, including edits queued behind an in-flight save. */
+  const sidecarRef = useRef<AnnotationSidecar | null>(null);
+  /** Writes stay closed until the baseline read settles; an empty list is not a baseline. */
+  const baselineLoadedRef = useRef(false);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const [annotationExtension] = useState(() =>
@@ -195,6 +199,8 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
         return;
       }
       latestSidecarRef.current = loaded.sidecar;
+      sidecarRef.current = loaded.sidecar;
+      baselineLoadedRef.current = true;
       setSidecar(loaded.sidecar);
       setStatus({ kind: "ready" });
     });
@@ -226,6 +232,8 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
         };
 
   const persist = (next: AnnotationSidecar) => {
+    if (!baselineLoadedRef.current) return;
+    sidecarRef.current = next;
     latestSidecarRef.current = next;
     setSidecar(next);
     saveQueueRef.current = saveQueueRef.current.then(async () => {
@@ -241,17 +249,23 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
         }
         return;
       }
-      if (latestSidecarRef.current === null) setSidecar(result.sidecar);
+      if (latestSidecarRef.current === null) {
+        sidecarRef.current = result.sidecar;
+        setSidecar(result.sidecar);
+      }
     });
   };
 
   const updateAnnotations = (annotations: ReadonlyArray<AnnotationRecord>) => {
+    if (!baselineLoadedRef.current) return;
     persist({
       version: ANNOTATION_SIDECAR_VERSION,
       documentPath: handle.documentPath,
       annotations: [...annotations],
     });
   };
+
+  const currentAnnotations = () => sidecarRef.current?.annotations ?? [];
 
   const createAnnotation = ({
     body,
@@ -275,18 +289,16 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       updatedAt: now,
     };
     void handle.ensureLinxIgnoreFile();
-    updateAnnotations([...(sidecar?.annotations ?? []), annotation]);
+    updateAnnotations([...currentAnnotations(), annotation]);
   };
 
   const deleteAnnotation = (annotationId: string) => {
-    updateAnnotations(
-      (sidecar?.annotations ?? []).filter((annotation) => annotation.id !== annotationId),
-    );
+    updateAnnotations(currentAnnotations().filter((annotation) => annotation.id !== annotationId));
     if (selectedId === annotationId) setSelectedId(null);
   };
 
   const reanchor = (annotationId: string, target: AnnotationRailSelection) => {
-    const annotation = sidecar?.annotations.find((entry) => entry.id === annotationId);
+    const annotation = currentAnnotations().find((entry) => entry.id === annotationId);
     if (annotation === undefined) return;
     try {
       const next = reanchorAnnotation(
@@ -297,7 +309,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
         new Date().toISOString(),
       );
       updateAnnotations(
-        (sidecar?.annotations ?? []).map((entry) => (entry.id === annotationId ? next : entry)),
+        currentAnnotations().map((entry) => (entry.id === annotationId ? next : entry)),
       );
     } catch {
       return;
@@ -316,6 +328,7 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       }
       if (result.action === "save_copy") return;
       latestSidecarRef.current = result.sidecar;
+      sidecarRef.current = result.sidecar;
       setSidecar(result.sidecar);
       setStatus({ kind: "ready" });
     });

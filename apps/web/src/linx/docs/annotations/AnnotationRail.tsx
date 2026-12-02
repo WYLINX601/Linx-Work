@@ -115,10 +115,13 @@ export function AnnotationRail({
   const anchored = items.filter((item) => item.resolution.state === "anchored");
   const unresolved = items.filter((item) => item.resolution.state !== "anchored");
   const trimmedDraft = draft.trim();
-  const canCreate = selection != null && onCreate !== undefined && trimmedDraft.length > 0;
+  // Until the loaded baseline arrives, the host's annotation list is empty or unknown;
+  // letting a write through here would replace the existing sidecar with that empty list.
+  const ready = status.kind === "ready";
+  const canCreate = ready && selection != null && onCreate !== undefined && trimmedDraft.length > 0;
 
   const create = () => {
-    if (!canCreate || onCreate === undefined || selection == null) return;
+    if (!ready || !canCreate || onCreate === undefined || selection == null) return;
     onCreate({ body: trimmedDraft, selection });
     setDraft("");
   };
@@ -271,6 +274,7 @@ export function AnnotationRail({
                     size="compact"
                     variant="ghost-destructive"
                     aria-label={m(msg("Delete annotation"))}
+                    disabled={!ready}
                     onClick={() => onDelete(item.annotation.id)}
                   >
                     {m(msg("Delete"))}
@@ -304,6 +308,7 @@ export function AnnotationRail({
                           type="button"
                           size="compact"
                           variant="outline"
+                          disabled={!ready}
                           onClick={() =>
                             onReanchor?.(
                               item.annotation.id,
@@ -325,7 +330,7 @@ export function AnnotationRail({
                       type="button"
                       size="compact"
                       variant="outline"
-                      disabled={selection == null || onReanchor === undefined}
+                      disabled={!ready || selection == null || onReanchor === undefined}
                       onClick={() => {
                         if (selection != null) onReanchor?.(item.annotation.id, selection);
                       }}
@@ -341,6 +346,7 @@ export function AnnotationRail({
                       size="compact"
                       variant="ghost-destructive"
                       aria-label={m(msg("Delete annotation"))}
+                      disabled={!ready}
                       onClick={() => onDelete(item.annotation.id)}
                     >
                       {m(msg("Delete"))}

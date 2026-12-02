@@ -95,6 +95,37 @@ describe("repairProtectedRanges", () => {
     expect(guardProtectedRanges(base(), repaired.text)).toBe(true);
   });
 
+  it("keeps edits written after a block whose END marker was deleted", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const current = source
+      .replace("<!-- AGENTS:END -->\n", "")
+      .replace("以上约定由维护者管理。", "用户新增的一行。\n\n以上约定已更新。");
+    const repaired = repairProtectedRanges(base(), current);
+
+    expect(repaired.repaired).toEqual(["AGENTS"]);
+    expect(repaired.unresolved).toEqual([]);
+    expect(repaired.text).toContain("用户新增的一行。");
+    expect(repaired.text).toContain("以上约定已更新。");
+    // The restored END marker owns its line; it must not merge with the next line.
+    expect(repaired.text).toContain("<!-- AGENTS:END -->\n");
+    expect(repaired.text).not.toContain("<!-- AGENTS:END -->用户新增");
+    expect(guardProtectedRanges(base(), repaired.text)).toBe(true);
+  });
+
+  it("reports an unrecoverable tail instead of replacing later edits", () => {
+    const source = markdownSample("agents-controlled").markdown;
+    const current = source
+      .replace("<!-- AGENTS:END -->\n", "")
+      .replace("- 使用中文回复", "- 已改写的行")
+      .replace("- 修改前先读 `AGENTS.md`", "- 另一处改写");
+
+    const repaired = repairProtectedRanges(base(), current);
+
+    expect(repaired.repaired).toEqual([]);
+    expect(repaired.unresolved).toEqual(["AGENTS"]);
+    expect(repaired.text).toBe(current);
+  });
+
   it("leaves an unrecoverable block untouched and reports it", () => {
     const source = markdownSample("agents-controlled").markdown;
     const current = source

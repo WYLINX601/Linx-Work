@@ -241,6 +241,7 @@ export function serializeMarkdownEditor(
   doc: MarkdownSourceDocument,
   snapshots: ReadonlyArray<MarkdownEditorBlockSnapshot>,
 ): MarkdownEditorSerialization {
+  validateReadonlyEditorBlocks(doc, snapshots);
   const byId = new Map(doc.blocks.map((block) => [block.id, block]));
   const present = new Set<string>();
   const emittedText: string[] = [];
@@ -264,19 +265,37 @@ export function serializeMarkdownEditor(
     }
   }
 
-  for (const block of doc.blocks) {
-    if (present.has(block.id)) continue;
-    let start = block.start;
-    let end = block.end;
-    const next = doc.blocks[block.index + 1];
-    const previous = doc.blocks[block.index - 1];
+  // Consecutive removed blocks become one deletion run: two block-size splices that meet
+  // inside the same separator would otherwise overlap and abort the save.
+  let missingRun: SourceBlock[] = [];
+  const flushMissingRun = () => {
+    if (missingRun.length === 0) return;
+    const first = missingRun[0];
+    const last = missingRun[missingRun.length - 1];
+    if (first === undefined || last === undefined) {
+      missingRun = [];
+      return;
+    }
+    let start = first.start;
+    let end = last.end;
+    const next = doc.blocks[last.index + 1];
+    const previous = doc.blocks[first.index - 1];
     if (next !== undefined) {
       end = next.start;
     } else if (previous !== undefined) {
       start = previous.end;
     }
     operations.push({ start, end, text: "" });
+    missingRun = [];
+  };
+  for (const block of doc.blocks) {
+    if (!present.has(block.id)) {
+      missingRun.push(block);
+      continue;
+    }
+    flushMissingRun();
   }
+  flushMissingRun();
 
   // New blocks attach after the nearest preceding original block, so their
   // position survives edits to other blocks.
@@ -332,6 +351,39 @@ export function serializeMarkdownEditor(
   }
 
   return { markdown: `${doc.bom ? "﻿" : ""}${output}`, blockRanges };
+}
+
+/**
+ * The editor may not drop, clone, or reorder a block it is not allowed to edit. Those blocks
+ * serialize from their original bytes, so a missing one becomes a deletion splice and a
+ * duplicate silently collides; both would corrupt the source. Refuse the patch instead.
+ */
+function validateReadonlyEditorBlocks(
+  doc: MarkdownSourceDocument,
+  snapshots: ReadonlyArray<MarkdownEditorBlockSnapshot>,
+): void {
+  const readonlyRank = new Map<string, number>();
+  for (const block of doc.blocks) {
+    if (!block.editable) readonlyRank.set(block.id, readonlyRank.size);
+  }
+  if (readonlyRank.size === 0) return;
+
+  const byId = new Map(doc.blocks.map((block) => [block.id, block]));
+  const seen = new Set<string>();
+  let lastRank = -1;
+  for (const snapshot of snapshots) {
+    if (snapshot.blockId === null) continue;
+    const block = byId.get(snapshot.blockId);
+    if (block === undefined) continue;
+    const rank = readonlyRank.get(block.id);
+    if (rank === undefined) continue;
+    if (seen.has(block.id) || rank < lastRank) throw new ReadonlyMarkdownBlockError(block.id);
+    seen.add(block.id);
+    lastRank = rank;
+  }
+  for (const blockId of readonlyRank.keys()) {
+    if (!seen.has(blockId)) throw new ReadonlyMarkdownBlockError(blockId);
+  }
 }
 
 function withDocumentNewline(doc: MarkdownSourceDocument, text: string): string {

@@ -87,7 +87,8 @@ export type AnnotationSidecarSaveFailureReason =
   | AnnotationSidecarFailureReason
   | "read_failed"
   | "write_failed"
-  | "missing_revision";
+  | "missing_revision"
+  | "baseline_unloaded";
 
 export type AnnotationSidecarLoadResult =
   | {
@@ -267,6 +268,15 @@ export function createAnnotationSidecarStore(
         if (revision.tag === "unloaded") {
           const loaded = await load();
           if (!loaded.ok) return failure(loaded.reason, loaded.message);
+          // A sidecar that exists on disk already has a baseline this caller never read.
+          // Adopting its digest to write the caller's list would erase those annotations;
+          // the host loads the rail before enabling any write, so refuse instead.
+          if (loaded.status === "present") {
+            return failure(
+              "baseline_unloaded",
+              "The annotation sidecar was loaded from disk; reload it before saving.",
+            );
+          }
         }
         if (revision.tag !== "known") {
           return failure(

@@ -107,7 +107,7 @@ export function repairProtectedRanges(
   const unresolved: string[] = [];
 
   for (const violation of violations) {
-    const replacement = repairReplacement(base, currentText, violation);
+    const replacement = repairReplacement(currentText, violation);
     if (replacement === null) {
       unresolved.push(violation.name);
       continue;
@@ -143,11 +143,22 @@ export function repairProtectedRanges(
     cursor = replacement.end;
   }
   text += currentText.slice(cursor);
+
+  // Never hand the editor a "restored" source that still contains a damaged range: a
+  // boundary that was joined to the next line would otherwise pass into the save.
+  const verification = evaluateProtectedRanges(base, text);
+  if (!verification.ok) {
+    const stillDamaged = new Set(verification.violations.map((violation) => violation.name));
+    return {
+      text,
+      repaired: repaired.filter((name) => !stillDamaged.has(name)),
+      unresolved: [...new Set([...unresolved, ...stillDamaged])],
+    };
+  }
   return { text, repaired, unresolved };
 }
 
 function repairReplacement(
-  base: MarkdownSourceDocument,
   currentText: string,
   violation: MarkdownProtectedViolation,
 ): Replacement | null {
@@ -171,15 +182,9 @@ function repairReplacement(
     if (closing !== null) {
       return { start: opening.start, end: closing.end, text: violation.baseRaw };
     }
-    // The END marker is gone. Everything up to the first surviving line that
-    // followed the block in the base revision is the damaged span.
-    const anchor = firstSurvivingLineAfter(base, violation.baseEnd, currentText, opening.end);
-    if (anchor !== null) {
-      return { start: opening.start, end: anchor, text: violation.baseRaw };
-    }
-    // The following line may also have been freshly written. Ending the repair
-    // at the block's last surviving inner line still restores the block and
-    // leaves everything after it alone.
+    // The END marker is gone. End the repair at the last surviving inner line that
+    // provably belongs to this block: everything after it, including lines the user
+    // wrote after the block, stays untouched.
     const inner = lastInnerLineAfter(violation.baseRaw, currentText, opening.end);
     if (inner !== null) {
       return { start: opening.start, end: inner, text: violation.baseRaw };
@@ -245,8 +250,9 @@ function findMarkerLine(
 }
 
 /**
- * The last inner line of the base block that still survives after the opening
- * marker. Returns the line end, so a repair can replace the block up to it.
+ * The last inner line of the base block, which must survive for a repair to
+ * replace the damaged tail without swallowing text written after the block.
+ * Returns the line end so the repair keeps the newline that follows it.
  */
 function lastInnerLineAfter(baseRaw: string, currentText: string, after: number): number | null {
   const lines = baseRaw.split(/\r?\n/u);
@@ -254,38 +260,7 @@ function lastInnerLineAfter(baseRaw: string, currentText: string, after: number)
     const line = lines[index]?.trim() ?? "";
     if (line.length === 0) continue;
     const found = currentText.indexOf(line, after);
-    if (found === -1) continue;
-    return found + line.length;
-  }
-  return null;
-}
-
-/**
- * The first non-empty line after the base block that still appears verbatim in
- * the current source. It bounds a repair when the END marker was destroyed.
- */
-function firstSurvivingLineAfter(
-  base: MarkdownSourceDocument,
-  baseEnd: number,
-  currentText: string,
-  searchFrom: number,
-): number | null {
-  const tail = base.text.slice(baseEnd);
-  const lines = tail.split(/\r?\n/u);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) continue;
-    const index = currentText.indexOf(trimmed, searchFrom);
-    if (index === -1) continue;
-    // Trim leading whitespace so the restored block keeps its own boundary.
-    let start = index;
-    while (
-      start > searchFrom &&
-      (currentText[start - 1] === " " || currentText[start - 1] === "\t")
-    ) {
-      start -= 1;
-    }
-    return start;
+    return found === -1 ? null : found + line.length;
   }
   return null;
 }

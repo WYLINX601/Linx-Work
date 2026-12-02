@@ -156,7 +156,9 @@ function stripTaskChecked(node: JSONContent): JSONContent {
 
 /**
  * A checkbox click edits one character through the shared helper, so the
- * surrounding list bytes and its indentation never move.
+ * surrounding list bytes and its indentation never move. The offset comes from
+ * the parsed list item itself, never from the order `[x]` appears in the raw
+ * text: an item whose body contains a literal `[x]` must not shift the index.
  */
 function toggledTaskBlockText(
   document: MarkdownDocument,
@@ -164,11 +166,47 @@ function toggledTaskBlockText(
   index: number,
   checked: boolean,
 ): string | null {
-  const matches = [...block.raw.matchAll(/\[[ xX]\]/gu)];
-  const match = matches[index];
-  if (match === undefined || match.index === undefined) return null;
-  const updated = setMarkdownTaskChecked(document.text, block.start + match.index, checked);
+  const marker = taskMarkerOffsets(block, document.text)[index];
+  if (marker === undefined) return null;
+  const updated = setMarkdownTaskChecked(document.text, marker.offset, checked);
   return updated.slice(block.start, block.end);
+}
+
+interface TaskMarkerOffset {
+  /** Absolute offset of the `[ ` group inside the document text. */
+  readonly offset: number;
+  readonly checked: boolean;
+}
+
+function taskMarkerOffsets(block: SourceBlock, text: string): TaskMarkerOffset[] {
+  const markers: TaskMarkerOffset[] = [];
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    const candidate = node as {
+      readonly type?: string;
+      readonly checked?: unknown;
+      readonly position?: { readonly start?: { readonly offset?: number } };
+      readonly children?: ReadonlyArray<unknown>;
+    };
+    if (
+      candidate.type === "listItem" &&
+      typeof candidate.checked === "boolean" &&
+      typeof candidate.position?.start?.offset === "number"
+    ) {
+      const start = candidate.position.start.offset;
+      const marker = /^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+(\[[ xX]\])/u.exec(text.slice(start));
+      const group = marker?.[1];
+      if (marker !== null && group !== undefined) {
+        markers.push({
+          offset: start + marker[0].length - group.length,
+          checked: candidate.checked,
+        });
+      }
+    }
+    for (const child of candidate.children ?? []) visit(child);
+  };
+  if (block.ast !== null) visit(block.ast);
+  return markers;
 }
 
 /** Serializes one top-level editor node back to Markdown. */
@@ -598,8 +636,18 @@ function tableCellNode(
   return {
     type: "linxTableCell",
     attrs: { align: align[columnIndex] ?? null },
-    content: inlineContent(cell.children, block),
+    content: inlineContent(cell.children, block).map((node) =>
+      isTableCellLineBreak(node) ? { type: "hardBreak" } : node,
+    ),
   };
+}
+
+/**
+ * GFM has no physical line break inside a cell, so an editor line break round-trips as
+ * `<br>`: the parser restores it and the serializer writes it back without splitting the row.
+ */
+function isTableCellLineBreak(node: JSONContent): boolean {
+  return node.type === "text" && node.marks === undefined && /^<br\s*\/?>$/iu.test(node.text ?? "");
 }
 
 function normalizeAlign(
@@ -833,7 +881,7 @@ function cellTexts(row: JSONContent | undefined, columnCount: number): string[] 
   const cells = row?.content ?? [];
   return Array.from({ length: columnCount }, (_, index) => {
     const cell = cells[index];
-    return serializeInline(cell?.content ?? []).replace(/(?<!\\)\|/gu, "\\|");
+    return serializeInline(cell?.content ?? [], { tableCell: true }).replace(/(?<!\\)\|/gu, "\\|");
   });
 }
 
@@ -883,20 +931,28 @@ function singleCellChange(
   return {
     row: changed.row,
     column: changed.column,
-    text: serializeInline(cell?.content ?? []),
+    text: serializeInline(cell?.content ?? [], { tableCell: true }),
   };
 }
 
-function serializeInline(nodes: ReadonlyArray<JSONContent>): string {
-  return nodes.map((node) => serializeInlineNode(node)).join("");
+interface InlineSerializationOptions {
+  /** A cell is one physical table line, so `hardBreak` must not write a real newline. */
+  readonly tableCell?: boolean;
 }
 
-function serializeInlineNode(node: JSONContent): string {
+function serializeInline(
+  nodes: ReadonlyArray<JSONContent>,
+  options: InlineSerializationOptions = {},
+): string {
+  return nodes.map((node) => serializeInlineNode(node, options)).join("");
+}
+
+function serializeInlineNode(node: JSONContent, options: InlineSerializationOptions): string {
   switch (node.type) {
     case "text":
       return applyMarks(escapeMarkdownText(node.text ?? ""), node.marks ?? []);
     case "hardBreak":
-      return "\\\n";
+      return options.tableCell === true ? "<br>" : "\\\n";
     case "wikiLink":
       return typeof node.attrs?.raw === "string"
         ? node.attrs.raw
@@ -914,7 +970,7 @@ function serializeInlineNode(node: JSONContent): string {
       return `![${alt}](${src}${title})`;
     }
     default:
-      if (node.content !== undefined) return serializeInline(node.content);
+      if (node.content !== undefined) return serializeInline(node.content, options);
       return node.text ?? "";
   }
 }
@@ -934,6 +990,52 @@ function applyMarks(text: string, marks: ReadonlyArray<JSONContent>): string {
     output = `[${output}](${href}${title})`;
   }
   return output;
+}
+
+export interface MarkdownInlineSourceOffsets {
+  /** The exact Markdown this inline node serializes to. */
+  readonly source: string;
+  /** Offset of the first plain character inside `source` (after opening marks). */
+  readonly textStart: number;
+  /** Offset just past the last plain character, before closing marks. */
+  readonly textEnd: number;
+}
+
+/**
+ * Maps a Tiptap inline node to its Markdown spelling and to the offset of its
+ * editable text inside that spelling. Used to bind editor selections to source
+ * ranges without a global text search.
+ */
+export function markdownInlineSourceOffsets(node: JSONContent): MarkdownInlineSourceOffsets {
+  const source = serializeInlineNode(node, {});
+  if (node.type !== "text") return { source, textStart: 0, textEnd: source.length };
+  const text = escapeMarkdownText(node.text ?? "");
+  const textStart = markdownOpenLength(node, text);
+  return { source, textStart, textEnd: textStart + text.length };
+}
+
+/** Length of the escaped Markdown for the first `plainLength` characters of `text`. */
+export function markdownInlineTextPrefixLength(text: string, plainLength: number): number {
+  const end = Math.max(0, Math.min(plainLength, text.length));
+  return escapeMarkdownText(text.slice(0, end)).length;
+}
+
+/** Opening wrapper length, in the same order `applyMarks` nests them. */
+function markdownOpenLength(node: JSONContent, escapedText: string): number {
+  const marks = node.marks ?? [];
+  const has = (type: string) => marks.some((mark) => mark.type === type);
+  let length = 0;
+  if (has("link")) length += 1; // [
+  if (has("bold")) length += 2;
+  if (has("italic")) length += 1;
+  if (has("strike")) length += 2;
+  if (has("highlight")) length += 2;
+  if (has("code")) {
+    const longest = Math.max(0, ...(escapedText.match(/`+/gu) ?? []).map((run) => run.length));
+    length += longest + 1;
+    if (escapedText.startsWith("`") || escapedText.endsWith("`")) length += 1;
+  }
+  return length;
 }
 
 function wrapCode(text: string): string {
