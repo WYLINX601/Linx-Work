@@ -137,11 +137,16 @@ function taskToggleChanges(
 
 function collectTaskChecks(node: JSONContent): boolean[] {
   const checks: boolean[] = [];
-  if (node.type === "taskItem" && node.attrs?.taskMarker !== false) {
+  if (node.type === "taskItem" && !isPlainTaskMarker(node.attrs?.taskMarker)) {
     checks.push(node.attrs?.checked === true);
   }
   for (const child of node.content ?? []) checks.push(...collectTaskChecks(child));
   return checks;
+}
+
+/** A plain item inside a mixed task list: no checkbox, no `[ ]` in the source. */
+function isPlainTaskMarker(value: unknown): boolean {
+  return value === false || value === null;
 }
 
 function stripTaskChecked(node: JSONContent): JSONContent {
@@ -585,12 +590,26 @@ function listItemNode(
     if (children.length === 0) children.push({ type: "paragraph" });
     return {
       type: "taskItem",
-      attrs: { checked, taskMarker: isTaskItem(item) },
+      attrs: {
+        checked,
+        taskMarker: isTaskItem(item) ? true : null,
+        sourceMarker: sourceListItemMarker(item, source),
+      },
       content: children,
     };
   }
   if (children[0]?.type !== "paragraph") children.unshift({ type: "paragraph" });
   return { type: "listItem", content: children };
+}
+
+/** The exact delimiter this item used (`*`, `-`, `+`, `1.`, ...), before any edit. */
+function sourceListItemMarker(item: ListItem, source: MarkdownSourceDocument): string | null {
+  const offset = item.position?.start?.offset;
+  if (typeof offset !== "number") return null;
+  const lineEnd = source.text.indexOf("\n", offset);
+  const line = source.text.slice(offset, lineEnd === -1 ? source.text.length : lineEnd);
+  const match = /^([-+*]|\d{1,9}[.)])(?=\s|$)/u.exec(line);
+  return match?.[1] ?? null;
 }
 
 function codeNode(node: Code, block: SourceBlock): JSONContent {
@@ -820,14 +839,22 @@ function serializeTaskList(node: JSONContent, block: SourceBlock | undefined): s
   const delimiter = hint !== undefined && hint.ordered ? hint.marker.slice(-1) : ".";
   return (node.content ?? [])
     .map((item, index) => {
-      // A plain item inside a mixed list keeps its bullet instead of gaining a checkbox.
-      if (item.attrs?.taskMarker === false) {
-        const marker = hint?.ordered === true ? `${startValue + index}${delimiter}` : bulletMarker;
+      // Every item, plain or task, keeps the marker it had in the source. A
+      // whole-list rewrite must stay one list and stay ordered when it was.
+      const fallback = hint?.ordered === true ? `${startValue + index}${delimiter}` : bulletMarker;
+      const marker = originalTaskItemMarker(item) ?? fallback;
+      if (isPlainTaskMarker(item.attrs?.taskMarker)) {
         return serializeListItem(item, marker);
       }
-      return serializeListItem(item, item.attrs?.checked === true ? "- [x]" : "- [ ]");
+      return serializeListItem(item, `${marker} [${item.attrs?.checked === true ? "x" : " "}]`);
     })
     .join("\n");
+}
+
+function originalTaskItemMarker(item: JSONContent): string | null {
+  const marker = item.attrs?.sourceMarker;
+  if (typeof marker !== "string") return null;
+  return /^(?:[-+*]|\d{1,9}[.)])$/u.test(marker) ? marker : null;
 }
 
 function serializeListItem(item: JSONContent, marker: string): string {

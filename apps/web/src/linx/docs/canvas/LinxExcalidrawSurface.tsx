@@ -266,8 +266,11 @@ export function LinxExcalidrawSurface({
       writeBlockedRef.current = true;
       setWriteBlocked(true);
       // The oversized draft lives only in the editor; tab close and page unload
-      // must still see it until a later edit fits the write ceiling.
-      setBlockedFileDraft({ environmentId, cwd, relativePath }, serialized);
+      // must still see it until a later edit fits the write ceiling. It is
+      // discarded when this surface unmounts, so the exit prompt says so.
+      setBlockedFileDraft({ environmentId, cwd, relativePath }, serialized, {
+        discardOnExit: true,
+      });
       return;
     }
     writeBlockedRef.current = false;
@@ -292,7 +295,9 @@ export function LinxExcalidrawSurface({
     const contentsChanged = contents !== lastContentsRef.current;
     const revisionChanged = revision !== null && revision !== baseShaRef.current;
     if (!contentsChanged && !revisionChanged) return;
-    if (pendingRef.current) {
+    if (pendingRef.current || writeBlockedRef.current) {
+      // A save in flight or an oversized local draft owns the scene; an external
+      // read must not replace changes that are still only in this editor.
       lastContentsRef.current = contents;
       return;
     }

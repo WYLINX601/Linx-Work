@@ -176,12 +176,43 @@ export function visibleTextRanges(source: string): TextRange[] {
       ranges.push({ start, end });
       return;
     }
+    if (candidate.type === "code" && typeof start === "number" && typeof end === "number") {
+      // The editor renders a code block's body, not its fence lines; a selection
+      // inside the block must search the body bytes rather than the whole node.
+      const body = fencedCodeBodyRange(source, start, end);
+      if (body !== null) ranges.push(body);
+      return;
+    }
     for (const child of candidate.children ?? []) visit(child);
   };
   for (const block of parseMarkdownSource(source).blocks) {
     if (block.ast !== null) visit(block.ast);
   }
   return ranges;
+}
+
+/** The body bytes of a fenced code node, excluding its opening and closing fences. */
+function fencedCodeBodyRange(source: string, start: number, end: number): TextRange | null {
+  const raw = source.slice(start, end);
+  const firstNewline = raw.indexOf("\n");
+  if (firstNewline === -1) return null;
+  const opening = raw.slice(0, firstNewline).replace(/\r$/u, "");
+  const openingMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(opening);
+  const marker = openingMatch?.[1];
+  if (!marker) return null;
+  if (marker[0] === "`" && (openingMatch[2] ?? "").includes("`")) return null;
+
+  const lastNewline = raw.lastIndexOf("\n");
+  if (lastNewline <= firstNewline) return null;
+  const closing = raw.slice(lastNewline + 1).replace(/\r$/u, "");
+  const closingMatch = /^ {0,3}(`{3,}|~{3,})\s*$/u.exec(closing);
+  const closes =
+    closingMatch?.[1] !== undefined &&
+    closingMatch[1][0] === marker[0] &&
+    closingMatch[1].length >= marker.length;
+  const bodyEnd = closes ? start + lastNewline : end;
+  const bodyStart = start + firstNewline + 1;
+  return bodyEnd > bodyStart ? { start: bodyStart, end: bodyEnd } : null;
 }
 
 /** How many times `quote` starts inside visible text before `beforeOffset`. */
@@ -200,7 +231,10 @@ export function visibleTextOrdinalBefore(
       const index = source.indexOf(quote, from);
       if (index === -1 || index + quote.length > range.end || index >= beforeOffset) break;
       count += 1;
-      from = index + quote.length;
+      // Overlapping occurrences: the editor side advances one character at a
+      // time, so a repeated character run ("aaaa" quoting "aa") must count the
+      // same way on both sides or the highlight lands on the wrong pair.
+      from = index + 1;
     }
   }
   return count;

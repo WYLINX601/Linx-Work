@@ -300,15 +300,28 @@ export function normalizeRawSourceLineEndings(base: MarkdownSourceDocument, raw:
   const lf = raw.replace(/\r\n?/gu, "\n");
   const newline = base.newline === "crlf" ? "\r\n" : "\n";
   const replacements: Array<{ start: number; end: number; text: string }> = [];
-  let searchFrom = 0;
+  // Locate real controlled blocks in the normalized text with the scanner.
+  // A plain byte search would also match an identical sample inside a code
+  // fence or prose and rewrite those bytes with the block's CRLF endings.
+  const currentRanges = scanProtectedRanges(lf);
+  let searchIndex = 0;
   for (const range of scanProtectedRanges(base.text)) {
     const baseRaw = base.text.slice(range.start, range.end);
     const baseLf = baseRaw.replace(/\r\n?/gu, "\n");
     if (baseLf.length === 0) continue;
-    const index = lf.indexOf(baseLf, searchFrom);
+    const index = currentRanges.findIndex(
+      (candidate, candidateIndex) =>
+        candidateIndex >= searchIndex &&
+        candidate.name === range.name &&
+        candidate.status === range.status,
+    );
     if (index === -1) continue;
-    replacements.push({ start: index, end: index + baseLf.length, text: baseRaw });
-    searchFrom = index + baseLf.length;
+    searchIndex = index + 1;
+    const current = currentRanges[index];
+    // A user edit inside the block reaches the protected-block guard; the
+    // normalizer leaves those bytes alone instead of fabricating a match.
+    if (current === undefined || lf.slice(current.start, current.end) !== baseLf) continue;
+    replacements.push({ start: current.start, end: current.end, text: baseRaw });
   }
 
   let output = "";

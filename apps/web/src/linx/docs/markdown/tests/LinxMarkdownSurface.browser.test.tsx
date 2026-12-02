@@ -670,6 +670,52 @@ it("adopts an external clean revision and re-acquires the save session", async (
   expect(mocks.changeFileSaveSession).not.toHaveBeenCalled();
 });
 
+it("keeps a blocked draft off an external revision and restores it against the old base", async () => {
+  const source = "# 标题\n\n<!-- AGENTS:START -->\n- 原内容\n<!-- AGENTS:END -->\n";
+  const externalRevision = "a".repeat(64);
+  serveRevision(source, REVISION);
+  const { screen } = await mountEditor(source);
+  await userEvent.click(screen.getByRole("button", { name: "</>" }));
+  const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
+  await userEvent.click(textarea);
+
+  const protectedOffset = source.indexOf("- 原内容") + 2;
+  await act(() => {
+    textarea.setSelectionRange(protectedOffset, protectedOffset);
+  });
+  await cdp().send("Input.insertText", { text: "已改写" });
+  await expect.element(screen.getByTestId("linx-markdown-protected-warning")).toBeVisible();
+  expect(textarea.value).toContain("已改写");
+
+  mocks.syncExternalCleanRevision.mockClear();
+  mocks.changeFileSaveSession.mockClear();
+  const external = source.replace("- 原内容", "- 外部新内容");
+  serveRevision(external, externalRevision);
+  await act(async () => {
+    await screen.rerender(
+      <LinxMarkdownSurface
+        {...baseProps(source)}
+        contents={external}
+        documentSha256={externalRevision}
+      />,
+    );
+  });
+  await act(async () => {});
+
+  // The blocked draft owns the visible text and the session base. Adopting the
+  // external revision here would pair the old draft with a digest it never saw.
+  expect(mocks.syncExternalCleanRevision).not.toHaveBeenCalled();
+  expect(textarea.value).toContain("已改写");
+  expect(textarea.value).not.toContain("外部新内容");
+
+  await userEvent.click(screen.getByTestId("linx-markdown-restore-protected"));
+  await vi.waitFor(() => expect(mocks.changeFileSaveSession).toHaveBeenCalled());
+  const restored = mocks.changeFileSaveSession.mock.calls.at(-1)?.[1] as string;
+  expect(restored).toContain("- 原内容");
+  expect(restored).not.toContain("- 外部新内容");
+  expect(restored).not.toContain("已改写");
+});
+
 it("revalidates a reopened draft when the server-confirmed read arrives late", async () => {
   const lateRevision = "d".repeat(64);
   const confirmed = "# 标题\n\n<!-- AGENTS:START -->\n- 原内容\n<!-- AGENTS:END -->\n\n正文。\n";
@@ -931,6 +977,19 @@ it("keeps list markers across repeated checkbox clicks", async () => {
     expect(lastSavedMarkdown()).toBe("* [x] 第一项\n* [x] 第二项\n* [ ] 第三项\n"),
   );
   expect(lastSavedMarkdown()).not.toContain("- [");
+});
+
+it("renders no checkbox for a plain item in a mixed task list", async () => {
+  const source = ["* plain", "* [ ] 任务一", "* [ ] 任务二", ""].join("\n");
+  serveRevision(source, REVISION);
+  await using mounted = await mountEditor(source);
+  const { screen } = mounted;
+
+  const boxes = screen.container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  expect(boxes).toHaveLength(2);
+  const firstItem = screen.container.querySelector("li");
+  expect(firstItem?.querySelector('input[type="checkbox"]')).toBeNull();
+  expect(firstItem?.textContent).toContain("plain");
 });
 
 it("saves a paragraph pasted from another document with an external block id", async () => {

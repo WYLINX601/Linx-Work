@@ -3,6 +3,10 @@
  * Markers count only on their own line and fenced code is skipped, so example
  * markers inside documentation never become protected ranges.
  */
+import type { Root } from "mdast";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
+
 export type MarkdownProtectedRangeStatus = "protected" | "opaque";
 
 export interface MarkdownProtectedRange {
@@ -12,8 +16,7 @@ export interface MarkdownProtectedRange {
   readonly end: number;
 }
 
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/u;
+const MARKDOWN_PROCESSOR = unified().use(remarkParse);
 const CONTROLLED_MARKER = /^ {0,3}<!--\s*([A-Za-z][A-Za-z0-9_.-]*)\s*:(START|END)\s*-->\s*$/u;
 
 interface SourceLine {
@@ -52,40 +55,59 @@ function sourceLines(text: string): SourceLine[] {
   return lines;
 }
 
-function fenceOpening(line: string): { readonly char: "`" | "~"; readonly length: number } | null {
-  const match = FENCE_OPEN.exec(line);
-  if (!match?.[1]) return null;
-  const fence = match[1];
-  const info = match[2] ?? "";
-  // CommonMark forbids backticks in a backtick fence's info string.
-  if (fence[0] === "`" && info.includes("`")) return null;
-  return { char: fence[0] === "~" ? "~" : "`", length: fence.length };
+interface PositionedNode {
+  readonly type?: string;
+  readonly position?: {
+    readonly start?: { readonly line?: number };
+    readonly end?: { readonly line?: number };
+  };
+  readonly children?: ReadonlyArray<PositionedNode>;
 }
 
-function closesFence(line: string, fence: { readonly char: "`" | "~"; readonly length: number }) {
-  const match = FENCE_CLOSE.exec(line);
-  if (!match?.[1] || match[1][0] !== fence.char) return false;
-  return match[1].length >= fence.length;
+const ANY_FENCE = /^ {0,3}(`{3,}|~{3,})/mu;
+
+/**
+ * The 1-based lines the CommonMark parser assigns to code blocks. A lexical
+ * fence flag mis-handles a fence inside a list: the code block ends with the
+ * list item, so later top-level markers stay outside it.
+ */
+function codeBlockLineNumbers(text: string): ReadonlySet<number> {
+  const lines = new Set<number>();
+  if (!ANY_FENCE.test(text)) return lines;
+  let tree: Root;
+  try {
+    tree = MARKDOWN_PROCESSOR.parse(text) as Root;
+  } catch {
+    return lines;
+  }
+  const visit = (node: PositionedNode): void => {
+    if (node.type === "code") {
+      const start = node.position?.start?.line;
+      const end = node.position?.end?.line;
+      if (typeof start === "number" && typeof end === "number") {
+        for (let line = start; line <= end; line += 1) lines.add(line);
+      }
+      return;
+    }
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(tree as unknown as PositionedNode);
+  return lines;
 }
 
 export function scanProtectedRanges(text: string): MarkdownProtectedRange[] {
   const ranges: MutableRange[] = [];
   const stack: OpenMarker[] = [];
-  let fence: { readonly char: "`" | "~"; readonly length: number } | null = null;
+  const codeLines = codeBlockLineNumbers(text);
   let opaqueFrom: number | null = null;
   let opaqueName = "";
 
-  for (const line of sourceLines(text)) {
-    if (fence) {
-      if (closesFence(line.text, fence)) fence = null;
-      continue;
-    }
-
-    const opening = fenceOpening(line.text);
-    if (opening) {
-      fence = opening;
-      continue;
-    }
+  const lines = sourceLines(text);
+  for (const [index, line] of lines.entries()) {
+    // A fence inside a list ends with the list item; a lexical `fence` flag kept
+    // scanning past the list and hid every later top-level marker. The CommonMark
+    // parser knows the real code-block extent, including that list boundary.
+    if (codeLines.has(index + 1)) continue;
 
     const marker = CONTROLLED_MARKER.exec(line.text);
     if (!marker?.[1] || !marker[2]) continue;

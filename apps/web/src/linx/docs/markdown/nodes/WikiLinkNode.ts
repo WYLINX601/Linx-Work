@@ -10,6 +10,45 @@ export interface WikiLinkOptions {
   onOpen: ((target: string) => void) | null;
   /** Workspace files offered while the user types `[[`. */
   getSuggestions: (() => ReadonlyArray<string>) | null;
+  /** Headings of the current document, offered after `[[#` or `[[path#`. */
+  getHeadings: (() => ReadonlyArray<string>) | null;
+}
+
+export interface WikiLinkSuggestion {
+  readonly label: string;
+  readonly target: string;
+}
+
+/**
+ * File completions for `[[`, heading completions for `[[#fragment`, and
+ * `path#fragment` completions (the current document's headings stand in for the
+ * target document's; the workspace read that would list another file's headings
+ * is not available while the suggestion popup is open).
+ */
+export function wikiLinkSuggestions(
+  rawQuery: string,
+  files: ReadonlyArray<string>,
+  headings: ReadonlyArray<string>,
+): WikiLinkSuggestion[] {
+  const query = rawQuery.trim();
+  const hash = query.indexOf("#");
+  if (hash !== -1) {
+    const path = query.slice(0, hash);
+    const fragment = query
+      .slice(hash + 1)
+      .trim()
+      .toLowerCase();
+    return headings
+      .filter((heading) => heading.toLowerCase().includes(fragment))
+      .map((heading) => ({
+        label: path.length === 0 ? `#${heading}` : `${path}#${heading}`,
+        target: `${path}#${heading}`,
+      }));
+  }
+  const lowered = query.toLowerCase();
+  return files
+    .filter((file) => file.toLowerCase().includes(lowered))
+    .map((file) => ({ label: file, target: file }));
 }
 
 const WIKI_LINK_SUGGESTIONS_KEY = new PluginKey("linxWikiLinkSuggestions");
@@ -26,7 +65,7 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
   selectable: true,
 
   addOptions() {
-    return { onOpen: null, getSuggestions: null };
+    return { onOpen: null, getSuggestions: null, getHeadings: null };
   },
 
   addAttributes() {
@@ -71,6 +110,7 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
 
   addProseMirrorPlugins() {
     const getSuggestions = this.options.getSuggestions;
+    const getHeadings = this.options.getHeadings;
     const editor = this.editor;
     if (getSuggestions === null) return [];
     return [
@@ -89,11 +129,12 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
             const match = /\[\[([^[\]\n]*)$/u.exec(before);
             if (match === null) return null;
             const rawQuery = match[1] ?? "";
-            const query = rawQuery.trim().toLowerCase();
-            const targets = getSuggestions()
-              .filter((target) => target.toLowerCase().includes(query))
-              .slice(0, 8);
-            if (targets.length === 0) return null;
+            const suggestions = wikiLinkSuggestions(
+              rawQuery,
+              getSuggestions(),
+              getHeadings?.() ?? [],
+            ).slice(0, 8);
+            if (suggestions.length === 0) return null;
 
             const from = selection.from;
             const dom = document.createElement("div");
@@ -107,10 +148,10 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
             } catch {
               // The view can be between mounts; the inline fallback still works.
             }
-            for (const target of targets) {
+            for (const suggestion of suggestions) {
               const button = document.createElement("button");
               button.type = "button";
-              button.textContent = target;
+              button.textContent = suggestion.label;
               button.addEventListener("mousedown", (event) => {
                 event.preventDefault();
                 const start = from - rawQuery.length - 2;
@@ -119,7 +160,14 @@ export const WikiLinkNode = Node.create<WikiLinkOptions>({
                   .focus()
                   .deleteRange({ from: start, to: from })
                   .insertContent([
-                    { type: "wikiLink", attrs: { target, alias: null, raw: `[[${target}]]` } },
+                    {
+                      type: "wikiLink",
+                      attrs: {
+                        target: suggestion.target,
+                        alias: null,
+                        raw: `[[${suggestion.target}]]`,
+                      },
+                    },
                     { type: "text", text: " " },
                   ])
                   .run();

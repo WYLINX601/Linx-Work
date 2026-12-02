@@ -92,4 +92,26 @@ describe("markdownSourceRangeForEditorSelection", () => {
       end: source.lastIndexOf("same") + "same".length,
     });
   });
+
+  it("maps a selection inside a fenced code block to its source body", () => {
+    const source = "# T\n\n```\nabc\n```\n";
+    const { serialization, doc } = setup(source);
+    let codeBlockStart: number | null = null;
+    let index = 0;
+    doc.forEach((_node, offset) => {
+      if (index === 1) codeBlockStart = offset;
+      index += 1;
+    });
+    if (codeBlockStart === null) throw new Error("Missing code block");
+    const start = source.indexOf("abc");
+
+    expect(
+      markdownSourceRangeForEditorSelection(
+        doc,
+        { from: codeBlockStart + 1, to: codeBlockStart + 4 },
+        serialization,
+        source,
+      ),
+    ).toEqual({ start, end: start + "abc".length });
+  });
 });

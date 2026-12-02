@@ -12,6 +12,7 @@ import {
   flush as flushFileSaveSession,
   getFileSaveConflict,
   hasBlockedFileDraft,
+  hasDiscardableBlockedFileDraft,
   hasPendingOrConflict,
   type FileSaveTarget,
 } from "../components/files/fileSaveSessions";
@@ -198,11 +199,17 @@ export function useRightPanelSurfaceClose(input: {
                   "This file could not be saved because the connection is unavailable. Close the tab anyway? Your draft is kept until you reopen it.",
                 ),
               )
-            : m(
-                msg(
-                  "A protected block prevents these changes from being saved. Close the tab anyway? Your draft is kept until you reopen it.",
-                ),
-              );
+            : blocked.some((target) => hasDiscardableBlockedFileDraft(target))
+              ? m(
+                  msg(
+                    "This canvas is larger than the 10 MiB save limit. Close the tab anyway? The unsaved canvas changes will be discarded.",
+                  ),
+                )
+              : m(
+                  msg(
+                    "A protected block prevents these changes from being saved. Close the tab anyway? Your draft is kept until you reopen it.",
+                  ),
+                );
       if (!(await confirmDraftLoss(message))) return false;
     }
     return true;

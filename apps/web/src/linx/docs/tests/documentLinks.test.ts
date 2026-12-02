@@ -40,4 +40,10 @@ describe("headingSourceLine", () => {
 
     expect(headingSourceLine(fenced, "details")).toBe(5);
   });
+
+  it("finds a top-level heading after an unclosed fence inside a list", () => {
+    const contents = ["* item", "  ```md", "  code", "", "## Details", ""].join("\n");
+
+    expect(headingSourceLine(contents, "details")).toBe(5);
+  });
 });

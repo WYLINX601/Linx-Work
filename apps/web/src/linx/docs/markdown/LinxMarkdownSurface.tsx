@@ -222,6 +222,9 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     onOpenDocumentLink?.({ relativePath: path ?? linkTarget, heading: heading ?? null });
   });
   const getWikiSuggestions = useStableCallback(() => wikiTargets);
+  const getWikiHeadings = useStableCallback(() =>
+    baseDocument.headings.map((heading) => heading.text),
+  );
 
   const [extensions] = useState(() =>
     createMarkdownEditorExtensions({
@@ -235,6 +238,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       },
       onOpenWikiLink: handleWikiLinkOpen,
       getWikiSuggestions,
+      getWikiHeadings,
     }),
   );
 
@@ -533,7 +537,13 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     const digestMoved = revision.sha256 !== baseShaRef.current;
     const lateConfirmation = !guardBaseConfirmedRef.current && revision.exists;
     if (!digestMoved && !lateConfirmation) return;
+    // A blocked protected-block draft owns the visible text. Adopting the disk
+    // bytes would discard it, and adopting the disk digest would let the draft
+    // land on a revision the user never saw; saving must surface a real CAS
+    // conflict instead of silently overwriting the external edit.
+    const blockedDraft = guardWarning !== null;
     if (
+      !blockedDraft &&
       digestMoved &&
       revision.exists &&
       revision.contents !== markdownText &&
@@ -571,7 +581,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
         setMode("source");
       }
     }
-    if (!digestMoved) return;
+    if (!digestMoved || blockedDraft) return;
     // The write was confirmed (or the disk already matched); adopt the new base. A
     // same-text revision (for example a BOM-only external edit) still moves the
     // session digest, or the next save would report a conflict with itself.
@@ -581,8 +591,17 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       { environmentId, cwd, relativePath },
       { contents: revision.contents, sha256: revision.sha256 },
     );
+  }, [
+    contents,
+    environmentId,
+    cwd,
+    relativePath,
+    sessionConflict,
+    markdownText,
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- sha256 is read during render so a digest-only external edit reruns this sync effect.
-  }, [contents, environmentId, cwd, relativePath, sessionConflict, markdownText, sha256]);
+    sha256,
+    guardWarning,
+  ]);
 
   const toggleMode = () => {
     if (mode === "source") {

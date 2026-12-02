@@ -450,6 +450,36 @@ describe("file save sessions", () => {
     expect(h.writes().at(-1)).toEqual([target, "dirty again", "sha-1"]);
   });
 
+  it("never adopts an external revision while a blocked draft exists", async () => {
+    using h = setup();
+    h.sessions.acquire(target, h.onPendingChange, { revisionPolicy: "required" });
+    h.sessions.setBlockedDraft(target, "damaged block");
+    h.sessions.syncExternalCleanRevision(target, {
+      contents: "external",
+      sha256: "sha-external",
+    });
+    h.sessions.setBlockedDraft(target, null);
+    h.sessions.change(target, "repaired");
+    await vi.advanceTimersByTimeAsync(500);
+    // The repaired draft must still be compared with the revision the user
+    // started from, not the digest that arrived while the guard held the draft.
+    expect(h.writes().at(-1)).toEqual([target, "repaired", "sha-base"]);
+  });
+
+  it("remembers whether a blocked draft is discarded with its surface", () => {
+    using h = setup();
+    h.sessions.setBlockedDraft(target, "draft", { discardOnExit: true });
+    expect(h.sessions.hasBlockedDraft(target)).toBe(true);
+    expect(h.sessions.hasDiscardableBlockedDraft(target)).toBe(true);
+
+    h.sessions.setBlockedDraft(target, "other");
+    expect(h.sessions.hasBlockedDraft(target)).toBe(true);
+    expect(h.sessions.hasDiscardableBlockedDraft(target)).toBe(false);
+
+    h.sessions.setBlockedDraft(target, null);
+    expect(h.sessions.hasBlockedDraft(target)).toBe(false);
+  });
+
   it("notifies conflict subscribers with the base revision and clears on reload", async () => {
     using h = setup();
     h.state.conflict = { expectedSha256: "sha-base", actualSha256: "sha-disk" };

@@ -25,6 +25,7 @@ export interface MarkdownEditorExtensionOptions {
   readonly imageContext?: MarkdownImageContext | null;
   readonly onOpenWikiLink?: ((target: string) => void) | null;
   readonly getWikiSuggestions?: (() => ReadonlyArray<string>) | null;
+  readonly getWikiHeadings?: (() => ReadonlyArray<string>) | null;
 }
 
 export function createMarkdownEditorExtensions(
@@ -51,6 +52,7 @@ export function createMarkdownEditorExtensions(
     WikiLinkNode.configure({
       onOpen: options.onOpenWikiLink ?? null,
       getSuggestions: options.getWikiSuggestions ?? null,
+      getHeadings: options.getWikiHeadings ?? null,
     }),
     FootnoteDefinitionNode,
     FootnoteReferenceNode,

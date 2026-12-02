@@ -27,7 +27,7 @@ import {
 import { requestWorkspaceContentFocus, requestWorkspaceFocus } from "../../lib/workspaceFocus";
 import { setActivePreviewTab } from "../../previewStateStore";
 import { isBrowserSettingsReadError } from "../../browser/openFileInPreview";
-import { hasBlockedFileDraft } from "../files/fileSaveSessions";
+import { hasBlockedFileDraft, hasDiscardableBlockedFileDraft } from "../files/fileSaveSessions";
 import { readLocalApi } from "../../localApi";
 import { addBrowserSurface } from "../preview/addBrowserSurface";
 import { focusActivePanelTerminal, focusTerminal } from "../../lib/terminalFocus";
@@ -107,76 +107,6 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   } = input;
 
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
-  const onToggleDiff = () => {
-    if (!isServerThread) {
-      return;
-    }
-    if (!diffOpen) {
-      onDiffPanelOpen?.();
-    }
-    if (activeThreadRef) {
-      useRightPanelStore.getState().toggle(activeThreadRef, "diff");
-    }
-  };
-  const onToggleDiffStable = useStableCallback(onToggleDiff);
-  const createBrowserSurface = (profileId?: string, duplicateFrom?: PreviewSessionSnapshot) => {
-    if (!activeThreadRef || !canOperatePreview) return;
-    void addBrowserSurface({
-      threadRef: activeThreadRef,
-      openPreview,
-      ...(profileId === undefined ? {} : { profileId }),
-      ...(duplicateFrom === undefined ? {} : { duplicateFrom }),
-    }).then((result) => {
-      if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
-      const error = squashAtomCommandFailure(result);
-      if (isBrowserSettingsReadError(error)) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: m(msg("Unable to open browser")),
-            description: errorDisplayMessage(error, m) ?? error.message,
-          }),
-        );
-      }
-    });
-  };
-  const duplicateBrowserSurface = (surface: RightPanelSurface) => {
-    if (surface.kind !== "preview" || !surface.resourceId) return;
-    const snapshot = activePreviewState.sessions[surface.resourceId];
-    if (snapshot) createBrowserSurface(undefined, snapshot);
-  };
-  const duplicateBrowserSurfaceStable = useStableCallback(duplicateBrowserSurface);
-  const createBrowserSurfaceStable = useStableCallback(createBrowserSurface);
-  const addDiffSurface = () => {
-    if (!activeThreadRef || !isServerThread || !diffAvailable) return;
-    useDiffPanelStore.getState().selectGitScope(activeThreadRef, "branch");
-    useRightPanelStore.getState().open(activeThreadRef, "diff");
-    onDiffPanelOpen?.();
-  };
-  const addDiffSurfaceStable = useStableCallback(addDiffSurface);
-  const openChangesFromThreadPanel = () => {
-    addDiffSurface();
-  };
-  const openChangesFromThreadPanelStable = useStableCallback(openChangesFromThreadPanel);
-  const addFilesSurface = () => {
-    if (!activeThreadRef || !activeProject) return;
-    useRightPanelStore.getState().open(activeThreadRef, "files");
-  };
-  const addFilesSurfaceStable = useStableCallback(addFilesSurface);
-  const addPullRequestsSurface = () => {
-    if (!activeThreadRef || !pullRequestsSurfaceAvailable) return;
-    useRightPanelStore.getState().open(activeThreadRef, "pull-requests");
-  };
-  const addPullRequestsSurfaceStable = useStableCallback(addPullRequestsSurface);
-  const addDeviceSurface = () => {
-    if (!activeThreadRef) return;
-    if (!deviceState.onboardingCompleted || deviceState.hostStatus === "disabled") {
-      openDeviceSetupDialog(scopedThreadKey(activeThreadRef));
-      return;
-    }
-    useRightPanelStore.getState().open(activeThreadRef, "device");
-  };
-  const addDeviceSurfaceStable = useStableCallback(addDeviceSurface);
   // SPEC §7.4: a protected block keeps its raw draft out of the save session, so leaving
   // the file is the last moment the user can be told the change is not on disk. The save
   // session keys on the worktree cwd, exactly like the editor, never the project root.
@@ -194,20 +124,131 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     if (!hasBlockedFileDraft(target)) return null;
     const localApi = readLocalApi();
     if (localApi === undefined) return null;
-    return localApi.dialogs
-      .confirm(
-        m(
+    const message = hasDiscardableBlockedFileDraft(target)
+      ? m(
+          msg(
+            "This canvas is larger than the 10 MiB save limit. Switching tabs will discard its unsaved changes.",
+          ),
+        )
+      : m(
           msg(
             "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
           ),
-        ),
-        { variant: "destructive" },
-      )
-      .then(
-        (confirmed) => confirmed,
-        () => false,
-      );
+        );
+    return localApi.dialogs.confirm(message, { variant: "destructive" }).then(
+      (confirmed) => confirmed,
+      () => false,
+    );
   };
+  /** Every surface switch passes through the blocked-draft confirmation first. */
+  const switchSurface = (
+    environmentId: ScopedThreadRef["environmentId"],
+    open: () => void,
+  ): void => {
+    const confirmation = confirmBlockedDraftExit(environmentId, {});
+    if (confirmation === null) {
+      open();
+      return;
+    }
+    void confirmation.then(
+      (confirmed) => {
+        if (confirmed) open();
+      },
+      () => undefined,
+    );
+  };
+  const onToggleDiff = () => {
+    if (!isServerThread) {
+      return;
+    }
+    if (!diffOpen) {
+      if (activeThreadRef) {
+        const threadRef = activeThreadRef;
+        switchSurface(threadRef.environmentId, () => {
+          onDiffPanelOpen?.();
+          useRightPanelStore.getState().toggle(threadRef, "diff");
+        });
+      }
+      return;
+    }
+    if (activeThreadRef) {
+      useRightPanelStore.getState().toggle(activeThreadRef, "diff");
+    }
+  };
+  const onToggleDiffStable = useStableCallback(onToggleDiff);
+  const createBrowserSurface = (profileId?: string, duplicateFrom?: PreviewSessionSnapshot) => {
+    if (!activeThreadRef || !canOperatePreview) return;
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      void addBrowserSurface({
+        threadRef,
+        openPreview,
+        ...(profileId === undefined ? {} : { profileId }),
+        ...(duplicateFrom === undefined ? {} : { duplicateFrom }),
+      }).then((result) => {
+        if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        if (isBrowserSettingsReadError(error)) {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: m(msg("Unable to open browser")),
+              description: errorDisplayMessage(error, m) ?? error.message,
+            }),
+          );
+        }
+      });
+    });
+  };
+  const duplicateBrowserSurface = (surface: RightPanelSurface) => {
+    if (surface.kind !== "preview" || !surface.resourceId) return;
+    const snapshot = activePreviewState.sessions[surface.resourceId];
+    if (snapshot) createBrowserSurface(undefined, snapshot);
+  };
+  const duplicateBrowserSurfaceStable = useStableCallback(duplicateBrowserSurface);
+  const createBrowserSurfaceStable = useStableCallback(createBrowserSurface);
+  const addDiffSurface = () => {
+    if (!activeThreadRef || !isServerThread || !diffAvailable) return;
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      useDiffPanelStore.getState().selectGitScope(threadRef, "branch");
+      useRightPanelStore.getState().open(threadRef, "diff");
+      onDiffPanelOpen?.();
+    });
+  };
+  const addDiffSurfaceStable = useStableCallback(addDiffSurface);
+  const openChangesFromThreadPanel = () => {
+    addDiffSurface();
+  };
+  const openChangesFromThreadPanelStable = useStableCallback(openChangesFromThreadPanel);
+  const addFilesSurface = () => {
+    if (!activeThreadRef || !activeProject) return;
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      useRightPanelStore.getState().open(threadRef, "files");
+    });
+  };
+  const addFilesSurfaceStable = useStableCallback(addFilesSurface);
+  const addPullRequestsSurface = () => {
+    if (!activeThreadRef || !pullRequestsSurfaceAvailable) return;
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      useRightPanelStore.getState().open(threadRef, "pull-requests");
+    });
+  };
+  const addPullRequestsSurfaceStable = useStableCallback(addPullRequestsSurface);
+  const addDeviceSurface = () => {
+    if (!activeThreadRef) return;
+    if (!deviceState.onboardingCompleted || deviceState.hostStatus === "disabled") {
+      openDeviceSetupDialog(scopedThreadKey(activeThreadRef));
+      return;
+    }
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      useRightPanelStore.getState().open(threadRef, "device");
+    });
+  };
+  const addDeviceSurfaceStable = useStableCallback(addDeviceSurface);
   const openFileSurface = (relativePath: string, line?: number) => {
     if (!activeThreadRef || !activeProject) return;
     const open = () => useRightPanelStore.getState().openFile(activeThreadRef, relativePath, line);
@@ -250,8 +291,11 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     }
     if (!canOperatePreview) return;
     const activeTabId = activePreviewState.activeTabId;
+    const threadRef = activeThreadRef;
     if (activeTabId) {
-      useRightPanelStore.getState().openBrowser(activeThreadRef, activeTabId);
+      switchSurface(threadRef.environmentId, () => {
+        useRightPanelStore.getState().openBrowser(threadRef, activeTabId);
+      });
     } else {
       createBrowserSurface();
     }
@@ -369,14 +413,20 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const addPullRequestSurface = () => {
     if (!supportsPullRequests || activeThreadRef === null || pullRequestPanelTarget === null)
       return;
-    useRightPanelStore.getState().openPullRequest(activeThreadRef, pullRequestPanelTarget);
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      useRightPanelStore.getState().openPullRequest(threadRef, pullRequestPanelTarget);
+    });
   };
   const addPullRequestSurfaceStable = useStableCallback(addPullRequestSurface);
   const onOpenToolDiffStable = useStableCallback((target: ToolCallDiffTarget) => {
     if (!isServerThread || !activeThreadRef) return;
-    useDiffPanelStore.getState().selectToolCall(activeThreadRef, target);
-    useRightPanelStore.getState().open(activeThreadRef, "diff");
-    onDiffPanelOpen?.();
+    const threadRef = activeThreadRef;
+    switchSurface(threadRef.environmentId, () => {
+      useDiffPanelStore.getState().selectToolCall(threadRef, target);
+      useRightPanelStore.getState().open(threadRef, "diff");
+      onDiffPanelOpen?.();
+    });
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the preview action bus to toggle the preview panel
   useEffect(

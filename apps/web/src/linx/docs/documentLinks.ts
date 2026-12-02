@@ -1,3 +1,5 @@
+import { lineNumberAtOffset, parseMarkdownDocument } from "./markdown/MarkdownDocument";
+
 /** Wiki links may omit the extension and may be root- or document-relative. */
 export function resolveDocumentLinkPath(currentPath: string, rawTarget: string): string {
   const target = rawTarget.trim().replaceAll("\\", "/");
@@ -22,50 +24,22 @@ export function resolveDocumentLinkPath(currentPath: string, rawTarget: string):
   return normalize(extension(target.replace(/^\/+/u, "")));
 }
 
-const ATX_HEADING = /^ {0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/u;
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/u;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/u;
-
-interface Fence {
-  readonly marker: "`" | "~";
-  readonly length: number;
-}
-
-function fenceOpening(line: string): Fence | null {
-  const match = FENCE_OPEN.exec(line);
-  const fence = match?.[1];
-  if (!fence) return null;
-  // CommonMark forbids backticks in a backtick fence's info string.
-  if (fence[0] === "`" && (match[2] ?? "").includes("`")) return null;
-  return { marker: fence[0] === "~" ? "~" : "`", length: fence.length };
-}
-
-function fencesClosed(line: string, fence: Fence): boolean {
-  const match = FENCE_CLOSE.exec(line);
-  const closing = match?.[1];
-  return closing !== undefined && closing[0] === fence.marker && closing.length >= fence.length;
-}
-
-/** The 1-based source line of the first heading whose text matches a `#fragment`. */
+/**
+ * The 1-based source line of the first heading whose text matches a `#fragment`.
+ * The CommonMark parser owns the heading list, so a `# heading` line inside a
+ * fenced code block — including a fence nested in a list — never matches.
+ */
 export function headingSourceLine(contents: string, heading: string): number | undefined {
-  const wanted = heading.trim().replace(/\s+/gu, " ").toLowerCase();
+  const wanted = normalizeHeading(heading);
   if (wanted.length === 0) return undefined;
-  const lines = contents.split(/\r?\n/u);
-  let fence: Fence | null = null;
-  for (const [index, line] of lines.entries()) {
-    if (fence !== null) {
-      // A `# heading` comment inside a code block is content, not a link target.
-      if (fencesClosed(line, fence)) fence = null;
-      continue;
-    }
-    const opening = fenceOpening(line);
-    if (opening !== null) {
-      fence = opening;
-      continue;
-    }
-    const match = ATX_HEADING.exec(line);
-    if (match === null) continue;
-    if ((match[1] ?? "").trim().replace(/\s+/gu, " ").toLowerCase() === wanted) return index + 1;
+  const document = parseMarkdownDocument(contents);
+  for (const entry of document.headings) {
+    if (normalizeHeading(entry.text) !== wanted) continue;
+    return lineNumberAtOffset(document.text, entry.start);
   }
   return undefined;
+}
+
+function normalizeHeading(text: string): string {
+  return text.trim().replace(/\s+/gu, " ").toLowerCase();
 }

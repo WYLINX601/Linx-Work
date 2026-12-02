@@ -506,6 +506,66 @@ describe("task checkbox offsets", () => {
     expect(serialized).toBe("* plain\n* [x] a\n* [ ] b\n");
   });
 
+  it("keeps every original bullet marker when a mixed task item's text is edited", () => {
+    const source = ["* plain", "* [ ] a", "* [ ] b", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    const items = taskList?.content ?? [];
+    if (taskList === undefined || items[1] === undefined) {
+      throw new Error("Sample has no mixed task list");
+    }
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [
+              items[0]!,
+              {
+                ...items[1]!,
+                content: [{ type: "paragraph", content: [{ type: "text", text: "a edited" }] }],
+              },
+              ...items.slice(2),
+            ],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe("* plain\n* [ ] a edited\n* [ ] b\n");
+  });
+
+  it("keeps an ordered mixed task list ordered with its item numbers", () => {
+    const source = ["1. plain", "2. [ ] a", "3. [x] done", ""].join("\n");
+    const document = parseMarkdownDocument(source);
+    const { content, baseNodes } = buildMarkdownEditorContent(document);
+    const taskList = content.find((node) => node.type === "taskList");
+    const items = taskList?.content ?? [];
+    if (taskList === undefined || items[1] === undefined) {
+      throw new Error("Sample has no mixed task list");
+    }
+    const edited = content.map((node) =>
+      node === taskList
+        ? {
+            ...node,
+            content: [
+              items[0]!,
+              {
+                ...items[1]!,
+                content: [{ type: "paragraph", content: [{ type: "text", text: "a edited" }] }],
+              },
+              ...items.slice(2),
+            ],
+          }
+        : node,
+    );
+
+    const serialized = serializeMarkdownEditorContent(document, edited, baseNodes).markdown;
+
+    expect(serialized).toBe("1. plain\n2. [ ] a edited\n3. [x] done\n");
+  });
+
   it("keeps the plain-item marker through the ProseMirror schema", () => {
     const source = ["* plain", "* [ ] a", "* [ ] b", ""].join("\n");
     const document = parseMarkdownDocument(source);
@@ -515,7 +575,7 @@ describe("task checkbox offsets", () => {
     const taskList = editorDoc.child(0);
     const firstTask = taskList.child(1);
 
-    expect(taskList.child(0).attrs.taskMarker).toBe(false);
+    expect(taskList.child(0).attrs.taskMarker).toBeNull();
     expect(firstTask.attrs.taskMarker).toBe(true);
 
     const json = editorDoc.toJSON();

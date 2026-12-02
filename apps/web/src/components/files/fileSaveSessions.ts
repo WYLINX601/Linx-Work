@@ -129,6 +129,20 @@ function revisionFromServer(server: FileServerRevision | null): {
   };
 }
 
+export interface BlockedFileDraftOptions {
+  /**
+   * The draft lives only while its surface is mounted (an oversized canvas), so
+   * leaving the surface discards it. Ordinary protected-block drafts survive a
+   * reopen and stay in this registry.
+   */
+  readonly discardOnExit?: boolean;
+}
+
+interface BlockedFileDraft {
+  readonly contents: string;
+  readonly discardOnExit: boolean;
+}
+
 /**
  * One save session, so one ordered write queue, per file. A released session
  * stays open until its flush settles, so a surface rejoining meanwhile reuses
@@ -140,7 +154,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   const conflictListeners = new Map<string, Set<FileSaveConflictListener>>();
   // Raw-source drafts the protected-block guard refused to save: they must still block a
   // silent close, yet never reach the save session, which would write them around the guard.
-  const blockedDrafts = new Map<string, string>();
+  const blockedDrafts = new Map<string, BlockedFileDraft>();
 
   const notifyConflict = (key: string, conflict: FileRevisionConflict | null) => {
     for (const listener of conflictListeners.get(key) ?? []) listener(conflict);
@@ -402,6 +416,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     ): void {
       const session = sessions.get(fileSaveKey(target));
       if (session === undefined) return;
+      if (blockedDrafts.has(fileSaveKey(target))) return;
       if (
         session.coordinator.isSaving ||
         session.coordinator.unconfirmedContents !== null ||
@@ -459,13 +474,24 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       };
     },
     /** Records or clears a draft the protected-block guard refused to save. */
-    setBlockedDraft(target: FileSaveTarget, contents: string | null): void {
+    setBlockedDraft(
+      target: FileSaveTarget,
+      contents: string | null,
+      options: BlockedFileDraftOptions = {},
+    ): void {
       const key = fileSaveKey(target);
       if (contents === null) blockedDrafts.delete(key);
-      else blockedDrafts.set(key, contents);
+      else
+        blockedDrafts.set(key, {
+          contents,
+          discardOnExit: options.discardOnExit === true,
+        });
     },
     hasBlockedDraft(target?: FileSaveTarget): boolean {
       return target === undefined ? blockedDrafts.size > 0 : blockedDrafts.has(fileSaveKey(target));
+    },
+    hasDiscardableBlockedDraft(target: FileSaveTarget): boolean {
+      return blockedDrafts.get(fileSaveKey(target))?.discardOnExit === true;
     },
     resolveConflict,
   };
@@ -599,12 +625,21 @@ export function getConfirmedFileRevision(
 }
 
 /** Keeps a protected-block-blocked raw-source draft visible to tab close and page unload. */
-export function setBlockedFileDraft(target: FileSaveTarget, contents: string | null): void {
-  fileSaveSessions.setBlockedDraft(target, contents);
+export function setBlockedFileDraft(
+  target: FileSaveTarget,
+  contents: string | null,
+  options?: BlockedFileDraftOptions,
+): void {
+  fileSaveSessions.setBlockedDraft(target, contents, options);
 }
 
 export function hasBlockedFileDraft(target?: FileSaveTarget): boolean {
   return fileSaveSessions.hasBlockedDraft(target);
+}
+
+/** Whether the blocked draft is discarded as soon as its surface unmounts. */
+export function hasDiscardableBlockedFileDraft(target: FileSaveTarget): boolean {
+  return fileSaveSessions.hasDiscardableBlockedDraft(target);
 }
 
 /** Tracks the live conflict of a file's save session, for dialogs and close guards. */

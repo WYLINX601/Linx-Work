@@ -67,6 +67,23 @@ describe("evaluateProtectedRanges", () => {
     expect(guardProtectedRanges(base(), current)).toBe(false);
   });
 
+  it("keeps guarding a top-level block that follows an unclosed fence inside a list", () => {
+    const source = [
+      "* item",
+      "  ```md",
+      "  code",
+      "<!-- AGENTS:START -->",
+      "inner",
+      "<!-- AGENTS:END -->",
+      "",
+    ].join("\n");
+    const document = parseMarkdownSource(source);
+    const current = source.replace("inner", "changed");
+
+    expect(guardProtectedRanges(document, current)).toBe(false);
+    expect(evaluateProtectedRanges(document, current).violations[0]?.name).toBe("AGENTS");
+  });
+
   it("rejects a duplicated same-name controlled block", () => {
     const source = markdownSample("agents-controlled").markdown;
     const start = source.indexOf("<!-- AGENTS:START -->");
@@ -101,6 +118,32 @@ describe("evaluateProtectedRanges", () => {
     expect(next).toBe(
       "# Doc\n\nBody\n\n<!-- AGENTS:START -->\r\ninner\r\n<!-- AGENTS:END -->\n\nTail edited\n",
     );
+    expect(guardProtectedRanges(document, next)).toBe(true);
+  });
+
+  it("restores only the real block when a code fence holds the same bytes", () => {
+    const blockLf = "<!-- AGENTS:START -->\ninner\n<!-- AGENTS:END -->";
+    const source = [
+      "# Doc",
+      "",
+      "~~~md",
+      blockLf,
+      "~~~",
+      "",
+      "<!-- AGENTS:START -->\r\ninner\r\n<!-- AGENTS:END -->",
+      "",
+      "Tail",
+      "",
+    ].join("\n");
+    const document = parseMarkdownSource(source);
+    const raw = source.replace(/\r\n/gu, "\n").replace("Tail", "Tail edited");
+
+    const next = normalizeRawSourceLineEndings(document, raw);
+
+    // The fenced sample is ordinary code, not the controlled block: it keeps its
+    // LF bytes instead of inheriting the block's CRLF.
+    expect(next).toContain(`~~~md\n${blockLf}\n~~~`);
+    expect(next).toContain("<!-- AGENTS:START -->\r\ninner\r\n<!-- AGENTS:END -->\n");
     expect(guardProtectedRanges(document, next)).toBe(true);
   });
 });
@@ -242,6 +285,28 @@ describe("repairProtectedRanges", () => {
     expect(repaired.text).toBe(current);
     expect(repaired.text).toContain("Keep this paragraph");
     expect(repaired.text).toContain("- 同一行正文");
+  });
+
+  it("never swallows text after an END marker merged with its trailing body when START is missing", () => {
+    const source = [
+      "# Doc",
+      "",
+      "<!-- AGENTS:START -->",
+      "- 块内正文",
+      "<!-- AGENTS:END -->",
+      "",
+    ].join("\n");
+    const document = parseMarkdownSource(source);
+    const current = source
+      .replace("<!-- AGENTS:START -->\n", "")
+      .replace("<!-- AGENTS:END -->", "<!-- AGENTS:END --> trailing");
+
+    const repaired = repairProtectedRanges(document, current);
+
+    expect(repaired.repaired).toEqual([]);
+    expect(repaired.unresolved).toEqual(["AGENTS"]);
+    expect(repaired.text).toBe(current);
+    expect(repaired.text).toContain("trailing");
   });
 
   it("restores a missing START from its complete surviving inner suffix", () => {

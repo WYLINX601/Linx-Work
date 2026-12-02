@@ -18,6 +18,10 @@ export const LINX_GITIGNORE_PATH = `${LINX_DIR}/.gitignore`;
 export const LINX_GITIGNORE_CONTENTS =
   "# Linx runtime temp files. Annotations are intentionally not ignored.\n.linx-tmp-*\n";
 
+/** The sidecar read ceiling; three bytes stay reserved for a UTF-8 BOM. */
+const ANNOTATION_SIDECAR_MAX_BYTES = 1024 * 1024;
+const ANNOTATION_SIDECAR_MAX_WRITE_BYTES = ANNOTATION_SIDECAR_MAX_BYTES - 3;
+
 export interface AnnotationSidecarReadInput {
   readonly cwd: string;
   readonly relativePath: string;
@@ -88,7 +92,8 @@ export type AnnotationSidecarSaveFailureReason =
   | "read_failed"
   | "write_failed"
   | "missing_revision"
-  | "baseline_unloaded";
+  | "baseline_unloaded"
+  | "too_large";
 
 export type AnnotationSidecarLoadResult =
   | {
@@ -286,10 +291,16 @@ export function createAnnotationSidecarStore(
           );
         }
 
+        const serialized = serializeAnnotationSidecar(canonical);
+        // A sidecar beyond the read ceiling could never be loaded back; refuse
+        // the write instead of creating a file the next session cannot parse.
+        if (new TextEncoder().encode(serialized).byteLength > ANNOTATION_SIDECAR_MAX_WRITE_BYTES) {
+          return failure("too_large", "The annotation sidecar would exceed the 1 MiB read limit.");
+        }
         const write = await deps.writeFile({
           cwd,
           relativePath: sidecarPath,
-          contents: serializeAnnotationSidecar(canonical),
+          contents: serialized,
           expectedSha256: revision.sha256,
         });
         if (write._tag === "Failure") return failure("write_failed", write.message);

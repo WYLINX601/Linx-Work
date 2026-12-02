@@ -16,6 +16,7 @@ const fixture = vi.hoisted(() => ({
 const fileSave = vi.hoisted(() => ({
   pending: new Set<string>(),
   blocked: new Set<string>(),
+  discardable: new Set<string>(),
   outcomes: new Map<string, "saved" | "paused" | "unavailable">(),
   targets: [] as Array<{ readonly cwd: string; readonly relativePath: string }>,
   conflicts: new Map<
@@ -104,6 +105,8 @@ vi.mock("../components/files/fileSaveSessions", () => ({
     fileSave.pending.has(target.relativePath) || fileSave.conflicts.has(target.relativePath),
   hasBlockedFileDraft: (target: { readonly relativePath: string }) =>
     fileSave.blocked.has(target.relativePath),
+  hasDiscardableBlockedFileDraft: (target: { readonly relativePath: string }) =>
+    fileSave.discardable.has(target.relativePath),
 }));
 vi.mock("../localApi", () => ({
   readLocalApi: () => ({
@@ -126,6 +129,7 @@ function setup(mode: "single" | "all") {
   fixture.confirmFileClose = async () => true;
   fileSave.pending.clear();
   fileSave.blocked.clear();
+  fileSave.discardable.clear();
   fileSave.outcomes.clear();
   fileSave.targets = [];
   fileSave.conflicts.clear();
@@ -357,6 +361,25 @@ it("keeps the tab open when the connection makes the save unavailable", async ()
   await screen.getByRole("button").click();
 
   await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  expect(
+    selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
+  ).toHaveLength(1);
+});
+
+it("says an oversized canvas draft is discarded when closing its tab", async () => {
+  setup("single");
+  fileSave.blocked.add("notes/flow.excalidraw");
+  fileSave.discardable.add("notes/flow.excalidraw");
+  fixture.confirmFileClose = async () => false;
+  const threadRef = openFileTab("notes/flow.excalidraw");
+  const Harness = fileHarness(threadRef);
+  await using screen = await render(<Harness />);
+
+  await screen.getByRole("button").click();
+
+  await vi.waitFor(() => expect(fileSave.prompts).toHaveLength(1));
+  expect(fileSave.prompts[0]).toContain("will be discarded");
+  expect(fileSave.prompts[0]).not.toContain("kept until you reopen");
   expect(
     selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
   ).toHaveLength(1);

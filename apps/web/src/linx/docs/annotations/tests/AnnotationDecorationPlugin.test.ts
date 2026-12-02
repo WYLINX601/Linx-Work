@@ -115,6 +115,14 @@ describe("proseMirrorRangeForSourceOffsets", () => {
     // The first visible quote follows the link label, not the second visible quote.
     expect(range).toEqual({ from: 7, to: 12 });
   });
+
+  it("counts overlapping quote occurrences the same way the editor does", () => {
+    const doc = documentFromParagraphs(["aaaa"]);
+    const range = proseMirrorRangeForSourceOffsets(doc, "aaaa\n", 2, "aa");
+
+    expect(range).toEqual({ from: 3, to: 5 });
+    expect(doc.textBetween(range?.from ?? 0, range?.to ?? 0)).toBe("aa");
+  });
 });
 
 describe("findAnnotationSpanAtPosition", () => {

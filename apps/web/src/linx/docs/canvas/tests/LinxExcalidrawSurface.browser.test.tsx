@@ -127,7 +127,7 @@ const rectangle = (): ExcalidrawElement =>
   }) as unknown as ExcalidrawElement;
 
 /** Excalifont is family 5; the canvas loads that font only when a text element uses it. */
-const textElement = (): ExcalidrawElement =>
+const textElement = (text = "Offline canvas"): ExcalidrawElement =>
   ({
     ...rectangle(),
     id: "text-1",
@@ -140,11 +140,11 @@ const textElement = (): ExcalidrawElement =>
     versionNonce: 2,
     fontSize: 20,
     fontFamily: 5,
-    text: "Offline canvas",
+    text,
     textAlign: "left",
     verticalAlign: "top",
     containerId: null,
-    originalText: "Offline canvas",
+    originalText: text,
     lineHeight: 1.25,
     autoResize: true,
   }) as unknown as ExcalidrawElement;
@@ -380,7 +380,7 @@ it("renders fonts and icons with every non-local request blocked", async () => {
 
   try {
     const contents = serializeExcalidrawScene({
-      elements: [textElement()],
+      elements: [textElement("Offline canvas 中文")],
       files: {},
       appState: { viewBackgroundColor: "#ffffff", gridSize: null },
     });
@@ -392,10 +392,15 @@ it("renders fonts and icons with every non-local request blocked", async () => {
       timeout: 5_000,
     });
     await vi.waitFor(
-      () => expect(document.fonts.check("20px Excalifont", "Offline canvas")).toBe(true),
+      () => expect(document.fonts.check("20px Excalifont", "Offline canvas 中文")).toBe(true),
       { timeout: 5_000 },
     );
+    // CJK text pulls the Xiaolai fallback family; its subsets must also be local.
+    await vi.waitFor(() => expect(document.fonts.check("20px Xiaolai", "中")).toBe(true), {
+      timeout: 5_000,
+    });
 
+    expect(localFontUrls.some((path) => path.includes("/Xiaolai/"))).toBe(true);
     expect(localFontUrls.length).toBeGreaterThan(0);
     expect(screen.container.querySelectorAll(".excalidraw .ToolIcon__icon").length).toBeGreaterThan(
       0,
@@ -628,7 +633,11 @@ it("registers an oversized canvas draft with the close and unload guards", async
     excalidraw.updateScene({ appState: { viewBackgroundColor: "#101010" } });
   });
 
-  await vi.waitFor(() => expect(mocks.setBlockedFileDraft).toHaveBeenCalledWith(target, oversized));
+  await vi.waitFor(() =>
+    expect(mocks.setBlockedFileDraft).toHaveBeenCalledWith(target, oversized, {
+      discardOnExit: true,
+    }),
+  );
 
   // A later edit that fits the ceiling releases the blocked draft.
   mocks.serializeOverride = null;
@@ -636,4 +645,73 @@ it("registers an oversized canvas draft with the close and unload guards", async
     excalidraw.updateScene({ appState: { viewBackgroundColor: "#202020" } });
   });
   await vi.waitFor(() => expect(mocks.setBlockedFileDraft).toHaveBeenLastCalledWith(target, null));
+});
+
+it("does not let an external refresh replace an oversized local draft", async () => {
+  setup();
+  const oversized = "x".repeat(10 * 1024 * 1024 + 1);
+  // Build the external revision before the serializer mock starts returning the
+  // oversized scene, so the host refresh carries a valid file.
+  const external = serializeExcalidrawScene({
+    elements: [textElement()],
+    files: {},
+    appState: { viewBackgroundColor: "#ffffff", gridSize: null },
+  });
+  mocks.serializeOverride = () => oversized;
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
+    exists: true,
+    contents: initialContents,
+    sha256: REVISION,
+  });
+  let api: ExcalidrawImperativeAPI | null = null;
+  const target = {
+    environmentId: ENVIRONMENT_ID,
+    cwd: "/workspace",
+    relativePath: "diagrams/flow.excalidraw",
+  };
+  const apis: ExcalidrawImperativeAPI[] = [];
+
+  await using screen = await render(
+    canvasUi(initialContents, (ready) => {
+      api = ready;
+      apis.push(ready);
+    }),
+    { router: false },
+  );
+  await vi.waitFor(() => expect(api).not.toBeNull(), { timeout: 5_000 });
+  const excalidraw = api as ExcalidrawImperativeAPI | null;
+  if (excalidraw === null) throw new Error("expected the Excalidraw API");
+  await act(async () => {
+    excalidraw.updateScene({ appState: { viewBackgroundColor: "#101010" } });
+  });
+  await vi.waitFor(() =>
+    expect(mocks.setBlockedFileDraft).toHaveBeenCalledWith(target, oversized, {
+      discardOnExit: true,
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(screen.container.querySelector("[data-linx-canvas-write-error]")).not.toBeNull(),
+  );
+
+  mocks.setBlockedFileDraft.mockClear();
+  mocks.getServerConfirmedProjectFileQueryData.mockReturnValue({
+    exists: true,
+    contents: external,
+    sha256: "e".repeat(64),
+  });
+  await act(async () => {
+    await screen.rerender(
+      canvasUi(external, (ready) => {
+        apis.push(ready);
+      }),
+    );
+  });
+  await act(async () => {});
+
+  // The oversized scene only exists in this editor; a disk refresh must neither
+  // replace it nor clear the blocked-draft registration behind the tab prompt.
+  expect(apis).toHaveLength(1);
+  expect(excalidraw.getAppState().viewBackgroundColor).toBe("#101010");
+  expect(mocks.setBlockedFileDraft).not.toHaveBeenCalledWith(target, null);
+  expect(screen.container.querySelector("[data-linx-canvas-write-error]")).not.toBeNull();
 });

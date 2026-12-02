@@ -3,9 +3,10 @@ import { msg } from "gt-react";
 import { useEffect, useState } from "react";
 
 import {
+  clearProjectFileQueryData,
   getProjectFileConflictReadAtom,
   getServerConfirmedProjectFileQueryData,
-  setProjectFileQueryData,
+  submitConfirmedProjectFileQueryData,
 } from "~/components/files/projectFilesQueryState";
 import { resolveConflict, useFileSaveConflict } from "~/components/files/fileSaveSessions";
 import { m } from "~/i18n/messages";
@@ -67,14 +68,26 @@ export function LinxExcalidrawDocumentHost(props: LinxDocPreviewProps) {
       return;
     }
     const contents = result.value.exists === false ? "" : result.value.contents;
+    const sha256 = result.value.sha256 ?? null;
     const resolved = await resolveConflict(target, "reload_disk", undefined, {
       contents,
-      sha256: result.value.sha256 ?? null,
+      sha256,
       exists: result.value.exists !== false,
     });
-    // The mounted surface reads its scene from the host's cached contents; without
-    // this update the editor would stay on the pre-conflict draft.
-    if (resolved) setProjectFileQueryData(environmentId, cwd, relativePath, contents);
+    if (!resolved) return;
+    // The mounted surface reads its scene from the host's cached contents; publish
+    // the exact revision that was just adopted as server-confirmed. A draft overlay
+    // (`saved: false`) would never yield to the next external read and would let a
+    // later edit pair the adopted scene with a newer digest.
+    clearProjectFileQueryData(environmentId, cwd, relativePath);
+    submitConfirmedProjectFileQueryData(
+      environmentId,
+      cwd,
+      relativePath,
+      contents,
+      sha256,
+      result.value.exists !== false,
+    );
   };
 
   const keepLocal = async () => {

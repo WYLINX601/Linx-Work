@@ -204,6 +204,36 @@ export function confirmProjectFileQueryData(
   return true;
 }
 
+/**
+ * Publishes a revision that was just read from disk (an explicit conflict adopt) as
+ * confirmed rather than as an optimistic draft. A `saved: false` overlay never yields
+ * to later reads, which would keep showing the adopted bytes while the save session
+ * pairs them with a newer digest — the next edit would overwrite that newer revision.
+ */
+export function submitConfirmedProjectFileQueryData(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string,
+  contents: string,
+  sha256: string | null,
+  exists = true,
+): void {
+  const queryAtom = getProjectFileQueryAtom(environmentId, cwd, relativePath);
+  appAtomRegistry.set(optimisticFileAtom(environmentId, cwd, relativePath), {
+    saved: true,
+    data: {
+      relativePath,
+      contents,
+      byteLength: new TextEncoder().encode(contents).byteLength,
+      truncated: false,
+      exists,
+      ...(sha256 === null ? {} : { sha256 }),
+    },
+    confirmingQuery: queryAtom,
+  });
+  appAtomRegistry.refresh(queryAtom);
+}
+
 export function resolveProjectFileQueryData(
   environmentId: EnvironmentId,
   cwd: string,

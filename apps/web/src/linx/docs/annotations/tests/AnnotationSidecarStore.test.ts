@@ -254,6 +254,19 @@ describe("annotation sidecar reads", () => {
 });
 
 describe("annotation sidecar writes", () => {
+  it("refuses to write a sidecar larger than its own 1 MiB read ceiling", async () => {
+    const { handle, writes } = setup();
+    await handle.load();
+    const annotations = Array.from({ length: 1000 }, (_, index) =>
+      annotation(`a${index}`, { body: "x".repeat(2000) }),
+    );
+
+    const saved = await handle.saveAnnotations(annotations);
+
+    expect(saved).toMatchObject({ ok: false, reason: "too_large" });
+    expect(writes).toHaveLength(0);
+  });
+
   it("creates with expectedSha256 null, then updates with the returned digest", async () => {
     const { handle, writes } = setup();
 

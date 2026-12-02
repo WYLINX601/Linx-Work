@@ -261,8 +261,20 @@ function findMarkerLine(
     if (marker?.[1] === name && marker[2] === kind) {
       return { start: offset, end };
     }
-    if (pattern !== null && pattern.test(line)) {
-      return { start: offset, end };
+    if (pattern !== null) {
+      const inline = pattern.exec(line);
+      if (inline !== null) {
+        // An END marker sharing its line with body text is not a boundary: the
+        // trailing bytes belong to the surrounding document, and replacing the
+        // whole line would delete them. Stop here instead of trusting a later
+        // same-name marker beyond the ambiguous one.
+        if (kind === "END") {
+          const before = line.slice(0, inline.index);
+          const after = line.slice(inline.index + inline[0].length);
+          if (before.trim().length > 0 || after.trim().length > 0) return null;
+        }
+        return { start: offset, end };
+      }
     }
     if (newline === -1) break;
     offset = newline + 1;

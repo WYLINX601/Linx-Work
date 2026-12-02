@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   executeAtomQuery: vi.fn(),
   resolveConflict: vi.fn(async (..._args: unknown[]) => true),
   setProjectFileQueryData: vi.fn(),
+  clearProjectFileQueryData: vi.fn(),
+  submitConfirmedProjectFileQueryData: vi.fn(),
   conflict: null as null | {
     readonly baseContents: string;
     readonly expectedSha256: string | null;
@@ -44,6 +46,9 @@ vi.mock("~/components/files/projectFilesQueryState", () => ({
   getProjectFileConflictReadAtom: (...args: unknown[]) => ({ conflictRead: args }),
   getServerConfirmedProjectFileQueryData: () => null,
   setProjectFileQueryData: (...args: unknown[]) => mocks.setProjectFileQueryData(...args),
+  clearProjectFileQueryData: (...args: unknown[]) => mocks.clearProjectFileQueryData(...args),
+  submitConfirmedProjectFileQueryData: (...args: unknown[]) =>
+    mocks.submitConfirmedProjectFileQueryData(...args),
 }));
 
 vi.mock("../LinxExcalidrawSurface", () => ({
@@ -89,6 +94,8 @@ function setup() {
   mocks.resolveConflict.mockReset();
   mocks.resolveConflict.mockResolvedValue(true);
   mocks.setProjectFileQueryData.mockReset();
+  mocks.clearProjectFileQueryData.mockReset();
+  mocks.submitConfirmedProjectFileQueryData.mockReset();
   mocks.conflict = {
     baseContents: "base\n",
     expectedSha256: "a".repeat(64),
@@ -156,13 +163,23 @@ it("adopts the exact disk revision the dialog just read", async () => {
       exists: true,
     }),
   );
-  // The mounted surface shows the host cache, so adopting must refresh it immediately.
-  expect(mocks.setProjectFileQueryData).toHaveBeenCalledWith(
+  // The mounted surface shows the host cache, so adopting must publish the exact
+  // disk revision as confirmed. An optimistic draft overlay would never yield to
+  // a later external read and would pair these bytes with a newer digest.
+  expect(mocks.submitConfirmedProjectFileQueryData).toHaveBeenCalledWith(
     ENVIRONMENT_ID,
     "/workspace",
     "diagrams/flow.excalidraw",
     "disk\n",
+    "c".repeat(64),
+    true,
   );
+  expect(mocks.clearProjectFileQueryData).toHaveBeenCalledWith(
+    ENVIRONMENT_ID,
+    "/workspace",
+    "diagrams/flow.excalidraw",
+  );
+  expect(mocks.setProjectFileQueryData).not.toHaveBeenCalled();
 });
 
 it("keeps the conflict dialog open when keep_local cannot write", async () => {
