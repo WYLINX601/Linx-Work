@@ -23,6 +23,8 @@ export function usePreviewPanelInlineSize(
     readonly widthStorageKey?: string | undefined;
     readonly defaultWidth?: number | undefined;
     readonly container?: HTMLElement | null | undefined;
+    readonly onLiveResize?: ((nextWidth: number) => void) | undefined;
+    readonly onDragStateChange?: ((dragging: boolean) => void) | undefined;
   } = {},
 ): PreviewPanelInlineSize {
   const enabled = options.enabled ?? true;
@@ -36,6 +38,8 @@ export function usePreviewPanelInlineSize(
     minWidth: PREVIEW_PANEL_MIN_WIDTH,
     maxWidth,
     edge: "left",
+    onLiveResize: options.onLiveResize,
+    onDragStateChange: options.onDragStateChange,
   });
   const observeRow = (host: HTMLElement) => {
     const row = container ?? (enabled ? host.parentElement : null) ?? null;

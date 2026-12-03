@@ -24,9 +24,27 @@ export interface WorkspaceFocusTarget {
   restore?: boolean;
 }
 
+function escapeAttributeValue(value: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, "\\$&");
+}
+
 function workspaceArea(element: Element): HTMLElement | null {
   const area = element.closest<HTMLElement>(AREA_SELECTOR);
   if (area) return area;
+  const proxy = element.closest<HTMLElement>("[data-workspace-area-proxy]");
+  if (proxy) {
+    const targetName = proxy.getAttribute("data-workspace-area-proxy");
+    if (targetName) {
+      const candidates = element.ownerDocument.querySelectorAll<HTMLElement>(
+        `[data-workspace-area="${escapeAttributeValue(targetName)}"]`,
+      );
+      for (const candidate of candidates) {
+        if (isWorkspaceElementVisible(candidate)) return candidate;
+      }
+    }
+  }
   const root = element.getRootNode();
   return root instanceof ShadowRoot ? workspaceArea(root.host) : null;
 }
@@ -250,7 +268,7 @@ export function createWorkspaceFocusController(doc: Document) {
     const boundaries = Array.from(
       doc.querySelectorAll<HTMLElement>(FOCUS_BOUNDARY_SELECTOR),
     ).filter((boundary) => boundary !== appModal);
-    if (activePopup && !activePopup.closest(AREA_SELECTOR)) boundaries.push(activePopup);
+    if (activePopup && !workspaceArea(activePopup)) boundaries.push(activePopup);
     // A modal keeps focus wherever it is; any other popup only while it holds focus,
     // so hover popups and notifications never swallow the key.
     if (
@@ -268,7 +286,7 @@ export function createWorkspaceFocusController(doc: Document) {
         (left, right) => Number(left.dataset.workspaceOrder) - Number(right.dataset.workspaceOrder),
       );
     if (areas.length === 0) return false;
-    const activeArea = doc.activeElement?.closest<HTMLElement>(AREA_SELECTOR);
+    const activeArea = doc.activeElement ? workspaceArea(doc.activeElement) : null;
     const currentId = fromArea ?? activeArea?.dataset.workspaceArea ?? lastArea;
     // A side chat nests areas with the main chat's names, so prefer the focused element.
     const activeIndex = fromArea || !activeArea ? -1 : areas.indexOf(activeArea);

@@ -43,6 +43,7 @@ import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { ContextSidebarHost } from "./shell/ContextSidebarHost";
 import { GlobalNavigationRail } from "./shell/GlobalNavigationRail";
+import { TitlebarSlotProvider } from "./shell/TitlebarSlotContext";
 import { WindowTitlebar } from "./shell/WindowTitlebar";
 import { resolveContextSidebarMode } from "./shell/domainNavigation";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
@@ -435,7 +436,7 @@ function ShellBody({
             : gt("Threads");
 
   return (
-    <>
+    <TitlebarSlotProvider>
       {isMobile ? (
         <MobileSidebarTriggerOverlay />
       ) : (
@@ -479,7 +480,7 @@ function ShellBody({
           {children}
         </div>
       </div>
-    </>
+    </TitlebarSlotProvider>
   );
 }
 

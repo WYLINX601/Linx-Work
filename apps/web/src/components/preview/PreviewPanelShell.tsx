@@ -4,6 +4,8 @@ import {
   type FocusEvent,
   type MouseEventHandler,
   type ReactNode,
+  use,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -15,6 +17,8 @@ import {
 import { RESIZABLE_WIDTH_PROPERTY } from "~/hooks/useResizableWidth";
 import { canReturnFocusTo, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { cn } from "~/lib/utils";
+import { BackgroundThreadContext, HiddenThreadContext } from "../chat/backgroundThread";
+import { useTitlebarGeometryBridge } from "../shell/TitlebarSlotContext";
 
 import { RightPanelResizeHandle } from "./RightPanelResizeHandle";
 
@@ -31,6 +35,8 @@ interface PreviewPanelShellProps {
   /** Use a distinct key per surface to keep remembered widths independent. */
   widthStorageKey?: string;
   defaultWidth?: number;
+  syncTitlebarGeometry?: boolean;
+  geometryOwnerId?: string;
   onMouseDown?: MouseEventHandler<HTMLDivElement>;
   onMouseUp?: MouseEventHandler<HTMLDivElement>;
   children: ReactNode;
@@ -45,19 +51,49 @@ export function PreviewPanelShell(props: PreviewPanelShellProps) {
 }
 
 function ResizablePreviewPanelShell(props: PreviewPanelShellProps) {
+  const titlebarGeometry = useTitlebarGeometryBridge();
+  const isBackground = use(BackgroundThreadContext) || use(HiddenThreadContext);
+  const fallbackOwnerId = useId();
+  const ownerId = props.geometryOwnerId ?? fallbackOwnerId;
+  const syncGeometry =
+    Boolean(props.syncTitlebarGeometry) &&
+    props.mode === "inline" &&
+    !isBackground &&
+    titlebarGeometry !== null;
+
   const inlineSize = usePreviewPanelInlineSize({
     enabled: props.mode === "inline" && !props.maximized,
     widthStorageKey: props.widthStorageKey,
     defaultWidth: props.defaultWidth,
+    onLiveResize: (nextWidth) => {
+      if (syncGeometry) titlebarGeometry.setLiveRightWidth(ownerId, nextWidth);
+    },
+    onDragStateChange: (dragging) => {
+      if (syncGeometry) titlebarGeometry.setRightDragging(ownerId, dragging);
+    },
   });
-  return <PreviewPanelShellFrame {...props} inlineSize={inlineSize} />;
+  return <PreviewPanelShellFrame {...props} geometryOwnerId={ownerId} inlineSize={inlineSize} />;
+}
+
+function isNodeInsidePanelTree(
+  node: EventTarget | null,
+  host: HTMLElement | null,
+  rightSlot: HTMLElement | null,
+): boolean {
+  if (!(node instanceof Node)) return false;
+  if (host?.contains(node)) return true;
+  return rightSlot?.contains(node) ?? false;
 }
 
 // Prefers the element focus entered the panel from, falling back to the panel toggle.
-function returnFocus(host: HTMLElement, origin: HTMLElement | null) {
+function returnFocus(
+  host: HTMLElement,
+  origin: HTMLElement | null,
+  isInsideTree: (node: EventTarget | null) => boolean,
+) {
   const { ownerDocument } = host;
   // focus() is a no-op on a disabled origin, so activeElement says whether it took.
-  if (origin?.isConnected && !host.contains(origin) && canReturnFocusTo(origin)) {
+  if (origin?.isConnected && !isInsideTree(origin) && canReturnFocusTo(origin)) {
     origin.focus({ preventScroll: true });
     if (ownerDocument.activeElement === origin) return true;
   }
@@ -70,8 +106,14 @@ function PreviewPanelShellFrame(
   props: PreviewPanelShellProps & { inlineSize: PreviewPanelInlineSize },
 ) {
   const gt = useGT();
+  const titlebarGeometry = useTitlebarGeometryBridge();
+  const isBackground = use(BackgroundThreadContext) || use(HiddenThreadContext);
+  const fallbackOwnerId = useId();
+  const ownerId = props.geometryOwnerId ?? fallbackOwnerId;
   const panelArea = workspaceAreaProps("panel", 4, props.workspaceLabel ?? gt("Workspace panel"));
   const isInline = props.mode === "inline";
+  const syncGeometry =
+    Boolean(props.syncTitlebarGeometry) && isInline && !isBackground && titlebarGeometry !== null;
   const collapsible = isInline && props.open !== undefined;
   const open = props.open ?? true;
   const maximized = props.maximized ?? false;
@@ -79,6 +121,14 @@ function PreviewPanelShellFrame(
   const returnedFocus = useRef(false);
   const focusOrigin = useRef<HTMLElement | null>(null);
   const lastBlurred = useRef<EventTarget | null>(null);
+  const hadFocusInRightSlotRef = useRef(false);
+  const syncGeometryRef = useRef(syncGeometry);
+  const titlebarGeometryRef = useRef(titlebarGeometry);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps unmount cleanup refs current without re-arming unmount focus restoration on background toggles
+  useLayoutEffect(() => {
+    syncGeometryRef.current = syncGeometry;
+    titlebarGeometryRef.current = titlebarGeometry;
+  }, [syncGeometry, titlebarGeometry]);
   const { width, handlers, observeRow } = props.inlineSize;
   // Width animates only for an open or close. Any other width change disables
   // the transition in the same commit that changes the width, so the browser
@@ -111,12 +161,100 @@ function PreviewPanelShellFrame(
       stopObservingRow();
     };
   };
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs committed panel open/maximized/width state directly to the titlebar leaf bridge
+  useLayoutEffect(() => {
+    if (!titlebarGeometry || !syncGeometry) return;
+    titlebarGeometry.syncRightTrackState(ownerId, {
+      open,
+      maximized,
+      widthPx: width,
+      suppressTransition: suppressWidthTransition,
+    });
+  }, [titlebarGeometry, syncGeometry, ownerId, open, maximized, width, suppressWidthTransition]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases titlebar geometry ownership only when backgrounded, disabled, or unmounted
+  useLayoutEffect(() => {
+    if (!titlebarGeometry || !syncGeometry) return;
+    return () => {
+      titlebarGeometry.syncRightTrackState(ownerId, null);
+    };
+  }, [titlebarGeometry, syncGeometry, ownerId]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks focus inside the portalled rightSlot so collapse/unmount still restores origin after PillTabs detach
+  useLayoutEffect(() => {
+    if (!syncGeometry || !titlebarGeometry) {
+      hadFocusInRightSlotRef.current = false;
+      return;
+    }
+    const doc = hostRef.current?.ownerDocument ?? document;
+    const onFocusIn = (event: globalThis.FocusEvent) => {
+      const rightSlot = titlebarGeometry.getRightSlotElement();
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (rightSlot !== null && rightSlot.contains(target)) {
+        const from = event.relatedTarget;
+        if (
+          from !== null &&
+          from !== lastBlurred.current &&
+          !isNodeInsidePanelTree(from, hostRef.current, rightSlot)
+        ) {
+          focusOrigin.current = from instanceof HTMLElement ? from : null;
+        }
+        hadFocusInRightSlotRef.current = true;
+        return;
+      }
+      if (target instanceof Element && target.closest("[data-slot$='-popup']") !== null) {
+        return;
+      }
+      hadFocusInRightSlotRef.current = false;
+    };
+    const onPointerDown = (event: globalThis.PointerEvent) => {
+      const rightSlot = titlebarGeometry.getRightSlotElement();
+      const target = event.target;
+      if (target instanceof Element && target.closest("[data-slot$='-popup']") !== null) {
+        return;
+      }
+      if (!isNodeInsidePanelTree(target, hostRef.current, rightSlot)) {
+        hadFocusInRightSlotRef.current = false;
+      }
+    };
+    const onFocusOut = (event: globalThis.FocusEvent) => {
+      if (event.relatedTarget !== null) return;
+      const rightSlot = titlebarGeometry.getRightSlotElement();
+      const target = event.target;
+      if (!(target instanceof Node) || rightSlot === null || !rightSlot.contains(target)) {
+        return;
+      }
+      queueMicrotask(() => {
+        if (target.isConnected && doc.activeElement !== target) {
+          hadFocusInRightSlotRef.current = false;
+        }
+      });
+    };
+    doc.addEventListener("focusin", onFocusIn, true);
+    doc.addEventListener("pointerdown", onPointerDown, true);
+    doc.addEventListener("focusout", onFocusOut, true);
+    return () => {
+      doc.removeEventListener("focusin", onFocusIn, true);
+      doc.removeEventListener("pointerdown", onPointerDown, true);
+      doc.removeEventListener("focusout", onFocusOut, true);
+    };
+  }, [syncGeometry, titlebarGeometry]);
+
+  const isInsidePanelTree = (node: EventTarget | null): boolean =>
+    isNodeInsidePanelTree(
+      node,
+      hostRef.current,
+      syncGeometry ? (titlebarGeometry?.getRightSlotElement() ?? null) : null,
+    );
+
   // React focus events, unlike a listener added in attachHost, also see content that focuses
   // itself while mounting (a terminal does, from a ref that attaches before the host's).
   // Focus moving within the panel, portalled menus included, first blurs an element of it.
   const rememberFocusOrigin = (event: FocusEvent<HTMLDivElement>) => {
     const from = event.relatedTarget;
-    if (from === null || from === lastBlurred.current) return;
+    if (from === null || from === lastBlurred.current || isInsidePanelTree(from)) return;
     focusOrigin.current = from instanceof HTMLElement ? from : null;
   };
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- on unmount, returns DOM focus to where it came from if removal dropped it on the body
@@ -124,12 +262,24 @@ function PreviewPanelShellFrame(
     const host = hostRef.current;
     if (!host || !collapsible) return;
     return () => {
-      if (!host.contains(host.ownerDocument.activeElement) && !returnedFocus.current) return;
+      const rightSlot = syncGeometryRef.current
+        ? (titlebarGeometryRef.current?.getRightSlotElement() ?? null)
+        : null;
+      const active = host.ownerDocument.activeElement;
+      const activeInPanel =
+        isNodeInsidePanelTree(active, host, rightSlot) ||
+        (syncGeometryRef.current &&
+          hadFocusInRightSlotRef.current &&
+          (active === host.ownerDocument.body ||
+            (active instanceof Element && active.closest("[data-slot$='-popup']") !== null)));
+      if (!activeInPanel && !returnedFocus.current) return;
       const origin = focusOrigin.current;
       // Unmount moves the toggle; restore focus at its committed location if removal sent focus to body.
       queueMicrotask(() => {
         if (host.ownerDocument.activeElement === host.ownerDocument.body) {
-          returnFocus(host, origin);
+          returnFocus(host, origin, (node) =>
+            isNodeInsidePanelTree(node, hostRef.current, rightSlot),
+          );
         }
       });
     };
@@ -140,14 +290,26 @@ function PreviewPanelShellFrame(
     if (!host) return;
     const collapsed = collapsible && !open;
     if (!collapsed) returnedFocus.current = false;
+    const rightSlot = syncGeometry ? (titlebarGeometry?.getRightSlotElement() ?? null) : null;
+    const active = host.ownerDocument.activeElement;
+    const activeInPanel =
+      isNodeInsidePanelTree(active, host, rightSlot) ||
+      (hadFocusInRightSlotRef.current &&
+        (active === host.ownerDocument.body ||
+          (active instanceof Element && active.closest("[data-slot$='-popup']") !== null)));
     // Move focus before making its current owner inert, while the toggle is reachable.
-    if (collapsed && host.contains(host.ownerDocument.activeElement)) {
-      returnedFocus.current = returnFocus(host, focusOrigin.current);
+    if (collapsed && activeInPanel) {
+      returnedFocus.current = returnFocus(host, focusOrigin.current, (node) =>
+        isNodeInsidePanelTree(node, host, rightSlot),
+      );
     }
     // An origin belongs to one open; the next one records its own.
-    if (collapsed) focusOrigin.current = null;
+    if (collapsed) {
+      focusOrigin.current = null;
+      hadFocusInRightSlotRef.current = false;
+    }
     host.toggleAttribute("inert", collapsed);
-  }, [collapsible, open, hostRef]);
+  }, [collapsible, open, hostRef, syncGeometry, titlebarGeometry]);
   return (
     <div
       ref={attachHost}

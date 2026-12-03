@@ -413,4 +413,68 @@ describe("workspace area focus", () => {
     expect(document.activeElement).toBe(home);
     expect(outline(), "F6 onto the only, already focused area shows no ring").toBe("solid");
   });
+
+  it("maps focus inside data-workspace-area-proxy elements to the matching workspace area", async () => {
+    using fixture = setup();
+    const sidebar = fixture.area("sidebar", 1);
+    const conversation = fixture.area("conversation", 2);
+    const panel = fixture.area("panel", 4);
+    const titlebar = fixture.append(`
+      <div>
+        <div data-workspace-area-proxy="conversation">
+          <button type="button">Chat Title</button>
+        </div>
+        <div data-workspace-area-proxy="panel">
+          <button type="button">Panel Tab</button>
+        </div>
+      </div>
+    `);
+    const chatTitleBtn = titlebar.querySelector<HTMLButtonElement>("button")!;
+    const panelTabBtn = titlebar.querySelectorAll<HTMLButtonElement>("button")[1]!;
+
+    panelTabBtn.focus();
+    expect(document.activeElement).toBe(panelTabBtn);
+    fixture.controller.move(-1);
+    expect(document.activeElement).toBe(conversation.element);
+
+    chatTitleBtn.focus();
+    expect(document.activeElement).toBe(chatTitleBtn);
+    fixture.controller.move(1);
+    expect(document.activeElement).toBe(panelTabBtn);
+
+    chatTitleBtn.focus();
+    fixture.controller.move(-1);
+    expect(document.activeElement).toBe(sidebar.button);
+
+    panel.button.focus();
+    chatTitleBtn.focus();
+    fixture.controller.move(1);
+    expect(document.activeElement).toBe(panel.button);
+  });
+
+  it("skips hidden or inert areas when resolving a workspace-area proxy", async () => {
+    using fixture = setup();
+    fixture.area("sidebar", 1);
+    const conversation = fixture.area("conversation", 2);
+    const hiddenPanel = fixture.area("panel", 4);
+    hiddenPanel.element.hidden = true;
+    const inertPanel = fixture.area("panel", 4);
+    inertPanel.element.inert = true;
+    const visiblePanel = fixture.area("panel", 4);
+    const proxy = fixture.append(`
+      <div data-workspace-area-proxy="panel">
+        <button type="button">Panel Tab</button>
+      </div>
+    `);
+    const panelTabBtn = proxy.querySelector<HTMLButtonElement>("button")!;
+
+    panelTabBtn.focus();
+    fixture.controller.move(-1);
+    expect(document.activeElement).toBe(conversation.element);
+
+    visiblePanel.button.focus();
+    conversation.button.focus();
+    fixture.controller.move(1);
+    expect(document.activeElement).toBe(visiblePanel.button);
+  });
 });

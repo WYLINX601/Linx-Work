@@ -16,6 +16,8 @@ export interface UseResizableWidthOptions {
   readonly minWidth: number;
   readonly maxWidth: number;
   readonly edge: "left" | "right";
+  readonly onLiveResize?: ((nextWidth: number) => void) | undefined;
+  readonly onDragStateChange?: ((dragging: boolean) => void) | undefined;
 }
 
 export interface ResizableWidthHandlers {
@@ -33,7 +35,8 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   readonly setWidth: (width: number) => void;
   readonly handlers: ResizableWidthHandlers;
 } {
-  const { storageKey, defaultWidth, minWidth, maxWidth, edge } = options;
+  const { storageKey, defaultWidth, minWidth, maxWidth, edge, onLiveResize, onDragStateChange } =
+    options;
 
   const clamp = (value: number): number => {
     if (!Number.isFinite(value)) return defaultWidth;
@@ -56,8 +59,15 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   }
 
   const clampedWidth = clamp(widthState.width ?? defaultWidth);
+  const notifyLiveResize = useStableCallback((nextWidth: number) => {
+    onLiveResize?.(nextWidth);
+  });
+  const notifyDragStateChange = useStableCallback((dragging: boolean) => {
+    onDragStateChange?.(dragging);
+  });
   const restoreWidth = useStableCallback((host: HTMLElement | null) => {
     host?.style.setProperty(RESIZABLE_WIDTH_PROPERTY, `${clampedWidth}px`);
+    notifyLiveResize(clampedWidth);
   });
 
   const commitWidth = (nextStorageKey: string, nextWidth: number) => {
@@ -74,6 +84,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
     const host = event.currentTarget.parentElement;
     // Disable drag transitions through transition-property; the host renders transition-duration.
     host?.style.setProperty("transition-property", "none");
+    notifyDragStateChange(true);
     // The drag commits to the key and width it started from, even if the panel
     // switches keys before the pointer is released.
     const startStorageKey = storageKey;
@@ -84,6 +95,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
       bounds: { min: minWidth, max: maxWidth },
       resize(nextWidth) {
         host?.style.setProperty(RESIZABLE_WIDTH_PROPERTY, `${nextWidth}px`);
+        notifyLiveResize(nextWidth);
         return nextWidth;
       },
       finish(finalWidth, moved) {
@@ -91,8 +103,12 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
         else restoreWidth(host);
       },
       cleanup(committed) {
+        if (!committed) {
+          host?.style.setProperty(RESIZABLE_WIDTH_PROPERTY, `${startWidth}px`);
+          notifyLiveResize(startWidth);
+        }
         host?.style.removeProperty("transition-property");
-        if (!committed) host?.style.setProperty(RESIZABLE_WIDTH_PROPERTY, `${startWidth}px`);
+        notifyDragStateChange(false);
       },
     };
   });

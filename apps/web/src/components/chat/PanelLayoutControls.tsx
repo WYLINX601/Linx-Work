@@ -7,10 +7,11 @@ import {
 } from "lucide-react";
 import { useGT } from "gt-react";
 import { memo, type ReactNode, use, useLayoutEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 
 import { cn } from "~/lib/utils";
 
-import { HiddenThreadContext } from "./backgroundThread";
+import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
@@ -184,15 +185,20 @@ export const RightPanelMaximizeControl = memo(function RightPanelMaximizeControl
 });
 
 /** The thread panel toggle on a header whose right side the inline right panel covers. */
-export function ThreadPanelHeaderControl(props: PanelLayoutControlsProps) {
+export function ThreadPanelHeaderControl({
+  fused = false,
+  ...props
+}: PanelLayoutControlsProps & { readonly fused?: boolean }) {
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
-  const hidden = use(HiddenThreadContext);
+  const hidden = use(HiddenThreadContext) || use(BackgroundThreadContext);
   if (hidden) return null;
   return (
     <div
       className={cn(
-        "absolute top-[var(--mainstage-controls-top)] right-[calc(env(safe-area-inset-right)+0.75rem)] z-50 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]",
-        mobileSidebarSheetMounted && "hidden",
+        fused
+          ? "ml-auto flex h-full shrink-0 items-center [-webkit-app-region:no-drag]"
+          : "absolute top-[var(--mainstage-controls-top)] right-[calc(env(safe-area-inset-right)+0.75rem)] z-50 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]",
+        !fused && mobileSidebarSheetMounted && "hidden",
       )}
       data-workspace-titlebar-controls
     >
@@ -208,9 +214,10 @@ export function WorkspaceTitlebarControls(props: {
   readonly animationsActive: boolean;
   readonly maximized: boolean;
   readonly onToggleMaximized: () => void;
+  readonly portalTarget?: HTMLDivElement | null;
   readonly children: ReactNode;
 }) {
-  const { rightPanelOpen, maximized } = props;
+  const { rightPanelOpen, maximized, portalTarget = null } = props;
   const controlsRef = useRef<HTMLDivElement | null>(null);
   const previous = useRef({ rightPanelOpen, maximized });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the toggle's slide before the commit that swapped it in paints; the animation is cancelled on change or unmount.
@@ -233,14 +240,17 @@ export function WorkspaceTitlebarControls(props: {
   }, [rightPanelOpen, maximized]);
 
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
-  const hidden = use(HiddenThreadContext);
+  const hidden = use(HiddenThreadContext) || use(BackgroundThreadContext);
   if (hidden) return null;
-  return (
+  const isPortaled = portalTarget !== null;
+  const controlsNode = (
     <div
       ref={controlsRef}
       className={cn(
-        "pointer-events-none fixed top-[calc(var(--shell-top-offset)+var(--mainstage-controls-top))] right-[var(--mainstage-controls-right)] z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
-        mobileSidebarSheetMounted && "hidden",
+        isPortaled
+          ? "pointer-events-auto relative flex h-full items-center gap-1 [-webkit-app-region:no-drag]"
+          : "pointer-events-none fixed top-[calc(var(--shell-top-offset)+var(--mainstage-controls-top))] right-[var(--mainstage-controls-right)] z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
+        !isPortaled && mobileSidebarSheetMounted && "hidden",
       )}
       data-workspace-titlebar-controls
     >
@@ -268,4 +278,5 @@ export function WorkspaceTitlebarControls(props: {
       <div className="pointer-events-auto flex h-full items-center">{props.children}</div>
     </div>
   );
+  return portalTarget ? createPortal(controlsNode, portalTarget) : controlsNode;
 }

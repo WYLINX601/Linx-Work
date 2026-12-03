@@ -1,9 +1,15 @@
-import type { ReactNode } from "react";
+import { type ReactNode, use, useId } from "react";
 import { createPortal } from "react-dom";
 import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render, type Screen } from "../../../test/render";
+import { BackgroundThreadContext } from "../chat/backgroundThread";
+import {
+  TitlebarSlotProvider,
+  useTitlebarSlotHost,
+  useTitlebarSlotPortalTarget,
+} from "../shell/TitlebarSlotContext";
 import { PreviewPanelShell } from "./PreviewPanelShell";
 
 function Workspace(props: { open: boolean; present?: boolean; children?: ReactNode }) {
@@ -164,5 +170,190 @@ describe("PreviewPanelShell focus", () => {
     await screen.rerender(<Workspace open={false} />);
 
     await expect.element(screen.getByRole("button", { name: "Toggle right panel" })).toHaveFocus();
+  });
+});
+
+function FusedTitlebarHarness() {
+  const slotHost = useTitlebarSlotHost();
+  return (
+    <div
+      ref={slotHost?.slotRefs.rightTrack}
+      data-testid="right-track"
+      data-has-owner={String(Boolean(slotHost?.trackView.hasActiveOwner))}
+      data-open={String(Boolean(slotHost?.trackView.open))}
+      data-maximized={String(Boolean(slotHost?.trackView.maximized))}
+    >
+      <div ref={slotHost?.slotRefs.right} data-testid="right-slot" />
+    </div>
+  );
+}
+
+function FusedPanelBody(props: {
+  open: boolean;
+  ownerId: string;
+  present?: boolean | undefined;
+  menuOpen?: boolean | undefined;
+}) {
+  const isBackground = use(BackgroundThreadContext);
+  const rightSlotTarget = useTitlebarSlotPortalTarget("right", {
+    enabled: !isBackground && props.open && (props.present ?? true),
+    ownerId: props.ownerId,
+  });
+  return (
+    <>
+      {rightSlotTarget
+        ? createPortal(<button type="button">Panel Tab</button>, rightSlotTarget)
+        : null}
+      {props.open && props.menuOpen
+        ? createPortal(
+            <div data-slot="menu-popup">
+              <button type="button">Add File Surface</button>
+            </div>,
+            document.body,
+          )
+        : null}
+      {(props.present ?? true) ? (
+        <PreviewPanelShell
+          mode="inline"
+          open={props.open}
+          syncTitlebarGeometry
+          geometryOwnerId={props.ownerId}
+        >
+          <div role="region" aria-label="Open a surface" tabIndex={-1} />
+        </PreviewPanelShell>
+      ) : null}
+    </>
+  );
+}
+
+function FusedWorkspace(props: {
+  open: boolean;
+  present?: boolean | undefined;
+  background?: boolean | undefined;
+  menuOpen?: boolean | undefined;
+}) {
+  const ownerId = useId();
+  return (
+    <TitlebarSlotProvider>
+      <FusedTitlebarHarness />
+      <div data-workspace-area="conversation">
+        <button type="button">Copy message</button>
+      </div>
+      <div data-workspace-area="composer">
+        <input aria-label="Message New thread" />
+      </div>
+      <button type="button" aria-label="Toggle right panel" data-right-panel-toggle />
+      <BackgroundThreadContext value={props.background ?? false}>
+        <FusedPanelBody
+          open={props.open}
+          present={props.present}
+          menuOpen={props.menuOpen}
+          ownerId={ownerId}
+        />
+      </BackgroundThreadContext>
+    </TitlebarSlotProvider>
+  );
+}
+
+describe("PreviewPanelShell cross-tree titlebar integration", () => {
+  it("keeps composer as focus origin after focus moves between panel content and portalled PillTab", async () => {
+    await using screen = await render(<FusedWorkspace open={false} />);
+    await userEvent.click(screen.getByRole("textbox", { name: "Message New thread" }));
+    await screen.rerender(<FusedWorkspace open />);
+    await act(() => screen.getByRole("region", { name: "Open a surface" }).element().focus());
+
+    await userEvent.click(screen.getByRole("button", { name: "Panel Tab" }));
+    await act(() => screen.getByRole("region", { name: "Open a surface" }).element().focus());
+    await screen.rerender(<FusedWorkspace open={false} />);
+
+    await expect.element(screen.getByRole("textbox", { name: "Message New thread" })).toHaveFocus();
+  });
+
+  it("returns focus to composer when collapsing while focus is directly on a portalled PillTab", async () => {
+    await using screen = await render(<FusedWorkspace open={false} />);
+    await userEvent.click(screen.getByRole("textbox", { name: "Message New thread" }));
+    await screen.rerender(<FusedWorkspace open />);
+    await act(() => screen.getByRole("region", { name: "Open a surface" }).element().focus());
+    await userEvent.click(screen.getByRole("button", { name: "Panel Tab" }));
+    await expect.element(screen.getByRole("button", { name: "Panel Tab" })).toHaveFocus();
+
+    await screen.rerender(<FusedWorkspace open={false} />);
+
+    await expect.element(screen.getByRole("textbox", { name: "Message New thread" })).toHaveFocus();
+  });
+
+  it("resets --titlebar-right-width to 0px and clears ownership on background or unmount", async () => {
+    await using screen = await render(<FusedWorkspace open />);
+    const rightTrack = screen.getByTestId("right-track").element() as HTMLElement;
+    expect(rightTrack.dataset.hasOwner).toBe("true");
+    expect(rightTrack.dataset.open).toBe("true");
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).not.toBe("0px");
+
+    await screen.rerender(<FusedWorkspace open background />);
+    expect(rightTrack.dataset.hasOwner).toBe("false");
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("0px");
+
+    await screen.rerender(<FusedWorkspace open background={false} />);
+    expect(rightTrack.dataset.hasOwner).toBe("true");
+
+    await screen.rerender(<FusedWorkspace open present={false} />);
+    expect(rightTrack.dataset.hasOwner).toBe("false");
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("0px");
+  });
+
+  it("restores focus to a non-composer origin on unmount while focused on a portalled PillTab", async () => {
+    await using screen = await render(<FusedWorkspace open={false} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    await screen.rerender(<FusedWorkspace open />);
+    await userEvent.click(screen.getByRole("button", { name: "Panel Tab" }));
+    await expect.element(screen.getByRole("button", { name: "Panel Tab" })).toHaveFocus();
+
+    await screen.rerender(<FusedWorkspace open present={false} />);
+
+    await expect.element(screen.getByRole("button", { name: "Copy message" })).toHaveFocus();
+  });
+
+  it("does not trigger unmount focus restoration when backgrounded while focused inside panel", async () => {
+    await using screen = await render(<FusedWorkspace open={false} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    await screen.rerender(<FusedWorkspace open />);
+    await userEvent.click(screen.getByRole("button", { name: "Panel Tab" }));
+    await expect.element(screen.getByRole("button", { name: "Panel Tab" })).toHaveFocus();
+
+    await screen.rerender(<FusedWorkspace open background />);
+
+    await expect.element(screen.getByRole("button", { name: "Copy message" })).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("returns focus to origin when collapsing while focus is in a menu-popup opened from rightSlot", async () => {
+    await using screen = await render(<FusedWorkspace open={false} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    await screen.rerender(<FusedWorkspace open />);
+    await userEvent.click(screen.getByRole("button", { name: "Panel Tab" }));
+    await expect.element(screen.getByRole("button", { name: "Panel Tab" })).toHaveFocus();
+
+    await screen.rerender(<FusedWorkspace open menuOpen />);
+    await userEvent.click(screen.getByRole("button", { name: "Add File Surface" }));
+    await expect.element(screen.getByRole("button", { name: "Add File Surface" })).toHaveFocus();
+
+    await screen.rerender(<FusedWorkspace open={false} menuOpen={false} />);
+
+    await expect.element(screen.getByRole("button", { name: "Copy message" })).toHaveFocus();
+  });
+
+  it("clears rightSlot focus tracking after programmatic blur so later collapse does not steal focus", async () => {
+    await using screen = await render(<FusedWorkspace open={false} />);
+    await userEvent.click(screen.getByRole("button", { name: "Copy message" }));
+    await screen.rerender(<FusedWorkspace open />);
+    await userEvent.click(screen.getByRole("button", { name: "Panel Tab" }));
+    await expect.element(screen.getByRole("button", { name: "Panel Tab" })).toHaveFocus();
+
+    await act(() => screen.getByRole("button", { name: "Panel Tab" }).element().blur());
+    expect(document.activeElement).toBe(document.body);
+
+    await screen.rerender(<FusedWorkspace open={false} />);
+
+    await expect.element(screen.getByRole("button", { name: "Copy message" })).not.toHaveFocus();
   });
 });

@@ -139,11 +139,14 @@ import {
   type SetStateAction,
   use,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
-import { BackgroundThreadContext } from "./chat/backgroundThread";
+import { createPortal } from "react-dom";
+import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import { useTitlebarSlotPortalTarget } from "./shell/TitlebarSlotContext";
 import { WorkspaceMutationIdContext } from "./chat/ChatMarkdownMedia";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
@@ -777,7 +780,9 @@ export default function ChatView(props: ChatViewProps) {
   // Focusing the composer without a tap raises the on-screen keyboard on touch devices.
   const isCoarsePointer = useMediaQuery({ pointer: "coarse" });
   const [workspaceLayoutElement, setWorkspaceLayoutElement] = useState<HTMLDivElement | null>(null);
-  const threadPanelPopoverAnchorRef = useRef<HTMLElement | null>(null);
+  const [threadPanelPopoverAnchor, setThreadPanelPopoverAnchor] = useState<HTMLElement | null>(
+    null,
+  );
   const [terminalUiLaunchContext, setTerminalUiLaunchContext] =
     useState<TerminalLaunchContext | null>(null);
   // Overrides chosen before a server thread's first turn; they belong to that thread only.
@@ -1826,6 +1831,20 @@ export default function ChatView(props: ChatViewProps) {
   };
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const backgroundThread = use(BackgroundThreadContext);
+  const hiddenThread = use(HiddenThreadContext);
+  const isBackgroundOrHidden = backgroundThread || hiddenThread;
+  const titlebarOwnerId = useId();
+  const canClaimTitlebar = !embedded && !isBackgroundOrHidden && Boolean(activeThread);
+  const mainSlotTarget = useTitlebarSlotPortalTarget("main", {
+    enabled: canClaimTitlebar,
+    ownerId: titlebarOwnerId,
+  });
+  const controlsSlotTarget = useTitlebarSlotPortalTarget("controls", {
+    enabled: canClaimTitlebar && !rightPanelControlsInPanel,
+    ownerId: titlebarOwnerId,
+  });
+  const isFusedTitlebar = mainSlotTarget !== null;
+  const isFusedControls = controlsSlotTarget !== null && !rightPanelControlsInPanel;
   const scriptKeybindings =
     useAtomValue(serverEnvironment.configValueAtom(environmentId))?.keybindings ??
     DEFAULT_RESOLVED_KEYBINDINGS;
@@ -3569,6 +3588,7 @@ export default function ChatView(props: ChatViewProps) {
       animationsActive={panelAnimationsActive}
       maximized={rightPanelMaximized}
       onToggleMaximized={toggleRightPanelMaximizedStable}
+      portalTarget={isFusedControls ? controlsSlotTarget : null}
     >
       {panelToggleControls}
     </WorkspaceTitlebarControls>
@@ -3578,6 +3598,26 @@ export default function ChatView(props: ChatViewProps) {
     addFiles: addDroppedFilesToComposer,
     addFolders: addDroppedFoldersToComposer,
   });
+
+  const chatHeaderElement = (
+    <ChatHeader
+      activeThreadEnvironmentId={activeThread.environmentId}
+      activeThreadId={activeThread.id}
+      isServerThread={isServerThread}
+      activeThreadTitle={activeThread.title}
+      activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
+      activeProject={activeProject ?? null}
+      parentThreadLink={headerParentThreadLink}
+      onOpenThread={onOpenRelatedThreadStable}
+      rightPanelOpen={inlineRightPanelOwnsTitleBar}
+      fused={isFusedTitlebar}
+      onNewThreadInProject={handleNewThreadInActiveProjectStable}
+      {...(activeDraftLogicalProjectKey
+        ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
+        : {})}
+      {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+    />
+  );
 
   const content = (
     <div
@@ -3591,7 +3631,14 @@ export default function ChatView(props: ChatViewProps) {
           state={deviceState}
         />
       )}
-      {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
+      {isFusedTitlebar && rightPanelMaximized && !embedded ? (
+        <div
+          ref={setThreadPanelPopoverAnchor}
+          aria-hidden
+          className="pointer-events-none absolute inset-x-0 top-0 h-0"
+        />
+      ) : null}
+      {(isFusedControls || rightPanelControlsAtRoot) && !embedded ? panelLayoutControls : null}
       <div
         className={cn(
           "flex min-h-0 min-w-0 flex-col overflow-x-hidden",
@@ -3610,9 +3657,22 @@ export default function ChatView(props: ChatViewProps) {
               memberDetail
             />
           ) : null
+        ) : mainSlotTarget !== null ? (
+          createPortal(
+            <div
+              ref={rightPanelMaximized ? undefined : setThreadPanelPopoverAnchor}
+              className="flex h-full min-w-0 flex-1 items-center gap-2 px-3"
+            >
+              {chatHeaderElement}
+              {inlineRightPanelOwnsTitleBar && !rightPanelMaximized ? (
+                <ThreadPanelHeaderControl {...panelToggleControlProps} fused />
+              ) : null}
+            </div>,
+            mainSlotTarget,
+          )
         ) : (
           <header
-            ref={threadPanelPopoverAnchorRef}
+            ref={setThreadPanelPopoverAnchor}
             data-chat-header
             className={cn(
               "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
@@ -3635,22 +3695,7 @@ export default function ChatView(props: ChatViewProps) {
             ) : null}
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
-            <ChatHeader
-              activeThreadEnvironmentId={activeThread.environmentId}
-              activeThreadId={activeThread.id}
-              isServerThread={isServerThread}
-              activeThreadTitle={activeThread.title}
-              activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
-              activeProject={activeProject ?? null}
-              parentThreadLink={headerParentThreadLink}
-              onOpenThread={onOpenRelatedThreadStable}
-              rightPanelOpen={inlineRightPanelOwnsTitleBar}
-              onNewThreadInProject={handleNewThreadInActiveProjectStable}
-              {...(activeDraftLogicalProjectKey
-                ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
-                : {})}
-              {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
-            />
+            {chatHeaderElement}
           </header>
         )}
 
@@ -3696,6 +3741,13 @@ export default function ChatView(props: ChatViewProps) {
               {...conversationArea}
               className="relative flex min-h-0 flex-1 flex-col bg-background"
             >
+              {isFusedTitlebar ? (
+                <div
+                  aria-hidden
+                  data-fused-chat-top-fade=""
+                  className="pointer-events-none absolute inset-x-0 top-0 z-10 h-4.5 bg-linear-to-b from-background to-transparent"
+                />
+              ) : null}
               <WorkspaceMutationIdContext value={workspaceMutationId}>
                 <ThreadTimeline
                   pendingApprovals={pendingApprovals}
@@ -4187,7 +4239,7 @@ export default function ChatView(props: ChatViewProps) {
                 />
 
                 <ThreadDetailsPanel
-                  anchor={threadPanelPopoverAnchorRef}
+                  anchor={{ current: threadPanelPopoverAnchor }}
                   handle={threadPanelPopoverHandle}
                   forceNewWorktree={multipleModelSelections !== null}
                   environmentId={activeThread.environmentId}

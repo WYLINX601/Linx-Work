@@ -1,7 +1,9 @@
 import { useGT } from "gt-react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { isElectron } from "../../env";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
+import { observeResize } from "../../lib/observeResize";
 import { cn } from "../../lib/utils";
 import {
   resolveEnvironmentIdentificationPillLabel,
@@ -13,6 +15,13 @@ import { HistoryNavigationButton } from "../sidebar/SidebarChrome";
 import { Badge } from "../ui/badge";
 import { SidebarTrigger } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { type TitlebarRightTrackView, useTitlebarSlotHost } from "./TitlebarSlotContext";
+
+const DEFAULT_TRACK_VIEW: TitlebarRightTrackView = {
+  hasActiveOwner: false,
+  open: false,
+  maximized: false,
+};
 
 export function WindowTitlebar({
   isMacosDesktop,
@@ -24,6 +33,38 @@ export function WindowTitlebar({
   sidebarUnavailable: boolean;
 }) {
   const gt = useGT();
+  const slotHost = useTitlebarSlotHost();
+  const titlebarRef = useRef<HTMLDivElement | null>(null);
+  const controlsMeasureRef = useRef<HTMLDivElement | null>(null);
+  const [titlebarVisible, setTitlebarVisible] = useState(true);
+  const getRightTrackElement = slotHost?.getRightTrackElement ?? null;
+  const trackView = slotHost?.trackView ?? DEFAULT_TRACK_VIEW;
+
+  const trackMode =
+    !trackView.hasActiveOwner || !trackView.open
+      ? "closed"
+      : trackView.maximized
+        ? "maximized"
+        : "open";
+  const isMainHidden = trackView.hasActiveOwner && trackView.open && trackView.maximized;
+  const isRightInert = trackMode === "closed";
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks titlebar display visibility and controlsSlot width via observeResize directly to rightTrack
+  useLayoutEffect(() => {
+    const titlebar = titlebarRef.current;
+    const controlsMeasure = controlsMeasureRef.current;
+    const rightTrack = getRightTrackElement?.() ?? null;
+    if (!titlebar || !controlsMeasure || !rightTrack) return;
+    const syncControlsWidth = () => {
+      const display = getComputedStyle(titlebar).display;
+      setTitlebarVisible(display !== "none");
+      const width = display === "flex" ? controlsMeasure.getBoundingClientRect().width : 0;
+      rightTrack.style.setProperty("--titlebar-controls-width", `${width}px`);
+    };
+    syncControlsWidth();
+    return observeResize([controlsMeasure, titlebar], syncControlsWidth);
+  }, [getRightTrackElement]);
+
   const stageLabel = useEnvironmentStageLabel();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
   const backdropVariant = resolveSidebarStageBackdropVariant(
@@ -40,17 +81,22 @@ export function WindowTitlebar({
 
   return (
     <div
+      ref={titlebarRef}
       data-slot="window-titlebar"
       className={cn(
-        "drag-region relative z-40 hidden h-(--shell-top-offset) w-full shrink-0 items-center gap-1 overflow-hidden bg-sidebar pr-2.5 md:flex wco:pr-(--workspace-native-controls-inset)",
+        "drag-region relative z-40 hidden h-(--shell-top-offset) w-full shrink-0 items-center gap-0 overflow-x-clip overflow-y-visible bg-sidebar pr-0 md:flex",
         isMacosDesktop && !isWindowFullscreen
           ? // oxlint-disable-next-line shadcn/no-arbitrary-values -- native traffic lights require the 90px fallback before window metrics arrive
             "pl-[var(--desktop-window-controls-inset,90px)]"
           : "pl-2.5",
       )}
     >
-      {backdropVariant ? <SidebarStageBackdrop variant={backdropVariant} /> : null}
-      <div className="relative z-10 flex items-center gap-1 [-webkit-app-region:no-drag]">
+      {backdropVariant ? (
+        <div aria-hidden className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
+          <SidebarStageBackdrop variant={backdropVariant} />
+        </div>
+      ) : null}
+      <div className="relative z-10 flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
         <Tooltip>
           <TooltipTrigger render={<span className="inline-flex" />}>
             <SidebarTrigger
@@ -75,6 +121,68 @@ export function WindowTitlebar({
             </Badge>
           </div>
         ) : null}
+      </div>
+      <div
+        ref={titlebarVisible ? slotHost?.slotRefs.main : undefined}
+        data-slot="titlebar-main-slot"
+        data-workspace-area-proxy="conversation"
+        inert={isMainHidden}
+        className={cn(
+          "relative z-10 flex h-full min-w-0 flex-1 items-center [-webkit-app-region:initial]",
+          isMainHidden && "hidden",
+        )}
+      />
+      <div
+        ref={slotHost?.slotRefs.rightTrack}
+        data-slot="titlebar-right-track"
+        className={cn(
+          "relative z-10 flex h-full items-center [-webkit-app-region:initial]",
+          trackMode === "maximized"
+            ? "min-w-0 flex-1"
+            : cn(
+                "shrink-0",
+                trackMode === "open" ? "overflow-x-clip overflow-y-visible" : "overflow-hidden",
+                "[[data-panel-animations=true]_&]:transition-[width] [[data-panel-animations=true]_&]:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:ease-out",
+              ),
+        )}
+        style={
+          trackMode === "maximized"
+            ? undefined
+            : {
+                width:
+                  trackMode === "open"
+                    ? "max(0px, calc(var(--titlebar-right-width, 0px) - var(--titlebar-controls-width, 0px)))"
+                    : "0px",
+              }
+        }
+      >
+        {trackMode === "open" ? (
+          <span
+            aria-hidden
+            data-slot="titlebar-split-divider"
+            className="h-4.5 w-px shrink-0 bg-border/80"
+          />
+        ) : null}
+        <div
+          ref={titlebarVisible ? slotHost?.slotRefs.right : undefined}
+          data-slot="titlebar-right-slot"
+          data-workspace-area-proxy="panel"
+          inert={isRightInert}
+          className="flex h-full min-w-0 flex-1 items-center [-webkit-app-region:initial]"
+        />
+      </div>
+      <div
+        ref={controlsMeasureRef}
+        className="relative z-10 flex h-full shrink-0 items-center overflow-visible"
+      >
+        <div
+          ref={titlebarVisible ? slotHost?.slotRefs.controls : undefined}
+          data-slot="titlebar-controls-slot"
+          data-workspace-area-proxy={
+            trackView.hasActiveOwner && trackView.open ? "panel" : "conversation"
+          }
+          className="relative flex h-full shrink-0 items-center gap-1 overflow-visible pr-2.5 pl-1 not-empty:[-webkit-app-region:no-drag] wco:pr-(--workspace-native-controls-inset)"
+        />
       </div>
     </div>
   );
