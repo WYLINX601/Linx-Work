@@ -264,7 +264,7 @@ export const ChatHeader = memo(function ChatHeader({
     >
       <WorkspaceBreadcrumb
         ariaLabel={gt("Thread breadcrumb")}
-        className="flex-1 overflow-clip [overflow-clip-margin:2px]"
+        className={cn("flex-1 overflow-clip [overflow-clip-margin:2px]", fused && "min-w-16")}
       >
         {activeProject ? (
           <>
@@ -416,8 +416,10 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      {isServerThread ? <LinxThreadBindingBadge threadRef={activeThreadRef} /> : null}
-      {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {isServerThread ? (
+        <LinxThreadBindingBadge threadRef={activeThreadRef} compact={fused} />
+      ) : null}
+      {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} compact={fused} /> : null}
     </div>
   );
 });

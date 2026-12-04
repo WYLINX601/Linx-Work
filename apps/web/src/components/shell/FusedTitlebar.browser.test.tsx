@@ -133,6 +133,17 @@ function getAppRegion(element: Element): string {
   ).trim();
 }
 
+function supportsAppRegionStyle(): boolean {
+  const probe = document.createElement("div");
+  probe.style.setProperty("-webkit-app-region", "drag");
+  document.body.append(probe);
+  try {
+    return getAppRegion(probe) === "drag";
+  } finally {
+    probe.remove();
+  }
+}
+
 function expectDividerAlignedWithPanel(tolerancePx = 1) {
   const divider = document.querySelector<HTMLElement>('[data-slot="titlebar-split-divider"]');
   const panel = document.querySelector<HTMLElement>('[data-preview-panel-mode="inline"]');
@@ -292,6 +303,10 @@ describe("Fused titlebar portal slot", () => {
       '[data-preview-panel-mode="inline"] [role="separator"]',
     );
     expect(handle).not.toBeNull();
+    // Synthetic PointerEvents have no active browser pointer to capture.
+    using _capture = vi
+      .spyOn(HTMLElement.prototype, "setPointerCapture")
+      .mockImplementation(() => {});
     const initialPanelLeft = document
       .querySelector<HTMLElement>('[data-preview-panel-mode="inline"]')!
       .getBoundingClientRect().left;
@@ -301,6 +316,7 @@ describe("Fused titlebar portal slot", () => {
       new PointerEvent("pointerdown", {
         bubbles: true,
         cancelable: true,
+        button: 0,
         pointerId: 1,
         clientX: startX,
       }),
@@ -309,6 +325,7 @@ describe("Fused titlebar portal slot", () => {
       new PointerEvent("pointermove", {
         bubbles: true,
         cancelable: true,
+        button: 0,
         pointerId: 1,
         clientX: startX - 90,
       }),
@@ -326,6 +343,7 @@ describe("Fused titlebar portal slot", () => {
       new PointerEvent("pointerup", {
         bubbles: true,
         cancelable: true,
+        button: 0,
         pointerId: 1,
         clientX: startX - 90,
       }),
@@ -334,10 +352,11 @@ describe("Fused titlebar portal slot", () => {
       expectDividerAlignedWithPanel(1);
     });
 
-    // Cancelled drag restores stationary width alignment cleanly.
+    // Cancelled drag genuinely moves during pointermove, then rolls back width & skips persistence on pointercancel.
     const committedLeft = document
       .querySelector<HTMLElement>('[data-preview-panel-mode="inline"]')!
       .getBoundingClientRect().left;
+    const storedBeforeCancel = localStorage.getItem("t3code:preview-panel-width");
     const handleAfter = document.querySelector<HTMLElement>(
       '[data-preview-panel-mode="inline"] [role="separator"]',
     )!;
@@ -346,6 +365,7 @@ describe("Fused titlebar portal slot", () => {
       new PointerEvent("pointerdown", {
         bubbles: true,
         cancelable: true,
+        button: 0,
         pointerId: 2,
         clientX: restartX,
       }),
@@ -354,16 +374,25 @@ describe("Fused titlebar portal slot", () => {
       new PointerEvent("pointermove", {
         bubbles: true,
         cancelable: true,
+        button: 0,
         pointerId: 2,
-        clientX: restartX + 40,
+        clientX: restartX + 80,
       }),
     );
+    await vi.waitFor(() => {
+      const movedLeft = document
+        .querySelector<HTMLElement>('[data-preview-panel-mode="inline"]')!
+        .getBoundingClientRect().left;
+      expect(movedLeft).toBeGreaterThan(committedLeft + 30);
+      expectDividerAlignedWithPanel(1);
+    });
     handleAfter.dispatchEvent(
       new PointerEvent("pointercancel", {
         bubbles: true,
         cancelable: true,
+        button: 0,
         pointerId: 2,
-        clientX: restartX + 40,
+        clientX: restartX + 80,
       }),
     );
     await vi.waitFor(() => {
@@ -373,6 +402,7 @@ describe("Fused titlebar portal slot", () => {
       expect(Math.abs(restoredLeft - committedLeft)).toBeLessThanOrEqual(1);
       expectDividerAlignedWithPanel(1);
     });
+    expect(localStorage.getItem("t3code:preview-panel-width")).toBe(storedBeforeCancel);
 
     // Left sidebar collapse & expand keeps right-side divider alignment unaffected.
     const sidebarToggle = page.getByRole("button", { name: "Toggle main sidebar", exact: true });
@@ -382,6 +412,52 @@ describe("Fused titlebar portal slot", () => {
     });
     await sidebarToggle.click();
     await vi.waitFor(() => {
+      expectDividerAlignedWithPanel(1);
+    });
+
+    // Widening the left sidebar clamps the right panel narrower and keeps the split divider aligned <= 1px.
+    const preClampWidth = document
+      .querySelector<HTMLElement>('[data-preview-panel-mode="inline"]')!
+      .getBoundingClientRect().width;
+    const sidebarRail = document.querySelector<HTMLElement>('[data-sidebar="rail"]');
+    expect(sidebarRail).not.toBeNull();
+    const railX = sidebarRail!.getBoundingClientRect().left;
+    const railY = sidebarRail!.getBoundingClientRect().top + 20;
+    sidebarRail!.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 3,
+        clientX: railX,
+        clientY: railY,
+      }),
+    );
+    sidebarRail!.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 3,
+        clientX: railX + 240,
+        clientY: railY,
+      }),
+    );
+    sidebarRail!.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 3,
+        clientX: railX + 240,
+        clientY: railY,
+      }),
+    );
+    await vi.waitFor(() => {
+      const clampedWidth = document
+        .querySelector<HTMLElement>('[data-preview-panel-mode="inline"]')!
+        .getBoundingClientRect().width;
+      expect(clampedWidth).toBeLessThan(preClampWidth - 10);
       expectDividerAlignedWithPanel(1);
     });
 
@@ -701,7 +777,7 @@ describe("Fused titlebar portal slot", () => {
     });
   });
 
-  it("keeps fused tabbar and split divider absent during exit transition when panelAnimationDurationMs is 200", async () => {
+  it("keeps fused tabbar absent on exit and divider aligned <= 1px during animated open when panelAnimationDurationMs is 200", async () => {
     const thread = threadWithHistory("fused-exit-transition", 2);
     const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
     await page.viewport(1400, 900);
@@ -737,6 +813,54 @@ describe("Fused titlebar portal slot", () => {
     expect(document.querySelector("[data-right-panel-tabbar]")).toBeNull();
     expect(document.querySelector("[data-right-panel-tabbar-fused]")).toBeNull();
     expect(document.querySelector('[data-slot="titlebar-split-divider"]')).toBeNull();
+
+    // Wait for close transition to finish (panel unmounts after exit) & route navigation suppression to clear, then sample animated open frames.
+    await vi.waitFor(() => {
+      const panel = document.querySelector<HTMLElement>('[data-preview-panel-mode="inline"]');
+      const animHost = document.querySelector<HTMLElement>("[data-panel-animations]");
+      expect(panel).toBeNull();
+      expect(animHost?.getAttribute("data-panel-animations")).toBe("true");
+    });
+
+    const sampledWidths: number[] = [];
+    const maxVisibleFrameDeltas: number[] = [];
+    let hiddenBelowControlsSeen = false;
+    let intermediateVisibleSeen = false;
+
+    await panelToggle.click();
+    await vi.waitFor(
+      () => {
+        const panel = document.querySelector<HTMLElement>('[data-preview-panel-mode="inline"]');
+        const divider = document.querySelector<HTMLElement>('[data-slot="titlebar-split-divider"]');
+        const controls = document.querySelector<HTMLElement>(
+          '[data-slot="titlebar-controls-slot"]',
+        );
+        expect(panel).not.toBeNull();
+        expect(controls).not.toBeNull();
+        const panelRect = panel!.getBoundingClientRect();
+        const controlsWidth = controls!.getBoundingClientRect().width;
+        sampledWidths.push(panelRect.width);
+        if (panelRect.width <= controlsWidth && divider) {
+          if (getComputedStyle(divider).display === "none") {
+            hiddenBelowControlsSeen = true;
+          }
+        } else if (divider && getComputedStyle(divider).display !== "none") {
+          const dividerRect = divider.getBoundingClientRect();
+          const delta = Math.abs(dividerRect.left - panelRect.left);
+          maxVisibleFrameDeltas.push(delta);
+          if (panelRect.width > controlsWidth + 20 && panelRect.width < 520) {
+            intermediateVisibleSeen = true;
+          }
+        }
+        expect(panelRect.width).toBeGreaterThanOrEqual(539);
+        expectDividerAlignedWithPanel(1);
+      },
+      { interval: 16, timeout: 2000 },
+    );
+
+    expect(Math.max(...maxVisibleFrameDeltas, 0)).toBeLessThanOrEqual(1);
+    expect(hiddenBelowControlsSeen || intermediateVisibleSeen).toBe(true);
+    expect(Math.min(...sampledWidths)).toBeLessThan(400);
   });
 
   it("TB-06: sets Electron 44 app-region isolation and overflow-y-visible focus ring geometry", async () => {
@@ -767,9 +891,11 @@ describe("Fused titlebar portal slot", () => {
     const pillTab = rightSlot.querySelector<HTMLElement>("[data-pill-tab]")!;
 
     expect(getComputedStyle(titlebar).overflowY).toBe("visible");
+    expect(titlebar.className).toContain("drag-region");
 
-    // Verify Electron app-region CSS behavior when browser supports app-region computed styles.
-    if (getAppRegion(titlebar) === "drag") {
+    const appRegionSupported = supportsAppRegionStyle();
+    if (appRegionSupported) {
+      expect(getAppRegion(titlebar)).toBe("drag");
       expect(getAppRegion(mainSlot)).toBe("none");
       expect(getAppRegion(rightTrack)).toBe("none");
       expect(getAppRegion(rightSlot)).toBe("none");
@@ -816,7 +942,7 @@ describe("Fused titlebar portal slot", () => {
       expect(viewport.scrollWidth).toBeGreaterThan(viewport.clientWidth);
       expect(tabList.className).toContain("[-webkit-app-region:no-drag]");
     });
-    if (getAppRegion(titlebar) === "drag") {
+    if (appRegionSupported) {
       expect(getAppRegion(tabList)).toBe("no-drag");
     }
 
@@ -825,7 +951,7 @@ describe("Fused titlebar portal slot", () => {
     await vi.waitFor(() => {
       expect(controlsSlot.children).toHaveLength(0);
     });
-    if (getAppRegion(titlebar) === "drag") {
+    if (appRegionSupported) {
       expect(getAppRegion(controlsSlot)).not.toBe("no-drag");
     }
   });

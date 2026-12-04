@@ -540,4 +540,58 @@ describe("PreviewView", () => {
     await screen.rerender(tabView("tab-1"));
     await expect.element(findBar).not.toBeInTheDocument();
   });
+
+  it("hands focus to the preview webview after async navigation completes only when focus stayed in panel or fused tabbar", async () => {
+    setup();
+    let resolveNav: (() => void) | undefined;
+    mocks.navigate.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveNav = resolve;
+        }),
+    );
+
+    await using _screen = await render(view());
+    const tabbar = document.createElement("div");
+    tabbar.setAttribute("data-right-panel-tabbar-fused", "");
+    const fusedTabButton = document.createElement("button");
+    tabbar.append(fusedTabButton);
+    const viewport = document.createElement("div");
+    viewport.setAttribute("data-preview-viewport", TEST_RUNTIME_TAB_ID);
+    const webview = document.createElement("webview");
+    const focusSpy = vi.spyOn(webview, "focus").mockImplementation(() => {});
+    viewport.append(webview);
+    const outsideInput = document.createElement("input");
+    document.body.append(tabbar, viewport, outsideInput);
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        tabbar.remove();
+        viewport.remove();
+        outsideInput.remove();
+      },
+    };
+
+    const address = page.getByRole("textbox", { name: "Search or enter URL" });
+    await userEvent.click(address);
+    await userEvent.fill(address, "https://example.com/one");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(resolveNav).toBeDefined());
+
+    fusedTabButton.focus();
+    expect(document.activeElement).toBe(fusedTabButton);
+    await act(async () => resolveNav!());
+    expect(focusSpy).toHaveBeenCalledOnce();
+
+    focusSpy.mockClear();
+    resolveNav = undefined;
+    await userEvent.click(address);
+    await userEvent.fill(address, "https://example.com/two");
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(resolveNav).toBeDefined());
+
+    outsideInput.focus();
+    expect(document.activeElement).toBe(outsideInput);
+    await act(async () => resolveNav!());
+    expect(focusSpy).not.toHaveBeenCalled();
+  });
 });

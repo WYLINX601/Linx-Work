@@ -122,13 +122,16 @@ function PreviewPanelShellFrame(
   const focusOrigin = useRef<HTMLElement | null>(null);
   const lastBlurred = useRef<EventTarget | null>(null);
   const hadFocusInRightSlotRef = useRef(false);
+  const wasOpenOnSyncRef = useRef(false);
   const syncGeometryRef = useRef(syncGeometry);
   const titlebarGeometryRef = useRef(titlebarGeometry);
+  const ownerIdRef = useRef(ownerId);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps unmount cleanup refs current without re-arming unmount focus restoration on background toggles
   useLayoutEffect(() => {
     syncGeometryRef.current = syncGeometry;
     titlebarGeometryRef.current = titlebarGeometry;
-  }, [syncGeometry, titlebarGeometry]);
+    ownerIdRef.current = ownerId;
+  }, [syncGeometry, titlebarGeometry, ownerId]);
   const { width, handlers, observeRow } = props.inlineSize;
   // Width animates only for an open or close. Any other width change disables
   // the transition in the same commit that changes the width, so the browser
@@ -162,16 +165,98 @@ function PreviewPanelShellFrame(
     };
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs committed panel open/maximized/width state directly to the titlebar leaf bridge
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs committed panel open/maximized/width state and opening transition frames directly to the titlebar leaf bridge
   useLayoutEffect(() => {
-    if (!titlebarGeometry || !syncGeometry) return;
+    if (!titlebarGeometry || !syncGeometry) {
+      wasOpenOnSyncRef.current = false;
+      return;
+    }
+    const transitioningOpen = open && !maximized && !wasOpenOnSyncRef.current;
+    wasOpenOnSyncRef.current = open && !maximized;
+
     titlebarGeometry.syncRightTrackState(ownerId, {
       open,
       maximized,
       widthPx: width,
       suppressTransition: suppressWidthTransition,
     });
-  }, [titlebarGeometry, syncGeometry, ownerId, open, maximized, width, suppressWidthTransition]);
+
+    const host = hostRef.current;
+    const panelAnimationsEnabled =
+      host?.closest("[data-panel-animations]")?.getAttribute("data-panel-animations") === "true";
+    const durationSec = host ? Number.parseFloat(getComputedStyle(host).transitionDuration) : 0;
+    const isAnimatedOpen =
+      transitioningOpen &&
+      collapsible &&
+      !suppressWidthTransition &&
+      panelAnimationsEnabled &&
+      Number.isFinite(durationSec) &&
+      durationSec > 0 &&
+      host !== null;
+
+    if (!isAnimatedOpen) return;
+
+    let rafId = 0;
+    let cancelled = false;
+    let settledFrames = 0;
+    let sawIntermediate = false;
+
+    // Seed 0px for the opening frame and pump host's animated width each frame until settled.
+    titlebarGeometry.setLiveRightWidth(ownerId, 0);
+
+    const stopPump = () => {
+      cancelled = true;
+      if (rafId !== 0) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const step = () => {
+      if (cancelled) return;
+      const measured = host.getBoundingClientRect().width;
+      titlebarGeometry.setLiveRightWidth(ownerId, measured);
+      if (measured > 0.5 && measured < width - 0.5) {
+        sawIntermediate = true;
+      }
+      if (Math.abs(measured - width) <= 0.5) {
+        settledFrames += 1;
+      } else {
+        settledFrames = 0;
+      }
+      if (settledFrames >= (sawIntermediate ? 2 : 6)) {
+        titlebarGeometry.setLiveRightWidth(ownerId, width);
+        stopPump();
+        return;
+      }
+      rafId = requestAnimationFrame(step);
+    };
+
+    const finishTransition = (event: TransitionEvent) => {
+      if (event.target !== host || event.propertyName !== "width") return;
+      titlebarGeometry.setLiveRightWidth(ownerId, width);
+      stopPump();
+    };
+
+    rafId = requestAnimationFrame(step);
+    host.addEventListener("transitionend", finishTransition);
+    host.addEventListener("transitioncancel", finishTransition);
+
+    return () => {
+      stopPump();
+      host.removeEventListener("transitionend", finishTransition);
+      host.removeEventListener("transitioncancel", finishTransition);
+    };
+  }, [
+    titlebarGeometry,
+    syncGeometry,
+    collapsible,
+    ownerId,
+    open,
+    maximized,
+    width,
+    suppressWidthTransition,
+  ]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases titlebar geometry ownership only when backgrounded, disabled, or unmounted
   useLayoutEffect(() => {
@@ -189,7 +274,7 @@ function PreviewPanelShellFrame(
     }
     const doc = hostRef.current?.ownerDocument ?? document;
     const onFocusIn = (event: globalThis.FocusEvent) => {
-      const rightSlot = titlebarGeometry.getRightSlotElement();
+      const rightSlot = titlebarGeometry.getRightSlotElement(ownerId);
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (rightSlot !== null && rightSlot.contains(target)) {
@@ -210,7 +295,7 @@ function PreviewPanelShellFrame(
       hadFocusInRightSlotRef.current = false;
     };
     const onPointerDown = (event: globalThis.PointerEvent) => {
-      const rightSlot = titlebarGeometry.getRightSlotElement();
+      const rightSlot = titlebarGeometry.getRightSlotElement(ownerId);
       const target = event.target;
       if (target instanceof Element && target.closest("[data-slot$='-popup']") !== null) {
         return;
@@ -221,13 +306,20 @@ function PreviewPanelShellFrame(
     };
     const onFocusOut = (event: globalThis.FocusEvent) => {
       if (event.relatedTarget !== null) return;
-      const rightSlot = titlebarGeometry.getRightSlotElement();
+      const rightSlot = titlebarGeometry.getRightSlotElement(ownerId);
       const target = event.target;
       if (!(target instanceof Node) || rightSlot === null || !rightSlot.contains(target)) {
         return;
       }
       queueMicrotask(() => {
-        if (target.isConnected && doc.activeElement !== target) {
+        const active = doc.activeElement;
+        const currentRightSlot = titlebarGeometry.getRightSlotElement(ownerId);
+        if (
+          target.isConnected &&
+          active !== target &&
+          !isNodeInsidePanelTree(active, hostRef.current, currentRightSlot) &&
+          !(active instanceof Element && active.closest("[data-slot$='-popup']") !== null)
+        ) {
           hadFocusInRightSlotRef.current = false;
         }
       });
@@ -240,13 +332,13 @@ function PreviewPanelShellFrame(
       doc.removeEventListener("pointerdown", onPointerDown, true);
       doc.removeEventListener("focusout", onFocusOut, true);
     };
-  }, [syncGeometry, titlebarGeometry]);
+  }, [syncGeometry, titlebarGeometry, ownerId]);
 
   const isInsidePanelTree = (node: EventTarget | null): boolean =>
     isNodeInsidePanelTree(
       node,
       hostRef.current,
-      syncGeometry ? (titlebarGeometry?.getRightSlotElement() ?? null) : null,
+      syncGeometry ? (titlebarGeometry?.getRightSlotElement(ownerId) ?? null) : null,
     );
 
   // React focus events, unlike a listener added in attachHost, also see content that focuses
@@ -263,7 +355,7 @@ function PreviewPanelShellFrame(
     if (!host || !collapsible) return;
     return () => {
       const rightSlot = syncGeometryRef.current
-        ? (titlebarGeometryRef.current?.getRightSlotElement() ?? null)
+        ? (titlebarGeometryRef.current?.getRightSlotElement(ownerIdRef.current) ?? null)
         : null;
       const active = host.ownerDocument.activeElement;
       const activeInPanel =
@@ -290,7 +382,9 @@ function PreviewPanelShellFrame(
     if (!host) return;
     const collapsed = collapsible && !open;
     if (!collapsed) returnedFocus.current = false;
-    const rightSlot = syncGeometry ? (titlebarGeometry?.getRightSlotElement() ?? null) : null;
+    const rightSlot = syncGeometry
+      ? (titlebarGeometry?.getRightSlotElement(ownerId) ?? null)
+      : null;
     const active = host.ownerDocument.activeElement;
     const activeInPanel =
       isNodeInsidePanelTree(active, host, rightSlot) ||
@@ -309,7 +403,7 @@ function PreviewPanelShellFrame(
       hadFocusInRightSlotRef.current = false;
     }
     host.toggleAttribute("inert", collapsed);
-  }, [collapsible, open, hostRef, syncGeometry, titlebarGeometry]);
+  }, [collapsible, open, hostRef, syncGeometry, titlebarGeometry, ownerId]);
   return (
     <div
       ref={attachHost}

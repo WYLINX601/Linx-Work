@@ -37,6 +37,7 @@ describe("HistorySwipeNavigation", () => {
     ["scrolling over a preview panel keeps the thread", "preview-panel", 0, -130, false],
     ["scrolling over a desktop preview keeps the thread", "preview-viewport", 0, 130, false],
     ["scrolling over a streamed preview keeps the thread", "server-browser", 0, -130, false],
+    ["scrolling over a fused right-panel tabbar keeps the thread", "fused-tabbar", 0, -130, false],
     ["swiping back over a panel without overflow navigates", "none", 0, -130, true],
     ["a swipe that started in a closed dialog keeps the thread", "closed-dialog", 0, -130, false],
     ["swiping back over an open alert dialog keeps the thread", "alertdialog", 0, -130, false],
@@ -51,6 +52,7 @@ describe("HistorySwipeNavigation", () => {
     if (scroller === "preview-panel") panel.setAttribute("data-preview-panel-mode", "inline");
     if (scroller === "preview-viewport") panel.setAttribute("data-preview-viewport", "tab");
     if (scroller === "server-browser") panel.setAttribute("data-server-browser-surface", "tab");
+    if (scroller === "fused-tabbar") panel.setAttribute("data-right-panel-tabbar-fused", "");
     if (scroller === "alertdialog") panel.setAttribute("role", "alertdialog");
     viewport.style.cssText = `width: 200px; overflow-x: ${noOverflow ? "visible" : "auto"}`;
     const content = viewport.appendChild(document.createElement("div"));

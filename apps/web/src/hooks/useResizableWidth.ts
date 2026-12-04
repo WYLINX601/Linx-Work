@@ -93,6 +93,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
       width: startWidth,
       edge,
       bounds: { min: minWidth, max: maxWidth },
+      cancelOnPointerCancel: true,
       resize(nextWidth) {
         host?.style.setProperty(RESIZABLE_WIDTH_PROPERTY, `${nextWidth}px`);
         notifyLiveResize(nextWidth);

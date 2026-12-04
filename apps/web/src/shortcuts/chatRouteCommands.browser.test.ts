@@ -98,4 +98,32 @@ describe("chat route commands", () => {
     panel.append(browser);
     for (const key of ["=", "+", "-", "0"]) expect(pressMod(key).defaultPrevented).toBe(true);
   });
+
+  it("handles zoom keys when focus is on a fused titlebar tab outside the inline panel", () => {
+    const { router } = routerAt(CHAT);
+    using stack = new DisposableStack();
+    stack.defer(installChatRouteCommands(router));
+
+    const tabbar = document.createElement("div");
+    tabbar.setAttribute("data-right-panel-tabbar-fused", "");
+    const fusedTabButton = document.createElement("button");
+    tabbar.append(fusedTabButton);
+
+    const panel = document.createElement("div");
+    panel.setAttribute("data-preview-panel-mode", "inline");
+
+    document.body.append(tabbar, panel);
+    stack.defer(() => {
+      tabbar.remove();
+      panel.remove();
+    });
+    fusedTabButton.focus();
+
+    for (const key of ["=", "+", "-", "0"]) expect(pressMod(key).defaultPrevented).toBe(false);
+
+    const browser = document.createElement("div");
+    browser.setAttribute("data-preview-view", "");
+    panel.append(browser);
+    for (const key of ["=", "+", "-", "0"]) expect(pressMod(key).defaultPrevented).toBe(true);
+  });
 });

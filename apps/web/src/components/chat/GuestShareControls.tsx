@@ -186,7 +186,13 @@ function GuestShareDialog({
 }
 
 /** Header status for a shared thread, with the way to end the share. */
-export function GuestShareIndicator({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+export function GuestShareIndicator({
+  threadRef,
+  compact = false,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly compact?: boolean;
+}) {
   const share = useThreadGuestShare(threadRef);
   const closeGuestShare = useOrchestrationCommand(threadEnvironment.closeGuestShare, {
     label: "stop guest share",
@@ -194,10 +200,18 @@ export function GuestShareIndicator({ threadRef }: { readonly threadRef: ScopedT
   const [closing, setClosing] = useState(false);
   if (share === null) return null;
   return (
-    <div className="flex shrink-0 items-center gap-1 text-muted-foreground text-xs">
-      <UserIcon aria-hidden className="size-3.5" />
-      <GuestShareStatus share={share} />
+    <div
+      className={cn(
+        "flex items-center gap-1 text-muted-foreground text-xs",
+        compact ? "min-w-0 shrink" : "shrink-0",
+      )}
+    >
+      <UserIcon aria-hidden className="size-3.5 shrink-0" />
+      <span className={compact ? "min-w-0 truncate" : undefined}>
+        <GuestShareStatus share={share} />
+      </span>
       <Button
+        className="shrink-0"
         size="xs"
         variant="ghost-muted"
         disabled={closing}

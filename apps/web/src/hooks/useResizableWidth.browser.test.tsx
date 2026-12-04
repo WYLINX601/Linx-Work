@@ -82,4 +82,33 @@ describe("useResizableWidth", () => {
       else localStorage.setItem(STORAGE_KEY, previous);
     }
   });
+
+  it("rolls back live width and skips persistence on pointercancel", async () => {
+    const previous = localStorage.getItem(STORAGE_KEY);
+    localStorage.removeItem(STORAGE_KEY);
+    try {
+      await using screen = await render(<Panel defaultWidth={300} />, { router: false });
+      const handle = screen.container.querySelector<HTMLElement>('[role="separator"]')!;
+      using _capture = vi.spyOn(handle, "setPointerCapture").mockImplementation(() => {});
+      const pointer = { bubbles: true, pointerId: 3, button: 0 };
+
+      await act(() => {
+        handle.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, clientX: 500 }));
+        handle.dispatchEvent(new PointerEvent("pointermove", { ...pointer, clientX: 420 }));
+      });
+      await vi.waitFor(() => {
+        expect(screen.container.style.getPropertyValue(RESIZABLE_WIDTH_PROPERTY)).toBe("380px");
+      });
+
+      await act(() => {
+        handle.dispatchEvent(new PointerEvent("pointercancel", { ...pointer, clientX: 420 }));
+      });
+      expect(screen.container.style.getPropertyValue(RESIZABLE_WIDTH_PROPERTY)).toBe("300px");
+      expect(localStorage.getItem(STORAGE_KEY)).toBeNull();
+      expect(screen.container.textContent).toBe("300");
+    } finally {
+      if (previous === null) localStorage.removeItem(STORAGE_KEY);
+      else localStorage.setItem(STORAGE_KEY, previous);
+    }
+  });
 });

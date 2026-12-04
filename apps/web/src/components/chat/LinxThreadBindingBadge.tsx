@@ -17,10 +17,12 @@ export function LinxThreadBindingBadge({
   threadRef: { environmentId, threadId },
   className,
   memberDetail = false,
+  compact = false,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly className?: string;
   readonly memberDetail?: boolean;
+  readonly compact?: boolean;
 }) {
   const gt = useGT();
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
@@ -55,7 +57,14 @@ export function LinxThreadBindingBadge({
   if (memberDetail) return suite?.role === "member" ? pill : null;
   return (
     <span
-      className="inline-flex h-5 w-32 shrink-0 items-center sm:w-48"
+      className={cn(
+        "inline-flex h-5 items-center",
+        compact
+          ? pill
+            ? "min-w-0 max-w-32 shrink sm:max-w-44"
+            : "w-0 shrink overflow-hidden"
+          : "w-32 shrink-0 sm:w-48",
+      )}
       aria-live="polite"
       data-linx-binding-slot
     >

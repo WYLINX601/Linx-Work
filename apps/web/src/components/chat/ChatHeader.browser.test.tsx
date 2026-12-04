@@ -2,18 +2,50 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-const persisted = vi.hoisted(() => ({ title: "" }));
+import "~/index.css";
+
+const persisted = vi.hoisted(() => ({ title: "", stoppedShare: false }));
 const openMenu = vi.hoisted(() => vi.fn());
+const headerFixtures = vi.hoisted(() => ({ guestShareActive: false }));
 vi.mock(import("../../state/session"), async (importOriginal) => ({
   ...(await importOriginal()),
   useEnvironmentScope: () => true,
   readEnvironmentScope: () => true,
 }));
+vi.mock(import("../../state/query"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useEnvironmentQuery: (() => ({
+    isPending: false,
+    error: null,
+    data: null,
+  })) as never,
+}));
+vi.mock(import("~/state/entities"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useQuietThreadProjection: (() =>
+    headerFixtures.guestShareActive
+      ? {
+          projection: {
+            thread: {
+              guestShare: {
+                guestName: "Alice Collaborator",
+                expiresAt: "2099-01-01T00:00:00.000Z",
+                messages: [],
+              },
+            },
+          },
+        }
+      : undefined) as never,
+}));
 vi.mock(import("../../state/use-orchestration-command"), async (importOriginal) => ({
   ...(await importOriginal()),
   useOrchestrationCommand: (() =>
-    async ({ input }: { input: { title: string } }) => {
-      persisted.title = input.title;
+    async ({ input }: { input: { title?: string } }) => {
+      if (typeof input.title === "string") {
+        persisted.title = input.title;
+      } else {
+        persisted.stoppedShare = true;
+      }
       return { _tag: "Success" };
     }) as never,
 }));
@@ -102,4 +134,45 @@ it("keeps the Escape that cancels a rename from also reaching window shortcuts",
   await expect.element(input).not.toBeInTheDocument();
   expect(persisted.title).toBe("New thread");
   expect(windowEscapes).toEqual([true]);
+});
+
+it("keeps thread title and stop-sharing button accessible in a narrow fused split header", async () => {
+  headerFixtures.guestShareActive = true;
+  persisted.stoppedShare = false;
+  try {
+    await using screen = await render(
+      <div className="flex w-[240px] min-w-0 items-center overflow-hidden">
+        <ChatHeader
+          activeThreadEnvironmentId={EnvironmentId.make("environment")}
+          activeThreadId={ThreadId.make("thread")}
+          activeThreadTitle="Very long thread title that must truncate cleanly"
+          isServerThread
+          activeProject={null}
+          parentThreadLink={null}
+          onOpenThread={() => {}}
+          rightPanelOpen
+          fused
+          onNewThreadInProject={() => {}}
+        />
+      </div>,
+    );
+
+    const headerEl = screen.container.firstElementChild as HTMLElement;
+    const bindingSlot = screen.container.querySelector<HTMLElement>("[data-linx-binding-slot]")!;
+    const titleButton = screen.getByRole("button", {
+      name: "Thread actions for Very long thread title that must truncate cleanly",
+    });
+    const stopSharingButton = screen.getByRole("button", { name: "Stop sharing" });
+
+    expect(bindingSlot.getBoundingClientRect().width).toBe(0);
+    expect(titleButton.element().getBoundingClientRect().width).toBeGreaterThan(20);
+    expect(stopSharingButton.element().getBoundingClientRect().right).toBeLessThanOrEqual(
+      headerEl.getBoundingClientRect().right + 1,
+    );
+
+    await stopSharingButton.click();
+    expect(persisted.stoppedShare).toBe(true);
+  } finally {
+    headerFixtures.guestShareActive = false;
+  }
 });

@@ -13,7 +13,7 @@ export interface TitlebarGeometryBridge {
   setLiveRightWidth: (ownerId: string, widthPx: number) => void;
   setRightDragging: (ownerId: string, dragging: boolean) => void;
   syncRightTrackState: (ownerId: string, snapshot: RightTrackGeometrySnapshot | null) => void;
-  getRightSlotElement: () => HTMLDivElement | null;
+  getRightSlotElement: (ownerId?: string) => HTMLDivElement | null;
 }
 
 export interface TitlebarSlotContextValue {
@@ -38,6 +38,7 @@ export interface TitlebarSlotHostValue {
   };
   readonly trackView: TitlebarRightTrackView;
   readonly getRightTrackElement: () => HTMLDivElement | null;
+  readonly setControlsWidth: (widthPx: number) => void;
 }
 
 type SetSlots = React.Dispatch<
@@ -54,27 +55,15 @@ const CLOSED_TRACK_VIEW: TitlebarRightTrackView = {
   maximized: false,
 };
 
-function applyTrackDomGeometry(
-  element: HTMLDivElement,
-  snapshot: RightTrackGeometrySnapshot | null,
-  immediateZero: boolean,
-) {
-  if (snapshot === null) {
-    element.style.removeProperty("transition-property");
-    if (immediateZero) {
-      element.style.setProperty("transition-duration", "0ms");
-    } else {
-      element.style.removeProperty("transition-duration");
-    }
-    element.style.setProperty("--titlebar-right-width", "0px");
-    return;
-  }
-
-  element.style.setProperty("--titlebar-right-width", `${snapshot.widthPx}px`);
-  if (snapshot.suppressTransition) {
-    element.style.setProperty("transition-duration", "0ms");
+function applyTrackDomGeometry(element: HTMLDivElement, widthPx: number, controlsWidthPx: number) {
+  element.style.removeProperty("transition-property");
+  element.style.removeProperty("transition-duration");
+  element.style.setProperty("--titlebar-right-width", `${widthPx}px`);
+  element.style.setProperty("--titlebar-controls-width", `${controlsWidthPx}px`);
+  if (widthPx <= controlsWidthPx) {
+    element.setAttribute("data-track-collapsed", "true");
   } else {
-    element.style.removeProperty("transition-duration");
+    element.removeAttribute("data-track-collapsed");
   }
 }
 
@@ -95,15 +84,27 @@ function createTitlebarSlotHostState(setters: {
     controls: null,
   };
   let rightTrackElement: HTMLDivElement | null = null;
+  let controlsWidthPx = 0;
+  let liveRightWidthPx = 0;
   const geometryOrder: string[] = [];
   const snapshotsByOwner = new Map<string, RightTrackGeometrySnapshot>();
   let draggingOwnerId: string | null = null;
 
+  const resolveActiveRightOwner = (): string | null => {
+    const claimedRight = slotStacks.right.at(-1);
+    if (claimedRight !== undefined) return claimedRight;
+    return geometryOrder.at(-1) ?? null;
+  };
+
   const syncDraggingOwner = (activeOwnerId: string | null) => {
     if (draggingOwnerId !== null && draggingOwnerId !== activeOwnerId) {
       draggingOwnerId = null;
-      rightTrackElement?.style.removeProperty("transition-property");
     }
+  };
+
+  const syncTrackWidth = (element: HTMLDivElement, widthPx: number) => {
+    liveRightWidthPx = widthPx;
+    applyTrackDomGeometry(element, widthPx, controlsWidthPx);
   };
 
   const updateSlotElement = (slot: TitlebarSlotName, node: HTMLDivElement | null) => {
@@ -130,6 +131,25 @@ function createTitlebarSlotHostState(setters: {
     );
   };
 
+  const reconcileActiveRightGeometry = () => {
+    const activeOwner = resolveActiveRightOwner();
+    syncDraggingOwner(activeOwner);
+    const activeSnapshot = activeOwner ? (snapshotsByOwner.get(activeOwner) ?? null) : null;
+    if (activeOwner === null || activeSnapshot === null) {
+      if (rightTrackElement) syncTrackWidth(rightTrackElement, 0);
+      publishTrackView(CLOSED_TRACK_VIEW);
+      return;
+    }
+    if (rightTrackElement) {
+      syncTrackWidth(rightTrackElement, activeSnapshot.open ? activeSnapshot.widthPx : 0);
+    }
+    publishTrackView({
+      hasActiveOwner: true,
+      open: activeSnapshot.open,
+      maximized: activeSnapshot.maximized,
+    });
+  };
+
   const claimSlot = (slot: TitlebarSlotName, ownerId: string) => {
     const stack = slotStacks[slot];
     const existingIndex = stack.indexOf(ownerId);
@@ -138,6 +158,9 @@ function createTitlebarSlotHostState(setters: {
     setActiveOwners((current) =>
       current[slot] === ownerId ? current : { ...current, [slot]: ownerId },
     );
+    if (slot === "right") {
+      reconcileActiveRightGeometry();
+    }
 
     let released = false;
     return () => {
@@ -149,105 +172,90 @@ function createTitlebarSlotHostState(setters: {
       setActiveOwners((current) =>
         current[slot] === nextOwner ? current : { ...current, [slot]: nextOwner },
       );
+      if (slot === "right") {
+        reconcileActiveRightGeometry();
+      }
     };
   };
 
   const geometry: TitlebarGeometryBridge = {
     setLiveRightWidth: (ownerId, widthPx) => {
-      if (geometryOrder.at(-1) !== ownerId) return;
-      const previous = snapshotsByOwner.get(ownerId);
-      if (previous) {
-        snapshotsByOwner.set(ownerId, { ...previous, widthPx });
+      if (resolveActiveRightOwner() !== ownerId) return;
+      if (draggingOwnerId === ownerId) {
+        const previous = snapshotsByOwner.get(ownerId);
+        if (previous) {
+          snapshotsByOwner.set(ownerId, { ...previous, widthPx });
+        }
       }
-      rightTrackElement?.style.setProperty("--titlebar-right-width", `${widthPx}px`);
+      if (rightTrackElement) {
+        syncTrackWidth(rightTrackElement, widthPx);
+      } else {
+        liveRightWidthPx = widthPx;
+      }
     },
     setRightDragging: (ownerId, dragging) => {
       if (!dragging) {
         if (draggingOwnerId === ownerId) {
           draggingOwnerId = null;
-          rightTrackElement?.style.removeProperty("transition-property");
         }
         return;
       }
-      if (geometryOrder.at(-1) !== ownerId) return;
+      if (resolveActiveRightOwner() !== ownerId) return;
       draggingOwnerId = ownerId;
-      rightTrackElement?.style.setProperty("transition-property", "none");
     },
     syncRightTrackState: (ownerId, snapshot) => {
       if (snapshot === null) {
-        const wasActive = geometryOrder.at(-1) === ownerId;
         const index = geometryOrder.indexOf(ownerId);
         if (index !== -1) geometryOrder.splice(index, 1);
         snapshotsByOwner.delete(ownerId);
-
-        const nextOwner = geometryOrder.at(-1) ?? null;
-        syncDraggingOwner(nextOwner);
-        if (nextOwner === null) {
-          if (rightTrackElement) applyTrackDomGeometry(rightTrackElement, null, true);
-          publishTrackView(CLOSED_TRACK_VIEW);
-          return;
-        }
-        if (wasActive) {
-          const nextSnapshot = snapshotsByOwner.get(nextOwner) ?? null;
-          if (rightTrackElement) {
-            applyTrackDomGeometry(
-              rightTrackElement,
-              nextSnapshot ? { ...nextSnapshot, suppressTransition: true } : null,
-              true,
-            );
-          }
-          publishTrackView(
-            nextSnapshot
-              ? {
-                  hasActiveOwner: true,
-                  open: nextSnapshot.open,
-                  maximized: nextSnapshot.maximized,
-                }
-              : CLOSED_TRACK_VIEW,
-          );
-        }
+        reconcileActiveRightGeometry();
         return;
       }
 
-      const prevTop = geometryOrder.at(-1) ?? null;
-      const prevTopOpen = prevTop ? (snapshotsByOwner.get(prevTop)?.open ?? false) : false;
+      const previousSnapshot = snapshotsByOwner.get(ownerId);
+      const topFallback = geometryOrder.at(-1) ?? null;
+      const topFallbackOpen = topFallback
+        ? (snapshotsByOwner.get(topFallback)?.open ?? false)
+        : false;
+      const hasRightClaim = slotStacks.right.length > 0;
 
-      if (prevTop !== ownerId) {
-        if (snapshot.open || !prevTopOpen) {
-          const existingIndex = geometryOrder.indexOf(ownerId);
-          if (existingIndex !== -1) geometryOrder.splice(existingIndex, 1);
+      if (!geometryOrder.includes(ownerId)) {
+        if (snapshot.open || !topFallbackOpen) {
           geometryOrder.push(ownerId);
-        } else if (!geometryOrder.includes(ownerId)) {
+        } else {
           geometryOrder.splice(Math.max(0, geometryOrder.length - 1), 0, ownerId);
         }
+      } else if (
+        !hasRightClaim &&
+        snapshot.open &&
+        !previousSnapshot?.open &&
+        topFallback !== ownerId
+      ) {
+        const existingIndex = geometryOrder.indexOf(ownerId);
+        if (existingIndex !== -1) geometryOrder.splice(existingIndex, 1);
+        geometryOrder.push(ownerId);
       }
 
-      const previousSnapshot = snapshotsByOwner.get(ownerId);
       const effectiveSnapshot =
         draggingOwnerId === ownerId && snapshot.open && !snapshot.maximized && previousSnapshot
           ? { ...snapshot, widthPx: previousSnapshot.widthPx }
           : snapshot;
       snapshotsByOwner.set(ownerId, effectiveSnapshot);
 
-      const newTop = geometryOrder.at(-1) ?? null;
-      syncDraggingOwner(newTop);
-      if (newTop !== ownerId) return;
-
-      const handedOff = prevTop !== null && prevTop !== newTop;
-      if (rightTrackElement) {
-        applyTrackDomGeometry(
-          rightTrackElement,
-          handedOff ? { ...effectiveSnapshot, suppressTransition: true } : effectiveSnapshot,
-          handedOff,
-        );
-      }
-      publishTrackView({
-        hasActiveOwner: true,
-        open: effectiveSnapshot.open,
-        maximized: effectiveSnapshot.maximized,
-      });
+      if (resolveActiveRightOwner() !== ownerId) return;
+      reconcileActiveRightGeometry();
     },
-    getRightSlotElement: () => slotElements.right,
+    getRightSlotElement: (ownerId) => {
+      if (ownerId !== undefined && resolveActiveRightOwner() !== ownerId) return null;
+      return slotElements.right;
+    },
+  };
+
+  const setControlsWidth = (widthPx: number) => {
+    controlsWidthPx = widthPx;
+    if (rightTrackElement) {
+      syncTrackWidth(rightTrackElement, liveRightWidthPx);
+    }
   };
 
   const slotRefs: TitlebarSlotHostValue["slotRefs"] = {
@@ -257,14 +265,9 @@ function createTitlebarSlotHostState(setters: {
     rightTrack: (node) => {
       rightTrackElement = node;
       if (node) {
-        const activeOwner = geometryOrder.at(-1) ?? null;
+        const activeOwner = resolveActiveRightOwner();
         const activeSnapshot = activeOwner ? (snapshotsByOwner.get(activeOwner) ?? null) : null;
-        applyTrackDomGeometry(node, activeSnapshot, activeSnapshot === null);
-        if (draggingOwnerId !== null && draggingOwnerId === activeOwner) {
-          node.style.setProperty("transition-property", "none");
-        } else {
-          node.style.removeProperty("transition-property");
-        }
+        syncTrackWidth(node, activeSnapshot?.open ? activeSnapshot.widthPx : 0);
       }
       return () => {
         if (rightTrackElement === node) rightTrackElement = null;
@@ -281,6 +284,7 @@ function createTitlebarSlotHostState(setters: {
     bridge,
     slotRefs,
     getRightTrackElement: () => rightTrackElement,
+    setControlsWidth,
   };
 }
 
@@ -319,6 +323,7 @@ export function TitlebarSlotProvider({ children }: { readonly children: ReactNod
     slotRefs: host.slotRefs,
     trackView,
     getRightTrackElement: host.getRightTrackElement,
+    setControlsWidth: host.setControlsWidth,
   };
 
   return (

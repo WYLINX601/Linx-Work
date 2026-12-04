@@ -37,7 +37,7 @@ export function WindowTitlebar({
   const titlebarRef = useRef<HTMLDivElement | null>(null);
   const controlsMeasureRef = useRef<HTMLDivElement | null>(null);
   const [titlebarVisible, setTitlebarVisible] = useState(true);
-  const getRightTrackElement = slotHost?.getRightTrackElement ?? null;
+  const setControlsWidth = slotHost?.setControlsWidth ?? null;
   const trackView = slotHost?.trackView ?? DEFAULT_TRACK_VIEW;
 
   const trackMode =
@@ -53,17 +53,16 @@ export function WindowTitlebar({
   useLayoutEffect(() => {
     const titlebar = titlebarRef.current;
     const controlsMeasure = controlsMeasureRef.current;
-    const rightTrack = getRightTrackElement?.() ?? null;
-    if (!titlebar || !controlsMeasure || !rightTrack) return;
+    if (!titlebar || !controlsMeasure || !setControlsWidth) return;
     const syncControlsWidth = () => {
       const display = getComputedStyle(titlebar).display;
       setTitlebarVisible(display !== "none");
       const width = display === "flex" ? controlsMeasure.getBoundingClientRect().width : 0;
-      rightTrack.style.setProperty("--titlebar-controls-width", `${width}px`);
+      setControlsWidth(width);
     };
     syncControlsWidth();
     return observeResize([controlsMeasure, titlebar], syncControlsWidth);
-  }, [getRightTrackElement]);
+  }, [setControlsWidth]);
 
   const stageLabel = useEnvironmentStageLabel();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -142,7 +141,6 @@ export function WindowTitlebar({
             : cn(
                 "shrink-0",
                 trackMode === "open" ? "overflow-x-clip overflow-y-visible" : "overflow-hidden",
-                "[[data-panel-animations=true]_&]:transition-[width] [[data-panel-animations=true]_&]:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:ease-out",
               ),
         )}
         style={
@@ -160,7 +158,7 @@ export function WindowTitlebar({
           <span
             aria-hidden
             data-slot="titlebar-split-divider"
-            className="h-4.5 w-px shrink-0 bg-border/80"
+            className="h-4.5 w-px shrink-0 bg-border/80 [[data-track-collapsed=true]_&]:hidden"
           />
         ) : null}
         <div

@@ -10,6 +10,7 @@ interface ResizeSession {
   edge: "left" | "right";
   /** Pointer widths are clamped to these before `resize` sees them. */
   bounds: ResizeBounds;
+  cancelOnPointerCancel?: boolean;
   resize: (width: number) => number;
   finish: (width: number, moved: boolean) => void;
   cleanup?: (committed: boolean) => void;
@@ -71,6 +72,13 @@ function createResizeDrag<T extends HTMLElement>() {
     finish(true);
   };
 
+  const cancelEvent = (event: PointerEvent<T>) => {
+    const active = drag;
+    if (!active || active.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    finish(!active.session.cancelOnPointerCancel);
+  };
+
   return {
     ref: (node: T | null) => (node === null ? undefined : () => finish(false)),
     cancel: () => finish(false),
@@ -121,7 +129,7 @@ function createResizeDrag<T extends HTMLElement>() {
       });
     },
     onPointerUp: (event: PointerEvent<T>) => end(event, true),
-    onPointerCancel: (event: PointerEvent<T>) => end(event, false),
+    onPointerCancel: (event: PointerEvent<T>) => cancelEvent(event),
     onLostPointerCapture: (event: PointerEvent<T>) => end(event, false),
   };
 }

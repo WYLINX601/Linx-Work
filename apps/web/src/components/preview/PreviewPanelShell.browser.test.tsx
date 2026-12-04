@@ -193,6 +193,9 @@ function FusedPanelBody(props: {
   ownerId: string;
   present?: boolean | undefined;
   menuOpen?: boolean | undefined;
+  defaultWidth?: number | undefined;
+  tabLabel?: string | undefined;
+  surfaceLabel?: string | undefined;
 }) {
   const isBackground = use(BackgroundThreadContext);
   const rightSlotTarget = useTitlebarSlotPortalTarget("right", {
@@ -202,7 +205,10 @@ function FusedPanelBody(props: {
   return (
     <>
       {rightSlotTarget
-        ? createPortal(<button type="button">Panel Tab</button>, rightSlotTarget)
+        ? createPortal(
+            <button type="button">{props.tabLabel ?? "Panel Tab"}</button>,
+            rightSlotTarget,
+          )
         : null}
       {props.open && props.menuOpen
         ? createPortal(
@@ -218,11 +224,41 @@ function FusedPanelBody(props: {
           open={props.open}
           syncTitlebarGeometry
           geometryOwnerId={props.ownerId}
+          {...(props.defaultWidth !== undefined ? { defaultWidth: props.defaultWidth } : {})}
         >
-          <div role="region" aria-label="Open a surface" tabIndex={-1} />
+          <div role="region" aria-label={props.surfaceLabel ?? "Open a surface"} tabIndex={-1} />
         </PreviewPanelShell>
       ) : null}
     </>
+  );
+}
+
+function DualFusedWorkspace(props: {
+  aOpen: boolean;
+  aWidth: number;
+  bOpen: boolean;
+  bWidth: number;
+}) {
+  return (
+    <TitlebarSlotProvider>
+      <FusedTitlebarHarness />
+      <div style={{ width: 1200 }}>
+        <FusedPanelBody
+          open={props.aOpen}
+          ownerId="owner-a"
+          defaultWidth={props.aWidth}
+          tabLabel="Panel A Tab"
+          surfaceLabel="Surface A"
+        />
+        <FusedPanelBody
+          open={props.bOpen}
+          ownerId="owner-b"
+          defaultWidth={props.bWidth}
+          tabLabel="Panel B Tab"
+          surfaceLabel="Surface B"
+        />
+      </div>
+    </TitlebarSlotProvider>
   );
 }
 
@@ -355,5 +391,36 @@ describe("PreviewPanelShell cross-tree titlebar integration", () => {
     await screen.rerender(<FusedWorkspace open={false} />);
 
     await expect.element(screen.getByRole("button", { name: "Copy message" })).not.toHaveFocus();
+  });
+
+  it("unifies right slot ownership, track geometry, and focus boundaries across two active owners", async () => {
+    await page.viewport(1400, 900);
+    await using screen = await render(<DualFusedWorkspace aOpen aWidth={410} bOpen bWidth={520} />);
+    const rightTrack = screen.getByTestId("right-track").element() as HTMLElement;
+    const rightSlot = screen.getByTestId("right-slot").element() as HTMLElement;
+    expect(rightTrack.dataset.open).toBe("true");
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("520px");
+    await expect.element(screen.getByRole("button", { name: "Panel B Tab" })).toBeVisible();
+
+    // Inactive owner A updating its width must not override active owner B's track width.
+    await screen.rerender(<DualFusedWorkspace aOpen aWidth={440} bOpen bWidth={520} />);
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("520px");
+    expect(rightSlot.textContent).toBe("Panel B Tab");
+
+    // Closing active owner B returns both slot and geometry cleanly to A without inert/stale open:false.
+    await screen.rerender(<DualFusedWorkspace aOpen aWidth={440} bOpen={false} bWidth={520} />);
+    expect(rightTrack.dataset.open).toBe("true");
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("440px");
+    expect(rightSlot.textContent).toBe("Panel A Tab");
+
+    // Re-opening B pushes it on top; closing A while B's tab holds focus must not steal B's focus.
+    await screen.rerender(<DualFusedWorkspace aOpen aWidth={440} bOpen bWidth={520} />);
+    await userEvent.click(screen.getByRole("button", { name: "Panel B Tab" }));
+    await expect.element(screen.getByRole("button", { name: "Panel B Tab" })).toHaveFocus();
+
+    await screen.rerender(<DualFusedWorkspace aOpen={false} aWidth={440} bOpen bWidth={520} />);
+    await expect.element(screen.getByRole("button", { name: "Panel B Tab" })).toHaveFocus();
+    expect(rightTrack.dataset.open).toBe("true");
+    expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("520px");
   });
 });
