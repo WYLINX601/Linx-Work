@@ -29,6 +29,10 @@ export interface MarkdownEditorExtensionOptions {
   readonly getWikiHeadings?: (() => ReadonlyArray<string>) | null;
   /** The document's relative path, so `[[path#` only offers its own headings for itself. */
   readonly getWikiCurrentPath?: (() => string | null) | null;
+  readonly getFrontmatterDocKey?: (() => string) | null;
+  readonly onOpenFrontmatterUrl?: ((url: string) => void) | null;
+  readonly onOpenFrontmatterRelativePath?: ((path: string) => void) | null;
+  readonly registerFrontmatterFlushHandler?: ((flush: () => boolean) => () => void) | null;
 }
 
 export function createMarkdownEditorExtensions(
@@ -47,7 +51,17 @@ export function createMarkdownEditorExtensions(
     MarkdownTaskItem,
     MarkdownBlockIdentity,
     MarkdownReadonlyBlockGuard,
-    FrontmatterNode,
+    FrontmatterNode.configure({
+      ...(options.getFrontmatterDocKey ? { getDocKey: options.getFrontmatterDocKey } : {}),
+      ...(options.onOpenFrontmatterUrl ? { onOpenUrl: options.onOpenFrontmatterUrl } : {}),
+      ...(options.onOpenWikiLink ? { onOpenWikiLink: options.onOpenWikiLink } : {}),
+      ...(options.onOpenFrontmatterRelativePath
+        ? { onOpenRelativePath: options.onOpenFrontmatterRelativePath }
+        : {}),
+      ...(options.registerFrontmatterFlushHandler
+        ? { registerFlushHandler: options.registerFrontmatterFlushHandler }
+        : {}),
+    }),
     HtmlCommentNode,
     ProtectedBlockNode,
     OpaqueBlockNode,

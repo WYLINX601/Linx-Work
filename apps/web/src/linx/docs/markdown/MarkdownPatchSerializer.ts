@@ -146,6 +146,8 @@ function taskMarkerOffset(block: SourceBlock): number | null {
 
 function withBlockNewline(block: SourceBlock, text: string): string {
   if (text === block.raw) return block.raw;
+  // Frontmatter keeps byte-identical sibling lines (including mixed line endings) from its own codec.
+  if (block.kind === "frontmatter") return text;
   return block.hints.newline === "crlf"
     ? text.replace(/\r\n|\n/gu, "\r\n")
     : text.replace(/\r\n/gu, "\n");
@@ -328,20 +330,21 @@ export function serializeMarkdownEditor(
     group.push(withDocumentNewline(doc, snapshot.markdown));
     insertions.set(anchor, group);
   }
+  const blockSep = doc.newline === "crlf" ? "\r\n\r\n" : "\n\n";
   for (const [anchorId, texts] of insertions) {
-    const joined = texts.join("\n\n");
+    const joined = texts.join(blockSep);
     if (anchorId === null) {
       if (joined.length === 0) continue;
       operations.push({
         start: 0,
         end: 0,
-        text: doc.text.length === 0 ? joined : `${joined}\n\n`,
+        text: doc.text.length === 0 ? joined : `${joined}${blockSep}`,
       });
       continue;
     }
     const block = byId.get(anchorId);
     if (block === undefined) continue;
-    operations.push({ start: block.end, end: block.end, text: `\n\n${joined}` });
+    operations.push({ start: block.end, end: block.end, text: `${blockSep}${joined}` });
   }
 
   operations.sort((left, right) => left.start - right.start || left.end - right.end);

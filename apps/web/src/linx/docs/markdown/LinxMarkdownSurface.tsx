@@ -30,6 +30,7 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { m } from "~/i18n/messages";
 import { documentSelectionContextRecord } from "~/lib/composerContextRecords";
 import { randomUUID } from "~/lib/utils";
+import { readLocalApi } from "~/localApi";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { useEnvironmentScope } from "~/state/session";
@@ -208,6 +209,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const lastCleanRef = useRef({ contents, sha256 });
   const editorRef = useRef<Editor | null>(null);
   const sourceRef = useRef<HTMLTextAreaElement | null>(null);
+  const frontmatterFlushHandlersRef = useRef<Set<() => boolean>>(new Set());
 
   const entries = useProjectEntriesQuery(environmentId, cwd, undefined, workspaceMutationId);
   const wikiTargets = (entries.data?.entries ?? [])
@@ -217,6 +219,33 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const handleWikiLinkOpen = useStableCallback((linkTarget: string) => {
     const [path, heading] = linkTarget.split("#", 2);
     onOpenDocumentLink?.({ relativePath: path ?? linkTarget, heading: heading ?? null });
+  });
+  const handleFrontmatterUrlOpen = useStableCallback((url: string) => {
+    void readLocalApi()
+      ?.shell.openExternal(url)
+      .catch(() => undefined);
+  });
+  const handleFrontmatterRelativePathOpen = useStableCallback((linkTarget: string) => {
+    const [path, heading] = linkTarget.split("#", 2);
+    onOpenDocumentLink?.({ relativePath: path ?? linkTarget, heading: heading ?? null });
+  });
+  const getFrontmatterDocKey = useStableCallback(
+    () => `${environmentId}\u0000${cwd}\u0000${relativePath}`,
+  );
+  const registerFrontmatterFlushHandler = useStableCallback((flush: () => boolean) => {
+    frontmatterFlushHandlersRef.current.add(flush);
+    return () => {
+      frontmatterFlushHandlersRef.current.delete(flush);
+    };
+  });
+  const flushFrontmatterDrafts = useStableCallback((): boolean => {
+    let flushedAll = true;
+    for (const flush of frontmatterFlushHandlersRef.current) {
+      if (!flush()) {
+        flushedAll = false;
+      }
+    }
+    return flushedAll;
   });
   const getWikiSuggestions = useStableCallback(() => wikiTargets);
   const getWikiHeadings = useStableCallback(() =>
@@ -238,6 +267,10 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       getWikiSuggestions,
       getWikiHeadings,
       getWikiCurrentPath,
+      getFrontmatterDocKey,
+      onOpenFrontmatterUrl: handleFrontmatterUrlOpen,
+      onOpenFrontmatterRelativePath: handleFrontmatterRelativePathOpen,
+      registerFrontmatterFlushHandler,
     }),
   );
 
@@ -518,11 +551,21 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     node.scrollTop = Math.max(0, (line - 1) * lineHeight - node.clientHeight / 2);
   };
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Tiptap owns editability outside React; the editor stays mounted through a WS drop.
-  useEffect(() => {
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Tiptap owns editability outside React; flush frontmatter drafts before locking WYSIWYG to source.
+  useLayoutEffect(() => {
     if (editor === null) return;
+    if (writable && mode === "source" && editor.isEditable) {
+      flushFrontmatterDrafts();
+    }
     editor.setEditable(writable && mode === "wysiwyg");
-  }, [editor, writable, mode]);
+  }, [editor, writable, mode, flushFrontmatterDrafts]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- flushes pending frontmatter drafts before EditorContent detaches NodeViews on unmount.
+  useLayoutEffect(() => {
+    return () => {
+      flushFrontmatterDrafts();
+    };
+  }, [flushFrontmatterDrafts]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- applies a server-confirmed disk revision from the host query, which lives outside React.
   useEffect(() => {
@@ -613,6 +656,7 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       setMode("wysiwyg");
       return;
     }
+    if (!flushFrontmatterDrafts()) return;
     setMode("source");
   };
 
@@ -790,6 +834,20 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       data-linx-markdown-surface
       data-linx-markdown-mode={mode}
       data-linx-markdown-writable={writable ? "true" : "false"}
+      onKeyDown={(event) => {
+        if (
+          !event.nativeEvent.isComposing &&
+          (event.metaKey || event.ctrlKey) &&
+          event.shiftKey &&
+          !event.altKey &&
+          event.key.toLowerCase() === "m"
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.repeat) return;
+          toggleMode();
+        }
+      }}
     >
       <MarkdownEditorToolbar
         mode={mode}

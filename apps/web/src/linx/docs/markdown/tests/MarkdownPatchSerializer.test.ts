@@ -259,16 +259,41 @@ describe("editor snapshots", () => {
     expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe("一。\n\n四。\n");
   });
 
-  it("inserts a snapshot whose block id is absent from the base as a new block", () => {
-    const doc = parseMarkdownSource("第一段。\n\n第二段。\n");
-    const snapshots = [
-      ...doc.blocks.map((block) => ({ blockId: block.id, markdown: block.raw, changed: false })),
-      { blockId: "block-9", markdown: "粘贴段落。", changed: true },
-    ];
+  it.each(["lf", "crlf"] as const)(
+    "inserts a snapshot whose block id is absent from the base as a new block (%s)",
+    (newline) => {
+      const sep = newline === "crlf" ? "\r\n" : "\n";
+      const source = ["第一段。", "", "第二段。", ""].join(sep);
+      const doc = parseMarkdownSource(source);
+      const snapshots = [
+        ...doc.blocks.map((block) => ({ blockId: block.id, markdown: block.raw, changed: false })),
+        { blockId: "block-9", markdown: "粘贴段落。", changed: true },
+      ];
 
-    expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe(
-      "第一段。\n\n第二段。\n\n粘贴段落。\n",
-    );
+      expect(serializeMarkdownEditor(doc, snapshots).markdown).toBe(
+        ["第一段。", "", "第二段。", "", "粘贴段落。", ""].join(sep),
+      );
+    },
+  );
+
+  it("preserves mixed line endings inside an edited frontmatter block without re-normalizing untouched siblings", () => {
+    const mixedFrontmatter = "---\nown: linx\nnested:\r\n  x: 1\r\n---";
+    const source = `${mixedFrontmatter}\n\n# 标题\n`;
+    const doc = parseMarkdownSource(source);
+    const fmBlock = doc.blocks.find((block) => block.kind === "frontmatter");
+    if (!fmBlock) throw new Error("Missing frontmatter block");
+
+    const editedFrontmatter = "---\nown: amelia\nnested:\r\n  x: 1\r\n---";
+    const result = serializeMarkdownEditor(
+      doc,
+      doc.blocks.map((block) =>
+        block.id === fmBlock.id
+          ? { blockId: block.id, markdown: editedFrontmatter, changed: true }
+          : { blockId: block.id, markdown: block.raw, changed: false },
+      ),
+    ).markdown;
+
+    expect(result).toBe(`${editedFrontmatter}\n\n# 标题\n`);
   });
 });
 
@@ -301,5 +326,18 @@ describe("newline and BOM discipline", () => {
       doc.text.slice(0, block.start) + "改写后的段落。" + doc.text.slice(block.end),
     );
     expect(serialized.slice(1).startsWith("\uFEFF")).toBe(false);
+  });
+
+  it("uses CRLF block separators when inserting a new frontmatter block at index 0", () => {
+    const source = "# 标题\r\n\r\n正文第一段。\r\n";
+    const doc = parseMarkdownSource(source);
+    const snapshots = [
+      { blockId: null, markdown: "---\ntitle: 测试\n---", changed: true },
+      ...doc.blocks.map((block) => ({ blockId: block.id, markdown: block.raw, changed: false })),
+    ];
+
+    const result = serializeMarkdownEditor(doc, snapshots).markdown;
+    expect(result).toBe("---\r\ntitle: 测试\r\n---\r\n\r\n# 标题\r\n\r\n正文第一段。\r\n");
+    expect(result.replaceAll("\r\n", "")).not.toContain("\n");
   });
 });
