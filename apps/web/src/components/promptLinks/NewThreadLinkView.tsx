@@ -47,6 +47,7 @@ import { usePullRequestHandoffs } from "../pullRequest/usePullRequestActions";
 import { sortScopedProjectsForSidebar } from "../Sidebar.logic";
 import { Button } from "../ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { SidebarInset } from "../ui/sidebar";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { suggestAppAccessForRemote } from "../sourceControlAppAccessToast";
@@ -467,8 +468,11 @@ function LinkPage({
   readonly children?: ReactNode;
 }) {
   return (
-    <SidebarInset className="h-full min-h-0 overflow-hidden overscroll-y-none">
-      {isElectron ? <WorkspacePageHeader electron /> : null}
+    <SidebarInset
+      {...workspaceAreaProps("new-thread", 1, title)}
+      className="h-full min-h-0 overflow-hidden overscroll-y-none"
+    >
+      {isElectron ? <WorkspacePageHeader electron fuseToTitlebar areaProxy="new-thread" /> : null}
       <Empty className="flex-1">
         <EmptyHeader className="max-w-md">
           <EmptyTitle>{title}</EmptyTitle>

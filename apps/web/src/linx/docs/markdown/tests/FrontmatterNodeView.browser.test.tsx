@@ -240,18 +240,10 @@ it("TB-07.3: flushes pending scalar drafts synchronously before Cmd/Ctrl+Shift+M
   await userEvent.keyboard("{End}");
   await cdp().send("Input.insertText", { text: "-dev" });
 
-  // Immediately toggle to source via Ctrl+Shift+M before the 300ms debounce timer fires.
-  await act(async () => {
-    ownerInput.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "m",
-        ctrlKey: true,
-        shiftKey: true,
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
-  });
+  // Immediately toggle to source via Ctrl+Shift+M before the 300ms debounce timer fires. A
+  // synthetic event from inside the frontmatter NodeView never reaches the surface's root
+  // listener, so this presses the shortcut from the focused field like a user would.
+  await userEvent.keyboard("{Control>}{Shift>}m{/Shift}{/Control}");
 
   await expect.element(screen.getByTestId("linx-markdown-source")).toBeVisible();
   const sourceArea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
@@ -259,7 +251,7 @@ it("TB-07.3: flushes pending scalar drafts synchronously before Cmd/Ctrl+Shift+M
   expect(lastSavedMarkdown()).toContain("owner: linx-dev");
 
   // Switch back to WYSIWYG and verify external renderMarkdown={false} also flushes synchronously.
-  await userEvent.click(screen.getByRole("button", { name: "WYSIWYG" }));
+  await userEvent.click(screen.getByTestId("linx-markdown-source-escape"));
   await expect.element(screen.getByLabelText("owner")).toBeVisible();
   const ownerAgain = screen.getByLabelText("owner").element() as HTMLInputElement;
   await userEvent.click(ownerAgain);

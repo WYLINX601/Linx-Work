@@ -3,7 +3,7 @@ import { EnvironmentId, ThreadId, type ProjectReadFileResult } from "@t3tools/co
 import { AsyncResult } from "effect/reactivity";
 import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { cdp, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
 import appCss from "~/index.css?inline";
 import { isMacPlatform } from "~/lib/utils";
@@ -820,11 +820,16 @@ describe("open file in preview browser", () => {
       truncated: false,
     };
     await using screen = await render(filePreview("page.html"));
-    const button = screen.getByRole("button", { name: "Open file in preview browser" });
+    // The browser action lives behind the `···` menu; open it before each click.
+    const openIt = async () => {
+      const more = screen.getByTestId("file-surface-more");
+      await userEvent.click(more);
+      await userEvent.click(page.getByText("Open file in preview browser"));
+    };
 
-    await userEvent.click(button);
+    await openIt();
     await vi.waitFor(() => expect(state.openedBrowserUrls).toHaveLength(1));
-    await userEvent.click(button);
+    await openIt();
     await vi.waitFor(() => expect(state.openedBrowserUrls).toHaveLength(2));
 
     expect(state.openedBrowserUrls[1], "the second click reused the first signed URL").not.toBe(
@@ -884,5 +889,26 @@ describe("rendered Markdown relative images", () => {
     expect(state.assetResources).toContainEqual(
       expect.objectContaining({ _tag: "media-file", path: expectedPath }),
     );
+  });
+});
+
+describe("file subheader geometry", () => {
+  it("renders the file subheader at exactly 32px with no bottom gap", async () => {
+    using _settings = setup();
+    await using screen = await render(filePreview("notes.ts", "mutation-1"));
+    const subheader = await vi.waitFor(() => {
+      const found = screen.container.querySelector<HTMLElement>('[data-surface-subheader="file"]');
+      expect(found).not.toBeNull();
+      return found as HTMLElement;
+    });
+    // These tests render without the app's stylesheet, so utilities and preflight never apply.
+    // The contract is therefore the marker the global rule excludes, plus the classes that make
+    // the bar 32px with no gap: if this marker were dropped, the inline rule would win again.
+    expect(subheader.getAttribute("data-surface-subheader")).toBe("file");
+    expect(subheader.className).toContain("h-8");
+    expect(subheader.className).toContain("min-h-8");
+    expect(subheader.className).toContain("box-border");
+    expect(subheader.className).not.toContain("mb-3");
+    expect(getComputedStyle(subheader).marginBottom).toBe("0px");
   });
 });

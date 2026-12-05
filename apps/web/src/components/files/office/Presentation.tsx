@@ -103,7 +103,7 @@ export default function Presentation(props: {
   };
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className={FILE_SURFACE_SUBHEADER_CLASS}>
+      <div className={FILE_SURFACE_SUBHEADER_CLASS} data-surface-subheader="file">
         <FileSurfaceAction
           label={gt("Previous slide")}
           disabled={page === 0}

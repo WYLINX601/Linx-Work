@@ -508,7 +508,8 @@ describe("Fused titlebar portal slot", () => {
     expect(rightSlot.querySelectorAll("[data-right-panel-tabbar-fused]")).toHaveLength(1);
     expect(document.querySelectorAll('[data-slot="titlebar-split-divider"]')).toHaveLength(1);
 
-    // Navigating to Settings puts the thread route into background/hidden state and releases slots cleanly.
+    // Navigating to Settings puts the thread route into background/hidden state and releases
+    // the chat's slots cleanly; Settings' own header then fuses into the same main slot.
     await act(() => router.navigate({ to: "/settings/general" }));
     await vi.waitFor(() => {
       expect(document.querySelector('[data-slot="titlebar-split-divider"]')).toBeNull();
@@ -516,7 +517,9 @@ describe("Fused titlebar portal slot", () => {
     });
     const rightTrack = document.querySelector<HTMLElement>('[data-slot="titlebar-right-track"]')!;
     expect(rightTrack.style.getPropertyValue("--titlebar-right-width")).toBe("0px");
-    expect(mainSlot.children).toHaveLength(0);
+    expect(mainSlot.querySelector("[data-chat-header]")).toBeNull();
+    expect(mainSlot.textContent).not.toContain(mainThread.title);
+    expect(mainSlot.children).toHaveLength(1);
 
     // Returning to the active thread restores single-owner fused titlebar without duplicates.
     await act(() => router.navigate({ to: `/${ENVIRONMENT_ID}/${mainThread.id}` }));
@@ -570,16 +573,22 @@ describe("Fused titlebar portal slot", () => {
     expect(document.querySelectorAll("[data-workspace-titlebar-controls]")).toHaveLength(0);
     expect(document.querySelectorAll("[data-right-panel-toggle]")).toHaveLength(1);
 
-    // Standalone non-thread pages (/pull-requests) do not populate fused titlebar slots.
+    // Standalone non-thread pages (/pull-requests) fuse into the one 40px bar on desktop.
     await page.viewport(1400, 900);
     await act(() =>
       router.navigate({ to: "/pull-requests", search: { involvement: "all", state: "open" } }),
     );
     await vi.waitFor(() => {
-      expect(document.querySelector('[data-slot="titlebar-main-slot"]')?.children.length).toBe(0);
+      expect(document.querySelector('[data-slot="titlebar-main-slot"]')?.children.length).toBe(1);
     });
-    expect(document.querySelector('[data-slot="titlebar-right-slot"]')?.children.length).toBe(0);
-    expect(document.querySelector("[data-right-panel-tabbar-fused]")).toBeNull();
+    expect(document.querySelectorAll("[data-workspace-area='pull-requests']")).toHaveLength(1);
+    expect(document.querySelector('[data-slot="titlebar-main-slot"]')?.textContent).toContain(
+      "Pull requests",
+    );
+    // No 52px page header survives underneath the fused one.
+    expect(document.querySelectorAll("[data-workspace-area='pull-requests'] header")).toHaveLength(
+      0,
+    );
 
     // RightPanelTabs without titlebarMode="fused" inside TitlebarSlotProvider falls back inline and leaves rightSlot empty.
     const shortcutCtx: ShortcutMatchContext = {

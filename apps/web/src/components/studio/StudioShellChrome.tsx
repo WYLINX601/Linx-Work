@@ -2,6 +2,7 @@ import { useGT } from "gt-react";
 import type { ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
+import { DomainTitlebarHeader } from "../shell/DomainTitlebarHeader";
 
 export function StudioViewHeader({
   title,
@@ -13,13 +14,33 @@ export function StudioViewHeader({
   readonly actions?: ReactNode;
 }) {
   return (
-    <header className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-4 border-b border-border/60 bg-background px-6 py-3.5">
-      <div className="min-w-0 flex-1 space-y-0.5">
-        <h1 className="truncate text-base font-semibold text-foreground">{title}</h1>
-        {description ? <p className="text-xs text-muted-foreground">{description}</p> : null}
-      </div>
-      {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
-    </header>
+    <DomainTitlebarHeader
+      areaProxy="studio"
+      titlebarContent={
+        <>
+          <h1 className="truncate text-xs font-semibold text-foreground">{title}</h1>
+          {description ? (
+            <p className="hidden min-w-0 truncate text-xs text-muted-foreground lg:inline">
+              {description}
+            </p>
+          ) : null}
+          {actions ? (
+            <div className="ms-auto flex shrink-0 items-center gap-2 [-webkit-app-region:no-drag]">
+              {actions}
+            </div>
+          ) : null}
+        </>
+      }
+      fallback={
+        <header className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-4 border-b border-border/60 bg-background px-6 py-3.5">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <h1 className="truncate text-base font-semibold text-foreground">{title}</h1>
+            {description ? <p className="text-xs text-muted-foreground">{description}</p> : null}
+          </div>
+          {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+        </header>
+      }
+    />
   );
 }
 

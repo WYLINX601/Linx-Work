@@ -228,7 +228,8 @@ it("loads the sidecar, creates an annotation and decorates the quote", async () 
     }),
   );
 
-  await expect.element(screen.getByText("No annotations yet.")).toBeVisible();
+  // The drawer starts closed, so its empty-state copy is not in the tree yet.
+  expect(screen.container.querySelector("[data-linx-drawer-mode]")).toBeNull();
   expect(mocks.reads).toContain(SIDECAR_PATH);
 
   await vi.waitFor(() => expect(editor).not.toBeNull());
@@ -250,10 +251,12 @@ it("loads the sidecar, creates an annotation and decorates the quote", async () 
     mountedEditor().commands.setTextSelection({ from, to });
   });
 
+  // A selection with the drawer closed offers the in-place quick note, not the drawer.
+  await userEvent.click(screen.getByText("Annotate"));
   const note = page.getByPlaceholder("Write a note about the selected text...");
   await expect.element(note).toBeVisible();
   await userEvent.type(note, "Please tighten this sentence.");
-  await userEvent.click(screen.getByRole("button", { name: "Add annotation" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save annotation" }));
 
   await vi.waitFor(() => {
     const sidecarWrite = mocks.writes.find((write) => write.relativePath === SIDECAR_PATH);
@@ -270,7 +273,6 @@ it("loads the sidecar, creates an annotation and decorates the quote", async () 
     "the first annotation did not ensure .linx/.gitignore",
   ).toBe(true);
 
-  await expect.element(screen.getByText("Please tighten this sentence.")).toBeVisible();
   await vi.waitFor(() =>
     expect(
       document.querySelector("[data-linx-annotation-id]"),
@@ -279,17 +281,19 @@ it("loads the sidecar, creates an annotation and decorates the quote", async () 
   );
 });
 
-it("warns when the root .gitignore ignores .linx", async () => {
+it("probes the ignore state even though the closed drawer no longer shows it", async () => {
   setup({ gitignore: ".linx/\n" });
-  await using screen = await render(host(() => undefined));
+  await using _screen = await render(host(() => undefined));
 
-  await expect
-    .element(
-      screen.getByText(
-        ".linx/annotations is ignored in this worktree; annotations stay local and will not be committed.",
-      ),
-    )
-    .toBeVisible();
+  await vi.waitFor(() => expect(mocks.reads).toContain(SIDECAR_PATH));
+  // The ignore probe still runs so a first write lands with its .linx/.gitignore in place.
+  await vi.waitFor(() =>
+    expect(mocks.executeAtomQuery).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ label: "linx.annotations.ignoreProbe" }),
+    ),
+  );
 });
 
 it("keeps all annotation recovery actions available after a failed copy and lets the user retry", async () => {
@@ -328,6 +332,8 @@ it("keeps all annotation recovery actions available after a failed copy and lets
     )
     .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("offline"))));
   await using screen = await render(host(() => undefined));
+  // A conflict's recovery card lives in the drawer, so open it first.
+  await userEvent.click(screen.getByRole("button", { name: /^Annotations:/ }));
   await userEvent.click(screen.getByRole("button", { name: "Delete annotation" }));
   await expect.element(screen.getByText("Annotations changed on disk")).toBeVisible();
 
@@ -415,4 +421,46 @@ it("opens the target of a wiki link through the host's open-file callback", asyn
   await userEvent.click(screen.getByText("target"));
 
   await vi.waitFor(() => expect(onOpenFile).toHaveBeenCalledWith("target.md", undefined));
+});
+
+it("opens the drawer from a highlight click and closes it on the drawer button", async () => {
+  setup({
+    sidecar: {
+      version: 1,
+      documentPath: "notes/today.md",
+      annotations: [
+        {
+          id: "annotation-one",
+          body: "Existing note",
+          headingPath: [],
+          approxCharOffset: SOURCE.indexOf("Alpha"),
+          exact: "Alpha",
+          prefix: "",
+          suffix: "",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+    },
+  });
+  await using screen = await render(host(() => undefined));
+
+  // The drawer starts closed: its content is not in the tree until something asks for it.
+  await vi.waitFor(() => expect(document.querySelector("[data-linx-drawer-mode]")).toBeNull());
+
+  // The provider mounts asynchronously, so the decoration can arrive after the drawer check.
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector("[data-linx-annotation-id]"),
+      "the stored quote was never decorated",
+    ).not.toBeNull(),
+  );
+  const highlight = document.querySelector<HTMLElement>("[data-linx-annotation-id]")!;
+  await userEvent.click(highlight);
+
+  await vi.waitFor(() => expect(document.querySelector("[data-linx-drawer-mode]")).not.toBeNull());
+  expect(screen.container.textContent).toContain("Existing note");
+
+  await userEvent.click(screen.getByRole("button", { name: "Close annotations" }));
+  await vi.waitFor(() => expect(document.querySelector("[data-linx-drawer-mode]")).toBeNull());
 });

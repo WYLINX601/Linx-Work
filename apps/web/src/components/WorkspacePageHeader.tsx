@@ -1,17 +1,50 @@
-import type { ComponentPropsWithoutRef } from "react";
+import { createPortal } from "react-dom";
+import { type ComponentPropsWithoutRef, useContext, useId } from "react";
 
 import { cn } from "../lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../workspaceTitlebar";
+import { TitlebarSlotContext, useTitlebarSlotPortalTarget } from "./shell/TitlebarSlotContext";
+
+export interface WorkspacePageHeaderProps extends ComponentPropsWithoutRef<"header"> {
+  readonly electron?: boolean;
+  readonly reserveNativeControls?: boolean;
+  /** Project this header's children into the 40px titlebar on desktop. */
+  readonly fuseToTitlebar?: boolean;
+  /** The F6 landmark this header's page owns; forwarded to the titlebar proxy. */
+  readonly areaProxy?: string;
+}
 
 export function WorkspacePageHeader({
   electron = false,
   reserveNativeControls = electron,
   className,
+  fuseToTitlebar = false,
+  areaProxy,
+  children,
   ...props
-}: ComponentPropsWithoutRef<"header"> & {
-  readonly electron?: boolean;
-  readonly reserveNativeControls?: boolean;
-}) {
+}: WorkspacePageHeaderProps) {
+  const slots = useContext(TitlebarSlotContext);
+  const ownerId = useId();
+  const target = useTitlebarSlotPortalTarget("main", {
+    enabled: fuseToTitlebar,
+    ownerId,
+    ...(areaProxy === undefined ? {} : { areaProxy }),
+  });
+  const hasSlot = slots !== null && slots.slots.main !== null;
+
+  if (fuseToTitlebar && target !== null) {
+    return createPortal(
+      <div className="flex h-full min-w-0 flex-1 items-center gap-2 px-1 [-webkit-app-region:initial]">
+        {children}
+      </div>,
+      target,
+    );
+  }
+
+  // A page whose header is purely a drag strip adds nothing under a real titlebar; on desktop
+  // the 52px band would be dead space above identical content.
+  if (fuseToTitlebar && hasSlot) return null;
+
   return (
     <header
       className={cn(
@@ -22,6 +55,8 @@ export function WorkspacePageHeader({
         className,
       )}
       {...props}
-    />
+    >
+      {children}
+    </header>
   );
 }

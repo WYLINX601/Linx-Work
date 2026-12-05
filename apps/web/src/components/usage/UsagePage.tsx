@@ -67,6 +67,7 @@ import {
 import { ScrollArea } from "../ui/scroll-area";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
+import { DomainTitlebarHeader } from "../shell/DomainTitlebarHeader";
 import { useSidebar } from "../ui/sidebar";
 import { AppRouteModal, AppRouteModalClose } from "../AppRouteModal";
 import { Skeleton } from "../ui/skeleton";
@@ -517,10 +518,21 @@ export function UsagePage() {
   const content = (
     <>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b ps-5 pe-2">
-          {topbarContent}
-          {isMobile ? <AppRouteModalClose /> : null}
-        </header>
+        <DomainTitlebarHeader
+          areaProxy="usage"
+          disabled={isMobile}
+          titlebarContent={
+            <div className="@container/usage-header flex min-w-0 flex-1 items-center gap-1 [-webkit-app-region:no-drag]">
+              {topbarContent}
+            </div>
+          }
+          fallback={
+            <header className="@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b ps-5 pe-2">
+              {topbarContent}
+              {isMobile ? <AppRouteModalClose /> : null}
+            </header>
+          }
+        />
 
         <ScrollArea className="min-h-0 flex-1" observeContent>
           <WorkspacePageContainer width="wide">

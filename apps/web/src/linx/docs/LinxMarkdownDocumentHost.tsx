@@ -11,7 +11,6 @@ import {
   createAnnotationSidecarStore,
   type AnnotationSidecarStore,
   type AnnotationSidecarStoreDeps,
-  type GitIgnoreStatus,
 } from "./annotations/AnnotationSidecarStore";
 import { probeAnnotationIgnored } from "./annotations/annotationGitIgnore";
 import {
@@ -25,23 +24,27 @@ import {
   reanchorAnnotation,
 } from "./annotations/AnnotationAnchorResolver";
 import {
-  AnnotationRail,
   type AnnotationRailItem,
   type AnnotationRailSelection,
   type AnnotationRailStatus,
 } from "./annotations/AnnotationRail";
+import { AnnotationDrawer } from "./annotations/AnnotationDrawer";
 import {
   ANNOTATION_SIDECAR_VERSION,
   type AnnotationRecord,
   type AnnotationSidecar,
 } from "./annotations/annotationSchema";
-import { LinxMarkdownSurface } from "./markdown/LinxMarkdownSurface";
+import { LinxMarkdownSurface, type AnnotationSurfaceControl } from "./markdown/LinxMarkdownSurface";
 import type { MarkdownSelectionSnapshot } from "./markdown/MarkdownSelectionContext";
 import type { LinxDocPreviewProps } from "./types";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { useComposerDraftStore } from "~/composerDraftStore";
+import { toastManager } from "~/components/ui/toast";
+import { m } from "~/i18n/messages";
+import { msg } from "gt-react";
+import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { randomUUID } from "~/lib/utils";
 import type { ReviewCommentContext } from "~/reviewCommentContext";
 
@@ -231,21 +234,45 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   const [status, setStatus] = useState<AnnotationRailStatus>(() =>
     opened.error === null ? { kind: "loading" } : { kind: "error", message: opened.error },
   );
-  const [ignoreStatus, setIgnoreStatus] = useState<GitIgnoreStatus | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [selection, setSelection] = useState<MarkdownSelectionSnapshot | null>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerPinned, setDrawerPinned] = useLocalStorage(
+    "linx.docs.annotationDrawerPinned",
+    true,
+    Schema.Boolean,
+  );
+  const [composerFocusToken, setComposerFocusToken] = useState(0);
+  const [pulseToken, setPulseToken] = useState(0);
+  /** The live drawer textarea is mirrored here so a quick note can reuse the same anchor path. */
+  const [railSelection, setRailSelection] = useState<AnnotationRailSelection | null>(null);
   const editorRef = useRef<Editor | null>(null);
   const latestSidecarRef = useRef<AnnotationSidecar | null>(null);
   /** The newest in-memory sidecar, including edits queued behind an in-flight save. */
   const sidecarRef = useRef<AnnotationSidecar | null>(null);
+  /** `updateAnnotations` reads this instead of the render closure, which a toast callback would freeze. */
+  const statusRef = useRef<AnnotationRailStatus>(status);
   /** Writes stay closed until the baseline read settles; an empty list is not a baseline. */
   const baselineLoadedRef = useRef(false);
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingUndoRef = useRef<{
+    readonly record: AnnotationRecord;
+    readonly originalIndex: number;
+    readonly toastId: string;
+  } | null>(null);
+
+  const commitStatus = (next: AnnotationRailStatus) => {
+    statusRef.current = next;
+    setStatus(next);
+  };
 
   const [annotationExtension] = useState(() =>
     AnnotationDecorationPlugin.configure({
-      onSelect: (annotationId: string) => setSelectedId(annotationId),
+      onSelect: (annotationId: string) => {
+        setSelectedId(annotationId);
+        // A click on the body's highlight is a request to inspect the note beside it.
+        setDrawerOpen(true);
+      },
     }),
   );
 
@@ -256,21 +283,21 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
     void handle.load().then((loaded) => {
       if (cancelled) return;
       if (!loaded.ok) {
-        setStatus(loadRailStatus(loaded.reason, loaded.message));
+        commitStatus(loadRailStatus(loaded.reason, loaded.message));
         return;
       }
       latestSidecarRef.current = loaded.sidecar;
       sidecarRef.current = loaded.sidecar;
       baselineLoadedRef.current = true;
       setSidecar(loaded.sidecar);
-      setStatus({ kind: "ready" });
-      void handle.checkAnnotationsIgnored().then((ignored) => {
-        if (!cancelled) setIgnoreStatus(ignored);
-      });
+      commitStatus({ kind: "ready" });
+      // Probe once so an ignored sidecar still gets its .linx ignore file created on first write.
+      void handle.checkAnnotationsIgnored();
     });
     return () => {
       cancelled = true;
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- `commitStatus` writes one ref and one setter; re-running on it would duplicate the load.
   }, [handle]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors resolved annotations into the ProseMirror plugin, which lives outside React.
@@ -284,17 +311,16 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       current.state.doc,
     );
     current.commands.refreshAnnotationDecorations();
-  }, [editor, sidecar, contents, selectedId]);
+  }, [editor, sidecar, contents, selectedId, editorRef]);
 
   const items = sidecarItems(sidecar, contents);
-  const railSelection: AnnotationRailSelection | null =
-    selection === null
-      ? null
-      : {
-          startOffset: selection.startOffset,
-          endOffset: selection.endOffset,
-          quote: selection.quote,
-        };
+
+  /** The one answer both the mutation entry and the queued write consult. */
+  const sidecarWritable = () =>
+    handle !== null &&
+    baselineLoadedRef.current &&
+    statusRef.current.kind !== "conflict" &&
+    statusRef.current.kind !== "error";
 
   const persist = (next: AnnotationSidecar) => {
     if (handle === null || !baselineLoadedRef.current) return;
@@ -305,12 +331,15 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       const queued = latestSidecarRef.current;
       if (queued === null) return;
       latestSidecarRef.current = null;
+      // A save that reported a conflict while this one was queued must not be followed by
+      // another write against the disk revision the user has not resolved yet.
+      if (!sidecarWritable()) return;
       const result = await handle.save(queued);
       if (!result.ok) {
         if (result.reason === "conflict") {
-          setStatus(railConflict(result.conflict));
+          commitStatus(railConflict(result.conflict));
         } else {
-          setStatus({ kind: "error", message: result.message });
+          commitStatus({ kind: "error", message: result.message });
         }
         return;
       }
@@ -321,13 +350,19 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
     });
   };
 
-  const updateAnnotations = (annotations: ReadonlyArray<AnnotationRecord>) => {
-    if (handle === null || !baselineLoadedRef.current) return;
+  /**
+   * The single write gate. Every path — create, edit, delete, undo, re-anchor — passes
+   * through here, so a conflict pauses all of them rather than only disabling buttons.
+   */
+  const updateAnnotations = (annotations: ReadonlyArray<AnnotationRecord>): boolean => {
+    if (handle === null || !baselineLoadedRef.current) return false;
+    if (!sidecarWritable()) return false;
     persist({
       version: ANNOTATION_SIDECAR_VERSION,
       documentPath: handle.documentPath,
       annotations: [...annotations],
     });
+    return true;
   };
 
   const currentAnnotations = () => sidecarRef.current?.annotations ?? [];
@@ -338,12 +373,12 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   }: {
     readonly body: string;
     readonly selection: AnnotationRailSelection;
-  }) => {
+  }): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
     let anchor;
     try {
       anchor = captureAnnotationAnchor(contents, target.startOffset, target.endOffset);
     } catch {
-      return;
+      return { ok: false, reason: m(msg("This selection is too long to annotate.")) };
     }
     const now = new Date().toISOString();
     const annotation: AnnotationRecord = {
@@ -353,14 +388,102 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       createdAt: now,
       updatedAt: now,
     };
-    if (handle === null) return;
+    if (handle === null)
+      return { ok: false, reason: m(msg("Annotations are unavailable for this file.")) };
+    if (!sidecarWritable()) {
+      return { ok: false, reason: m(msg("Resolve the annotation conflict before adding notes.")) };
+    }
     void handle.ensureLinxIgnoreFile();
-    updateAnnotations([...currentAnnotations(), annotation]);
+    return updateAnnotations([...currentAnnotations(), annotation])
+      ? { ok: true }
+      : { ok: false, reason: m(msg("Annotations are unavailable for this file.")) };
+  };
+
+  const updateAnnotation = (annotationId: string, nextBody: string) => {
+    const trimmed = nextBody.trim();
+    if (trimmed.length === 0) return;
+    const existing = currentAnnotations().find((entry) => entry.id === annotationId);
+    if (existing === undefined || existing.body === trimmed) return;
+    const now = new Date().toISOString();
+    updateAnnotations(
+      currentAnnotations().map((entry) =>
+        entry.id === annotationId ? { ...entry, body: trimmed, updatedAt: now } : entry,
+      ),
+    );
   };
 
   const deleteAnnotation = (annotationId: string) => {
-    updateAnnotations(currentAnnotations().filter((annotation) => annotation.id !== annotationId));
+    const annotations = currentAnnotations();
+    const originalIndex = annotations.findIndex((entry) => entry.id === annotationId);
+    if (originalIndex === -1) return;
+    const record = annotations[originalIndex];
+    if (record === undefined) return;
+    if (statusRef.current.kind === "conflict" || statusRef.current.kind === "error") return;
+    updateAnnotations(annotations.filter((entry) => entry.id !== annotationId));
     if (selectedId === annotationId) setSelectedId(null);
+    if (pendingUndoRef.current !== null) {
+      toastManager.close(pendingUndoRef.current.toastId);
+      pendingUndoRef.current = null;
+    }
+    // The toast callback reads refs only: a render closure would hold the list as it was
+    // before the delete and write that stale array back on undo.
+    const toastId = toastManager.add({
+      type: "info",
+      title: m(msg("Annotation deleted")),
+      timeout: 5000,
+      actionProps: {
+        children: m(msg("Undo")),
+        onClick: () => {
+          const pending = pendingUndoRef.current;
+          pendingUndoRef.current = null;
+          if (pending === null) return;
+          toastManager.close(pending.toastId);
+          if (
+            statusRef.current.kind === "conflict" ||
+            statusRef.current.kind === "error" ||
+            sidecarRef.current === null
+          ) {
+            return;
+          }
+          const current = sidecarRef.current.annotations;
+          // A reload can bring the deleted record back; restoring the snapshot again would
+          // persist two rows with the same id.
+          if (current.some((entry) => entry.id === pending.record.id)) return;
+          const restored = [...current];
+          restored.splice(Math.min(pending.originalIndex, current.length), 0, pending.record);
+          updateAnnotations(restored);
+          setSelectedId(pending.record.id);
+        },
+      },
+    });
+    pendingUndoRef.current = { record, originalIndex, toastId };
+  };
+
+  // The host remounts per file; an undo aimed at the old handle must not survive that.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes an imperative toast owned by this mount on unmount.
+  useEffect(() => {
+    return () => {
+      const pending = pendingUndoRef.current;
+      pendingUndoRef.current = null;
+      if (pending !== null) toastManager.close(pending.toastId);
+    };
+  }, []);
+
+  const createQuickAnnotation = (input: {
+    readonly body: string;
+    readonly selection: MarkdownSelectionSnapshot | AnnotationRailSelection;
+  }): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
+    const result = createAnnotation({
+      body: input.body,
+      selection: {
+        startOffset: input.selection.startOffset,
+        endOffset: input.selection.endOffset,
+        quote: input.selection.quote,
+      },
+    });
+    // Only a saved note earns the capsule's pulse; a refused one keeps the draft on screen.
+    if (result.ok) setPulseToken((token) => token + 1);
+    return result;
   };
 
   const reanchor = (annotationId: string, target: AnnotationRailSelection) => {
@@ -387,25 +510,34 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
     void handle.resolveConflict(resolution).then((result) => {
       if (!result.ok) {
         if (resolution === "keep_local" && result.conflict !== undefined) {
-          setStatus(railConflict(result.conflict));
+          commitStatus(railConflict(result.conflict));
         } else {
-          setStatus((current) =>
-            current.kind === "conflict" ? { ...current, errorMessage: result.message } : current,
+          commitStatus(
+            statusRef.current.kind === "conflict"
+              ? { ...statusRef.current, errorMessage: result.message }
+              : statusRef.current,
           );
         }
         return;
       }
       if (result.action === "save_copy") {
-        setStatus((current) =>
-          current.kind === "conflict" ? { kind: "conflict", conflict: current.conflict } : current,
+        commitStatus(
+          statusRef.current.kind === "conflict"
+            ? { kind: "conflict", conflict: statusRef.current.conflict }
+            : statusRef.current,
         );
         return;
       }
       latestSidecarRef.current = result.sidecar;
       sidecarRef.current = result.sidecar;
       setSidecar(result.sidecar);
-      setStatus({ kind: "ready" });
+      commitStatus({ kind: "ready" });
     });
+  };
+
+  /** A card click selects the note here; the canvas scrolls to it through the same control. */
+  const handleAnnotationSelect = (annotationId: string) => {
+    setSelectedId(annotationId);
   };
 
   const deliverReviewComment = (comment: ReviewCommentContext) => {
@@ -419,8 +551,73 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
   };
 
   const handleSelectionChange = (snapshot: MarkdownSelectionSnapshot | null) => {
-    setSelection(snapshot);
+    setRailSelection(
+      snapshot === null
+        ? null
+        : {
+            startOffset: snapshot.startOffset,
+            endOffset: snapshot.endOffset,
+            quote: snapshot.quote,
+          },
+    );
   };
+
+  const attentionCount =
+    unresolvedCount(items) + (status.kind === "conflict" || status.kind === "error" ? 1 : 0);
+  const ready = status.kind === "ready";
+  // The drawer renders only when the document is writable; a reader sees no dead controls.
+  const writable = props.canWriteFiles;
+  const annotationControl: AnnotationSurfaceControl = {
+    totalCount: items.length,
+    attentionCount,
+    drawerOpen,
+    drawerPinned,
+    canCreate: ready && railSelection !== null && writable,
+    disabledReason:
+      status.kind === "loading"
+        ? m(msg("Annotations are still loading."))
+        : status.kind === "conflict"
+          ? m(msg("Resolve the annotation conflict before adding notes."))
+          : status.kind === "invalid" || status.kind === "error"
+            ? m(msg("Annotations are unavailable for this file."))
+            : null,
+    pulseToken,
+    toggleDrawer: () => setDrawerOpen((open) => !open),
+    closeDrawer: () => setDrawerOpen(false),
+    togglePin: () => setDrawerPinned(!drawerPinned),
+    focusNewComposer: () => {
+      setDrawerOpen(true);
+      setComposerFocusToken((token) => token + 1);
+    },
+    createQuickAnnotation,
+    onSelectAnnotation: setSelectedId,
+  };
+
+  const drawer =
+    drawerOpen && handle !== null && writable ? (
+      <AnnotationDrawer
+        documentPath={relativePath}
+        documentText={contents}
+        items={items}
+        selection={railSelection}
+        selectedId={selectedId}
+        status={status}
+        writable={writable}
+        composerFocusToken={composerFocusToken}
+        onSelect={handleAnnotationSelect}
+        onCreate={createAnnotation}
+        onUpdate={updateAnnotation}
+        onDelete={deleteAnnotation}
+        onReanchor={reanchor}
+        onDeliverReviewComment={deliverReviewComment}
+        onResolveConflict={resolveSidecarConflict}
+        onClose={() => setDrawerOpen(false)}
+        onDiscardSelection={() => setRailSelection(null)}
+        canPin
+        pinned={drawerPinned}
+        onTogglePin={() => setDrawerPinned(!drawerPinned)}
+      />
+    ) : null;
 
   return (
     <LinxMarkdownSurface
@@ -428,23 +625,12 @@ function LinxMarkdownDocumentHostContent(props: LinxMarkdownDocumentHostProps) {
       extraExtensions={[annotationExtension]}
       onEditorReady={handleEditorReady}
       onSelectionChange={handleSelectionChange}
-      rightRailSlot={
-        <AnnotationRail
-          documentPath={relativePath}
-          documentText={contents}
-          items={items}
-          selection={railSelection}
-          selectedId={selectedId}
-          status={status}
-          ignoreStatus={ignoreStatus}
-          onSelect={setSelectedId}
-          onCreate={createAnnotation}
-          onDelete={deleteAnnotation}
-          onReanchor={reanchor}
-          onDeliverReviewComment={deliverReviewComment}
-          onResolveConflict={resolveSidecarConflict}
-        />
-      }
+      annotationControl={annotationControl}
+      annotationDrawer={drawer ?? undefined}
     />
   );
+}
+
+function unresolvedCount(items: ReadonlyArray<AnnotationRailItem>): number {
+  return items.filter((item) => item.resolution.state !== "anchored").length;
 }

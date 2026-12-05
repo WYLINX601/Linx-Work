@@ -1,6 +1,27 @@
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import type { ReactNode } from "react";
 
+/**
+ * File-level capability the preview host hands down to a document surface. A surface that
+ * renders its own chrome (Markdown) uses this instead of importing `FilePreviewPanel`.
+ */
+export interface LinxDocHostActions {
+  /** Persists the host's render/source preference so both views share one truth. */
+  readonly onRenderMarkdownChange?: (render: boolean) => void;
+  /** The host's external-editor picker, rendered inside the surface's own menu. */
+  readonly renderOpenInPicker?: () => ReactNode;
+  readonly onCopyContents?: (contents: string) => void;
+  readonly canOpenInBrowser?: boolean;
+  readonly onOpenInBrowser?: () => void;
+  readonly explorerOpen?: boolean;
+  readonly onToggleExplorer?: () => void;
+  readonly absolutePath?: string | null;
+  readonly projectName?: string | null;
+  /** The host's breadcrumb trail; `null` while the host has none to show. */
+  readonly breadcrumbTrail?: string | null;
+  readonly onNavigateFolder?: (relativeDir: string) => void;
+}
+
 /** Everything a Linx document surface needs from the file preview host. */
 export interface LinxDocPreviewProps {
   readonly environmentId: EnvironmentId;
@@ -29,6 +50,8 @@ export interface LinxDocPreviewProps {
   }) => void;
   /** Opens another workspace file; the optional line reveals it, as a heading link requests. */
   readonly onOpenFile?: (relativePath: string, line?: number) => void;
+  /** File-level actions for surfaces that render their own chrome. */
+  readonly hostActions?: LinxDocHostActions;
 }
 
 export interface LinxDocViewDefinition {

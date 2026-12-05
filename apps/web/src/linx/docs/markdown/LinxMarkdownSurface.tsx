@@ -5,7 +5,15 @@ import { executeAtomQuery, runAtomCommand } from "@t3tools/client-runtime/state/
 import { EditorContent, useEditor } from "@tiptap/react";
 import { msg } from "gt-react";
 import { AlertTriangle, Wifi, WifiOff } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
 
 import {
   changeFileSaveSession,
@@ -27,7 +35,9 @@ import {
 import { Button } from "~/components/ui/button";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { observeResize } from "~/lib/observeResize";
 import { m } from "~/i18n/messages";
+import { cn } from "~/lib/utils";
 import { documentSelectionContextRecord } from "~/lib/composerContextRecords";
 import { randomUUID } from "~/lib/utils";
 import { readLocalApi } from "~/localApi";
@@ -46,7 +56,9 @@ import { FileRevisionConflictDialog } from "./FileRevisionConflictDialog";
 import { buildMarkdownEditorContent, serializeMarkdownEditorContent } from "./MarkdownCodec";
 import { outlineOf, parseMarkdownDocument, type MarkdownDocument } from "./MarkdownDocument";
 import { createMarkdownEditorExtensions } from "./MarkdownEditorExtensions";
-import { MarkdownEditorToolbar, type MarkdownSurfaceMode } from "./MarkdownEditorToolbar";
+import { MarkdownFloatingChrome } from "./MarkdownFloatingChrome";
+import { SelectionBubbleMenu } from "./SelectionBubbleMenu";
+import type { MarkdownSurfaceMode } from "./MarkdownEditorToolbar";
 import {
   ReadonlyMarkdownBlockError,
   type MarkdownEditorSerialization,
@@ -78,8 +90,10 @@ export interface LinxMarkdownSurfaceProps extends LinxDocPreviewProps {
   readonly documentSha256?: string | null;
   /** Stage 3 appends `AnnotationDecorationPlugin` here. Read once at mount. */
   readonly extraExtensions?: ReadonlyArray<Extension>;
-  /** Stage 3 renders `AnnotationRail` beside the editor. */
-  readonly rightRailSlot?: ReactNode;
+  /** The host's annotation drawer, already wired to its own sidecar. */
+  readonly annotationDrawer?: ReactNode;
+  /** Counters and verbs the canvas chrome calls; the host owns every value. */
+  readonly annotationControl?: AnnotationSurfaceControl;
   readonly onEditorReady?: (editor: Editor | null) => void;
   readonly onSelectionChange?: (selection: MarkdownSelectionSnapshot | null) => void;
   /** Wiki links open workspace paths; heading fragments are passed separately. */
@@ -93,6 +107,29 @@ export interface LinxMarkdownSurfaceProps extends LinxDocPreviewProps {
     readonly cwd: string;
     readonly relativePath: string;
   }) => Promise<MarkdownDiskRevision | null>;
+}
+
+/** The annotation surface's whole contract with the canvas; no sidecar access crosses it. */
+export interface AnnotationSurfaceControl {
+  readonly totalCount: number;
+  /** Unresolved anchors plus a sidecar conflict; a positive value lights the capsule dot. */
+  readonly attentionCount: number;
+  readonly drawerOpen: boolean;
+  readonly drawerPinned: boolean;
+  readonly canCreate: boolean;
+  readonly disabledReason: string | null;
+  /** Increments after a quick note saves, so the capsule can acknowledge it. */
+  readonly pulseToken: number;
+  readonly toggleDrawer: () => void;
+  readonly closeDrawer: () => void;
+  readonly togglePin: () => void;
+  readonly focusNewComposer: () => void;
+  readonly createQuickAnnotation: (input: {
+    readonly body: string;
+    readonly selection: MarkdownSelectionSnapshot;
+  }) => void;
+  /** A card click: the host marks the note selected and the canvas scrolls to it. */
+  readonly onSelectAnnotation?: (annotationId: string) => void;
 }
 
 interface GuardWarning {
@@ -140,10 +177,12 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     revealLine,
     revealRequestId,
     extraExtensions,
-    rightRailSlot,
+    annotationDrawer,
+    annotationControl,
     onEditorReady,
     onSelectionChange,
     onOpenDocumentLink,
+    hostActions,
     readDiskRevision,
   } = props;
 
@@ -174,6 +213,11 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   );
   const [notice, setNotice] = useState<string | null>(null);
   const [selection, setSelection] = useState<MarkdownSelectionSnapshot | null>(null);
+  const [surfaceWidth, setSurfaceWidth] = useState(0);
+  const [hasFrontmatterNode, setHasFrontmatterNode] = useState(false);
+  const [selectionDragging, setSelectionDragging] = useState(false);
+  const surfaceAnchorRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
   const [conflictDiskState, setConflictDiskState] = useState<{
     readonly forConflict: NonNullable<ReturnType<typeof useFileSaveConflict>>;
     readonly status: ConflictDiskState;
@@ -194,6 +238,46 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   const connectionReadOnly = !canWriteFiles && everWritable;
   const canImportImages =
     useEnvironmentScope(environmentId, AuthOrchestrationOperateScope) && writable;
+
+  // The buffer follows the box the document is drawn in, never the reading column: `.linx-md-page`
+  // is capped at `--doc-max-width`, so measuring it would leave a wide panel on the narrow layout.
+  // The anchor is that box and also the drawer's dock container, so one width serves both rules.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- observeResize reports layout from outside React.
+  useLayoutEffect(() => {
+    const anchor = surfaceAnchorRef.current;
+    if (anchor === null) return;
+    const sync = () => setSurfaceWidth(anchor.clientWidth);
+    sync();
+    return observeResize(anchor, sync);
+  }, []);
+  const needsTopBuffer = (surfaceWidth > 0 && surfaceWidth < 780) || typography.maxWidth === "full";
+  // Sending the selection to the composer only needs a confirmed revision, not write access:
+  // a reader may still ask the agent about a passage. Formatting does need write access.
+  const canAddSelectionToComposer = selection !== null && sha256 !== null;
+  const breadcrumbTrail = hostActions?.breadcrumbTrail ?? null;
+  // Only WYSIWYG has a ProseMirror selection worth acting on, and only a real user gesture
+  // should summon the bubble.
+  // A press inside the canvas's own chrome must not count as "selecting text": hiding the
+  // bubble on the button's mousedown would unmount it before its click ever fired.
+  const handleSurfaceMouseDown = useStableCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (
+      target instanceof Element &&
+      target.closest(
+        '[data-testid="linx-markdown-floating-chrome"], [data-testid="linx-selection-bubble"], [data-testid="linx-selection-quick-annotation"]',
+      ) !== null
+    ) {
+      return;
+    }
+    setSelectionDragging(true);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens to the window mouseup that ends a drag-select.
+  useEffect(() => {
+    if (!selectionDragging) return;
+    const done = () => setSelectionDragging(false);
+    window.addEventListener("mouseup", done);
+    return () => window.removeEventListener("mouseup", done);
+  }, [selectionDragging]);
 
   const target = { environmentId, cwd, relativePath };
   const editorContent = buildMarkdownEditorContent(baseDocument);
@@ -494,29 +578,75 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
     onDestroy: () => handleEditorReady(null),
   });
 
+  const selectionBubbleVisible = mode === "wysiwyg" && editor !== null && selection !== null;
+
   // The host's render/source control follows the raw preference without remounting the
   // editor, so undo history and the required-revision save session survive the switch.
-  // The adjustment runs during render because the control changed outside this component.
   const [hostRendered, setHostRendered] = useState(renderMarkdown !== false);
-  if ((renderMarkdown !== false) !== hostRendered) {
+  /**
+   * The last preference the host actually stated. `renderMarkdown: undefined` means "no
+   * opinion", so it must not be read as `true`: doing that turns the surface's own toggle into
+   * an apparent external change and snaps the user straight back.
+   */
+  const hostPreferenceRef = useRef(renderMarkdown);
+  // Adopting the host's preference must reparse before paint, so it stays a layout effect.
+  /**
+   * Adopts a host preference that changed under this mount. It cannot be derived during render:
+   * the switch must reparse the raw text and reset ProseMirror before the next paint, or the
+   * hidden editor document would overwrite the source the user is returning from.
+   */
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- adopts an externally owned prop into editor state before paint.
+  useLayoutEffect(() => {
+    /* oxlint-disable react/set-state-in-effect -- the reparse must land before paint */
+    if (hostPreferenceRef.current === renderMarkdown) return;
+    hostPreferenceRef.current = renderMarkdown;
+    if (renderMarkdown === undefined) return;
+    if ((renderMarkdown !== false) === hostRendered) return;
     const hostWantsWysiwyg = renderMarkdown !== false;
     setHostRendered(hostWantsWysiwyg);
     if (!hostWantsWysiwyg) {
       setMode("source");
-    } else {
-      // Switching back to WYSIWYG must parse the raw text first, exactly like the
-      // toolbar toggle, or the hidden ProseMirror document would overwrite it.
-      const guard = evaluateProtectedRanges(guardBaseDocument.source, markdownText);
-      if (!guard.ok) {
-        setGuardWarning({ violations: guard.violations, unresolved: false });
-        setMode("source");
-      } else {
-        setGuardWarning(null);
-        setBaseDocument(parseMarkdownDocument(markdownText));
-        setMode("wysiwyg");
-      }
+      return;
     }
-  }
+    // Switching back to WYSIWYG must parse the raw text first, exactly like the menu toggle,
+    // or the hidden ProseMirror document would overwrite it.
+    const guard = evaluateProtectedRanges(guardBaseDocument.source, markdownTextRef.current);
+    if (!guard.ok) {
+      setGuardWarning({ violations: guard.violations, unresolved: false });
+      setMode("source");
+      return;
+    }
+    setGuardWarning(null);
+    setBaseDocument(parseMarkdownDocument(markdownTextRef.current));
+    setMode("wysiwyg");
+    /* oxlint-enable react/set-state-in-effect */
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- readiness is compared by value each run; re-running on it would loop.
+  }, [renderMarkdown, hostRendered]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads whether the ProseMirror document has a frontmatter node; that document lives outside React.
+  useLayoutEffect(() => {
+    if (editor === null) return;
+    const read = () => {
+      let found = false;
+      editor.state.doc.descendants((node) => {
+        if (node.type.name === "frontmatter") {
+          found = true;
+          return false;
+        }
+        return true;
+      });
+      setHasFrontmatterNode(found);
+    };
+    read();
+    editor.on("update", read);
+    // A silent `setContent` never emits `update`; the transaction still fires, so the menu
+    // item follows a disk revision that added or removed the block.
+    editor.on("transaction", read);
+    return () => {
+      editor.off("update", read);
+      editor.off("transaction", read);
+    };
+  }, [editor]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- ProseMirror is imperative and must adopt a newly parsed base before the next paint after every source/mode/revision sync.
   useLayoutEffect(() => {
@@ -645,19 +775,25 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   ]);
 
   const toggleMode = () => {
-    if (mode === "source") {
+    const nextMode: MarkdownSurfaceMode = mode === "source" ? "wysiwyg" : "source";
+    if (nextMode === "wysiwyg") {
       const guard = evaluateProtectedRanges(guardBaseDocument.source, markdownTextRef.current);
       if (!guard.ok) {
         setGuardWarning({ violations: guard.violations, unresolved: false });
         return;
       }
-      const next = parseMarkdownDocument(markdownTextRef.current);
-      setBaseDocument(next);
-      setMode("wysiwyg");
+    } else if (!flushFrontmatterDrafts()) {
       return;
     }
-    if (!flushFrontmatterDrafts()) return;
-    setMode("source");
+    // Report the preference before it comes back down, or the host echo would look like a
+    // second, external mode change and reparse the document.
+    setHostRendered(nextMode === "wysiwyg");
+    hostActions?.onRenderMarkdownChange?.(nextMode === "wysiwyg");
+    if (nextMode === "wysiwyg") {
+      setGuardWarning(null);
+      setBaseDocument(parseMarkdownDocument(markdownTextRef.current));
+    }
+    setMode(nextMode);
   };
 
   const handleSourceChange = (raw: string) => {
@@ -849,20 +985,6 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
         }
       }}
     >
-      <MarkdownEditorToolbar
-        mode={mode}
-        onToggleMode={toggleMode}
-        editor={editor}
-        editable={writable}
-        typography={typography}
-        onTypographyChange={setTypography}
-        selection={selection}
-        outline={outlineOf(baseDocument)}
-        onNavigateOutline={handleNavigateOutline}
-        {...(writable && selection !== null && sha256 !== null
-          ? { onAddSelectionToComposer: handleAddSelectionToComposer }
-          : {})}
-      />
       {connectionReadOnly ? (
         <div
           role="status"
@@ -927,8 +1049,98 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
           {notice}
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
-        <div className="linx-md-page flex min-h-0 flex-1 flex-col overflow-auto">
+      <div
+        className="relative flex min-h-0 flex-1"
+        ref={surfaceAnchorRef}
+        onMouseDownCapture={handleSurfaceMouseDown}
+      >
+        <MarkdownFloatingChrome
+          mode={mode}
+          editor={editor}
+          writable={writable}
+          onToggleMode={toggleMode}
+          typography={typography}
+          onTypographyChange={setTypography}
+          outline={outlineOf(baseDocument)}
+          onNavigateOutline={handleNavigateOutline}
+          relativePath={relativePath}
+          hostActions={hostActions}
+          hasFrontmatter={hasFrontmatterNode}
+          onInsertFrontmatter={() =>
+            void editor
+              ?.chain()
+              .focus()
+              .insertFrontmatter(guardBaseDocument.source.newline === "crlf" ? "\r\n" : "\n")
+              .run()
+          }
+          canAddSelectionToComposer={canAddSelectionToComposer}
+          onAddSelectionToComposer={
+            canAddSelectionToComposer ? handleAddSelectionToComposer : undefined
+          }
+          annotation={
+            annotationControl === null || annotationControl === undefined
+              ? null
+              : {
+                  totalCount: annotationControl.totalCount,
+                  attentionCount: annotationControl.attentionCount,
+                  drawerOpen: annotationControl.drawerOpen,
+                  pulseToken: annotationControl.pulseToken,
+                  toggleDrawer: annotationControl.toggleDrawer,
+                }
+          }
+        />
+        {selectionBubbleVisible ? (
+          <SelectionBubbleMenu
+            editor={editor}
+            containerRef={surfaceAnchorRef}
+            mode={mode}
+            writable={writable}
+            selection={selection}
+            pointerSelecting={selectionDragging}
+            onAddToComposer={canAddSelectionToComposer ? handleAddSelectionToComposer : undefined}
+            annotation={{
+              canCreate: annotationControl?.canCreate ?? false,
+              disabledReason: annotationControl?.disabledReason ?? null,
+              drawerOpen: annotationControl?.drawerOpen ?? false,
+              createQuickAnnotation: (input: {
+                readonly body: string;
+                readonly selection: MarkdownSelectionSnapshot;
+              }) =>
+                annotationControl?.createQuickAnnotation({
+                  body: input.body,
+                  selection: input.selection,
+                }) ?? {
+                  ok: false as const,
+                  reason: m(msg("Annotations are unavailable for this file.")),
+                },
+              focusNewComposer: () => annotationControl?.focusNewComposer(),
+            }}
+          />
+        ) : null}
+        {needsTopBuffer ? (
+          <div
+            aria-hidden
+            data-testid="linx-markdown-top-fade"
+            className="pointer-events-none absolute inset-x-0 top-0 z-10 h-12"
+            style={{
+              background:
+                "linear-gradient(to bottom, var(--background) 0%, color-mix(in srgb, var(--background) 78%, transparent) 42%, transparent 100%)",
+            }}
+          />
+        ) : null}
+        <div
+          className="linx-md-page flex min-h-0 flex-1 flex-col overflow-auto"
+          ref={canvasRef}
+          style={{ paddingTop: needsTopBuffer ? 52 : 20 }}
+        >
+          {breadcrumbTrail === null ? null : (
+            <p
+              className="shrink-0 truncate px-4 pt-2 text-2xs leading-4 text-muted-foreground/78 transition-opacity hover:text-foreground"
+              data-testid="linx-markdown-scroll-path"
+            >
+              {breadcrumbTrail}
+            </p>
+          )}
           <div className={mode === "wysiwyg" ? "min-h-0 flex-1" : "hidden"}>
             <div data-testid="linx-markdown-wysiwyg">
               <EditorContent editor={editor} />
@@ -956,10 +1168,14 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
             </p>
           ) : null}
         </div>
-        {rightRailSlot === undefined ? null : (
-          <aside className="hidden w-80 shrink-0 border-l border-border md:block">
-            {rightRailSlot}
-          </aside>
+        {annotationDrawer === undefined || annotationDrawer === null ? null : (
+          <AnnotationDrawerSlot
+            control={annotationControl ?? null}
+            surfaceWidth={surfaceWidth}
+            onClose={() => annotationControl?.closeDrawer()}
+          >
+            {annotationDrawer}
+          </AnnotationDrawerSlot>
         )}
       </div>
       <FileRevisionConflictDialog
@@ -982,6 +1198,77 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
       {partialPending ? <span className="sr-only" data-testid="linx-markdown-pending" /> : null}
     </section>
   );
+}
+
+/**
+ * The drawer is a sibling of the canvas, not a wrapper around it: it can dock beside the text
+ * or float over it. Both modes render into the same container, so crossing the breakpoint does
+ * not remount the drawer and discard a half-written note.
+ */
+function AnnotationDrawerSlot({
+  control,
+  surfaceWidth,
+  onClose,
+  children,
+}: {
+  readonly control: AnnotationSurfaceControl | null;
+  readonly surfaceWidth: number;
+  readonly onClose: () => void;
+  readonly children: ReactNode;
+}) {
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  if (control === null) return null;
+  const docked = surfaceWidth >= 780 && control.drawerPinned;
+
+  // Escape is consumed here only when it was not already handled by the editor or a popup, so
+  // the drawer is the last layer to close, never the first.
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  };
+
+  // An overlay is dismissed by a press on the document behind it; a dock is always visible.
+  const onPointerDown = (event: React.PointerEvent<HTMLElement>) => {
+    if (docked) return;
+    const target = event.target;
+    if (!(target instanceof Node)) return;
+    if (sheetRef.current?.contains(target) === true) return;
+    if (bodyRef.current?.parentElement?.contains(target) === true) return;
+    onClose();
+  };
+
+  return (
+    <div
+      className={cn(
+        "relative flex min-h-0",
+        docked ? "w-[288px] shrink-0" : "absolute inset-y-0 right-0 z-30 w-[304px]",
+      )}
+      data-linx-drawer-mode={docked ? "dock" : "overlay"}
+      onKeyDown={onKeyDown}
+      onPointerDown={onPointerDown}
+    >
+      {docked ? null : <div aria-hidden className="absolute inset-0 -left-[9999px]" />}
+      <div ref={bodyRef} className="contents">
+        <div
+          ref={sheetRef}
+          className={cn(
+            "flex min-h-0 flex-1 flex-col border-l border-border",
+            docked ? "bg-background" : "surface-glass shadow-lg",
+          )}
+        >
+          <AnnotationDrawerSlotBody>{children}</AnnotationDrawerSlotBody>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Kept as its own component so the drawer subtree stays mounted across dock/overlay changes. */
+function AnnotationDrawerSlotBody({ children }: { readonly children: ReactNode }) {
+  return <>{children}</>;
 }
 
 interface ServerRevision {

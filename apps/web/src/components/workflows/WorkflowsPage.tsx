@@ -19,6 +19,7 @@ import { useWorkflowEnvironmentIds } from "./useWorkflowEnvironmentIds";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SidebarInset } from "../ui/sidebar";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import {
   WorkspaceBreadcrumb,
   WorkspaceBreadcrumbItem,
@@ -137,6 +138,7 @@ export function WorkflowsPage() {
       <div className="flex min-h-0 min-w-0 flex-1">
         {/* Below md there is room for one thing, and an open pane is that thing. */}
         <div
+          {...workspaceAreaProps("workflows", 1, gt("Workflows"))}
           className={cn(
             "min-h-0 min-w-0 flex-1 flex-col bg-background",
             paneOpen ? "hidden md:flex" : "flex",
@@ -146,6 +148,8 @@ export function WorkflowsPage() {
             electron={isElectron}
             reserveNativeControls={!paneOpen}
             className="border-b"
+            fuseToTitlebar
+            areaProxy="workflows"
           >
             <WorkspaceBreadcrumb ariaLabel={gt("Workflows breadcrumb")} className="flex-1">
               <WorkspaceBreadcrumbItem current={!editing}>

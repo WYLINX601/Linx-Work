@@ -54,6 +54,8 @@ export function LinxDocPreviewDispatch(props: LinxDocPreviewProps) {
       props.onOpenFile?.(relativePath, line);
     })();
   };
+  // The host's actions ride on the props the surface already receives; a separate channel
+  // would let the two disagree after the host re-renders.
   return (
     <Fragment key={`${props.environmentId}\u0000${props.cwd}\u0000${props.relativePath}`}>
       {view.render({ ...viewProps, onOpenDocumentLink: openDocumentLink })}

@@ -182,6 +182,8 @@ export function PullRequestsColumn({
         electron={isElectron}
         reserveNativeControls={!rightPanelOpen}
         className="relative bg-background"
+        fuseToTitlebar
+        areaProxy="pull-requests"
       >
         {titlebarControls}
         {condensed ? (

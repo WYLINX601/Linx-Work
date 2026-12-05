@@ -66,6 +66,9 @@ import { RightPanelTabs } from "~/components/RightPanelTabs";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "~/components/WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "~/components/WorkspacePageContainer";
 import { WorkspacePageHeader } from "~/components/WorkspacePageHeader";
+import { workspaceAreaProps } from "~/lib/workspaceFocus";
+import { useTitlebarSlotPortalTarget } from "~/components/shell/TitlebarSlotContext";
+import { createPortal } from "react-dom";
 import { PanelLayoutControls } from "~/components/chat/PanelLayoutControls";
 import { Button } from "~/components/ui/button";
 import {
@@ -661,11 +664,16 @@ export function IssuesPage() {
   return (
     <SidebarInset className="h-full min-h-0 overflow-hidden overscroll-y-none">
       <div className="relative flex min-h-0 flex-1">
-        <div className="@container/issue-list flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background">
+        <div
+          {...workspaceAreaProps("issues", 1, gt("Issues"))}
+          className="@container/issue-list flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background"
+        >
           <WorkspacePageHeader
             electron={isElectron}
             reserveNativeControls={!rightPanelState.isOpen}
             className="relative bg-background"
+            fuseToTitlebar
+            areaProxy="issues"
           >
             <WorkspaceBreadcrumb ariaLabel={gt("Issues breadcrumb")}>
               <WorkspaceBreadcrumbItem current>
@@ -675,28 +683,13 @@ export function IssuesPage() {
               </WorkspaceBreadcrumbItem>
             </WorkspaceBreadcrumb>
             <div className="min-w-0 flex-1" />
-            <div
-              className="flex items-center gap-1 [-webkit-app-region:no-drag]"
-              data-workspace-titlebar-controls
-            >
-              <PanelLayoutControls
-                showTerminalControl={false}
-                showThreadPanelControl={false}
-                terminalAvailable={false}
-                terminalOpen={false}
-                terminalShortcutLabel={null}
-                threadPanelOpen={false}
-                threadPanelPresentation="inline"
-                threadPanelShortcutLabel={null}
-                onToggleThreadPanel={() => undefined}
-                rightPanelAvailable={panelSurface !== null}
-                rightPanelOpen={rightPanelState.isOpen}
-                rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
-                rightPanelUnavailableLabel={gt("Select an issue first")}
-                onToggleTerminal={() => undefined}
-                onToggleRightPanel={toggleRightPanel}
-              />
-            </div>
+            <IssuePanelControls
+              open={rightPanelState.isOpen}
+              available={panelSurface !== null}
+              shortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
+              unavailableLabel={gt("Select an issue first")}
+              onToggle={toggleRightPanel}
+            />
           </WorkspacePageHeader>
 
           <div className="topbar-scroll-fade scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto">
@@ -788,6 +781,7 @@ export function IssuesPage() {
         rightPanelRef !== null ? (
           <RightPanelTabs
             mode="inline"
+            titlebarMode="fused"
             open={rightPanelState.isOpen}
             keybindings={keybindings}
             getShortcutContext={getShortcutContext}
@@ -932,5 +926,66 @@ function FilterMenu<Value extends string>({
         </MenuRadioGroup>
       </MenuPopup>
     </Menu>
+  );
+}
+
+/**
+ * The issue list's right-panel controls. On desktop they live in the titlebar's controls slot;
+ * everywhere else they stay in the page header.
+ */
+function IssuePanelControls({
+  open,
+  available,
+  shortcutLabel,
+  unavailableLabel,
+  onToggle,
+}: {
+  readonly open: boolean;
+  readonly available: boolean;
+  readonly shortcutLabel: string | null;
+  readonly unavailableLabel: string;
+  readonly onToggle: () => void;
+}) {
+  const target = useTitlebarSlotPortalTarget("controls", {
+    enabled: true,
+    ownerId: "issues-controls",
+  });
+  const controls = (
+    <PanelLayoutControls
+      showTerminalControl={false}
+      showThreadPanelControl={false}
+      terminalAvailable={false}
+      terminalOpen={false}
+      terminalShortcutLabel={null}
+      threadPanelOpen={false}
+      threadPanelPresentation="inline"
+      threadPanelShortcutLabel={null}
+      onToggleThreadPanel={() => undefined}
+      rightPanelAvailable={available}
+      rightPanelOpen={open}
+      rightPanelShortcutLabel={shortcutLabel}
+      rightPanelUnavailableLabel={unavailableLabel}
+      onToggleTerminal={() => undefined}
+      onToggleRightPanel={onToggle}
+    />
+  );
+  if (target === null) {
+    return (
+      <div
+        className="flex items-center gap-1 [-webkit-app-region:no-drag]"
+        data-workspace-titlebar-controls
+      >
+        {controls}
+      </div>
+    );
+  }
+  return createPortal(
+    <div
+      className="flex h-full items-center gap-1 [-webkit-app-region:no-drag]"
+      data-workspace-titlebar-controls
+    >
+      {controls}
+    </div>,
+    target,
   );
 }

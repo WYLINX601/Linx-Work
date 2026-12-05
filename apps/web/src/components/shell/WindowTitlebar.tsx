@@ -34,6 +34,7 @@ export function WindowTitlebar({
 }) {
   const gt = useGT();
   const slotHost = useTitlebarSlotHost();
+  const mainAreaProxy = slotHost?.mainAreaProxy ?? "conversation";
   const titlebarRef = useRef<HTMLDivElement | null>(null);
   const controlsMeasureRef = useRef<HTMLDivElement | null>(null);
   const [titlebarVisible, setTitlebarVisible] = useState(true);
@@ -124,7 +125,7 @@ export function WindowTitlebar({
       <div
         ref={titlebarVisible ? slotHost?.slotRefs.main : undefined}
         data-slot="titlebar-main-slot"
-        data-workspace-area-proxy="conversation"
+        data-workspace-area-proxy={mainAreaProxy}
         inert={isMainHidden}
         className={cn(
           "relative z-10 flex h-full min-w-0 flex-1 items-center [-webkit-app-region:initial]",
@@ -177,7 +178,7 @@ export function WindowTitlebar({
           ref={titlebarVisible ? slotHost?.slotRefs.controls : undefined}
           data-slot="titlebar-controls-slot"
           data-workspace-area-proxy={
-            trackView.hasActiveOwner && trackView.open ? "panel" : "conversation"
+            trackView.hasActiveOwner && trackView.open ? "panel" : mainAreaProxy
           }
           className="relative flex h-full shrink-0 items-center gap-1 overflow-visible pr-2.5 pl-1 not-empty:[-webkit-app-region:no-drag] wco:pr-(--workspace-native-controls-inset)"
         />

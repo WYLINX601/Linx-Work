@@ -16,10 +16,19 @@ export interface TitlebarGeometryBridge {
   getRightSlotElement: (ownerId?: string) => HTMLDivElement | null;
 }
 
+export interface ClaimSlotOptions {
+  /** Main slot only: the F6 landmark the titlebar should proxy to while this owner is on top. */
+  readonly areaProxy?: string;
+}
+
 export interface TitlebarSlotContextValue {
   readonly slots: Readonly<Record<TitlebarSlotName, HTMLDivElement | null>>;
   readonly activeOwners: Readonly<Record<TitlebarSlotName, string | null>>;
-  readonly claimSlot: (slot: TitlebarSlotName, ownerId: string) => () => void;
+  readonly claimSlot: (
+    slot: TitlebarSlotName,
+    ownerId: string,
+    options?: ClaimSlotOptions,
+  ) => () => void;
   readonly geometry: TitlebarGeometryBridge;
 }
 
@@ -30,6 +39,8 @@ export interface TitlebarRightTrackView {
 }
 
 export interface TitlebarSlotHostValue {
+  /** Published as state: the slot stacks are a closure and would not re-render the titlebar. */
+  readonly mainAreaProxy: string;
   readonly slotRefs: {
     readonly main: (node: HTMLDivElement | null) => () => void;
     readonly right: (node: HTMLDivElement | null) => () => void;
@@ -55,6 +66,8 @@ const CLOSED_TRACK_VIEW: TitlebarRightTrackView = {
   maximized: false,
 };
 
+const DEFAULT_MAIN_AREA_PROXY = "conversation";
+
 function applyTrackDomGeometry(element: HTMLDivElement, widthPx: number, controlsWidthPx: number) {
   element.style.removeProperty("transition-property");
   element.style.removeProperty("transition-duration");
@@ -67,12 +80,17 @@ function applyTrackDomGeometry(element: HTMLDivElement, widthPx: number, control
   }
 }
 
+type SetMainAreaProxy = React.Dispatch<React.SetStateAction<string>>;
+
 function createTitlebarSlotHostState(setters: {
   readonly setSlots: SetSlots;
   readonly setActiveOwners: SetActiveOwners;
   readonly setTrackView: SetTrackView;
+  readonly setMainAreaProxy: SetMainAreaProxy;
 }) {
-  const { setSlots, setActiveOwners, setTrackView } = setters;
+  const { setSlots, setActiveOwners, setTrackView, setMainAreaProxy } = setters;
+  /** Owner -> proxy; the stack order decides which one the titlebar currently lands on. */
+  const areaProxyByOwner = new Map<string, string>();
   const slotStacks: Record<TitlebarSlotName, string[]> = {
     main: [],
     right: [],
@@ -150,14 +168,29 @@ function createTitlebarSlotHostState(setters: {
     });
   };
 
-  const claimSlot = (slot: TitlebarSlotName, ownerId: string) => {
+  const publishMainAreaProxy = () => {
+    const top = slotStacks.main.at(-1) ?? null;
+    const next =
+      top === null
+        ? DEFAULT_MAIN_AREA_PROXY
+        : (areaProxyByOwner.get(top) ?? DEFAULT_MAIN_AREA_PROXY);
+    setMainAreaProxy((current) => (current === next ? current : next));
+  };
+
+  const claimSlot = (slot: TitlebarSlotName, ownerId: string, options?: ClaimSlotOptions) => {
     const stack = slotStacks[slot];
     const existingIndex = stack.indexOf(ownerId);
     if (existingIndex !== -1) stack.splice(existingIndex, 1);
     stack.push(ownerId);
+    if (slot === "main" && options?.areaProxy !== undefined) {
+      areaProxyByOwner.set(ownerId, options.areaProxy);
+    }
     setActiveOwners((current) =>
       current[slot] === ownerId ? current : { ...current, [slot]: ownerId },
     );
+    if (slot === "main") {
+      publishMainAreaProxy();
+    }
     if (slot === "right") {
       reconcileActiveRightGeometry();
     }
@@ -168,10 +201,16 @@ function createTitlebarSlotHostState(setters: {
       released = true;
       const index = stack.indexOf(ownerId);
       if (index !== -1) stack.splice(index, 1);
+      if (slot === "main" && stack.at(-1) !== ownerId) {
+        areaProxyByOwner.delete(ownerId);
+      }
       const nextOwner = stack.at(-1) ?? null;
       setActiveOwners((current) =>
         current[slot] === nextOwner ? current : { ...current, [slot]: nextOwner },
       );
+      if (slot === "main") {
+        publishMainAreaProxy();
+      }
       if (slot === "right") {
         reconcileActiveRightGeometry();
       }
@@ -289,7 +328,11 @@ function createTitlebarSlotHostState(setters: {
 }
 
 interface TitlebarSlotBridgeValue {
-  readonly claimSlot: (slot: TitlebarSlotName, ownerId: string) => () => void;
+  readonly claimSlot: (
+    slot: TitlebarSlotName,
+    ownerId: string,
+    options?: ClaimSlotOptions,
+  ) => () => void;
   readonly geometry: TitlebarGeometryBridge;
 }
 
@@ -309,8 +352,9 @@ export function TitlebarSlotProvider({ children }: { readonly children: ReactNod
     controls: null,
   });
   const [trackView, setTrackView] = useState<TitlebarRightTrackView>(CLOSED_TRACK_VIEW);
+  const [mainAreaProxy, setMainAreaProxy] = useState(DEFAULT_MAIN_AREA_PROXY);
   const [host] = useState(() =>
-    createTitlebarSlotHostState({ setSlots, setActiveOwners, setTrackView }),
+    createTitlebarSlotHostState({ setSlots, setActiveOwners, setTrackView, setMainAreaProxy }),
   );
 
   const slotValue: TitlebarSlotContextValue = {
@@ -320,6 +364,7 @@ export function TitlebarSlotProvider({ children }: { readonly children: ReactNod
     geometry: host.bridge.geometry,
   };
   const hostValue: TitlebarSlotHostValue = {
+    mainAreaProxy,
     slotRefs: host.slotRefs,
     trackView,
     getRightTrackElement: host.getRightTrackElement,
@@ -348,17 +393,18 @@ export function useTitlebarSlotPortalTarget(
   options: {
     readonly enabled: boolean;
     readonly ownerId: string;
+    readonly areaProxy?: string;
   },
 ): HTMLDivElement | null {
   const ctx = useContext(TitlebarSlotContext);
   const bridge = useContext(TitlebarSlotBridgeContext);
-  const { enabled, ownerId } = options;
+  const { enabled, ownerId, areaProxy } = options;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- claims LIFO portal slot ownership for this active view and releases synchronously on deactivation or unmount
   useLayoutEffect(() => {
     if (!bridge || !enabled) return;
-    return bridge.claimSlot(slot, ownerId);
-  }, [bridge, enabled, slot, ownerId]);
+    return bridge.claimSlot(slot, ownerId, areaProxy === undefined ? {} : { areaProxy });
+  }, [bridge, enabled, slot, ownerId, areaProxy]);
 
   if (!ctx || !enabled) return null;
   if (ctx.activeOwners[slot] !== ownerId) return null;

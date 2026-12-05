@@ -4,8 +4,8 @@ import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../../../test/render";
 import type { AnnotationResolution } from "../AnnotationAnchorResolver.ts";
 import type { AnnotationRecord } from "../annotationSchema.ts";
+import { AnnotationDrawer, type AnnotationDrawerProps } from "../AnnotationDrawer";
 import {
-  AnnotationRail,
   type AnnotationRailItem,
   type AnnotationRailSelection,
   type AnnotationRailStatus,
@@ -97,12 +97,36 @@ const SELECTION: AnnotationRailSelection = {
 
 const READY: AnnotationRailStatus = { kind: "ready" };
 
+/** The drawer's required verbs, spread first so each test overrides only what it asserts. */
+const DRAWER_DEFAULTS: Omit<
+  AnnotationDrawerProps,
+  "documentPath" | "documentText" | "items" | "selectedId" | "status"
+> = {
+  selection: null,
+  writable: true,
+  composerFocusToken: 0,
+  onCreate: () => ({ ok: true as const }),
+  onUpdate: () => undefined,
+  onDelete: () => undefined,
+  onReanchor: () => undefined,
+  onDeliverReviewComment: () => undefined,
+  onResolveConflict: () => undefined,
+  onSelect: () => undefined,
+  onClose: () => undefined,
+  onDiscardSelection: () => undefined,
+  canPin: true,
+  pinned: true,
+  onTogglePin: () => undefined,
+};
+
 it("lists anchored annotations and reports selection and deletion", async () => {
   const onSelect = vi.fn();
   const onDelete = vi.fn();
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[anchoredItem("a1", "Alpha target text beta.", { body: "Check this passage" })]}
@@ -124,7 +148,9 @@ it("creates an annotation from the current editor selection", async () => {
   const onCreate = vi.fn();
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[]}
@@ -136,7 +162,7 @@ it("creates an annotation from the current editor selection", async () => {
   );
 
   expect(screen.container.textContent).toContain("Alpha target text");
-  const textarea = screen.getByRole("textbox");
+  const textarea = screen.getByPlaceholder("Write a note about the selected text...");
   expect(screen.getByRole("button", { name: "Add annotation" }).element()).toBeDisabled();
 
   await userEvent.type(textarea, "Looks wrong");
@@ -151,7 +177,9 @@ it("disables every annotation write while the baseline is loading", async () => 
   const onReanchor = vi.fn();
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[anchoredItem("a1"), orphanedItem("a2")]}
@@ -164,7 +192,7 @@ it("disables every annotation write while the baseline is loading", async () => 
     { router: false },
   );
 
-  const textarea = screen.getByRole("textbox");
+  const textarea = screen.getByPlaceholder("Write a note about the selected text...");
   await userEvent.type(textarea, "Too early");
   expect(screen.getByRole("button", { name: "Add annotation" }).element()).toBeDisabled();
   for (const button of screen.getByRole("button", { name: "Delete annotation" }).elements()) {
@@ -183,7 +211,9 @@ it("shows ambiguous candidates and re-anchors only on an explicit choice", async
   const resolution = item.resolution as Extract<AnnotationResolution, { state: "ambiguous" }>;
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[item]}
@@ -193,7 +223,6 @@ it("shows ambiguous candidates and re-anchors only on an explicit choice", async
     { router: false },
   );
 
-  expect(screen.container.textContent).toContain("Ambiguous match");
   expect(onReanchor).not.toHaveBeenCalled();
 
   await userEvent.click(screen.getByRole("button", { name: "Use match 2" }));
@@ -209,7 +238,9 @@ it("re-anchors an orphan to the current selection", async () => {
   const onReanchor = vi.fn();
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[orphanedItem("a3")]}
@@ -220,7 +251,6 @@ it("re-anchors an orphan to the current selection", async () => {
     { router: false },
   );
 
-  expect(screen.container.textContent).toContain("Text not found");
   await userEvent.click(screen.getByRole("button", { name: "Re-anchor to selection" }));
   expect(onReanchor).toHaveBeenCalledWith("a3", SELECTION);
 });
@@ -229,7 +259,9 @@ it("delivers an anchored annotation as a review comment record", async () => {
   const onDeliverReviewComment = vi.fn();
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[anchoredItem("a4", "Alpha target text beta.", { body: "Check this passage" })]}
@@ -259,7 +291,9 @@ it("offers the three sidecar conflict resolutions", async () => {
   const onResolveConflict = vi.fn();
 
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[]}
@@ -283,7 +317,9 @@ it("offers the three sidecar conflict resolutions", async () => {
 
 it("reports an unreadable sidecar", async () => {
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
       items={[]}
@@ -296,19 +332,18 @@ it("reports an unreadable sidecar", async () => {
   expect(screen.container.textContent).toContain("The sidecar is unreadable.");
 });
 
-it("warns when an upper-level ignore file hides .linx/annotations", async () => {
+it("renders the sidecar's stored notes without an ignore banner", async () => {
   await using screen = await render(
-    <AnnotationRail
+    <AnnotationDrawer
+      {...DRAWER_DEFAULTS}
+      selectedId={null}
       documentPath={DOCUMENT_PATH}
       documentText={DOCUMENT_TEXT}
-      items={[]}
+      items={[anchoredItem("a9", "Alpha target text beta.", { body: "Still listed" })]}
       status={READY}
-      ignoreStatus={{ state: "ignored", matchedBy: "/repo/.gitignore:3:.linx/" }}
     />,
     { router: false },
   );
 
-  expect(screen.container.textContent).toContain(
-    ".linx/annotations is ignored in this worktree; annotations stay local and will not be committed.",
-  );
+  expect(screen.container.textContent).toContain("Still listed");
 });

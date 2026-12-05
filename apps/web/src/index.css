@@ -1018,7 +1018,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     outline: none;
   }
 
-  [data-preview-panel-mode="inline"] [data-right-panel-surface-content] [data-surface-subheader] {
+  /* Every inline-panel subheader except a file surface's own bar, which keeps its exact height. */
+  [data-preview-panel-mode="inline"]
+    [data-right-panel-surface-content]
+    [data-surface-subheader]:not([data-surface-subheader="file"]) {
     height: calc(var(--spacing) * 7);
     min-height: calc(var(--spacing) * 7);
     margin-bottom: calc(var(--spacing) * 3);

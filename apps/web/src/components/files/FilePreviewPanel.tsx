@@ -1,5 +1,16 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { DownloadIcon, CopyIcon, CheckIcon, Code2Icon, EyeIcon, Table2Icon } from "lucide-react";
+import {
+  CheckIcon,
+  Code2Icon,
+  CopyIcon,
+  DownloadIcon,
+  EyeIcon,
+  FolderTree,
+  Globe2,
+  MoreHorizontal,
+  Table2Icon,
+  WrapTextIcon,
+} from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -47,7 +58,6 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
-import { FolderTree, Globe2, WrapTextIcon } from "lucide-react";
 import * as Schema from "effect/Schema";
 import {
   lazy,
@@ -64,6 +74,7 @@ import {
 import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPreview";
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
+import { useOpenFavoriteEditorShortcut } from "~/components/chat/OpenInPickerShortcut";
 import { fileManagerActionForPath } from "~/components/chat/OpenInPicker.logic";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
@@ -77,10 +88,13 @@ import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 import { cn, isMacPlatform } from "~/lib/utils";
 import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
 import { LinxDocPreviewDispatch } from "~/linx/docs/LinxDocPreviewDispatch";
+import type { LinxDocHostActions } from "~/linx/docs/types";
 import { resolveLinxDocView } from "~/linx/docs/viewRegistry";
 import type { ChatFileAttachment } from "~/types";
 import { isHostPath } from "@t3tools/shared/path";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
+import { Button } from "~/components/ui/button";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "~/components/ui/menu";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -1395,6 +1409,9 @@ export default function FilePreviewPanel({
     (!isMarkdown || !file.data.truncated)
       ? resolveLinxDocView(previewPath)
       : null;
+  // The Markdown canvas renders its own capsules and `···` menu, so the host's bar would be a
+  // second toolbar. A truncated Markdown read has no canvas and keeps the host's bar.
+  const hidesHostSubheader = linxDocView?.id === "linx-markdown";
   const mayOpenEditor =
     previewPath !== null &&
     !isHostFile &&
@@ -1571,6 +1588,54 @@ export default function FilePreviewPanel({
     })();
   };
 
+  // The picker now lives inside a closed menu, so the host registers the shortcut itself;
+  // otherwise the chord would fall through to the project-directory fallback.
+  useOpenFavoriteEditorShortcut({
+    enabled: openInShortcutEnabled && absolutePath !== null,
+    environmentId,
+    keybindings,
+    availableEditors,
+    openInCwd: absolutePath,
+  });
+
+  const docHostActions: LinxDocHostActions = {
+    // A line link opens the raw source because only it shows exact lines. Marking that reveal
+    // handled here is what lets the user return to WYSIWYG afterwards.
+    onRenderMarkdownChange: (render) => {
+      setRenderMarkdownPreferred(render);
+      if (render && relativePath !== null) {
+        setHandledReveal({ path: relativePath, requestId: revealRequestId });
+      }
+    },
+    renderOpenInPicker: () =>
+      absolutePath &&
+      (environmentId === primaryEnvironmentId ||
+        environmentId === hostEnvironmentId ||
+        remoteOpenState.mode !== "local-exec") ? (
+        <OpenInPicker
+          environmentId={environmentId}
+          keybindings={keybindings}
+          availableEditors={availableEditors}
+          enableShortcut={openInShortcutEnabled}
+          openInCwd={absolutePath}
+          openInCwdIsFile={file.isFile}
+          compact
+          fileManagerAction={fileManagerAction}
+        />
+      ) : null,
+    ...(copyableContents === null
+      ? {}
+      : { onCopyContents: () => copyToClipboard(copyableContents, undefined) }),
+    canOpenInBrowser,
+    onOpenInBrowser: handleOpenInBrowser,
+    explorerOpen,
+    onToggleExplorer: toggleExplorer,
+    absolutePath,
+    projectName,
+    breadcrumbTrail,
+    onNavigateFolder: navigateToFolder,
+  };
+
   if (attachment === undefined && !canReadFiles && file.data === null) {
     if (fileAccess.isPending) {
       return (
@@ -1589,8 +1654,12 @@ export default function FilePreviewPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
-      {breadcrumbPath !== null && breadcrumbTrail !== null ? (
-        <div className={FILE_SURFACE_SUBHEADER_CLASS} data-surface-subheader>
+      {breadcrumbPath !== null && breadcrumbTrail !== null && !hidesHostSubheader ? (
+        <div
+          className={FILE_SURFACE_SUBHEADER_CLASS}
+          data-surface-subheader="file"
+          aria-label={gt("File path and actions")}
+        >
           <ScrollArea
             radius="none"
             ref={breadcrumbRef}
@@ -1650,23 +1719,6 @@ export default function FilePreviewPanel({
               )}
             </FileSurfaceAction>
           ) : null}
-          {showsRawText ? (
-            <FileSurfaceAction
-              label={wordWrap ? gt("Disable word wrap") : gt("Enable word wrap")}
-              pressed={wordWrap}
-              onPress={() => setWordWrapOverride(!wordWrap)}
-            >
-              <WrapTextIcon className="size-3.5" />
-            </FileSurfaceAction>
-          ) : null}
-          {copyableContents !== null ? (
-            <FileSurfaceAction
-              label={isCopied ? gt("Copied") : gt("Copy contents")}
-              onPress={() => copyToClipboard(copyableContents, undefined)}
-            >
-              {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-            </FileSurfaceAction>
-          ) : null}
           {showsLargeText && absolutePath && relativePath ? (
             <LargeFileActions
               environmentId={environmentId}
@@ -1677,23 +1729,53 @@ export default function FilePreviewPanel({
               copyContents={copyLargeText}
             />
           ) : null}
-          {canOpenInBrowser ? (
-            <FileSurfaceAction
-              label={gt("Open file in preview browser")}
-              onPress={handleOpenInBrowser}
-            >
-              <Globe2 className="size-3.5" />
-            </FileSurfaceAction>
-          ) : null}
-          {!isHostFile && previewPath !== null ? (
-            <FileSurfaceAction
-              label={explorerOpen ? gt("Hide file explorer") : gt("Show file explorer")}
-              pressed={explorerOpen}
-              onPress={toggleExplorer}
-            >
-              <FolderTree className="size-3.5" />
-            </FileSurfaceAction>
-          ) : null}
+          {/* One primary toggle stays inline; everything low-frequency folds into this menu. */}
+          <Menu>
+            <MenuTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  className="shrink-0"
+                  aria-label={gt("More file actions")}
+                  data-testid="file-surface-more"
+                >
+                  <MoreHorizontal className="size-3.5" />
+                </Button>
+              }
+            />
+            <MenuPopup align="end">
+              {showsRawText ? (
+                <MenuItem onClick={() => setWordWrapOverride(!wordWrap)}>
+                  <WrapTextIcon className="size-3.5" />
+                  {wordWrap ? gt("Disable word wrap") : gt("Enable word wrap")}
+                </MenuItem>
+              ) : null}
+              {copyableContents !== null ? (
+                <MenuItem onClick={() => copyToClipboard(copyableContents, undefined)}>
+                  {isCopied ? (
+                    <CheckIcon className="size-3.5" />
+                  ) : (
+                    <CopyIcon className="size-3.5" />
+                  )}
+                  {isCopied ? gt("Copied") : gt("Copy contents")}
+                </MenuItem>
+              ) : null}
+              {canOpenInBrowser ? (
+                <MenuItem onClick={handleOpenInBrowser}>
+                  <Globe2 className="size-3.5" />
+                  {gt("Open file in preview browser")}
+                </MenuItem>
+              ) : null}
+              {!isHostFile && previewPath !== null ? (
+                <MenuItem onClick={toggleExplorer}>
+                  <FolderTree className="size-3.5" />
+                  {explorerOpen ? gt("Hide file explorer") : gt("Show file explorer")}
+                </MenuItem>
+              ) : null}
+            </MenuPopup>
+          </Menu>
         </div>
       ) : null}
       {relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (
@@ -1747,6 +1829,7 @@ export default function FilePreviewPanel({
               canWriteFiles={canWriteFiles && canReadFiles}
               onPendingChange={onPendingChange}
               onOpenFile={onOpenFile}
+              hostActions={docHostActions}
             />
           ) : isFolder ? null : relativePath && attachment ? (
             <AttachmentFilePreview

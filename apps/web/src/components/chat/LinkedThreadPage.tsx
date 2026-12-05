@@ -11,6 +11,7 @@ import { buildThreadRouteParams } from "../../threadRoutes";
 import { SidebarInset } from "../ui/sidebar";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadcrumb";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { LinkedThread } from "./LinkedThreadPane";
 
 /**
@@ -46,14 +47,22 @@ export function LinkedThreadPage(props: {
     title: null,
   });
   return (
-    <SidebarInset className="h-full min-h-0 overflow-hidden overscroll-y-none">
+    <SidebarInset
+      {...workspaceAreaProps("linked-thread", 1, gt("Linked thread"))}
+      className="h-full min-h-0 overflow-hidden overscroll-y-none"
+    >
       <LinkedThread
         key={surface.id}
         panelRef={null}
         surface={surface}
         visible
         renderHeader={(title) => (
-          <WorkspacePageHeader electron={isElectron} className="relative bg-background">
+          <WorkspacePageHeader
+            electron={isElectron}
+            className="relative bg-background"
+            fuseToTitlebar
+            areaProxy="linked-thread"
+          >
             <WorkspaceBreadcrumb ariaLabel={gt("Thread breadcrumb")}>
               <WorkspaceBreadcrumbItem current>
                 <h1 className="truncate">{title}</h1>

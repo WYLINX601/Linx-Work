@@ -1,4 +1,5 @@
 import { workspaceAreaProps } from "../lib/workspaceFocus";
+import { DomainTitlebarHeader } from "../components/shell/DomainTitlebarHeader";
 import { Outlet, createFileRoute, redirect, useLocation } from "@tanstack/react-router";
 import { useRef, useState, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -163,17 +164,35 @@ function SettingsContentLayout() {
     <div className="relative flex min-h-0 flex-1">
       {isMobile ? <SettingsSidebarNav pathname={location.pathname} /> : null}
       <div ref={contentRef} {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
-          <SettingsBreadcrumb pathname={location.pathname} />
-          <div className="ms-auto flex shrink-0 items-center gap-1">
-            {location.pathname === "/settings/general" ? (
-              <RestoreDeviceDefaultsButton
-                onRestored={() => setRestoreSignal((value) => value + 1)}
-              />
-            ) : null}
-            {isMobile ? <AppRouteModalClose /> : null}
-          </div>
-        </header>
+        <DomainTitlebarHeader
+          areaProxy="settings"
+          disabled={isMobile}
+          titlebarContent={
+            <>
+              <SettingsBreadcrumb pathname={location.pathname} />
+              <div className="ms-auto flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
+                {location.pathname === "/settings/general" ? (
+                  <RestoreDeviceDefaultsButton
+                    onRestored={() => setRestoreSignal((value) => value + 1)}
+                  />
+                ) : null}
+              </div>
+            </>
+          }
+          fallback={
+            <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
+              <SettingsBreadcrumb pathname={location.pathname} />
+              <div className="ms-auto flex shrink-0 items-center gap-1">
+                {location.pathname === "/settings/general" ? (
+                  <RestoreDeviceDefaultsButton
+                    onRestored={() => setRestoreSignal((value) => value + 1)}
+                  />
+                ) : null}
+                {isMobile ? <AppRouteModalClose /> : null}
+              </div>
+            </header>
+          }
+        />
         <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
           <SettingsScopeBoundary pathname={location.pathname}>
             <Outlet />

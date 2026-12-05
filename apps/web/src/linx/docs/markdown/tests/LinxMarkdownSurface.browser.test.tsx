@@ -93,6 +93,53 @@ vi.mock("../../assets/importWorkspaceImage", () => ({
   importWorkspaceImage: mocks.importWorkspaceImage,
 }));
 
+type SurfaceScreen = { getByTestId: (id: string) => any };
+
+/** Opens the `···` menu of this surface; only its popup leaves the render container. */
+async function openMoreMenu(screen: SurfaceScreen): Promise<void> {
+  await userEvent.click(screen.getByTestId("linx-markdown-more"));
+}
+
+/** The source toggle lives in the `···` menu; nothing else in the surface offers one. */
+async function switchToSource(screen: SurfaceScreen): Promise<void> {
+  await openMoreMenu(screen);
+  // Exactly one popup is open, so the page scope is unambiguous here.
+  await userEvent.click(page.getByTestId("linx-markdown-mode-toggle"));
+}
+
+/** The escape capsule is the only return path while the raw source is showing. */
+async function switchToWysiwyg(screen: { getByTestId: (id: string) => any }): Promise<void> {
+  await userEvent.click(screen.getByTestId("linx-markdown-source-escape"));
+}
+
+/** The format bar is a toggle; open it only when the requested button is not already there. */
+async function openFormatBar(
+  screen: {
+    readonly container: HTMLElement;
+    getByRole: (role: "button", options: { name: string }) => any;
+  },
+  buttonName: string,
+): Promise<void> {
+  if (screen.container.querySelector(`[aria-label="${buttonName}"]`) !== null) return;
+  await userEvent.click(screen.getByRole("button", { name: "Text formatting" }));
+}
+
+async function clickUndo(screen: Parameters<typeof openFormatBar>[0]) {
+  await openFormatBar(screen, "Undo");
+  await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+}
+
+async function clickRedo(screen: Parameters<typeof openFormatBar>[0]) {
+  await openFormatBar(screen, "Redo");
+  await userEvent.click(screen.getByRole("button", { name: "Redo" }));
+}
+
+/** "Add selection to composer" lives in the `···` menu, the one place always reachable. */
+async function addSelectionToComposer(screen: SurfaceScreen): Promise<void> {
+  await openMoreMenu(screen);
+  await userEvent.click(page.getByText("Add selection to composer"));
+}
+
 function resetSessionMocks(): void {
   mocks.useFileSaveConflict.mockReturnValue(null);
   mocks.resolveConflict.mockResolvedValue(true);
@@ -228,10 +275,10 @@ it("commits a Chinese IME composition and keeps undo/redo intact", async () => {
   await session.send("Input.insertText", { text: "汉字" });
   await vi.waitFor(() => expect(lastSavedMarkdown()).toBe("# 标题\n\n第一段。汉字\n\n第二段。\n"));
 
-  await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+  await clickUndo(screen);
   await vi.waitFor(() => expect(lastSavedMarkdown()).toBe(SOURCE));
 
-  await userEvent.click(screen.getByRole("button", { name: "Redo" }));
+  await clickRedo(screen);
   await vi.waitFor(() => expect(lastSavedMarkdown()).toBe("# 标题\n\n第一段。汉字\n\n第二段。\n"));
 });
 
@@ -284,7 +331,7 @@ it("reports the selection with its heading path and can add it to the composer",
   expect(snapshot.quote).toBe("第一段。");
   expect(snapshot.headingPath).toEqual(["标题"]);
 
-  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+  await addSelectionToComposer(screen);
   await expect.element(screen.getByText("Selection added to the composer.")).toBeVisible();
   const record = useComposerDraftStore
     .getState()
@@ -330,12 +377,10 @@ it("binds a duplicate-text selection to its own occurrence", async () => {
   await act(async () => {
     editor.commands.setTextSelection({ from, to });
   });
-  await vi.waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add selection to composer" })).toBeDefined(),
-  );
+  await vi.waitFor(() => expect(screen.getByTestId("linx-markdown-annotations")).toBeDefined());
   const selectionsBefore =
     useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length ?? 0;
-  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+  await addSelectionToComposer(screen);
   await vi.waitFor(() =>
     expect(
       useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length,
@@ -397,10 +442,8 @@ it("flushes an unsaved draft before binding the selection to a revision", async 
   await act(async () => {
     editor.commands.setTextSelection({ from, to });
   });
-  await vi.waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add selection to composer" })).toBeDefined(),
-  );
-  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+  await vi.waitFor(() => expect(screen.getByTestId("linx-markdown-annotations")).toBeDefined());
+  await addSelectionToComposer(screen);
 
   await vi.waitFor(() => expect(mocks.flush).toHaveBeenCalled());
   await vi.waitFor(() =>
@@ -453,7 +496,7 @@ it("refuses to bind a selection when the draft cannot be confirmed", async () =>
   });
   const selectionsBefore =
     useComposerDraftStore.getState().getComposerDraft(THREAD_REF)?.documentSelections.length ?? 0;
-  await userEvent.click(screen.getByRole("button", { name: "Add selection to composer" }));
+  await addSelectionToComposer(screen);
 
   await expect
     .element(screen.getByText("Save the document before adding this selection to the composer."))
@@ -521,13 +564,13 @@ it("switches between WYSIWYG and raw source without unmounting the editor", asyn
   await using mounted = await mountEditor();
   const { screen, editor } = mounted;
 
-  await userEvent.click(screen.getByRole("button", { name: "</>" }));
+  await switchToSource(screen);
   await expect.element(screen.getByTestId("linx-markdown-source")).toBeVisible();
   const source = screen.getByTestId("linx-markdown-source");
   expect((source.element() as HTMLTextAreaElement).value).toBe(SOURCE);
   expect(editor.view.dom.isConnected).toBe(true);
 
-  await userEvent.click(screen.getByRole("button", { name: "WYSIWYG" }));
+  await switchToWysiwyg(screen);
   await vi.waitFor(() =>
     expect(screen.container.querySelector('[data-testid="linx-markdown-source"]')).toBeNull(),
   );
@@ -747,7 +790,7 @@ it("keeps a blocked draft off an external revision and restores it against the o
   const externalRevision = "a".repeat(64);
   serveRevision(source, REVISION);
   const { screen } = await mountEditor(source);
-  await userEvent.click(screen.getByRole("button", { name: "</>" }));
+  await switchToSource(screen);
   const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
   await userEvent.click(textarea);
 
@@ -861,7 +904,7 @@ it("blocks raw-source writes that damage a protected block and restores it", asy
   mocks.setProjectFileQueryData.mockClear();
   const target = { environmentId: ENVIRONMENT_ID, cwd: "/repo", relativePath: "notes/today.md" };
   const { screen } = await mountEditor(source);
-  await userEvent.click(screen.getByRole("button", { name: "</>" }));
+  await switchToSource(screen);
   const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
   await userEvent.click(textarea);
 
@@ -1127,7 +1170,7 @@ it("keeps CRLF line endings when editing raw source outside a protected block", 
   ].join("\r\n");
   serveRevision(source, REVISION);
   const { screen } = await mountEditor(source);
-  await userEvent.click(screen.getByRole("button", { name: "</>" }));
+  await switchToSource(screen);
   const textarea = screen.getByTestId("linx-markdown-source").element() as HTMLTextAreaElement;
   await userEvent.click(textarea);
   await act(() => {
@@ -1173,6 +1216,72 @@ it("keeps the mounted editor and its undo stack through a WebSocket drop", async
       screen.container.querySelector('[data-testid="linx-markdown-connection-banner"]'),
     ).toBeNull(),
   );
-  await userEvent.click(screen.getByRole("button", { name: "Undo" }));
+  await clickUndo(screen);
   await vi.waitFor(() => expect(lastSavedMarkdown()).toBe(SOURCE));
+});
+
+it("offers exactly one source toggle and reports the preference to the host", async () => {
+  serveRevision(SOURCE, REVISION);
+  const onRenderMarkdownChange = vi.fn();
+  await using screen = await render(
+    <LinxMarkdownSurface {...baseProps()} hostActions={{ onRenderMarkdownChange }} />,
+  );
+
+  expect(screen.container.querySelector('[data-testid="linx-markdown-toolbar"]')).toBeNull();
+  expect(screen.container.querySelector('[data-testid="linx-markdown-source-escape"]')).toBeNull();
+
+  await openMoreMenu(screen);
+  await userEvent.click(page.getByTestId("linx-markdown-mode-toggle"));
+  await vi.waitFor(() => expect(onRenderMarkdownChange).toHaveBeenCalledWith(false));
+
+  await userEvent.click(screen.getByTestId("linx-markdown-source-escape"));
+  await vi.waitFor(() => expect(onRenderMarkdownChange).toHaveBeenLastCalledWith(true));
+});
+
+it("adds frontmatter once from the menu and only while none exists", async () => {
+  serveRevision(SOURCE, REVISION);
+  await using mounted = await mountEditor();
+  const { screen, editor } = mounted;
+
+  await openMoreMenu(screen);
+  await userEvent.click(page.getByTestId("linx-markdown-add-frontmatter"));
+  await vi.waitFor(() => expect(lastSavedMarkdown()).toMatch(/^---\r?\n---\r?\n/));
+  // Only the block ahead of the body is new; its bytes are unchanged.
+  expect(lastSavedMarkdown()?.endsWith(SOURCE)).toBe(true);
+
+  await openMoreMenu(screen);
+  expect(page.getByTestId("linx-markdown-add-frontmatter").query()).toBeNull();
+  expect(editor.getJSON().content?.[0]?.type).toBe("frontmatter");
+});
+
+it("buffers the canvas top from its own width, not the viewport", async () => {
+  // jsdom-less browser tests render without the stylesheet, so the canvas has no natural
+  // width cap; pin the measured width to prove the 780px rule reads it and not the viewport.
+  serveRevision(SOURCE, REVISION);
+  const host = document.createElement("div");
+  host.style.width = "600px";
+  document.body.append(host);
+  await using screen = await render(<LinxMarkdownSurface {...baseProps()} />, {
+    container: host,
+  });
+
+  const page = await vi.waitFor(() => {
+    const found = screen.container.querySelector<HTMLElement>(".linx-md-page");
+    expect(found).not.toBeNull();
+    return found as HTMLElement;
+  });
+  await vi.waitFor(() => expect(page.style.paddingTop).toBe("52px"));
+  expect(screen.container.querySelector('[data-testid="linx-markdown-top-fade"]')).not.toBeNull();
+
+  // The rule reads the canvas, not the host, so the canvas itself has to cross 780px. The
+  // parent is a flex column, so the width is forced without touching the flex basis.
+  const resized = new Promise((resolve) => new ResizeObserver(resolve).observe(page));
+  page.style.width = "1000px";
+  page.style.minWidth = "1000px";
+  page.style.maxWidth = "none";
+  host.style.width = "1000px";
+  await resized;
+  expect(page.clientWidth).toBeGreaterThanOrEqual(780);
+  await vi.waitFor(() => expect(page.style.paddingTop).toBe("20px"));
+  expect(screen.container.querySelector('[data-testid="linx-markdown-top-fade"]')).toBeNull();
 });

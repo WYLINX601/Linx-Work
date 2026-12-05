@@ -18,6 +18,7 @@ import { ProtectedBlockNode } from "./nodes/ProtectedBlockNode";
 import { ReferenceLinkNode } from "./nodes/ReferenceLinkNode";
 import { WikiLinkNode } from "./nodes/WikiLinkNode";
 import { MarkdownReadonlyBlockGuard } from "./MarkdownReadonlyBlockGuard";
+import { SlashCommandExtension } from "./SlashCommandExtension";
 
 export interface MarkdownEditorExtensionOptions {
   /** Stage 3 annotation surfaces append their plugins here. */
@@ -83,5 +84,6 @@ export function createMarkdownEditorExtensions(
     LinxTableRow,
     LinxTableCell,
     ...(options.extraExtensions ?? []),
+    SlashCommandExtension,
   ];
 }

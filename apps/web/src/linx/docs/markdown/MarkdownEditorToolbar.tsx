@@ -9,11 +9,10 @@ import {
   ListOrdered,
   Quote,
   Redo2,
-  Settings2,
   Strikethrough,
   Undo2,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 import { Button } from "~/components/ui/button";
 import { m } from "~/i18n/messages";
@@ -31,6 +30,12 @@ import {
 import type { MarkdownSelectionSnapshot } from "./MarkdownSelectionContext";
 
 export type MarkdownSurfaceMode = "wysiwyg" | "source";
+
+export type TypographyChange = (
+  preferences:
+    | DocTypographyPreferences
+    | ((current: DocTypographyPreferences) => DocTypographyPreferences),
+) => void;
 
 export interface MarkdownEditorToolbarProps {
   readonly mode: MarkdownSurfaceMode;
@@ -107,38 +112,83 @@ function selectFlags(editor: Editor | null): EditorFlags {
   };
 }
 
-export function MarkdownEditorToolbar({
-  mode,
-  onToggleMode,
-  editor,
-  editable,
-  typography,
-  onTypographyChange,
-  selection,
-  onAddSelectionToComposer,
-  outline,
-  onNavigateOutline,
-}: MarkdownEditorToolbarProps) {
-  const [typographyOpen, setTypographyOpen] = useState(false);
-  const flags =
-    useEditorState({ editor, selector: (context) => selectFlags(context.editor) }) ?? EMPTY_FLAGS;
-  const disabled = !editable || mode !== "wysiwyg" || editor === null;
+export interface TypographyInlineControlsProps {
+  readonly typography: DocTypographyPreferences;
+  readonly onChange: TypographyChange;
+}
 
-  const setHeading = (value: string) => {
-    if (editor === null) return;
-    if (value === "paragraph") {
-      editor.chain().focus().setParagraph().run();
-      return;
-    }
-    const level = Number(value) as 1 | 2 | 3 | 4 | 5 | 6;
-    editor.chain().focus().setHeading({ level }).run();
-  };
+/** The four typography knobs for the `···` menu; it renders state the surface owns. */
+export function TypographyInlineControls({ typography, onChange }: TypographyInlineControlsProps) {
+  const update = (patch: Partial<DocTypographyPreferences>) =>
+    onChange((current) => clampDocTypography({ ...current, ...patch }));
 
   return (
-    <div
-      className="flex flex-wrap items-center gap-1 border-b border-border bg-background/95 px-2 py-1"
-      data-testid="linx-markdown-toolbar"
-    >
+    <div className="grid gap-2" data-testid="linx-markdown-typography">
+      <RangeControl
+        label={m(msg("Font size"))}
+        value={typography.fontSize}
+        min={DOC_FONT_SIZE_RANGE.min}
+        max={DOC_FONT_SIZE_RANGE.max}
+        step={1}
+        suffix="px"
+        onChange={(fontSize) => update({ fontSize })}
+      />
+      <RangeControl
+        label={m(msg("Heading scale"))}
+        value={typography.scale}
+        min={DOC_SCALE_RANGE.min}
+        max={DOC_SCALE_RANGE.max}
+        step={0.05}
+        suffix="×"
+        onChange={(scale) => update({ scale })}
+      />
+      <RangeControl
+        label={m(msg("Line height"))}
+        value={typography.lineHeight}
+        min={DOC_LINE_HEIGHT_RANGE.min}
+        max={DOC_LINE_HEIGHT_RANGE.max}
+        step={0.05}
+        suffix=""
+        onChange={(lineHeight) => update({ lineHeight })}
+      />
+      <div className="flex items-center gap-2">
+        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={typography.maxWidth === "full"}
+            onChange={(event) => update({ maxWidth: event.target.checked ? "full" : "74ch" })}
+          />
+          {m(msg("Full width"))}
+        </label>
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          className="ml-auto"
+          onClick={() => onChange(clampDocTypography(DOC_TYPOGRAPHY_DEFAULTS))}
+        >
+          {m(msg("Reset"))}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export interface MarkdownInlineActionProps {
+  readonly editor: Editor | null;
+  readonly disabled: boolean;
+}
+
+function useEditorFlags(editor: Editor | null) {
+  return (
+    useEditorState({ editor, selector: (context) => selectFlags(context.editor) }) ?? EMPTY_FLAGS
+  );
+}
+
+export function UndoRedoButtons({ editor, disabled }: MarkdownInlineActionProps) {
+  const flags = useEditorFlags(editor);
+  return (
+    <>
       <ToolbarButton
         label={m(msg("Undo"))}
         disabled={disabled || !flags.canUndo}
@@ -153,7 +203,14 @@ export function MarkdownEditorToolbar({
       >
         <Redo2 />
       </ToolbarButton>
-      <Separator />
+    </>
+  );
+}
+
+export function InlineMarkButtons({ editor, disabled }: MarkdownInlineActionProps) {
+  const flags = useEditorFlags(editor);
+  return (
+    <>
       <ToolbarButton
         label={m(msg("Bold"))}
         pressed={flags.bold}
@@ -186,22 +243,40 @@ export function MarkdownEditorToolbar({
       >
         <Code />
       </ToolbarButton>
-      <Separator />
+    </>
+  );
+}
+
+export function BlockStyleButtons({ editor, disabled }: MarkdownInlineActionProps) {
+  const flags = useEditorFlags(editor);
+  return (
+    <>
       <select
-        className="h-7 rounded-md border border-border bg-background px-1.5 text-xs text-foreground outline-none disabled:opacity-50"
+        className="h-6 rounded-md border border-border bg-background px-1 text-xs text-foreground outline-none disabled:opacity-50"
         aria-label={m(msg("Block style"))}
         disabled={disabled}
         value={flags.heading === null ? "paragraph" : String(flags.heading)}
-        onChange={(event) => setHeading(event.target.value)}
+        onChange={(event) => {
+          if (editor === null) return;
+          const value = event.target.value;
+          if (value === "paragraph") {
+            editor.chain().focus().setParagraph().run();
+            return;
+          }
+          editor
+            .chain()
+            .focus()
+            .setHeading({ level: Number(value) as 1 | 2 | 3 | 4 | 5 | 6 })
+            .run();
+        }}
       >
         <option value="paragraph">{m(msg("Paragraph"))}</option>
-        {[1, 2, 3, 4, 5, 6].map((level) => (
+        {[1, 2, 3].map((level) => (
           <option key={level} value={String(level)}>
             {`H${level}`}
           </option>
         ))}
       </select>
-      <Separator />
       <ToolbarButton
         label={m(msg("Bulleted list"))}
         pressed={flags.bulletList}
@@ -234,72 +309,7 @@ export function MarkdownEditorToolbar({
       >
         <Quote />
       </ToolbarButton>
-      {outline === undefined || outline.length === 0 || onNavigateOutline === undefined ? null : (
-        <>
-          <Separator />
-          <select
-            className="h-7 max-w-40 rounded-md border border-border bg-background px-1.5 text-xs text-foreground outline-none"
-            aria-label={m(msg("Outline"))}
-            value=""
-            onChange={(event) => {
-              if (event.target.value.length > 0) onNavigateOutline(event.target.value);
-            }}
-          >
-            <option value="">{m(msg("Outline"))}</option>
-            {outline.map((heading) => (
-              <option key={heading.blockId} value={heading.blockId}>
-                {`${"  ".repeat(Math.min(heading.level - 1, 3))}${heading.text}`}
-              </option>
-            ))}
-          </select>
-        </>
-      )}
-      <Separator />
-      <ToolbarButton
-        label={m(msg("Typography"))}
-        pressed={typographyOpen}
-        disabled={false}
-        onClick={() => setTypographyOpen((open) => !open)}
-      >
-        <Settings2 />
-      </ToolbarButton>
-      {selection === null || onAddSelectionToComposer === undefined ? null : (
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="ml-1"
-          data-testid="linx-markdown-add-selection"
-          onClick={onAddSelectionToComposer}
-        >
-          {m(msg("Add selection to composer"))}
-        </Button>
-      )}
-      <div className="ml-auto flex items-center gap-1">
-        <span className="hidden text-2xs text-muted-foreground sm:inline">
-          {selection === null ? "" : selection.rangeLabel}
-        </span>
-        {onToggleMode === undefined ? null : (
-          <Button
-            type="button"
-            size="sm"
-            variant={mode === "source" ? "secondary" : "outline"}
-            data-testid="linx-markdown-mode-toggle"
-            aria-pressed={mode === "source"}
-            onClick={onToggleMode}
-          >
-            {mode === "source" ? "WYSIWYG" : "</>"}
-          </Button>
-        )}
-      </div>
-      {typographyOpen ? (
-        <TypographyPanel
-          typography={typography}
-          onChange={onTypographyChange}
-          onReset={() => onTypographyChange(clampDocTypography(DOC_TYPOGRAPHY_DEFAULTS))}
-        />
-      ) : null}
-    </div>
+    </>
   );
 }
 
@@ -329,73 +339,6 @@ function ToolbarButton({
     >
       {children}
     </Button>
-  );
-}
-
-function Separator() {
-  return <span aria-hidden className="mx-0.5 h-5 w-px bg-border" />;
-}
-
-function TypographyPanel({
-  typography,
-  onChange,
-  onReset,
-}: {
-  readonly typography: DocTypographyPreferences;
-  readonly onChange: MarkdownEditorToolbarProps["onTypographyChange"];
-  readonly onReset: () => void;
-}) {
-  const update = (patch: Partial<DocTypographyPreferences>) =>
-    onChange((current) => clampDocTypography({ ...current, ...patch }));
-
-  return (
-    <div
-      className="basis-full rounded-md border border-border bg-muted/30 px-3 py-2"
-      data-testid="linx-markdown-typography"
-    >
-      <div className="grid gap-2 sm:grid-cols-3">
-        <RangeControl
-          label={m(msg("Font size"))}
-          value={typography.fontSize}
-          min={DOC_FONT_SIZE_RANGE.min}
-          max={DOC_FONT_SIZE_RANGE.max}
-          step={1}
-          suffix="px"
-          onChange={(fontSize) => update({ fontSize })}
-        />
-        <RangeControl
-          label={m(msg("Heading scale"))}
-          value={typography.scale}
-          min={DOC_SCALE_RANGE.min}
-          max={DOC_SCALE_RANGE.max}
-          step={0.05}
-          suffix="×"
-          onChange={(scale) => update({ scale })}
-        />
-        <RangeControl
-          label={m(msg("Line height"))}
-          value={typography.lineHeight}
-          min={DOC_LINE_HEIGHT_RANGE.min}
-          max={DOC_LINE_HEIGHT_RANGE.max}
-          step={0.05}
-          suffix=""
-          onChange={(lineHeight) => update({ lineHeight })}
-        />
-      </div>
-      <div className="mt-2 flex items-center gap-2">
-        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <input
-            type="checkbox"
-            checked={typography.maxWidth === "full"}
-            onChange={(event) => update({ maxWidth: event.target.checked ? "full" : "74ch" })}
-          />
-          {m(msg("Full width"))}
-        </label>
-        <Button type="button" size="xs" variant="ghost" className="ml-auto" onClick={onReset}>
-          {m(msg("Reset"))}
-        </Button>
-      </div>
-    </div>
   );
 }
 

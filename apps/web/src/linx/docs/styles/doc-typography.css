@@ -230,3 +230,43 @@
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
+
+/* The empty-paragraph hint is a decoration, so it can never reach the file's bytes. */
+.linx-doc-surface .linx-md-empty-placeholder::before {
+  content: attr(data-placeholder);
+  pointer-events: none;
+  color: var(--muted-foreground);
+  opacity: 0.6;
+  position: absolute;
+}
+
+.linx-doc-surface .linx-md-empty-placeholder {
+  position: relative;
+}
+
+.linx-md-slash-menu {
+  z-index: 60;
+  display: flex;
+  min-width: calc(var(--doc-font-size) * 11);
+  max-height: calc(var(--doc-font-size) * 16);
+  flex-direction: column;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--popover);
+  padding: calc(var(--doc-font-size) * 0.25);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 12%);
+}
+
+.linx-md-slash-menu button {
+  border-radius: 0.25rem;
+  padding: calc(var(--doc-font-size) * 0.2) calc(var(--doc-font-size) * 0.4);
+  color: var(--foreground);
+  font-size: calc(var(--doc-font-size) * 0.85);
+  text-align: start;
+}
+
+.linx-md-slash-menu button[data-selected="true"],
+.linx-md-slash-menu button:hover {
+  background: var(--accent);
+}

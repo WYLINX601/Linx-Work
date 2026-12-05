@@ -98,7 +98,9 @@ import { isElectron } from "~/env";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
 import { registerCommands } from "~/shortcuts/dispatcher";
 import { isTerminalFocused } from "~/lib/terminalFocus";
+import { createPortal } from "react-dom";
 import { PanelLayoutControls, RightPanelMaximizeControl } from "../chat/PanelLayoutControls";
+import { useTitlebarSlotPortalTarget } from "../shell/TitlebarSlotContext";
 import { Button } from "../ui/button";
 import { SidebarInset, useMobileSidebarSheetMounted } from "../ui/sidebar";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
@@ -1227,14 +1229,14 @@ export function PullRequestsPage() {
       onToggleRightPanel={toggleRightPanel}
     />
   );
-  const openPanelControls = (
-    <div
-      className={cn(
-        "absolute top-(--mainstage-controls-top) right-(--mainstage-controls-right) z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
-        mobileSidebarSheetMounted && "hidden",
-      )}
-      data-workspace-titlebar-controls
-    >
+  // On desktop the controls belong in the titlebar's own slot; the absolute overlay would
+  // float them over the fused bar a second time.
+  const controlsTarget = useTitlebarSlotPortalTarget("controls", {
+    enabled: true,
+    ownerId: "pull-requests-controls",
+  });
+  const panelControlsBody = (
+    <>
       {rightPanelState.isOpen ? (
         <RightPanelMaximizeControl
           maximized={rightPanelMaximized}
@@ -1242,8 +1244,30 @@ export function PullRequestsPage() {
         />
       ) : null}
       {panelToggleControls}
-    </div>
+    </>
   );
+  const openPanelControls =
+    controlsTarget !== null ? (
+      createPortal(
+        <div
+          className="flex h-full items-center gap-1 [-webkit-app-region:no-drag]"
+          data-workspace-titlebar-controls
+        >
+          {panelControlsBody}
+        </div>,
+        controlsTarget,
+      )
+    ) : (
+      <div
+        className={cn(
+          "absolute top-(--mainstage-controls-top) right-(--mainstage-controls-right) z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
+          mobileSidebarSheetMounted && "hidden",
+        )}
+        data-workspace-titlebar-controls
+      >
+        {panelControlsBody}
+      </div>
+    );
   const listError = listQuery.error
     ? `${environmentLabels.get(listQuery.error.environmentId) || gt("Environment")}: ${listQuery.error.message}`
     : null;
@@ -1585,6 +1609,7 @@ export function PullRequestsPage() {
         {rightPanelPresent && renderedPullRequestSurface && panelEnvironmentId !== null ? (
           <RightPanelTabs
             mode="inline"
+            titlebarMode="fused"
             open={rightPanelState.isOpen}
             maximized={rightPanelMaximized}
             keybindings={keybindings}
