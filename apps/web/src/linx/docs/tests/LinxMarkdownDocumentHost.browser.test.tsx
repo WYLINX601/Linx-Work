@@ -252,7 +252,7 @@ it("loads the sidecar, creates an annotation and decorates the quote", async () 
   });
 
   // A selection with the drawer closed offers the in-place quick note, not the drawer.
-  await userEvent.click(screen.getByText("Annotate"));
+  await userEvent.click(screen.getByRole("button", { name: "Annotate" }));
   const note = page.getByPlaceholder("Write a note about the selected text...");
   await expect.element(note).toBeVisible();
   await userEvent.type(note, "Please tighten this sentence.");

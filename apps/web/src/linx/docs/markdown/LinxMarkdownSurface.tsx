@@ -255,6 +255,8 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
   // a reader may still ask the agent about a passage. Formatting does need write access.
   const canAddSelectionToComposer = selection !== null && sha256 !== null;
   const breadcrumbTrail = hostActions?.breadcrumbTrail ?? null;
+  const documentHeader = splitDocumentHeader(breadcrumbTrail ?? relativePath);
+  const showsDocumentHeader = mode === "wysiwyg" && documentHeader !== null;
   // Only WYSIWYG has a ProseMirror selection worth acting on, and only a real user gesture
   // should summon the bubble.
   // A press inside the canvas's own chrome must not count as "selecting text": hiding the
@@ -1054,41 +1056,101 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
         ref={surfaceAnchorRef}
         onMouseDownCapture={handleSurfaceMouseDown}
       >
-        <MarkdownFloatingChrome
-          mode={mode}
-          editor={editor}
-          writable={writable}
-          onToggleMode={toggleMode}
-          typography={typography}
-          onTypographyChange={setTypography}
-          outline={outlineOf(baseDocument)}
-          onNavigateOutline={handleNavigateOutline}
-          relativePath={relativePath}
-          hostActions={hostActions}
-          hasFrontmatter={hasFrontmatterNode}
-          onInsertFrontmatter={() =>
-            void editor
-              ?.chain()
-              .focus()
-              .insertFrontmatter(guardBaseDocument.source.newline === "crlf" ? "\r\n" : "\n")
-              .run()
-          }
-          canAddSelectionToComposer={canAddSelectionToComposer}
-          onAddSelectionToComposer={
-            canAddSelectionToComposer ? handleAddSelectionToComposer : undefined
-          }
-          annotation={
-            annotationControl === null || annotationControl === undefined
-              ? null
-              : {
-                  totalCount: annotationControl.totalCount,
-                  attentionCount: annotationControl.attentionCount,
-                  drawerOpen: annotationControl.drawerOpen,
-                  pulseToken: annotationControl.pulseToken,
-                  toggleDrawer: annotationControl.toggleDrawer,
-                }
-          }
-        />
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <MarkdownFloatingChrome
+            mode={mode}
+            editor={editor}
+            writable={writable}
+            onToggleMode={toggleMode}
+            typography={typography}
+            onTypographyChange={setTypography}
+            outline={outlineOf(baseDocument)}
+            onNavigateOutline={handleNavigateOutline}
+            relativePath={relativePath}
+            hostActions={hostActions}
+            hasFrontmatter={hasFrontmatterNode}
+            onInsertFrontmatter={() =>
+              void editor
+                ?.chain()
+                .focus()
+                .insertFrontmatter(guardBaseDocument.source.newline === "crlf" ? "\r\n" : "\n")
+                .run()
+            }
+            canAddSelectionToComposer={canAddSelectionToComposer}
+            onAddSelectionToComposer={
+              canAddSelectionToComposer ? handleAddSelectionToComposer : undefined
+            }
+            annotation={
+              annotationControl === null || annotationControl === undefined
+                ? null
+                : {
+                    totalCount: annotationControl.totalCount,
+                    attentionCount: annotationControl.attentionCount,
+                    drawerOpen: annotationControl.drawerOpen,
+                    pulseToken: annotationControl.pulseToken,
+                    toggleDrawer: annotationControl.toggleDrawer,
+                  }
+            }
+          />
+          {needsTopBuffer ? (
+            <div
+              aria-hidden
+              data-testid="linx-markdown-top-fade"
+              className="pointer-events-none absolute inset-x-0 top-0 z-10 h-12"
+              style={{
+                background:
+                  "linear-gradient(to bottom, var(--background) 0%, color-mix(in srgb, var(--background) 78%, transparent) 42%, transparent 100%)",
+              }}
+            />
+          ) : null}
+          <div
+            className="linx-md-page flex min-h-0 flex-1 flex-col overflow-auto"
+            ref={canvasRef}
+            data-has-doc-header={showsDocumentHeader ? "true" : undefined}
+            style={{ paddingTop: needsTopBuffer ? 52 : 20 }}
+          >
+            {showsDocumentHeader ? (
+              <header
+                className="linx-md-doc-header shrink-0"
+                data-wide-top-offset={!needsTopBuffer ? "true" : undefined}
+                data-testid="linx-markdown-scroll-path"
+              >
+                {documentHeader.parentDir === null ? null : (
+                  <p className="mb-1.5 truncate text-xs leading-4 text-muted-foreground/75">
+                    {documentHeader.parentDir}
+                  </p>
+                )}
+                <h1 className="linx-md-doc-title">{documentHeader.title}</h1>
+              </header>
+            ) : null}
+            <div className={mode === "wysiwyg" ? "min-h-0 flex-1" : "hidden"}>
+              <div data-testid="linx-markdown-wysiwyg">
+                <EditorContent editor={editor} />
+              </div>
+            </div>
+            {mode === "source" ? (
+              <textarea
+                ref={attachSource}
+                className="linx-md-source min-h-0 flex-1"
+                data-testid="linx-markdown-source"
+                aria-label={m(msg("Raw Markdown source"))}
+                spellCheck={false}
+                value={markdownText}
+                readOnly={!writable}
+                onChange={(event) => handleSourceChange(event.target.value)}
+              />
+            ) : null}
+            {!writable && writability.reason === "missing_revision" ? (
+              <p className="px-4 pb-4 text-xs text-muted-foreground">
+                {m(
+                  msg(
+                    "The workspace server did not return a content digest for this file, so Linx cannot save it safely. Update the server to edit documents.",
+                  ),
+                )}
+              </p>
+            ) : null}
+          </div>
+        </div>
         {selectionBubbleVisible ? (
           <SelectionBubbleMenu
             editor={editor}
@@ -1117,57 +1179,6 @@ function LinxMarkdownSurfaceContent(props: LinxMarkdownSurfaceProps) {
             }}
           />
         ) : null}
-        {needsTopBuffer ? (
-          <div
-            aria-hidden
-            data-testid="linx-markdown-top-fade"
-            className="pointer-events-none absolute inset-x-0 top-0 z-10 h-12"
-            style={{
-              background:
-                "linear-gradient(to bottom, var(--background) 0%, color-mix(in srgb, var(--background) 78%, transparent) 42%, transparent 100%)",
-            }}
-          />
-        ) : null}
-        <div
-          className="linx-md-page flex min-h-0 flex-1 flex-col overflow-auto"
-          ref={canvasRef}
-          style={{ paddingTop: needsTopBuffer ? 52 : 20 }}
-        >
-          {breadcrumbTrail === null ? null : (
-            <p
-              className="shrink-0 truncate px-4 pt-2 text-2xs leading-4 text-muted-foreground/78 transition-opacity hover:text-foreground"
-              data-testid="linx-markdown-scroll-path"
-            >
-              {breadcrumbTrail}
-            </p>
-          )}
-          <div className={mode === "wysiwyg" ? "min-h-0 flex-1" : "hidden"}>
-            <div data-testid="linx-markdown-wysiwyg">
-              <EditorContent editor={editor} />
-            </div>
-          </div>
-          {mode === "source" ? (
-            <textarea
-              ref={attachSource}
-              className="linx-md-source min-h-0 flex-1"
-              data-testid="linx-markdown-source"
-              aria-label={m(msg("Raw Markdown source"))}
-              spellCheck={false}
-              value={markdownText}
-              readOnly={!writable}
-              onChange={(event) => handleSourceChange(event.target.value)}
-            />
-          ) : null}
-          {!writable && writability.reason === "missing_revision" ? (
-            <p className="px-4 pb-4 text-xs text-muted-foreground">
-              {m(
-                msg(
-                  "The workspace server did not return a content digest for this file, so Linx cannot save it safely. Update the server to edit documents.",
-                ),
-              )}
-            </p>
-          ) : null}
-        </div>
         {annotationDrawer === undefined || annotationDrawer === null ? null : (
           <AnnotationDrawerSlot
             control={annotationControl ?? null}
@@ -1269,6 +1280,25 @@ function AnnotationDrawerSlot({
 /** Kept as its own component so the drawer subtree stays mounted across dock/overlay changes. */
 function AnnotationDrawerSlotBody({ children }: { readonly children: ReactNode }) {
   return <>{children}</>;
+}
+
+interface DocumentHeaderInfo {
+  readonly parentDir: string | null;
+  readonly title: string;
+}
+
+function splitDocumentHeader(path: string | null): DocumentHeaderInfo | null {
+  if (path === null) return null;
+  const cleaned = path.replace(/^\.\//u, "").replace(/\/+$/u, "");
+  if (cleaned.length === 0) return null;
+  const segments = cleaned.split("/").filter((segment) => segment.length > 0);
+  const fileName = segments.pop();
+  if (fileName === undefined) return null;
+  const stripped = fileName.replace(/\.(md|mdx|markdown)$/iu, "");
+  return {
+    parentDir: segments.length === 0 ? null : segments.join(" / "),
+    title: stripped.length > 0 ? stripped : fileName,
+  };
 }
 
 interface ServerRevision {

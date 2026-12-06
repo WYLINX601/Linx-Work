@@ -6,6 +6,7 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { m } from "~/i18n/messages";
+import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 
 import type { AnnotationResolution } from "./AnnotationAnchorResolver.ts";
@@ -66,7 +67,18 @@ export function AnnotationDrawer(props: AnnotationDrawerProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "anchored" | "unresolved">("all");
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [bodyHeight, setBodyHeight] = useState(0);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the drawer body height so the centered empty state fades cleanly if a very short viewport would collide with the top selection composer.
+  useEffect(() => {
+    const element = bodyRef.current;
+    if (element === null) return;
+    const sync = () => setBodyHeight(element.clientHeight);
+    sync();
+    return observeResize(element, sync);
+  }, []);
 
   const ready = props.status.kind === "ready";
   const writable = ready && props.writable;
@@ -237,92 +249,113 @@ export function AnnotationDrawer(props: AnnotationDrawerProps) {
         </div>
       ) : null}
 
-      {props.selection !== null ? (
-        <section className="flex flex-col gap-1.5 rounded-md border border-border p-2">
-          <div className="flex items-start gap-2">
-            <blockquote className="line-clamp-2 max-h-[2.9em] flex-1 border-l-2 border-linx-accent/70 ps-2 text-xs text-muted-foreground">
-              {props.selection.quote}
-            </blockquote>
+      <div ref={bodyRef} className="relative flex min-h-0 flex-1 flex-col gap-2">
+        {props.selection !== null ? (
+          <section className="relative z-10 flex shrink-0 flex-col gap-1.5 rounded-md border border-border bg-background p-2">
+            <div className="flex items-start gap-2">
+              <blockquote className="line-clamp-2 max-h-[2.9em] flex-1 border-l-2 border-linx-accent/70 ps-2 text-xs text-muted-foreground">
+                {props.selection.quote}
+              </blockquote>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label={m(msg("Discard selection"))}
+                onClick={props.onDiscardSelection}
+              >
+                <XIcon className="size-3" />
+              </Button>
+            </div>
+            <Textarea
+              ref={composerRef}
+              size="sm"
+              rows={3}
+              placeholder={m(msg("Write a note about the selected text..."))}
+              value={draft}
+              onChange={(event) => {
+                setRefusal(null);
+                setDraft(event.target.value);
+              }}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+                  event.preventDefault();
+                  submitNew();
+                }
+              }}
+            />
+            {refusal === null ? null : (
+              <p role="alert" className="text-2xs text-destructive">
+                {refusal}
+              </p>
+            )}
             <Button
               type="button"
-              size="icon-xs"
-              variant="ghost"
-              aria-label={m(msg("Discard selection"))}
-              onClick={props.onDiscardSelection}
+              size="sm"
+              disabled={!writable || draft.trim().length === 0}
+              onClick={submitNew}
             >
-              <XIcon className="size-3" />
+              {m(msg("Add annotation"))}
             </Button>
-          </div>
-          <Textarea
-            ref={composerRef}
-            size="sm"
-            rows={3}
-            placeholder={m(msg("Write a note about the selected text..."))}
-            value={draft}
-            onChange={(event) => {
-              setRefusal(null);
-              setDraft(event.target.value);
-            }}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-                event.preventDefault();
-                submitNew();
-              }
-            }}
-          />
-          {refusal === null ? null : (
-            <p role="alert" className="text-2xs text-destructive">
-              {refusal}
-            </p>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            disabled={!writable || draft.trim().length === 0}
-            onClick={submitNew}
-          >
-            {m(msg("Add annotation"))}
-          </Button>
-        </section>
-      ) : null}
+          </section>
+        ) : null}
 
-      {props.items.length === 0 ? (
-        <p className="text-muted-foreground">{m(msg("No annotations yet."))}</p>
-      ) : visible.length === 0 ? (
-        <p className="text-muted-foreground">{m(msg("No annotations match this filter."))}</p>
-      ) : (
-        <ul className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto">
-          {visible.map((item) => (
-            <AnnotationCard
-              key={item.annotation.id}
-              item={item}
-              selected={props.selectedId === item.annotation.id}
-              writable={writable}
-              documentText={props.documentText}
-              selection={props.selection}
-              editing={editingId === item.annotation.id}
-              onBeginEdit={() => setEditingId(item.annotation.id)}
-              onCancelEdit={() => setEditingId(null)}
-              onCommitEdit={(body) => {
-                setEditingId(null);
-                props.onUpdate(item.annotation.id, body);
-              }}
-              onSelect={() => props.onSelect(item.annotation.id)}
-              onDelete={() => props.onDelete(item.annotation.id)}
-              onSend={() => {
-                const comment = annotationReviewComment(
-                  item,
-                  props.documentPath,
-                  props.documentText,
-                );
-                if (comment !== null) props.onDeliverReviewComment(comment);
-              }}
-              onReanchor={(next) => props.onReanchor(item.annotation.id, next)}
-            />
-          ))}
-        </ul>
-      )}
+        {props.items.length === 0 ? (
+          <div
+            className={cn(
+              "pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 px-6 text-center transition-opacity duration-150",
+              props.selection !== null && bodyHeight > 0 && bodyHeight < 340 && "opacity-0",
+            )}
+          >
+            <p className="text-sm text-muted-foreground">{m(msg("No annotations yet."))}</p>
+            <p className="text-xs text-muted-foreground/75">
+              {m(msg("Select text in the document to add a note."))}
+            </p>
+          </div>
+        ) : visible.length === 0 ? (
+          <div
+            className={cn(
+              "pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center transition-opacity duration-150",
+              props.selection !== null && bodyHeight > 0 && bodyHeight < 340 && "opacity-0",
+            )}
+          >
+            <p className="text-sm text-muted-foreground">
+              {m(msg("No annotations match this filter."))}
+            </p>
+          </div>
+        ) : (
+          <ul className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto">
+            {visible.map((item) => (
+              <AnnotationCard
+                key={item.annotation.id}
+                item={item}
+                selected={props.selectedId === item.annotation.id}
+                writable={writable}
+                documentText={props.documentText}
+                selection={props.selection}
+                editing={editingId === item.annotation.id}
+                onBeginEdit={() => setEditingId(item.annotation.id)}
+                onCancelEdit={() => setEditingId(null)}
+                onCommitEdit={(body) => {
+                  setEditingId(null);
+                  props.onUpdate(item.annotation.id, body);
+                }}
+                onSelect={() => props.onSelect(item.annotation.id)}
+                onDelete={() => props.onDelete(item.annotation.id)}
+                onSend={() => {
+                  const comment = annotationReviewComment(
+                    item,
+                    props.documentPath,
+                    props.documentText,
+                  );
+                  if (comment !== null) props.onDeliverReviewComment(comment);
+                }}
+                onReanchor={(next) => props.onReanchor(item.annotation.id, next)}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
     </aside>
   );
 }

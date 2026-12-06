@@ -43,7 +43,13 @@ export interface SelectionBubbleMenuProps {
 
 type BubbleState =
   | { readonly kind: "hidden" }
-  | { readonly kind: "toolbar"; readonly top: number; readonly left: number }
+  | {
+      readonly kind: "toolbar";
+      readonly top: number;
+      readonly left: number;
+      readonly anchorCenterX: number;
+      readonly containerWidth: number;
+    }
   | {
       readonly kind: "morph";
       readonly top: number;
@@ -52,9 +58,10 @@ type BubbleState =
       readonly line: number;
     };
 
-const BUBBLE_WIDTH = 344;
-/** Below this the toolbar drops its format cluster instead of clipping. */
-const BUBBLE_MIN_WIDTH = 232;
+/** Estimated full width before the bubble measures its intrinsic width. */
+const BUBBLE_ESTIMATED_WIDTH = 392;
+/** Below this available container width the toolbar drops its format cluster instead of clipping. */
+const FORMAT_CLUSTER_MIN_AVAILABLE_WIDTH = 396;
 const MORPH_WIDTH = 300;
 const SAFE_MARGIN = 12;
 
@@ -70,6 +77,7 @@ export function SelectionBubbleMenu(props: SelectionBubbleMenuProps) {
   const [refusal, setRefusal] = useState<string | null>(null);
   const annotationReasonId = useId();
   const debounceRef = useRef<number | null>(null);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
 
   const { editor, mode, selection, pointerSelecting } = props;
 
@@ -116,16 +124,16 @@ export function SelectionBubbleMenu(props: SelectionBubbleMenuProps) {
       return;
     }
     const containerWidth = props.containerRef.current.clientWidth;
-    const width = BUBBLE_WIDTH;
-    const centred = rect.left + rect.width / 2 - width / 2;
+    const anchorCenterX = rect.left + rect.width / 2;
+    const width = Math.min(BUBBLE_ESTIMATED_WIDTH, Math.max(0, containerWidth - SAFE_MARGIN * 2));
     const left = clamp(
-      centred,
+      anchorCenterX - width / 2,
       SAFE_MARGIN,
       Math.max(SAFE_MARGIN, containerWidth - width - SAFE_MARGIN),
     );
     // A bubble within 56px of the top would sit on the capsules; flip it under the selection.
     const top = rect.top < 56 ? rect.bottom + 8 : rect.top - 44;
-    setState({ kind: "toolbar", top, left });
+    setState({ kind: "toolbar", top, left, anchorCenterX, containerWidth });
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the rect is derived from the selection the effect already depends on.
   }, [keyboardReady]);
 
@@ -140,19 +148,52 @@ export function SelectionBubbleMenu(props: SelectionBubbleMenuProps) {
       if (container === null) return;
       const rect = selectionRect(editor, container);
       if (rect === null) return;
+      const containerWidth = container.clientWidth;
+      const anchorCenterX = rect.left + rect.width / 2;
+      const width = Math.min(BUBBLE_ESTIMATED_WIDTH, Math.max(0, containerWidth - SAFE_MARGIN * 2));
       const left = clamp(
-        rect.left + rect.width / 2 - BUBBLE_WIDTH / 2,
+        anchorCenterX - width / 2,
         SAFE_MARGIN,
-        Math.max(SAFE_MARGIN, container.clientWidth - BUBBLE_WIDTH - SAFE_MARGIN),
+        Math.max(SAFE_MARGIN, containerWidth - width - SAFE_MARGIN),
       );
       const top = rect.top < 56 ? rect.bottom + 8 : rect.top - 44;
       setState((previous) =>
-        previous.kind === "morph" ? previous : { kind: "toolbar", top, left },
+        previous.kind === "morph"
+          ? previous
+          : { kind: "toolbar", top, left, anchorCenterX, containerWidth },
       );
     };
     window.addEventListener("mouseup", onMouseUp);
     return () => window.removeEventListener("mouseup", onMouseUp);
   }, [editor, mode, props.containerRef.current]);
+
+  // Measure the bubble's true rendered width so it centers accurately and never overflows.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clamps the floating toolbar's left offset against its measured DOM width before paint.
+  useLayoutEffect(() => {
+    if (state.kind !== "toolbar") return;
+    const bubble = bubbleRef.current;
+    const container = props.containerRef.current;
+    if (bubble === null || container === null) return;
+    const measuredWidth = bubble.offsetWidth;
+    if (measuredWidth <= 0) return;
+    const containerWidth = container.clientWidth;
+    const nextLeft = clamp(
+      state.anchorCenterX - measuredWidth / 2,
+      SAFE_MARGIN,
+      Math.max(SAFE_MARGIN, containerWidth - measuredWidth - SAFE_MARGIN),
+    );
+    if (Math.abs(nextLeft - state.left) > 0.5 || containerWidth !== state.containerWidth) {
+      setState((current) =>
+        current.kind === "toolbar" ? { ...current, left: nextLeft, containerWidth } : current,
+      );
+    }
+  }, [
+    state.kind,
+    state.kind === "toolbar" ? state.anchorCenterX : 0,
+    state.kind === "toolbar" ? state.left : 0,
+    state.kind === "toolbar" ? state.containerWidth : 0,
+    props.containerRef.current,
+  ]);
 
   // Composition starting mid-debounce must abandon the pending show, not race it.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to the editor's compositionstart event.
@@ -280,12 +321,22 @@ export function SelectionBubbleMenu(props: SelectionBubbleMenuProps) {
     );
   }
 
+  const availableWidth =
+    (props.containerRef.current?.clientWidth ?? state.containerWidth) - SAFE_MARGIN * 2;
+  const showFormats = props.writable && availableWidth >= FORMAT_CLUSTER_MIN_AVAILABLE_WIDTH;
+  const annotateLabel = m(msg("Annotate"));
+  const annotateTooltip =
+    !props.annotation.canCreate && props.annotation.disabledReason !== null
+      ? props.annotation.disabledReason
+      : annotateLabel;
+
   return (
     <div
+      ref={bubbleRef}
       role="toolbar"
       aria-label={m(msg("Selection actions"))}
-      className="surface-glass absolute z-50 flex items-center gap-0.5 rounded-full border border-border/70 px-1 py-1 shadow-lg"
-      style={{ top: state.top, left: state.left, width: bubbleWidth(props.containerRef.current) }}
+      className="surface-glass absolute z-50 flex w-max max-w-[calc(100%-24px)] items-center gap-0.5 rounded-full border border-border/70 px-1 py-1 shadow-lg"
+      style={{ top: state.top, left: state.left }}
       data-testid="linx-selection-bubble"
     >
       {props.writable && props.onAddToComposer !== undefined ? (
@@ -302,23 +353,33 @@ export function SelectionBubbleMenu(props: SelectionBubbleMenuProps) {
           {m(msg("Add to conversation"))}
         </Button>
       ) : null}
-      <Button
-        type="button"
-        size="sm-pill"
-        variant="ghost"
-        disabled={!props.annotation.canCreate}
-        aria-describedby={annotationReasonId}
-        onClick={beginMorph}
-      >
-        <MessageSquarePlus className="size-3" />
-        {m(msg("Annotate"))}
-      </Button>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <span className="inline-flex">
+              <Button
+                type="button"
+                size="icon-sm-pill"
+                variant="ghost"
+                aria-label={annotateLabel}
+                disabled={!props.annotation.canCreate}
+                aria-describedby={annotationReasonId}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={beginMorph}
+              >
+                <MessageSquarePlus className="size-3.5" />
+              </Button>
+            </span>
+          }
+        />
+        <TooltipPopup>{annotateTooltip}</TooltipPopup>
+      </Tooltip>
       {props.annotation.disabledReason === null ? null : (
         <span id={annotationReasonId} className="sr-only">
           {props.annotation.disabledReason}
         </span>
       )}
-      {props.writable ? (
+      {showFormats ? (
         <>
           <span aria-hidden className="mx-0.5 h-4 w-px bg-border" />
           <FormatButton
@@ -420,11 +481,6 @@ function selectionRect(editor: Editor, container: HTMLElement): SelectionRect | 
   } catch {
     return null;
   }
-}
-
-function bubbleWidth(container: HTMLElement | null): number {
-  const available = container === null ? BUBBLE_WIDTH : container.clientWidth - SAFE_MARGIN * 2;
-  return Math.max(BUBBLE_MIN_WIDTH, Math.min(BUBBLE_WIDTH, available));
 }
 
 function clamp(value: number, min: number, max: number): number {

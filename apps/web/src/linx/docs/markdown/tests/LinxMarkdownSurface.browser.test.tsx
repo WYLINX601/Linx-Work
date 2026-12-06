@@ -1250,7 +1250,7 @@ it("adds frontmatter once from the menu and only while none exists", async () =>
   expect(lastSavedMarkdown()?.endsWith(SOURCE)).toBe(true);
 
   await openMoreMenu(screen);
-  expect(page.getByTestId("linx-markdown-add-frontmatter").query()).toBeNull();
+  await expect.element(page.getByTestId("linx-markdown-add-frontmatter")).toBeDisabled();
   expect(editor.getJSON().content?.[0]?.type).toBe("frontmatter");
 });
 
@@ -1284,4 +1284,88 @@ it("buffers the canvas top from its own width, not the viewport", async () => {
   expect(page.clientWidth).toBeGreaterThanOrEqual(780);
   await vi.waitFor(() => expect(page.style.paddingTop).toBe("20px"));
   expect(screen.container.querySelector('[data-testid="linx-markdown-top-fade"]')).toBeNull();
+});
+
+it("keeps the unified capsule compact on format toggle, exposes explorer toggle, and renders the document title header", async () => {
+  serveRevision(SOURCE, REVISION);
+  const onToggleExplorer = vi.fn();
+  await using screen = await render(
+    <LinxMarkdownSurface
+      {...baseProps()}
+      hostActions={{
+        breadcrumbTrail: "notes/today.md",
+        absolutePath: "/repo/notes/today.md",
+        explorerOpen: false,
+        onToggleExplorer,
+      }}
+    />,
+  );
+
+  // Obsidian-style header shows parent directory + stripped title in WYSIWYG.
+  const header = screen.container.querySelector<HTMLElement>(
+    '[data-testid="linx-markdown-scroll-path"]',
+  );
+  expect(header).not.toBeNull();
+  expect(header!.textContent).toContain("notes");
+  expect(header!.querySelector("h1")?.textContent).toBe("today");
+
+  // Primary capsule width stays compact when expanding Text formatting.
+  const primaryCapsule = screen.container.querySelector<HTMLElement>(
+    '[role="toolbar"][aria-label="Document tools"]',
+  )!;
+  expect(primaryCapsule).not.toBeNull();
+  const widthBefore = primaryCapsule.getBoundingClientRect().width;
+
+  await userEvent.click(screen.getByRole("button", { name: "Text formatting" }));
+  await vi.waitFor(() => {
+    expect(
+      screen.container.querySelector('[role="toolbar"][aria-label="Text formatting"]'),
+    ).not.toBeNull();
+  });
+  const widthAfter = primaryCapsule.getBoundingClientRect().width;
+  expect(Math.abs(widthAfter - widthBefore)).toBeLessThanOrEqual(1);
+
+  // Show file explorer lives directly inside the outer capsule.
+  await userEvent.click(screen.getByRole("button", { name: "Show file explorer" }));
+  expect(onToggleExplorer).toHaveBeenCalledTimes(1);
+
+  // Document path lives inside the More menu alongside the icon quick-action bar.
+  await openMoreMenu(screen);
+  await expect.element(page.getByRole("toolbar", { name: "Quick document actions" })).toBeVisible();
+  expect(document.querySelector('[aria-label="Document path"]')?.textContent).toContain(
+    "notes/today.md",
+  );
+
+  // Switching to source mode hides the rendered document header.
+  await userEvent.click(page.getByTestId("linx-markdown-mode-toggle"));
+  await vi.waitFor(() => {
+    expect(screen.container.querySelector('[data-testid="linx-markdown-scroll-path"]')).toBeNull();
+  });
+});
+
+it("renders the selection bubble with an icon-only Annotate button and no horizontal overflow", async () => {
+  serveRevision(SOURCE, REVISION);
+  const host = document.createElement("div");
+  host.style.width = "760px";
+  document.body.append(host);
+  await using mounted = await mountEditor();
+  const { screen, editor } = mounted;
+
+  await act(async () => {
+    editor.commands.setTextSelection({ from: 2, to: 8 });
+  });
+
+  const bubble = await vi.waitFor(() => {
+    const found = screen.container.querySelector<HTMLElement>(
+      '[data-testid="linx-selection-bubble"]',
+    );
+    expect(found).not.toBeNull();
+    return found as HTMLElement;
+  });
+
+  const annotateButton = bubble.querySelector<HTMLButtonElement>('button[aria-label="Annotate"]');
+  expect(annotateButton).not.toBeNull();
+  expect(annotateButton!.textContent?.trim()).toBe("");
+  expect(bubble.scrollWidth).toBeLessThanOrEqual(bubble.clientWidth + 1);
+  host.remove();
 });

@@ -1,3 +1,5 @@
+import "~/index.css";
+
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -271,6 +273,7 @@ it("delivers an anchored annotation as a review comment record", async () => {
     { router: false },
   );
 
+  await userEvent.hover(screen.getByText("Check this passage"));
   await userEvent.click(screen.getByRole("button", { name: "Send to composer" }));
 
   expect(onDeliverReviewComment).toHaveBeenCalledWith({
@@ -346,4 +349,51 @@ it("renders the sidecar's stored notes without an ignore banner", async () => {
   );
 
   expect(screen.container.textContent).toContain("Still listed");
+});
+
+it("keeps the empty state centered and stationary when a selection composer opens at the top", async () => {
+  await using screen = await render(
+    <div style={{ width: 304, height: 600 }}>
+      <AnnotationDrawer
+        {...DRAWER_DEFAULTS}
+        selectedId={null}
+        documentPath={DOCUMENT_PATH}
+        documentText={DOCUMENT_TEXT}
+        items={[]}
+        selection={null}
+        status={READY}
+      />
+    </div>,
+    { router: false },
+  );
+
+  const emptyText = screen.getByText("No annotations yet.").element() as HTMLElement;
+  const emptyBox = emptyText.parentElement as HTMLElement;
+  const bodyRect = (emptyBox.parentElement as HTMLElement).getBoundingClientRect();
+  const before = emptyText.getBoundingClientRect();
+  expect(
+    Math.abs(before.left + before.width / 2 - (bodyRect.left + bodyRect.width / 2)),
+  ).toBeLessThanOrEqual(2);
+  // Centered within the drawer body (allowing for the subtitle line directly beneath it).
+  expect(
+    Math.abs(before.top + before.height / 2 - (bodyRect.top + bodyRect.height / 2)),
+  ).toBeLessThan(30);
+
+  await screen.rerender(
+    <div style={{ width: 304, height: 600 }}>
+      <AnnotationDrawer
+        {...DRAWER_DEFAULTS}
+        selectedId={null}
+        documentPath={DOCUMENT_PATH}
+        documentText={DOCUMENT_TEXT}
+        items={[]}
+        selection={SELECTION}
+        status={READY}
+      />
+    </div>,
+  );
+
+  const after = screen.getByText("No annotations yet.").element().getBoundingClientRect();
+  expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(1);
+  expect(Math.abs(after.left - before.left)).toBeLessThanOrEqual(1);
 });

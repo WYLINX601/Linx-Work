@@ -20,6 +20,27 @@
   margin-inline: auto;
 }
 
+.linx-doc-surface .linx-md-doc-header {
+  padding-inline: calc(var(--doc-font-size) * 1.5);
+  padding-top: calc(var(--doc-font-size) * 0.5);
+}
+
+.linx-doc-surface .linx-md-doc-header[data-wide-top-offset="true"] {
+  padding-top: calc(var(--doc-font-size) * 1.75);
+}
+
+.linx-doc-surface .linx-md-doc-title {
+  margin: 0;
+  color: var(--foreground);
+  font-size: calc(
+    var(--doc-font-size) * var(--doc-scale) * var(--doc-scale) * var(--doc-scale) * 1.05
+  );
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
 .linx-doc-surface .linx-md-editor {
   min-height: 100%;
   padding: calc(var(--doc-font-size) * 2) calc(var(--doc-font-size) * 1.5)
@@ -29,6 +50,10 @@
   line-height: var(--doc-line-height);
   outline: none;
   overflow-wrap: anywhere;
+}
+
+.linx-doc-surface .linx-md-page[data-has-doc-header="true"] .linx-md-editor {
+  padding-top: calc(var(--doc-font-size) * 0.85);
 }
 
 .linx-doc-surface .linx-md-editor > * + * {
