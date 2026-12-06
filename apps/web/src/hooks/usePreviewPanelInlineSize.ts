@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { type ResizableWidthHandlers, useResizableWidth } from "./useResizableWidth";
 import { observeResize } from "../lib/observeResize";
@@ -29,6 +29,7 @@ export function usePreviewPanelInlineSize(
 ): PreviewPanelInlineSize {
   const enabled = options.enabled ?? true;
   const container = options.container;
+  const hostRef = useRef<HTMLElement | null>(null);
   const [maxWidth, setMaxWidth] = useState(() =>
     getPreviewPanelMaxWidth(typeof window === "undefined" ? 1280 : window.innerWidth),
   );
@@ -38,10 +39,12 @@ export function usePreviewPanelInlineSize(
     minWidth: PREVIEW_PANEL_MIN_WIDTH,
     maxWidth,
     edge: "left",
+    resolveHost: (event) => hostRef.current ?? event.currentTarget.parentElement,
     onLiveResize: options.onLiveResize,
     onDragStateChange: options.onDragStateChange,
   });
   const observeRow = (host: HTMLElement) => {
+    hostRef.current = host;
     const row = container ?? (enabled ? host.parentElement : null) ?? null;
     // Ref callbacks run before paint, so the width is clamped without an over-wide
     // flash on mount. Only the derived cap is stored: the row resizes every frame
@@ -61,6 +64,7 @@ export function usePreviewPanelInlineSize(
     window.addEventListener("resize", onResize);
     const stopObserving = row ? observeResize(row, measure) : undefined;
     return () => {
+      if (hostRef.current === host) hostRef.current = null;
       window.removeEventListener("resize", onResize);
       if (frame !== 0) window.cancelAnimationFrame(frame);
       stopObserving?.();

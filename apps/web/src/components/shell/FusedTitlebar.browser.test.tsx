@@ -964,4 +964,79 @@ describe("Fused titlebar portal slot", () => {
       expect(getAppRegion(controlsSlot)).not.toBe("no-drag");
     }
   });
+
+  it("resizes the workspace panel directly from the titlebar split divider", async () => {
+    const thread = threadWithHistory("fused-tb-divider-drag", 2);
+    const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+    await page.viewport(1400, 900);
+    using _env = installFakeEnvironment([thread]);
+    using _client = setupClientDefaults();
+    useRightPanelStore.getState().open(ref, "files");
+
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+
+    await expect
+      .element(screen.getByRole("textbox", { name: `Message ${thread.title}`, exact: true }))
+      .toBeVisible();
+    await vi.waitFor(() => {
+      expectDividerAlignedWithPanel(1);
+    });
+
+    const divider = document.querySelector<HTMLElement>('[data-slot="titlebar-split-divider"]');
+    const panel = document.querySelector<HTMLElement>('[data-preview-panel-mode="inline"]');
+    expect(divider).not.toBeNull();
+    expect(panel).not.toBeNull();
+    expect(divider!.getAttribute("role")).toBe("separator");
+    expect(divider!.getAttribute("aria-orientation")).toBe("vertical");
+    expect(divider!.className).toContain("[-webkit-app-region:no-drag]");
+
+    using _capture = vi
+      .spyOn(HTMLElement.prototype, "setPointerCapture")
+      .mockImplementation(() => {});
+    const initialPanelLeft = panel!.getBoundingClientRect().left;
+    const startX = divider!.getBoundingClientRect().left;
+
+    divider!.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 11,
+        clientX: startX,
+      }),
+    );
+    divider!.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 11,
+        clientX: startX - 100,
+      }),
+    );
+
+    await vi.waitFor(() => {
+      const currentLeft = panel!.getBoundingClientRect().left;
+      expect(currentLeft).toBeLessThan(initialPanelLeft - 50);
+      expectDividerAlignedWithPanel(1);
+    });
+
+    divider!.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 11,
+        clientX: startX - 100,
+      }),
+    );
+    await vi.waitFor(() => {
+      expectDividerAlignedWithPanel(1);
+      expect(panel!.getBoundingClientRect().left).toBeLessThan(initialPanelLeft - 50);
+    });
+  });
 });

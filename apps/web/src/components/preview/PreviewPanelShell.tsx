@@ -258,6 +258,33 @@ function PreviewPanelShellFrame(
     suppressWidthTransition,
   ]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- delegates the active inline panel's resize handlers to the fused titlebar split divider
+  useLayoutEffect(() => {
+    if (!titlebarGeometry || !syncGeometry || !isInline || maximized || !open) return;
+    titlebarGeometry.setRightResizeHandlers(ownerId, {
+      onPointerDown: handlers.onPointerDown,
+      onPointerMove: handlers.onPointerMove,
+      onPointerUp: handlers.onPointerUp,
+      onPointerCancel: handlers.onPointerCancel,
+      onLostPointerCapture: handlers.onLostPointerCapture,
+    });
+    return () => {
+      titlebarGeometry.setRightResizeHandlers(ownerId, null);
+    };
+  }, [
+    titlebarGeometry,
+    syncGeometry,
+    isInline,
+    maximized,
+    open,
+    ownerId,
+    handlers.onPointerDown,
+    handlers.onPointerMove,
+    handlers.onPointerUp,
+    handlers.onPointerCancel,
+    handlers.onLostPointerCapture,
+  ]);
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases titlebar geometry ownership only when backgrounded, disabled, or unmounted
   useLayoutEffect(() => {
     if (!titlebarGeometry || !syncGeometry) return;

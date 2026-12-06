@@ -16,6 +16,9 @@ export interface UseResizableWidthOptions {
   readonly minWidth: number;
   readonly maxWidth: number;
   readonly edge: "left" | "right";
+  readonly resolveHost?:
+    | ((event: ReactPointerEvent<HTMLElement>) => HTMLElement | null)
+    | undefined;
   readonly onLiveResize?: ((nextWidth: number) => void) | undefined;
   readonly onDragStateChange?: ((dragging: boolean) => void) | undefined;
 }
@@ -35,8 +38,16 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   readonly setWidth: (width: number) => void;
   readonly handlers: ResizableWidthHandlers;
 } {
-  const { storageKey, defaultWidth, minWidth, maxWidth, edge, onLiveResize, onDragStateChange } =
-    options;
+  const {
+    storageKey,
+    defaultWidth,
+    minWidth,
+    maxWidth,
+    edge,
+    resolveHost,
+    onLiveResize,
+    onDragStateChange,
+  } = options;
 
   const clamp = (value: number): number => {
     if (!Number.isFinite(value)) return defaultWidth;
@@ -81,7 +92,7 @@ export function useResizableWidth(options: UseResizableWidthOptions): {
   };
 
   const drag = useResizeDrag<HTMLElement>((event) => {
-    const host = event.currentTarget.parentElement;
+    const host = resolveHost ? resolveHost(event) : event.currentTarget.parentElement;
     // Disable drag transitions through transition-property; the host renders transition-duration.
     host?.style.setProperty("transition-property", "none");
     notifyDragStateChange(true);

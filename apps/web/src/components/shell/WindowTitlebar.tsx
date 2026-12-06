@@ -139,10 +139,7 @@ export function WindowTitlebar({
           "relative z-10 flex h-full items-center [-webkit-app-region:initial]",
           trackMode === "maximized"
             ? "min-w-0 flex-1"
-            : cn(
-                "shrink-0",
-                trackMode === "open" ? "overflow-x-clip overflow-y-visible" : "overflow-hidden",
-              ),
+            : cn("shrink-0", trackMode === "open" ? "overflow-visible" : "overflow-hidden"),
         )}
         style={
           trackMode === "maximized"
@@ -156,18 +153,30 @@ export function WindowTitlebar({
         }
       >
         {trackMode === "open" ? (
-          <span
-            aria-hidden
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={gt("Resize workspace panel")}
             data-slot="titlebar-split-divider"
-            className="h-4.5 w-px shrink-0 bg-border/80 [[data-track-collapsed=true]_&]:hidden"
-          />
+            className="group relative z-20 flex h-full w-px shrink-0 cursor-col-resize touch-none select-none items-center justify-center [-webkit-app-region:no-drag] [[data-track-collapsed=true]_&]:hidden"
+            {...slotHost?.rightResizeHandlers}
+          >
+            <span
+              aria-hidden
+              className="absolute inset-y-0 -inset-x-[4.5px] [-webkit-app-region:no-drag]"
+            />
+            <span
+              aria-hidden
+              className="pointer-events-none h-4.5 w-px bg-border/80 transition-all duration-150 group-hover:h-full group-hover:bg-border group-active:h-full group-active:bg-primary/60 [[data-right-resizing=true]_&]:h-full [[data-right-resizing=true]_&]:bg-primary/60"
+            />
+          </div>
         ) : null}
         <div
           ref={titlebarVisible ? slotHost?.slotRefs.right : undefined}
           data-slot="titlebar-right-slot"
           data-workspace-area-proxy="panel"
           inert={isRightInert}
-          className="flex h-full min-w-0 flex-1 items-center [-webkit-app-region:initial]"
+          className="flex h-full min-w-0 flex-1 items-center overflow-x-clip overflow-y-visible [-webkit-app-region:initial]"
         />
       </div>
       <div

@@ -1,6 +1,8 @@
 import { createContext, type ReactNode, useContext, useLayoutEffect, useState } from "react";
+import type { ResizableWidthHandlers } from "~/hooks/useResizableWidth";
 
 export type TitlebarSlotName = "main" | "right" | "controls";
+export type TitlebarRightResizeHandlers = Omit<ResizableWidthHandlers, "ref">;
 
 export interface RightTrackGeometrySnapshot {
   readonly open: boolean;
@@ -12,6 +14,7 @@ export interface RightTrackGeometrySnapshot {
 export interface TitlebarGeometryBridge {
   setLiveRightWidth: (ownerId: string, widthPx: number) => void;
   setRightDragging: (ownerId: string, dragging: boolean) => void;
+  setRightResizeHandlers: (ownerId: string, handlers: TitlebarRightResizeHandlers | null) => void;
   syncRightTrackState: (ownerId: string, snapshot: RightTrackGeometrySnapshot | null) => void;
   getRightSlotElement: (ownerId?: string) => HTMLDivElement | null;
 }
@@ -48,6 +51,7 @@ export interface TitlebarSlotHostValue {
     readonly rightTrack: (node: HTMLDivElement | null) => () => void;
   };
   readonly trackView: TitlebarRightTrackView;
+  readonly rightResizeHandlers: TitlebarRightResizeHandlers;
   readonly getRightTrackElement: () => HTMLDivElement | null;
   readonly setControlsWidth: (widthPx: number) => void;
 }
@@ -106,7 +110,9 @@ function createTitlebarSlotHostState(setters: {
   let liveRightWidthPx = 0;
   const geometryOrder: string[] = [];
   const snapshotsByOwner = new Map<string, RightTrackGeometrySnapshot>();
+  const resizeHandlersByOwner = new Map<string, TitlebarRightResizeHandlers>();
   let draggingOwnerId: string | null = null;
+  let activeDividerDragOwnerId: string | null = null;
 
   const resolveActiveRightOwner = (): string | null => {
     const claimedRight = slotStacks.right.at(-1);
@@ -114,9 +120,19 @@ function createTitlebarSlotHostState(setters: {
     return geometryOrder.at(-1) ?? null;
   };
 
+  const syncDraggingAttribute = () => {
+    if (!rightTrackElement) return;
+    if (draggingOwnerId !== null) {
+      rightTrackElement.setAttribute("data-right-resizing", "true");
+    } else {
+      rightTrackElement.removeAttribute("data-right-resizing");
+    }
+  };
+
   const syncDraggingOwner = (activeOwnerId: string | null) => {
     if (draggingOwnerId !== null && draggingOwnerId !== activeOwnerId) {
       draggingOwnerId = null;
+      syncDraggingAttribute();
     }
   };
 
@@ -236,11 +252,23 @@ function createTitlebarSlotHostState(setters: {
       if (!dragging) {
         if (draggingOwnerId === ownerId) {
           draggingOwnerId = null;
+          syncDraggingAttribute();
         }
         return;
       }
       if (resolveActiveRightOwner() !== ownerId) return;
       draggingOwnerId = ownerId;
+      syncDraggingAttribute();
+    },
+    setRightResizeHandlers: (ownerId, handlers) => {
+      if (handlers === null) {
+        resizeHandlersByOwner.delete(ownerId);
+        if (activeDividerDragOwnerId === ownerId) {
+          activeDividerDragOwnerId = null;
+        }
+        return;
+      }
+      resizeHandlersByOwner.set(ownerId, handlers);
     },
     syncRightTrackState: (ownerId, snapshot) => {
       if (snapshot === null) {
@@ -314,6 +342,40 @@ function createTitlebarSlotHostState(setters: {
     },
   };
 
+  const rightResizeHandlers: TitlebarRightResizeHandlers = {
+    onPointerDown: (event) => {
+      const ownerId = resolveActiveRightOwner();
+      if (ownerId === null) return;
+      const handlers = resizeHandlersByOwner.get(ownerId);
+      if (!handlers) return;
+      activeDividerDragOwnerId = ownerId;
+      handlers.onPointerDown(event);
+    },
+    onPointerMove: (event) => {
+      const ownerId = activeDividerDragOwnerId ?? resolveActiveRightOwner();
+      if (ownerId === null) return;
+      resizeHandlersByOwner.get(ownerId)?.onPointerMove(event);
+    },
+    onPointerUp: (event) => {
+      const ownerId = activeDividerDragOwnerId ?? resolveActiveRightOwner();
+      activeDividerDragOwnerId = null;
+      if (ownerId === null) return;
+      resizeHandlersByOwner.get(ownerId)?.onPointerUp(event);
+    },
+    onPointerCancel: (event) => {
+      const ownerId = activeDividerDragOwnerId ?? resolveActiveRightOwner();
+      activeDividerDragOwnerId = null;
+      if (ownerId === null) return;
+      resizeHandlersByOwner.get(ownerId)?.onPointerCancel(event);
+    },
+    onLostPointerCapture: (event) => {
+      const ownerId = activeDividerDragOwnerId ?? resolveActiveRightOwner();
+      activeDividerDragOwnerId = null;
+      if (ownerId === null) return;
+      resizeHandlersByOwner.get(ownerId)?.onLostPointerCapture(event);
+    },
+  };
+
   const bridge = {
     claimSlot,
     geometry,
@@ -322,6 +384,7 @@ function createTitlebarSlotHostState(setters: {
   return {
     bridge,
     slotRefs,
+    rightResizeHandlers,
     getRightTrackElement: () => rightTrackElement,
     setControlsWidth,
   };
@@ -367,6 +430,7 @@ export function TitlebarSlotProvider({ children }: { readonly children: ReactNod
     mainAreaProxy,
     slotRefs: host.slotRefs,
     trackView,
+    rightResizeHandlers: host.rightResizeHandlers,
     getRightTrackElement: host.getRightTrackElement,
     setControlsWidth: host.setControlsWidth,
   };
