@@ -1,28 +1,18 @@
 // @effect-diagnostics nodeBuiltinImport:off - canonical assembly hashing uses SHA-256 synchronously.
 import * as NodeCrypto from "node:crypto";
 
-import { type LinxSkillAssembly, LinxSkillRef } from "@t3tools/contracts";
+import {
+  type LinxSkillAssembly,
+  LinxSkillRef,
+  LinxSkillResolutionDetail,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 export class LinxSkillResolutionError extends Schema.TaggedError<
   LinxSkillResolutionError,
   { readonly brand: unique symbol }
->()("LinxSkillResolutionError", {
-  reason: Schema.Literals([
-    "missing",
-    "archived",
-    "integrity",
-    "cycle",
-    "conflict",
-    "limit",
-    "invalid-ref",
-  ]),
-  path: Schema.Array(LinxSkillRef),
-  rootIndex: Schema.optionalKey(Schema.Int),
-  conflictingPath: Schema.optionalKey(Schema.Array(LinxSkillRef)),
-  limit: Schema.optionalKey(Schema.Literals(["depth", "nodes", "edges"])),
-}) {
+>()("LinxSkillResolutionError", LinxSkillResolutionDetail.fields) {
   override get message(): string {
     return `Skill assembly resolution failed (${this.limit ?? this.reason}).`;
   }
@@ -62,6 +52,9 @@ export const canonicalSkillRefs = (refs: ReadonlyArray<LinxSkillRef>) =>
     ).values(),
   ].sort(compareRefs);
 
+export const skillAssemblyHash = (assemblyJson: string): string =>
+  NodeCrypto.createHash("sha256").update("linx-assembly/2\0").update(assemblyJson).digest("hex");
+
 const assemble = (
   roots: ReadonlyArray<LinxSkillRef>,
   nodes: ReadonlyArray<LinxSkillRef>,
@@ -79,10 +72,7 @@ const assemble = (
     nodes,
     edges,
     assemblyJson,
-    assemblyHash: NodeCrypto.createHash("sha256")
-      .update("linx-assembly/2\0")
-      .update(assemblyJson)
-      .digest("hex"),
+    assemblyHash: skillAssemblyHash(assemblyJson),
   };
 };
 

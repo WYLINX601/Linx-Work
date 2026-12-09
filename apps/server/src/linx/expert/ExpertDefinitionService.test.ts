@@ -4,6 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { LinxSkillRef } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -208,6 +209,170 @@ it.effect("rejects v2 skills in a legacy expert selection before saving", () => 
     }),
   );
 });
+
+it.effect(
+  "previews Skill closure changes and freezes only the approved assembly atomically",
+  () => {
+    const directory = makeTempDir();
+    return withServices(directory, () =>
+      Effect.gen(function* () {
+        const skills = yield* SkillPackageService;
+        const definitions = yield* ExpertDefinitionService;
+        const snapshots = yield* ExpertSnapshotService;
+        const sql = yield* LinxSqlClient;
+        const register = Effect.fnUntraced(function* (
+          name: string,
+          category: "meta" | "professional",
+          version: string,
+          dependencies: ReadonlyArray<LinxSkillRef> = [],
+        ) {
+          const root = NodePath.join(directory, name);
+          NodeFS.mkdirSync(root, { recursive: true });
+          NodeFS.writeFileSync(
+            NodePath.join(root, "linx-skill.json"),
+            JSON.stringify({
+              schemaVersion: 2,
+              name,
+              version,
+              category,
+              entry: "SKILL.md",
+              dependencies,
+            }),
+          );
+          NodeFS.writeFileSync(
+            NodePath.join(root, "SKILL.md"),
+            `---\nname: ${name}\ndescription: Test skill.\n---\n`,
+          );
+          const { importedRef } = yield* skills.importDirectory(root);
+          assert.isDefined(importedRef);
+          return importedRef;
+        });
+        const meta = yield* register("meta-helper", "meta", "1");
+        const directMeta = yield* register("direct-meta", "meta", "1");
+        const removed = yield* register("removed", "professional", "1");
+        const old = yield* register("reviewer", "professional", "1", [meta, removed]);
+        const preview = yield* definitions.previewSkills({ skillRoots: [old, directMeta] });
+        assert.sameDeepMembers([...preview.indirect], [meta, removed]);
+        assert.deepEqual(preview.transitiveMeta, [meta]);
+        const overlapping = yield* definitions.previewSkills({
+          skillRoots: [old, directMeta, meta],
+        });
+        assert.deepEqual(overlapping.indirect, [removed]);
+        assert.deepEqual(overlapping.transitiveMeta, [meta]);
+        assert.sameDeepMembers(
+          [...preview.assembly.edges],
+          [
+            [old, meta],
+            [old, removed],
+          ],
+        );
+        assert.deepEqual(yield* sql`SELECT assembly_hash FROM skill_assembly_locks`, []);
+        assert.deepEqual(yield* definitions.list(), []);
+
+        const first = yield* definitions.publishSkills({
+          ...baseInput,
+          skillRoots: [old, directMeta],
+          approvedAssemblyHash: preview.assembly.assemblyHash,
+        });
+        assert.equal(first.assemblyHash, preview.assembly.assemblyHash);
+        const initialLock =
+          yield* sql`SELECT assembly_hash, assembly_json FROM skill_assembly_locks`;
+        assert.deepEqual(initialLock, [
+          {
+            assembly_hash: preview.assembly.assemblyHash,
+            assembly_json: preview.assembly.assemblyJson,
+          },
+        ]);
+        const added = yield* register("added", "professional", "1");
+        const newer = yield* register("reviewer", "professional", "2", [meta, added]);
+
+        const update = {
+          ...baseInput,
+          expertId: first.expertId,
+          expectedRevision: first.currentRevision,
+          skillRoots: [newer],
+        };
+        const stale = yield* Effect.flip(
+          definitions.publishSkills({
+            ...update,
+            approvedAssemblyHash: preview.assembly.assemblyHash,
+          }),
+        );
+        assert.equal(stale._tag, "LinxExpertSkillApprovalError");
+        if (stale._tag !== "LinxExpertSkillApprovalError")
+          throw new Error("Missing updated preview");
+        assert.deepEqual(stale.preview.diff.added, [added]);
+        assert.sameDeepMembers([...stale.preview.diff.removed], [directMeta, removed]);
+        assert.deepEqual(stale.preview.diff.changed, [{ before: old, after: newer }]);
+
+        yield* sql`
+        CREATE TRIGGER reject_expert_test_revision BEFORE INSERT ON expert_revisions
+        WHEN NEW.revision = 2 BEGIN SELECT RAISE(ABORT, 'test rollback'); END
+      `;
+        const approved = { ...update, approvedAssemblyHash: stale.preview.assembly.assemblyHash };
+        yield* Effect.flip(definitions.publishSkills(approved));
+        assert.deepEqual(yield* definitions.get(first.expertId), first);
+        assert.deepEqual(
+          yield* sql`SELECT assembly_hash, assembly_json FROM skill_assembly_locks`,
+          initialLock,
+        );
+        assert.isNull(yield* snapshots.getByRevision(first.expertId, 2));
+        yield* sql`DROP TRIGGER reject_expert_test_revision`;
+
+        const publications = yield* Effect.all(
+          [
+            Effect.result(definitions.publishSkills(approved)),
+            Effect.result(definitions.publishSkills(approved)),
+          ],
+          { concurrency: 2 },
+        );
+        const accepted = publications.filter((result) => result._tag === "Success");
+        const [rejected] = publications.filter((result) => result._tag === "Failure");
+        assert.lengthOf(accepted, 1);
+        assert.equal(rejected?.failure._tag, "LinxExpertSkillApprovalError");
+        if (rejected?.failure._tag === "LinxExpertSkillApprovalError") {
+          assert.equal(rejected.failure.preview.baseRevision, 2);
+          assert.deepEqual(rejected.failure.preview.diff, { added: [], removed: [], changed: [] });
+        }
+        const next = yield* definitions.get(first.expertId);
+        assert.isNotNull(next);
+        assert.equal(next.currentRevision, 2);
+        assert.equal(next.assemblyHash, approved.approvedAssemblyHash);
+        assert.equal(
+          (yield* snapshots.getById(first.snapshotId))?.assemblyHash,
+          first.assemblyHash,
+        );
+        const legacyWrite = yield* Effect.flip(
+          definitions.save({
+            ...baseInput,
+            expertId: first.expertId,
+            expectedRevision: 2,
+          }),
+        );
+        assert.equal(legacyWrite._tag, "LinxSkillInputError");
+        yield* Effect.flip(
+          snapshots.create({
+            ...baseInput,
+            expertId: first.expertId,
+            revision: 3,
+            connectionRevisions: {},
+          }),
+        );
+        assert.isNull(yield* snapshots.getByRevision(first.expertId, 3));
+
+        yield* skills.archive(meta.packageId, meta.revision, 2);
+        const blocked = yield* Effect.flip(
+          definitions.publishSkills({
+            ...approved,
+            expectedRevision: 2,
+          }),
+        );
+        assert.deepInclude(blocked, { reason: "archived", path: [newer, meta] });
+        assert.deepEqual(yield* definitions.get(first.expertId), next);
+      }),
+    );
+  },
+);
 
 it.effect("stores references only when the resource hash resolves", () => {
   const directory = makeTempDir();

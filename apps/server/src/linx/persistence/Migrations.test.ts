@@ -26,6 +26,7 @@ it.effect("creates only Linx tables under the Linx migration ledger", () => {
     assert.include(names, "skill_packages");
     assert.include(names, "skill_package_revisions");
     assert.include(names, "skill_package_sources");
+    assert.include(names, "skill_assembly_locks");
     assert.include(names, "run_skill_assemblies");
     assert.include(names, "mcp_connections");
     assert.include(names, "mcp_connection_revisions");
@@ -53,7 +54,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 8);
+    assert.equal(rows[0]?.count, 9);
   }).pipe(Effect.provide(layer));
 });
 
@@ -128,7 +129,8 @@ it.effect("backfills every existing P1 snapshot as a readable definition revisio
     const revisions = yield* client<{
       readonly revision: number;
       readonly snapshot_id: string;
-    }>`SELECT revision, snapshot_id FROM expert_revisions`;
-    assert.deepEqual(revisions, [{ revision: 3, snapshot_id: "snap-legacy" }]);
+      readonly assembly_hash: string | null;
+    }>`SELECT revision, snapshot_id, assembly_hash FROM expert_revisions`;
+    assert.deepEqual(revisions, [{ revision: 3, snapshot_id: "snap-legacy", assembly_hash: null }]);
   }).pipe(Effect.provide(layer));
 });

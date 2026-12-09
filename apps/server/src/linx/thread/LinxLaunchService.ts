@@ -101,6 +101,11 @@ export const layer = Layer.effect(
           failure("snapshot_missing", "The expert snapshot does not exist."),
         );
       }
+      if (snapshot.assemblyHash !== undefined) {
+        return yield* Effect.fail(
+          failure("unsupported", "This Expert requires the Skill assembly runtime."),
+        );
+      }
       yield* definitions
         .assertSelectable(snapshot.expertId)
         .pipe(

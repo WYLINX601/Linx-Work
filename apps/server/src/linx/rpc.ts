@@ -4,6 +4,7 @@ import {
   ProjectId,
   WS_METHODS,
   type LinxFailure,
+  type LinxExpertSkillFailure,
   type LinxWorkspaceImportAttachmentFailure,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -42,6 +43,8 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
       return failure("idempotency_conflict", "This expert revision already has different content.");
     case "LinxSnapshotIntegrityError":
       return failure("snapshot_integrity", "A Linx snapshot failed its integrity check.");
+    case "LinxSkillInputError":
+      return failure("invalid_request", "This Expert requires an approved Skill assembly.");
     case "LinxSkillIntegrityError":
       return failure(
         "invalid_request",
@@ -79,6 +82,40 @@ const mapSkillRegistrationError = (
         code,
         `Skill package ${JSON.stringify(error.id)} failed validation (${error.category}).`,
       );
+    }
+    default:
+      return mapError(error);
+  }
+};
+
+const mapExpertSkillError = (
+  error: Effect.Error<
+    ReturnType<ExpertDefinitionService["Service"]["publishSkills" | "previewSkills"]>
+  >,
+): LinxExpertSkillFailure => {
+  switch (error._tag) {
+    case "LinxExpertSkillApprovalError":
+      return { ...failure("revision_conflict", error.message), preview: error.preview };
+    case "LinxSkillInputError":
+      return failure("invalid_request", error.message);
+    case "LinxSkillResolutionError": {
+      const { reason, path, conflictingPath, limit, rootIndex } = error;
+      const code =
+        reason === "limit"
+          ? "limit_exceeded"
+          : reason === "invalid-ref"
+            ? "invalid_request"
+            : "dependency_missing";
+      return {
+        ...failure(code, error.message),
+        resolution: {
+          reason,
+          path,
+          ...(conflictingPath === undefined ? {} : { conflictingPath }),
+          ...(limit === undefined ? {} : { limit }),
+          ...(rootIndex === undefined ? {} : { rootIndex }),
+        },
+      };
     }
     default:
       return mapError(error);
@@ -169,6 +206,10 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxExpertsListDefinitions]: () => mapped(definitions.list()),
       [WS_METHODS.linxExpertsGetDefinition]: ({ expertId }) => mapped(definitions.get(expertId)),
       [WS_METHODS.linxExpertsSave]: (input) => mapped(definitions.save(input)),
+      [WS_METHODS.linxExpertsPreviewSkills]: (input) =>
+        definitions.previewSkills(input).pipe(Effect.mapError(mapExpertSkillError)),
+      [WS_METHODS.linxExpertsPublishSkills]: (input) =>
+        definitions.publishSkills(input).pipe(Effect.mapError(mapExpertSkillError)),
       [WS_METHODS.linxExpertsArchive]: ({ expertId, expectedRevision }) =>
         mapped(definitions.archive(expertId, expectedRevision)),
       [WS_METHODS.linxAvatarsUpload]: Effect.fn("LinxRpc.uploadAvatar")(function* ({ base64 }) {

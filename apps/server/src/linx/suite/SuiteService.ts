@@ -268,11 +268,12 @@ export const layer = Layer.effect(
       member: LinxSuiteMemberInput,
     ) {
       const snapshot = yield* snapshots.getByRevision(member.expertId, member.revision);
-      if (snapshot === null) {
+      if (snapshot === null || snapshot.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${member.expertId}@${member.revision}`,
-          category: "member-snapshot-missing",
+          category:
+            snapshot === null ? "member-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       return {
@@ -298,11 +299,11 @@ export const layer = Layer.effect(
         revision.lead_expert_id,
         revision.lead_expert_revision,
       );
-      if (lead === null) {
+      if (lead === null || lead.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${revision.lead_expert_id}@${revision.lead_expert_revision}`,
-          category: "lead-snapshot-missing",
+          category: lead === null ? "lead-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       const members: LinxSuiteMember[] = [];
@@ -329,20 +330,21 @@ export const layer = Layer.effect(
     const save = Effect.fn("SuiteService.save")(function* (input: LinxSaveSuiteInput) {
       yield* validateMembers(input.members);
       const lead = yield* snapshots.getByRevision(input.leadExpertId, input.leadExpertRevision);
-      if (lead === null) {
+      if (lead === null || lead.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${input.leadExpertId}@${input.leadExpertRevision}`,
-          category: "lead-snapshot-missing",
+          category: lead === null ? "lead-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       for (const member of input.members) {
         const resolved = yield* snapshots.getByRevision(member.expertId, member.revision);
-        if (resolved === null) {
+        if (resolved === null || resolved.assemblyHash !== undefined) {
           return yield* new LinxDependencyMissingError({
             entity: "expert",
             id: `${member.expertId}@${member.revision}`,
-            category: "member-snapshot-missing",
+            category:
+              resolved === null ? "member-snapshot-missing" : "skill-assembly-runtime-required",
           });
         }
       }
@@ -570,11 +572,11 @@ export const layer = Layer.effect(
         });
       }
       const lead = yield* snapshots.getByRevision(row.lead_expert_id, row.lead_expert_revision);
-      if (lead === null) {
+      if (lead === null || lead.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${row.lead_expert_id}@${row.lead_expert_revision}`,
-          category: "lead-snapshot-missing",
+          category: lead === null ? "lead-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       const members: LinxSuiteSnapshotMember[] = [];

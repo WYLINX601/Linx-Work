@@ -10,7 +10,10 @@ import * as Layer from "effect/Layer";
 
 import type { LinxFailure, LinxLaunchThreadInput } from "@t3tools/contracts";
 
-import { layer as definitionLayer } from "../expert/ExpertDefinitionService.ts";
+import {
+  ExpertDefinitionService,
+  layer as definitionLayer,
+} from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
@@ -107,6 +110,58 @@ it.effect("persists the binding before calling the launcher and is idempotent", 
     assert.equal(first.threadId, second.threadId);
     assert.isFalse(first.resumed);
     assert.isTrue(second.resumed);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("launches old snapshots and rejects frozen assemblies before binding", () => {
+  let calls = 0;
+  const layer = stack(() =>
+    Effect.sync(() => {
+      calls++;
+      return { resumed: false, runId: null };
+    }),
+  );
+  return Effect.gen(function* () {
+    yield* runLinxMigrations;
+    const definitions = yield* ExpertDefinitionService;
+    const launches = yield* LinxLaunchService;
+    const config = {
+      title: "Reviewer",
+      persona: "Review carefully.",
+      references: [],
+      mcpGrants: [],
+    };
+    const old = yield* definitions.save({ ...config, skillSelection: [] });
+    const snapshots = yield* ExpertSnapshotService;
+    yield* snapshots.create({
+      ...config,
+      expertId: old.expertId,
+      revision: 2,
+      skillSelection: [],
+      connectionRevisions: {},
+    });
+    const draft = { expertId: old.expertId, skillRoots: [] };
+    const preview = yield* definitions.previewSkills(draft);
+    const current = yield* definitions.publishSkills({
+      ...config,
+      ...draft,
+      expectedRevision: old.currentRevision,
+      approvedAssemblyHash: preview.assembly.assemblyHash,
+    });
+
+    assert.equal(current.currentRevision, 3);
+    assert.equal((yield* snapshots.listLatest())[0]?.snapshotId, current.snapshotId);
+
+    const denied = yield* Effect.flip(
+      launches.launch({
+        ...input("frozen"),
+        snapshotId: current.snapshotId,
+      }),
+    );
+    assert.equal(denied.code, "unsupported");
+    assert.equal(calls, 0);
+    yield* launches.launch({ ...input("legacy"), snapshotId: old.snapshotId });
+    assert.equal(calls, 1);
   }).pipe(Effect.provide(layer));
 });
 

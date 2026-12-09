@@ -101,6 +101,13 @@ export const LinxCreateSnapshotInput = Schema.Struct({
 });
 export type LinxCreateSnapshotInput = typeof LinxCreateSnapshotInput.Type;
 
+export const LinxSkillRef = Schema.Struct({
+  packageId: Schema.String.check(Schema.isPattern(/^skill_[0-9a-f]{24}$/), Schema.isMaxLength(30)),
+  revision: Schema.Int.check(Schema.isGreaterThan(0)),
+  contentHash: Sha256Hex.check(Schema.isMaxLength(64)),
+});
+export type LinxSkillRef = typeof LinxSkillRef.Type;
+
 export const LinxExpertSnapshot = Schema.Struct({
   snapshotId: TrimmedNonEmptyString,
   expertId: TrimmedNonEmptyString,
@@ -110,6 +117,8 @@ export const LinxExpertSnapshot = Schema.Struct({
   skillSelection: Schema.Array(LinxSnapshotSkillSelection),
   mcpGrants: Schema.Array(LinxSnapshotMcpGrant),
   connectionRevisions: Schema.Record(TrimmedNonEmptyString, NonNegativeInt),
+  assemblyHash: Schema.optionalKey(Sha256Hex),
+  skillRoots: Schema.optionalKey(Schema.Array(LinxSkillRef)),
   contentHash: Sha256Hex,
   createdAt: TrimmedNonEmptyString,
 });
@@ -144,6 +153,8 @@ export const LinxExpertDefinition = Schema.Struct({
   references: Schema.Array(LinxSnapshotReference),
   skillSelection: Schema.Array(LinxSnapshotSkillSelection),
   mcpGrants: Schema.Array(LinxSnapshotMcpGrant),
+  assemblyHash: Schema.optionalKey(Sha256Hex),
+  skillRoots: Schema.optionalKey(Schema.Array(LinxSkillRef)),
   createdAt: TrimmedNonEmptyString,
 });
 export type LinxExpertDefinition = typeof LinxExpertDefinition.Type;
@@ -174,13 +185,6 @@ export const LinxSkillCategory = Schema.Literals([
 ]);
 export type LinxSkillCategory = typeof LinxSkillCategory.Type;
 
-export const LinxSkillRef = Schema.Struct({
-  packageId: Schema.String.check(Schema.isPattern(/^skill_[0-9a-f]{24}$/), Schema.isMaxLength(30)),
-  revision: Schema.Int.check(Schema.isGreaterThan(0)),
-  contentHash: Sha256Hex.check(Schema.isMaxLength(64)),
-});
-export type LinxSkillRef = typeof LinxSkillRef.Type;
-
 export const LinxSkillAssembly = Schema.Struct({
   schemaVersion: Schema.Literal(2),
   roots: Schema.Array(LinxSkillRef),
@@ -190,6 +194,49 @@ export const LinxSkillAssembly = Schema.Struct({
   assemblyJson: Schema.String,
 });
 export type LinxSkillAssembly = typeof LinxSkillAssembly.Type;
+
+export const LinxPreviewExpertSkillsInput = Schema.Struct({
+  expertId: Schema.optionalKey(TrimmedNonEmptyString),
+  skillRoots: Schema.Array(LinxSkillRef),
+});
+export type LinxPreviewExpertSkillsInput = typeof LinxPreviewExpertSkillsInput.Type;
+
+const { skillSelection: _skillSelection, ...expertPublishFields } = LinxSaveExpertInput.fields;
+export const LinxPublishExpertSkillsInput = Schema.Struct({
+  ...expertPublishFields,
+  skillRoots: LinxPreviewExpertSkillsInput.fields.skillRoots,
+  approvedAssemblyHash: Sha256Hex,
+});
+export type LinxPublishExpertSkillsInput = typeof LinxPublishExpertSkillsInput.Type;
+
+export const LinxExpertSkillPreview = Schema.Struct({
+  assembly: LinxSkillAssembly,
+  indirect: Schema.Array(LinxSkillRef),
+  transitiveMeta: Schema.Array(LinxSkillRef),
+  diff: Schema.Struct({
+    added: Schema.Array(LinxSkillRef),
+    removed: Schema.Array(LinxSkillRef),
+    changed: Schema.Array(Schema.Struct({ before: LinxSkillRef, after: LinxSkillRef })),
+  }),
+  baseRevision: Schema.NullOr(NonNegativeInt),
+});
+export type LinxExpertSkillPreview = typeof LinxExpertSkillPreview.Type;
+
+export const LinxSkillResolutionDetail = Schema.Struct({
+  reason: Schema.Literals([
+    "missing",
+    "archived",
+    "integrity",
+    "cycle",
+    "conflict",
+    "limit",
+    "invalid-ref",
+  ]),
+  path: Schema.Array(LinxSkillRef),
+  rootIndex: Schema.optionalKey(Schema.Int),
+  conflictingPath: Schema.optionalKey(Schema.Array(LinxSkillRef)),
+  limit: Schema.optionalKey(Schema.Literals(["depth", "nodes", "edges"])),
+});
 
 const SkillVersion = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
 
@@ -529,3 +576,10 @@ export const LinxFailure = Schema.Struct({
   threadId: Schema.optionalKey(ThreadId),
 });
 export type LinxFailure = typeof LinxFailure.Type;
+
+export const LinxExpertSkillFailure = Schema.Struct({
+  ...LinxFailure.fields,
+  preview: Schema.optionalKey(LinxExpertSkillPreview),
+  resolution: Schema.optionalKey(LinxSkillResolutionDetail),
+});
+export type LinxExpertSkillFailure = typeof LinxExpertSkillFailure.Type;

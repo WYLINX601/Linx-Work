@@ -6,7 +6,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as SqlError from "effect/sql/SqlError";
-import type { LinxExpertSummary } from "@t3tools/contracts";
+import type { LinxExpertSummary, LinxSkillRef } from "@t3tools/contracts";
 
 import {
   LinxSnapshotConflictError,
@@ -40,6 +40,8 @@ export interface LinxExpertSnapshotContent {
   readonly skillSelection: ReadonlyArray<LinxSnapshotSkillSelection>;
   readonly mcpGrants: ReadonlyArray<LinxSnapshotMcpGrant>;
   readonly connectionRevisions: Readonly<Record<string, number>>;
+  readonly assemblyHash?: string;
+  readonly skillRoots?: ReadonlyArray<LinxSkillRef>;
 }
 
 export interface LinxCreateExpertSnapshotInput extends LinxExpertSnapshotContent {
@@ -84,6 +86,8 @@ const normalizedContent = (input: LinxExpertSnapshotContent): LinxExpertSnapshot
       tools: [...grant.tools].sort(),
     }))
     .sort((left, right) => left.connectionId.localeCompare(right.connectionId)),
+  ...(input.assemblyHash === undefined ? {} : { assemblyHash: input.assemblyHash }),
+  ...(input.skillRoots === undefined ? {} : { skillRoots: input.skillRoots }),
   connectionRevisions: Object.fromEntries(
     Object.entries(input.connectionRevisions).sort(([left], [right]) => left.localeCompare(right)),
   ),
@@ -183,8 +187,11 @@ export const layer = Layer.effect(
       const inserted = yield* sql`
         INSERT INTO expert_snapshots
           (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
-        VALUES
-          (${snapshotId}, ${input.expertId}, ${input.revision}, ${contentJson}, ${contentHash}, ${createdAt})
+        SELECT ${snapshotId}, ${input.expertId}, ${input.revision}, ${contentJson}, ${contentHash}, ${createdAt}
+        WHERE ${input.assemblyHash !== undefined ? 1 : 0} = 1 OR NOT EXISTS (
+          SELECT 1 FROM expert_revisions
+          WHERE expert_id = ${input.expertId} AND assembly_hash IS NOT NULL
+        )
         ON CONFLICT DO NOTHING
         RETURNING snapshot_id, expert_id, revision, content_json, content_hash, created_at
       `.pipe(

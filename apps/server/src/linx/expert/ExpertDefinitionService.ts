@@ -1,20 +1,32 @@
 // @effect-diagnostics nodeBuiltinImport:off - definition ids use node:crypto.
 import * as NodeCrypto from "node:crypto";
 
+import { readOnly } from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { LinxExpertSkillPreview as LinxExpertSkillPreviewSchema } from "@t3tools/contracts";
 import type * as PlatformError from "effect/PlatformError";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type {
   LinxExpertDefinition,
   LinxExpertDefinitionSummary,
+  LinxExpertSkillPreview,
   LinxIdentityIcon,
   LinxSaveExpertInput,
+  LinxPreviewExpertSkillsInput,
+  LinxPublishExpertSkillsInput,
+  LinxSkillRef,
 } from "@t3tools/contracts";
 
+import {
+  freezeExpertAssembly,
+  previewExpertSkills,
+  readExpertAssemblyNodes,
+} from "./ExpertSkillAssembly.ts";
 import { ExpertSnapshotService, type LinxExpertSnapshot } from "./ExpertSnapshotService.ts";
 import {
   LinxDefinitionArchivedError,
@@ -23,6 +35,7 @@ import {
   LinxResourcePathError,
   LinxRevisionConflictError,
   LinxSkillIntegrityError,
+  LinxSkillInputError,
   LinxSnapshotConflictError,
   LinxSnapshotIntegrityError,
   LinxStorageError,
@@ -34,6 +47,7 @@ import {
 } from "../persistence/IdentityIcon.ts";
 import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import type { LinxSkillResolutionError } from "../skill/SkillDependencyResolver.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 
 interface DefinitionRow {
@@ -50,6 +64,7 @@ interface RevisionRow {
   readonly expert_id: string;
   readonly revision: number;
   readonly snapshot_id: string;
+  readonly assembly_hash: string | null;
   readonly created_at: string;
 }
 
@@ -100,25 +115,44 @@ const contentFromInput = Effect.fn("ExpertDefinitionService.contentFromInput")(f
   };
 });
 
+export class LinxExpertSkillApprovalError extends Schema.TaggedError<
+  LinxExpertSkillApprovalError,
+  { readonly brand: unique symbol }
+>()("LinxExpertSkillApprovalError", { preview: LinxExpertSkillPreviewSchema }) {
+  override get message(): string {
+    return "The Expert revision or Skill assembly has changed. Review the updated preview before publishing.";
+  }
+}
+
+type ExpertSkillPreviewError =
+  | LinxDefinitionArchivedError
+  | LinxDefinitionMissingError
+  | LinxSkillIntegrityError
+  | LinxSkillResolutionError
+  | LinxSnapshotIntegrityError
+  | LinxStorageError
+  | SqlError.SqlError;
+
+type ExpertSaveResult = Effect.Effect<
+  LinxExpertDefinition,
+  | ExpertSkillPreviewError
+  | LinxDependencyMissingError
+  | LinxRevisionConflictError
+  | LinxSkillInputError
+  | LinxExpertSkillApprovalError
+  | LinxSnapshotConflictError
+  | LinxResourcePathError
+  | PlatformError.PlatformError
+>;
+
 export class ExpertDefinitionService extends Context.Service<
   ExpertDefinitionService,
   {
-    readonly save: (
-      input: LinxSaveExpertInput,
-    ) => Effect.Effect<
-      LinxExpertDefinition,
-      | LinxDefinitionArchivedError
-      | LinxDependencyMissingError
-      | LinxDefinitionMissingError
-      | LinxRevisionConflictError
-      | LinxSkillIntegrityError
-      | LinxSnapshotConflictError
-      | LinxSnapshotIntegrityError
-      | LinxResourcePathError
-      | LinxStorageError
-      | PlatformError.PlatformError
-      | SqlError.SqlError
-    >;
+    readonly save: (input: LinxSaveExpertInput) => ExpertSaveResult;
+    readonly previewSkills: (
+      input: LinxPreviewExpertSkillsInput,
+    ) => Effect.Effect<LinxExpertSkillPreview, ExpertSkillPreviewError>;
+    readonly publishSkills: (input: LinxPublishExpertSkillsInput) => ExpertSaveResult;
     readonly get: (
       expertId: string,
     ) => Effect.Effect<
@@ -172,6 +206,93 @@ export const layer = Layer.effect(
         SELECT expert_id, current_revision, title, archived_at, created_at, updated_at, icon_json
         FROM expert_definitions WHERE expert_id = ${expertId}
       `;
+
+    const selectCurrentRevision = Effect.fn("ExpertDefinitionService.selectCurrentRevision")(
+      function* (row: DefinitionRow) {
+        const [revision] = yield* sql<RevisionRow>`
+          SELECT expert_id, revision, snapshot_id, created_at, assembly_hash FROM expert_revisions
+          WHERE expert_id = ${row.expert_id} AND revision = ${row.current_revision}
+        `;
+        if (revision === undefined) {
+          return yield* new LinxStorageError({
+            operation: "query",
+            entity: "expert_revisions",
+            category: "current-revision-missing",
+          });
+        }
+        return revision;
+      },
+    );
+
+    const previewFor = Effect.fn("ExpertDefinitionService.previewFor")(function* (
+      roots: ReadonlyArray<LinxSkillRef>,
+      row?: DefinitionRow,
+    ) {
+      let previous: ReadonlyArray<LinxSkillRef> = [];
+      if (row !== undefined) {
+        const revision = yield* selectCurrentRevision(row);
+        const snapshot = yield* snapshots.getById(revision.snapshot_id);
+        if (snapshot === null || (snapshot.assemblyHash ?? null) !== revision.assembly_hash) {
+          return yield* new LinxSnapshotIntegrityError({ snapshotId: revision.snapshot_id });
+        }
+        previous =
+          revision.assembly_hash === null
+            ? snapshot.skillSelection
+            : yield* readExpertAssemblyNodes(sql, revision.assembly_hash);
+      }
+      return yield* previewExpertSkills(skills, roots, previous, row?.current_revision ?? null);
+    });
+
+    const previewSkills = Effect.fn("ExpertDefinitionService.previewSkills")(function* (
+      input: LinxPreviewExpertSkillsInput,
+    ) {
+      return yield* readOnly(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            if (input.expertId === undefined) return yield* previewFor(input.skillRoots);
+            const [row] = yield* selectDefinition(input.expertId);
+            if (row === undefined) {
+              return yield* new LinxDefinitionMissingError({
+                entity: "expert",
+                id: input.expertId,
+              });
+            }
+            if (row.archived_at !== null) {
+              return yield* new LinxDefinitionArchivedError({
+                entity: "expert",
+                id: input.expertId,
+              });
+            }
+            return yield* previewFor(input.skillRoots, row);
+          }),
+        ),
+      );
+    });
+
+    const freezeForSave = Effect.fn("ExpertDefinitionService.freezeForSave")(function* (
+      approval:
+        | Pick<LinxPublishExpertSkillsInput, "skillRoots" | "approvedAssemblyHash">
+        | undefined,
+      row?: DefinitionRow,
+    ) {
+      if (approval === undefined) {
+        if (row !== undefined && (yield* selectCurrentRevision(row)).assembly_hash !== null) {
+          return yield* new LinxSkillInputError({
+            location: "expert skillRoots",
+            reason: "This expert requires an approved Skill assembly.",
+          });
+        }
+        return {};
+      }
+
+      const preview = yield* previewFor(approval.skillRoots, row);
+      const assembly = preview.assembly;
+      if (assembly.assemblyHash !== approval.approvedAssemblyHash) {
+        return yield* new LinxExpertSkillApprovalError({ preview });
+      }
+      yield* freezeExpertAssembly(sql, assembly);
+      return { assemblyHash: assembly.assemblyHash, skillRoots: assembly.roots };
+    });
 
     const validateContent = Effect.fn("ExpertDefinitionService.validateContent")(function* (
       input: LinxSaveExpertInput,
@@ -228,6 +349,8 @@ export const layer = Layer.effect(
       persona: snapshot.persona,
       references: snapshot.references,
       skillSelection: snapshot.skillSelection,
+      ...(snapshot.assemblyHash === undefined ? {} : { assemblyHash: snapshot.assemblyHash }),
+      ...(snapshot.skillRoots === undefined ? {} : { skillRoots: snapshot.skillRoots }),
       mcpGrants: snapshot.mcpGrants,
       createdAt: row.created_at,
       icon: parseStoredIcon(row.icon_json),
@@ -236,18 +359,7 @@ export const layer = Layer.effect(
     const readDefinition = Effect.fn("ExpertDefinitionService.read")(function* (expertId: string) {
       const row = (yield* selectDefinition(expertId))[0];
       if (row === undefined) return null;
-      const revision = yield* sql<RevisionRow>`
-        SELECT expert_id, revision, snapshot_id, created_at FROM expert_revisions
-        WHERE expert_id = ${expertId} AND revision = ${row.current_revision}
-      `;
-      const current = revision[0];
-      if (current === undefined) {
-        return yield* new LinxStorageError({
-          operation: "query",
-          entity: "expert_revisions",
-          category: "current-revision-missing",
-        });
-      }
+      const current = yield* selectCurrentRevision(row);
       const snapshot = yield* snapshots.getById(current.snapshot_id);
       if (snapshot === null) {
         return yield* new LinxStorageError({
@@ -256,10 +368,16 @@ export const layer = Layer.effect(
           category: "snapshot-missing",
         });
       }
+      if ((snapshot.assemblyHash ?? null) !== current.assembly_hash) {
+        return yield* new LinxSnapshotIntegrityError({ snapshotId: current.snapshot_id });
+      }
       return definitionFrom(row, snapshot);
     });
 
-    const save = Effect.fn("ExpertDefinitionService.save")(function* (input: LinxSaveExpertInput) {
+    const save = Effect.fn("ExpertDefinitionService.save")(function* (
+      input: LinxSaveExpertInput,
+      approval?: Pick<LinxPublishExpertSkillsInput, "skillRoots" | "approvedAssemblyHash">,
+    ) {
       const title = input.title.trim();
       const content = yield* contentFromInput(input);
       yield* validateContent(input);
@@ -271,6 +389,7 @@ export const layer = Layer.effect(
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              const frozen = yield* freezeForSave(approval);
               const now = DateTime.formatIso(yield* DateTime.now);
               yield* sql`
                 INSERT INTO expert_definitions
@@ -280,12 +399,13 @@ export const layer = Layer.effect(
               `;
               const snapshot = yield* snapshots.create({
                 ...content,
+                ...frozen,
                 expertId,
                 revision: 1,
               });
               yield* sql`
-                INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at)
-                VALUES (${expertId}, 1, ${snapshot.snapshotId}, ${now})
+                INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at, assembly_hash)
+                VALUES (${expertId}, 1, ${snapshot.snapshotId}, ${now}, ${frozen.assemblyHash ?? null})
               `;
               const row = (yield* selectDefinition(expertId))[0];
               if (row === undefined) {
@@ -319,13 +439,25 @@ export const layer = Layer.effect(
               });
             }
             if (input.expectedRevision !== row.current_revision) {
+              if (approval !== undefined) {
+                const preview = yield* previewFor(approval.skillRoots, row);
+                return yield* new LinxExpertSkillApprovalError({ preview });
+              }
               return yield* new LinxRevisionConflictError({
                 entity: "expert",
                 expectedRevision: input.expectedRevision ?? row.current_revision,
                 actualRevision: row.current_revision,
               });
             }
-            const nextRevision = row.current_revision + 1;
+            const frozen = yield* freezeForSave(approval, row);
+            let nextRevision = row.current_revision + 1;
+            if (approval !== undefined) {
+              // Legacy snapshot creation could leave revisions ahead of the definition head.
+              const [latest] = yield* sql<{ readonly revision: number | null }>`
+                SELECT MAX(revision) AS revision FROM expert_snapshots WHERE expert_id = ${expertId}
+              `;
+              nextRevision = Math.max(row.current_revision, latest?.revision ?? 0) + 1;
+            }
             const now = DateTime.formatIso(yield* DateTime.now);
             // An absent icon keeps whatever the definition had; only an explicit null clears it.
             const iconJson =
@@ -341,12 +473,13 @@ export const layer = Layer.effect(
             }
             const snapshot = yield* snapshots.create({
               ...content,
+              ...frozen,
               expertId,
               revision: nextRevision,
             });
             yield* sql`
-              INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at)
-              VALUES (${expertId}, ${nextRevision}, ${snapshot.snapshotId}, ${now})
+              INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at, assembly_hash)
+              VALUES (${expertId}, ${nextRevision}, ${snapshot.snapshotId}, ${now}, ${frozen.assemblyHash ?? null})
             `;
             const updated = yield* sql<{ readonly revision: number }>`
               UPDATE expert_definitions
@@ -374,6 +507,18 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.mapError((cause) => (cause._tag === "SqlError" ? toError(cause) : cause)));
+    });
+
+    const publishSkills = Effect.fn("ExpertDefinitionService.publishSkills")(function* (
+      input: LinxPublishExpertSkillsInput,
+    ) {
+      if ((input.expertId === undefined) !== (input.expectedRevision === undefined)) {
+        return yield* new LinxSkillInputError({
+          location: "expert expectedRevision",
+          reason: "Updates require both expertId and expectedRevision",
+        });
+      }
+      return yield* save({ ...input, skillSelection: [] }, input);
     });
 
     const get = Effect.fn("ExpertDefinitionService.get")(function* (expertId: string) {
@@ -467,6 +612,8 @@ export const layer = Layer.effect(
 
     return ExpertDefinitionService.of({
       save,
+      previewSkills,
+      publishSkills,
       get,
       list,
       archive,

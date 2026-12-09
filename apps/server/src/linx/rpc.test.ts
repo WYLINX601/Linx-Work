@@ -3,6 +3,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
+  LinxExpertSkillFailure,
   LinxImportSkillInput,
   LinxSkillPackageDetail,
   LinxWsRpcGroup,
@@ -18,8 +19,8 @@ import * as RpcTest from "effect/rpc/RpcTest";
 
 import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
-import { ExpertDefinitionService } from "./expert/ExpertDefinitionService.ts";
-import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
+import { layer as expertDefinitions } from "./expert/ExpertDefinitionService.ts";
+import { layer as expertSnapshots } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
 import * as LinxResourceStore from "./persistence/LinxResourceStore.ts";
 import * as LinxSqlite from "./persistence/LinxSqlite.ts";
@@ -32,6 +33,7 @@ import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
 
 const decodeImport = Schema.decodeUnknownSync(LinxImportSkillInput);
+const encodeExpertSkillFailure = Schema.encodeSync(LinxExpertSkillFailure);
 const encodePackageDetail = Schema.encodeSync(LinxSkillPackageDetail);
 
 it.effect("enforces the approved preview hash through the registered Skill RPC handlers", () =>
@@ -55,11 +57,12 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
     const database = Layer.effectDiscard(runLinxMigrations).pipe(
       Layer.provideMerge(LinxSqlite.layer(":memory:")),
     );
+    const skills = SkillPackageService.layer.pipe(Layer.provide(resources));
     const services = Layer.mergeAll(
-      SkillPackageService.layer.pipe(Layer.provide(resources)),
+      expertDefinitions.pipe(Layer.provide(Layer.mergeAll(resources, skills, expertSnapshots))),
+      skills,
       resources,
-      Layer.mock(ExpertSnapshotService)({}),
-      Layer.mock(ExpertDefinitionService)({}),
+      expertSnapshots,
       Layer.mock(McpConnectionService)({}),
       Layer.mock(SuiteLaunchService)({}),
       Layer.mock(SuiteService)({}),
@@ -131,6 +134,32 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
         searched.map((entry) => entry.ref),
         [wire.importedRef],
       );
+      const draft = {
+        title: "Reviewer",
+        persona: "Review carefully.",
+        references: [],
+        mcpGrants: [],
+        skillRoots: [wire.importedRef],
+      };
+      const preview = yield* client[WS_METHODS.linxExpertsPreviewSkills]({
+        skillRoots: draft.skillRoots,
+      });
+      const request = { ...draft, approvedAssemblyHash: preview.assembly.assemblyHash };
+      const denied = yield* Effect.flip(reader[WS_METHODS.linxExpertsPublishSkills](request));
+      assert.propertyVal(denied, "_tag", "EnvironmentAuthorizationError");
+      const mismatch = yield* Effect.flip(
+        client[WS_METHODS.linxExpertsPublishSkills]({
+          ...request,
+          approvedAssemblyHash: "0".repeat(64),
+        }),
+      );
+      assert.propertyVal(mismatch, "code", "revision_conflict");
+      if (!("code" in mismatch)) throw new Error("Expected domain error");
+      assert.deepEqual(encodeExpertSkillFailure(mismatch).preview, preview);
+      const expert = yield* client[WS_METHODS.linxExpertsPublishSkills](request);
+      assert.equal(expert.assemblyHash, request.approvedAssemblyHash);
+      assert.deepEqual(expert.skillRoots, draft.skillRoots);
+
       const archive = { packageId: approved.packageId, expectedRevision: 2 };
       const legacyArchive = yield* Effect.flip(client[WS_METHODS.linxSkillsArchive](archive));
       assert.propertyVal(legacyArchive, "code", "invalid_request");
@@ -141,6 +170,18 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       assert.isTrue(archived.archived);
       assert.deepEqual(yield* reader[WS_METHODS.linxSkillsSearch]({}), []);
       const history = yield* reader[WS_METHODS.linxSkillsGetByRef](wire.importedRef);
+      const unavailable = yield* Effect.flip(
+        client[WS_METHODS.linxExpertsPublishSkills]({
+          ...request,
+          expertId: expert.expertId,
+          expectedRevision: expert.currentRevision,
+        }),
+      );
+      if (!("code" in unavailable)) throw new Error("Expected domain error");
+      assert.deepEqual(encodeExpertSkillFailure(unavailable).resolution, {
+        reason: "archived",
+        path: draft.skillRoots,
+      });
       assert.equal(history?.archived, true);
       assert.deepEqual(history?.ref, wire.importedRef);
     }).pipe(
