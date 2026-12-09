@@ -207,6 +207,8 @@ export const layer = LinxWsRpcGroup.toLayer(
             Effect.mapError((error) => failure(importFailureCode(error.failure), error.message)),
           ),
       [WS_METHODS.linxSkillsList]: () => mapped(skills.list()),
+      [WS_METHODS.linxSkillsSearch]: (input) => mapped(skills.search(input)),
+      [WS_METHODS.linxSkillsGetByRef]: (ref) => mapped(skills.getByRef(ref)),
       [WS_METHODS.linxSkillsGet]: ({ packageId, revision }) =>
         mapped(skills.get(packageId, revision)),
       [WS_METHODS.linxSkillsArchive]: ({ packageId, expectedRevision, schemaVersion }) =>

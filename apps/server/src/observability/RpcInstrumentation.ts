@@ -279,6 +279,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.linxSkillsPreview]: "linx",
   [WS_METHODS.linxSkillsImport]: "linx",
   [WS_METHODS.linxSkillsList]: "linx",
+  [WS_METHODS.linxSkillsSearch]: "linx",
+  [WS_METHODS.linxSkillsGetByRef]: "linx",
   [WS_METHODS.linxSkillsGet]: "linx",
   [WS_METHODS.linxSkillsArchive]: "linx",
   [WS_METHODS.linxConnectionsList]: "linx",

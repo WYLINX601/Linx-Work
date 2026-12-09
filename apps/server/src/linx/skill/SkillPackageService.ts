@@ -14,12 +14,14 @@ import type * as PlatformError from "effect/PlatformError";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type {
+  LinxSkillCatalogEntry,
   LinxSkillCategory,
   LinxSkillImportPreview,
   LinxSkillPackageDetail,
   LinxSkillPackageRevision,
   LinxSkillPackageSummary,
   LinxSkillRef,
+  LinxSkillSearchInput,
 } from "@t3tools/contracts";
 
 import {
@@ -245,6 +247,25 @@ const parseManifestJson = (row: SkillRow): LinxSkillManifest => {
   return { ...stored, dependencies };
 };
 
+const publicSource = (source: string): LinxSkillCatalogEntry["source"] =>
+  source === "directory" ? "directory" : "unknown";
+
+const catalogEntry = (
+  row: SkillRow,
+  manifest: LinxSkillManifest,
+  archived: boolean,
+): LinxSkillCatalogEntry => ({
+  ref: { packageId: row.package_id, revision: row.revision, contentHash: row.content_hash },
+  name: manifest.name,
+  version: manifest.version,
+  ...(manifest.description === undefined ? {} : { description: manifest.description }),
+  ...(manifest.category === undefined ? {} : { category: manifest.category }),
+  source: publicSource(row.source),
+  archived,
+});
+
+const searchableText = (value: string) => value.normalize("NFC").toLowerCase();
+
 const toRevision = (row: SkillRow, manifest: LinxSkillManifest): LinxSkillPackageRevision => ({
   packageId: row.package_id,
   revision: row.revision,
@@ -255,7 +276,7 @@ const toRevision = (row: SkillRow, manifest: LinxSkillManifest): LinxSkillPackag
   fileCount: row.file_count,
   totalBytes: row.total_bytes,
   license: manifest.license,
-  source: row.source,
+  source: publicSource(row.source),
   createdAt: row.created_at,
   ...skillMetadata(manifest),
 });
@@ -300,6 +321,15 @@ export class SkillPackageService extends Context.Service<
       ReadonlyArray<LinxSkillPackageSummary>,
       LinxStorageError | SqlError.SqlError
     >;
+    readonly search: (
+      input: LinxSkillSearchInput,
+    ) => Effect.Effect<
+      ReadonlyArray<LinxSkillCatalogEntry>,
+      LinxSkillIntegrityError | SqlError.SqlError
+    >;
+    readonly getByRef: (
+      ref: LinxSkillRef,
+    ) => Effect.Effect<LinxSkillCatalogEntry | null, LinxSkillIntegrityError | SqlError.SqlError>;
     readonly get: (
       packageId: string,
       revision?: number,
@@ -366,17 +396,24 @@ export const layer = Layer.effect(
     const sql = yield* LinxSqlClient;
     const resources = yield* LinxResourceStore;
 
-    const verifiedManifest = Effect.fn("SkillPackageService.verifiedManifest")(function* (
+    const readManifest = (row: SkillRow) =>
+      Effect.try({
+        try: () => parseManifestJson(row),
+        catch: () =>
+          new LinxSkillIntegrityError({ packageId: row.package_id, revision: row.revision }),
+      });
+
+    const verifyManifest = Effect.fn("SkillPackageService.verifyManifest")(function* (
       row: SkillRow,
-      verifyLegacyHash = false,
+      manifest: LinxSkillManifest,
+      verifyLegacyHash: boolean,
     ) {
       const integrityError = new LinxSkillIntegrityError({
         packageId: row.package_id,
         revision: row.revision,
       });
-      const manifest = yield* Effect.try({
+      yield* Effect.try({
         try: () => {
-          const manifest = parseManifestJson(row);
           if ((manifest.schemaVersion ?? 1) !== row.schema_version) {
             throw new Error("Skill manifest version mismatch");
           }
@@ -395,7 +432,6 @@ export const layer = Layer.effect(
           } else if (verifyLegacyHash && contentHashFor(manifest) !== row.content_hash) {
             throw new Error("Legacy skill manifest content mismatch");
           }
-          return manifest;
         },
         catch: () => integrityError,
       });
@@ -425,6 +461,13 @@ export const layer = Layer.effect(
         }
       }
       return manifest;
+    });
+
+    const verifiedManifest = Effect.fn("SkillPackageService.verifiedManifest")(function* (
+      row: SkillRow,
+      verifyLegacyHash = false,
+    ) {
+      return yield* verifyManifest(row, yield* readManifest(row), verifyLegacyHash);
     });
 
     const selectPackage = (packageId: string) =>
@@ -914,6 +957,47 @@ export const layer = Layer.effect(
       }));
     });
 
+    const search = Effect.fn("SkillPackageService.search")(function* (input: LinxSkillSearchInput) {
+      const rows = yield* sql<SkillRow>`
+        SELECT r.package_id, r.revision, r.content_hash, r.manifest_json, r.schema_version,
+               r.dependencies_json, r.file_count, r.total_bytes, r.source, r.created_at
+        FROM skill_packages AS p
+        INNER JOIN skill_package_revisions AS r
+          ON r.package_id = p.package_id AND r.revision = p.current_revision
+        WHERE p.archived_at IS NULL
+        ORDER BY p.name, p.package_id
+      `;
+      const query = searchableText(input.query?.trim() ?? "");
+      const matches: LinxSkillCatalogEntry[] = [];
+      for (const row of rows) {
+        if (input.source !== undefined && input.source !== publicSource(row.source)) continue;
+        if (input.category !== undefined && row.schema_version === 1) continue;
+        const manifest = yield* readManifest(row);
+        if (input.category !== undefined && input.category !== manifest.category) continue;
+        if (
+          query &&
+          !(typeof manifest.name === "string" && searchableText(manifest.name).includes(query)) &&
+          !(
+            typeof manifest.description === "string" &&
+            searchableText(manifest.description).includes(query)
+          )
+        )
+          continue;
+        yield* verifyManifest(row, manifest, true);
+        matches.push(catalogEntry(row, manifest, false));
+      }
+      return matches;
+    });
+
+    const getByRef = Effect.fn("SkillPackageService.getByRef")(function* (ref: LinxSkillRef) {
+      const row = (yield* selectRevision(ref.packageId, ref.revision))[0];
+      if (row === undefined || row.content_hash !== ref.contentHash) return null;
+      const pkg = (yield* selectPackage(ref.packageId))[0];
+      if (pkg === undefined) return null;
+      const manifest = yield* verifiedManifest(row, true);
+      return catalogEntry(row, manifest, pkg.archived_at !== null);
+    });
+
     const get = Effect.fn("SkillPackageService.get")(function* (
       packageId: string,
       revision?: number,
@@ -1090,6 +1174,8 @@ export const layer = Layer.effect(
       previewDirectory,
       importDirectory,
       list,
+      search,
+      getByRef,
       get,
       archive,
       resolveAssembly,

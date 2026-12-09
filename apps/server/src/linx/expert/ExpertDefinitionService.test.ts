@@ -141,6 +141,27 @@ it.effect("stores a skill selection only when the frozen hash matches", () => {
         skillSelection: [revision],
       });
       assert.equal(saved.skillSelection.length, 1);
+      const sibling = yield* definitions.save({
+        ...baseInput,
+        title: "Second reviewer",
+        skillSelection: [revision],
+      });
+
+      const original = yield* skills.readFile(revision);
+      const resources = NodePath.join(directory, "resources", "skill");
+      assert.lengthOf(NodeFS.readdirSync(resources, { recursive: true }), 2);
+      NodeFS.appendFileSync(NodePath.join(packageDir, "SKILL.md"), "New content.\n");
+      const newer = yield* skills.importDirectory(packageDir);
+      assert.isDefined(newer.importedRef);
+      yield* definitions.save({
+        ...baseInput,
+        expertId: saved.expertId,
+        expectedRevision: saved.currentRevision,
+        skillSelection: [newer.importedRef],
+      });
+      const persistedSibling = yield* definitions.get(sibling.expertId);
+      assert.deepEqual(persistedSibling?.skillSelection, sibling.skillSelection);
+      assert.deepEqual(yield* skills.readFile(revision), original);
 
       const error = yield* Effect.flip(
         definitions.save({

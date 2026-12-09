@@ -1,6 +1,12 @@
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TrimmedString,
+} from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "./orchestrationV2.ts";
 import { ProviderInteractionMode } from "./providerPolicy.ts";
@@ -212,6 +218,26 @@ export const LinxSkillPackageDetail = Schema.Struct({
   importedRef: Schema.optionalKey(LinxSkillRef),
 });
 export type LinxSkillPackageDetail = typeof LinxSkillPackageDetail.Type;
+
+const LinxSkillSource = Schema.Literals(["directory", "unknown"]);
+
+export const LinxSkillSearchInput = Schema.Struct({
+  query: Schema.optionalKey(TrimmedString.check(Schema.isMaxLength(256))),
+  category: Schema.optionalKey(LinxSkillCategory),
+  source: Schema.optionalKey(LinxSkillSource),
+});
+export type LinxSkillSearchInput = typeof LinxSkillSearchInput.Type;
+
+export const LinxSkillCatalogEntry = Schema.Struct({
+  ref: LinxSkillRef,
+  name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
+  version: SkillVersion,
+  description: Schema.optionalKey(Schema.String),
+  category: Schema.optionalKey(LinxSkillCategory),
+  source: LinxSkillSource,
+  archived: Schema.Boolean,
+});
+export type LinxSkillCatalogEntry = typeof LinxSkillCatalogEntry.Type;
 
 export const LinxSkillImportPreview = Schema.Struct({
   packageId: LinxSkillRef.fields.packageId,

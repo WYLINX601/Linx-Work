@@ -119,6 +119,18 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
         }),
       );
       assert.propertyVal(legacyWrite, "code", "invalid_request");
+      const reader = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+        Effect.provide(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+      );
+      const searched = yield* reader[WS_METHODS.linxSkillsSearch]({
+        query: "evidence",
+        category: "professional",
+        source: "directory",
+      });
+      assert.deepEqual(
+        searched.map((entry) => entry.ref),
+        [wire.importedRef],
+      );
       const archive = { packageId: approved.packageId, expectedRevision: 2 };
       const legacyArchive = yield* Effect.flip(client[WS_METHODS.linxSkillsArchive](archive));
       assert.propertyVal(legacyArchive, "code", "invalid_request");
@@ -127,6 +139,10 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
         schemaVersion: 2,
       });
       assert.isTrue(archived.archived);
+      assert.deepEqual(yield* reader[WS_METHODS.linxSkillsSearch]({}), []);
+      const history = yield* reader[WS_METHODS.linxSkillsGetByRef](wire.importedRef);
+      assert.equal(history?.archived, true);
+      assert.deepEqual(history?.ref, wire.importedRef);
     }).pipe(
       Effect.provide(
         Layer.merge(
