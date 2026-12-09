@@ -100,8 +100,14 @@ export const layer = (resourceDir: string) =>
           yield* fileSystem.makeDirectory(directory, { recursive: true });
           yield* assertDirectory(directory, "put");
         }
+        const verifyExistingBytes = Effect.gen(function* () {
+          const existing = yield* read(relativePath);
+          if (Buffer.compare(existing, input.bytes) !== 0) {
+            return yield* failPath("put", "hash-collision");
+          }
+        });
         if (yield* fileSystem.exists(absolute)) {
-          yield* read(relativePath);
+          yield* verifyExistingBytes;
           return { relativePath, sha256: hash };
         }
 
@@ -116,7 +122,7 @@ export const layer = (resourceDir: string) =>
             Effect.as(true),
             Effect.orElseSucceed(() => false),
           );
-          if (!linked) yield* read(relativePath);
+          if (!linked) yield* verifyExistingBytes;
           return { relativePath, sha256: hash };
         });
         return yield* write.pipe(

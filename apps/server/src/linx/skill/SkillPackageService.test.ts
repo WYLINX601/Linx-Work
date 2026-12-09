@@ -8,7 +8,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import { layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
+import { LinxSqlClient, layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { SkillPackageService, layer as skillPackageLayer } from "./SkillPackageService.ts";
@@ -20,7 +20,7 @@ const writePackage = (
   root: string,
   options: {
     readonly manifest?: Record<string, unknown>;
-    readonly files: Record<string, string>;
+    readonly files: Record<string, string | Uint8Array>;
   },
 ): void => {
   NodeFS.mkdirSync(root, { recursive: true });
@@ -42,7 +42,7 @@ const writePackage = (
 
 const withService = <A, E>(
   directory: string,
-  run: () => Effect.Effect<A, E, SkillPackageService>,
+  run: () => Effect.Effect<A, E, SkillPackageService | LinxSqlClient>,
 ) => {
   const resourceDir = NodePath.join(directory, "resources");
   NodeFS.mkdirSync(resourceDir, { recursive: true });
@@ -87,6 +87,389 @@ it.effect(
   },
 );
 
+const writeV2Package = (
+  root: string,
+  manifest: Record<string, unknown> = {},
+  contents: Record<string, string | Uint8Array> = {},
+) => {
+  const name = NodePath.basename(root);
+  writePackage(root, {
+    manifest: { schemaVersion: 2, name, category: "foundation", ...manifest },
+    files: {
+      "SKILL.md": `---\nname: ${name}\ndescription: Test skill\n---\n# Entry\n`,
+      ...contents,
+    },
+  });
+};
+
+it.effect("previews a canonical v2 hash and publishes the verified bytes by exact ref", () => {
+  const directory = makeTempDir("linx-skill-");
+  const root = NodePath.join(directory, "vector");
+  const entry =
+    "---\nname: vector\ndescription: Hash vector\nlicense: MIT\ncompatibility: Local files only\n---\n# Vector\n";
+  writeV2Package(
+    root,
+    { version: "release β" },
+    {
+      "SKILL.md": entry,
+      "references/Z.txt": "Z\n",
+      "references/a.txt": "a\n",
+      "references/e\u0301.txt": new Uint8Array([0, 255, 13, 10]),
+    },
+  );
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const preview = yield* skills.previewDirectory(root);
+      // Independent SHA-256 vector over the domain prefix and UTF-8 tuple encoding.
+      assert.equal(
+        preview.contentHash,
+        "5347fcf05eaf1c22b10a27043c9385ea08cfc319c7ec0724f3a5d5eef388ed0e",
+      );
+      assert.equal(preview.schemaVersion, 2);
+      assert.equal(preview.description, "Hash vector");
+      assert.equal(preview.license, "MIT");
+      assert.equal(preview.compatibility, "Local files only");
+      assert.deepEqual(yield* skills.list(), []);
+      assert.deepEqual(NodeFS.readdirSync(NodePath.join(directory, "resources")), []);
+      const sql = yield* LinxSqlClient;
+      assert.deepEqual(yield* sql`SELECT source_id FROM skill_package_sources`, []);
+      const imported = yield* skills.importDirectory(root, preview.contentHash);
+      const ref = imported.importedRef;
+      assert.isDefined(ref);
+      assert.deepEqual(ref, {
+        packageId: preview.packageId,
+        revision: 1,
+        contentHash: preview.contentHash,
+      });
+      assert.equal((yield* skills.readFile(ref)).content, entry);
+      const assembly = yield* Effect.flip(skills.resolveAssembly([ref]));
+      assert.propertyVal(assembly, "category", "skill-v2-assembly-required");
+      assert.equal(
+        (yield* skills.get(ref.packageId, ref.revision))?.revisions[0]?.category,
+        "foundation",
+      );
+      assert.deepEqual(
+        (yield* skills.filesFor(ref.packageId, ref.revision, ref.contentHash)).map(
+          ({ path }) => path,
+        ),
+        ["SKILL.md", "references/Z.txt", "references/a.txt", "references/é.txt"],
+      );
+    }),
+  );
+});
+
+it.effect(
+  "serializes concurrent registration and reports historical imports without moving the head",
+  () => {
+    const directory = makeTempDir("linx-skill-");
+    const firstRoot = NodePath.join(directory, "left", "reviewer");
+    const secondRoot = NodePath.join(directory, "right", "reviewer");
+    writeV2Package(firstRoot, { category: "professional" });
+    writeV2Package(secondRoot, { category: "professional" });
+    return withService(directory, () =>
+      Effect.gen(function* () {
+        const skills = yield* SkillPackageService;
+        const [first, second] = yield* Effect.all(
+          [skills.importDirectory(firstRoot), skills.importDirectory(secondRoot)],
+          { concurrency: 2 },
+        );
+        assert.isDefined(first.importedRef);
+        assert.deepEqual(first.importedRef, second.importedRef);
+        assert.equal(second.revisions.length, 1);
+        const approved = yield* skills.previewDirectory(secondRoot);
+        writeV2Package(secondRoot, { category: "professional", dependencies: [first.importedRef] });
+        NodeFS.appendFileSync(NodePath.join(secondRoot, "SKILL.md"), "New revision\n");
+        const stale = yield* Effect.flip(skills.importDirectory(secondRoot, approved.contentHash));
+        assert.equal(stale._tag, "LinxSkillPreviewChangedError");
+        assert.equal((yield* skills.get(first.packageId))?.currentRevision, 1);
+        const updated = yield* skills.importDirectory(secondRoot);
+        assert.equal(updated.importedRef?.revision, 2);
+        const historical = yield* skills.importDirectory(firstRoot);
+        assert.deepEqual(historical.importedRef, first.importedRef);
+        assert.equal(historical.currentRevision, 2);
+        assert.equal(historical.contentHash, updated.contentHash);
+        const sql = yield* LinxSqlClient;
+        const sources = yield* sql<{
+          readonly kind: string;
+          readonly locator_hash: string;
+          readonly revision: number;
+        }>`
+      SELECT kind, locator_hash, revision FROM skill_package_sources WHERE package_id = ${first.packageId}
+    `;
+        const priorSources = sources.filter((source) => source.revision === 1);
+        assert.equal(new Set(priorSources.map((source) => source.locator_hash)).size, 2);
+        assert.isTrue(
+          sources.every(
+            (source) => source.kind === "directory" && /^[0-9a-f]{64}$/.test(source.locator_hash),
+          ),
+        );
+        assert.notInclude(JSON.stringify(historical), directory);
+        yield* sql`
+          CREATE TRIGGER reject_skill_source BEFORE INSERT ON skill_package_sources
+          BEGIN SELECT RAISE(ABORT, 'fixture source write failure'); END
+        `;
+        NodeFS.appendFileSync(NodePath.join(secondRoot, "SKILL.md"), "Uncommitted revision\n");
+        const failed = yield* Effect.flip(skills.importDirectory(secondRoot));
+        assert.equal(failed._tag, "SqlError");
+        const after = yield* skills.get(first.packageId);
+        assert.equal(after?.currentRevision, 2);
+        assert.deepEqual(
+          after?.revisions.map(({ revision }) => revision),
+          [1, 2],
+        );
+        assert.deepEqual(
+          yield* sql`
+          SELECT COUNT(*) AS count FROM skill_package_sources WHERE package_id = ${first.packageId}
+        `,
+          [{ count: sources.length }],
+        );
+      }),
+    );
+  },
+);
+
+it.effect("retains the v1 digest and validates v2 dependencies by historical exact ref", () => {
+  const directory = makeTempDir("linx-skill-");
+  const legacy = NodePath.join(directory, "legacy");
+  const v2 = NodePath.join(directory, "reviewer");
+  writePackage(legacy, { files: { "SKILL.md": "# Reviewer\n" } });
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const first = yield* skills.importDirectory(legacy);
+      const legacyRef = {
+        packageId: "skill_eb627727b553dcc18017d4e1",
+        revision: 1,
+        contentHash: "0c63a3fb0e05339190be3fd23f7e19c30fb5804da5a177a720c27807f4d22975",
+      };
+      assert.deepEqual(first.importedRef, legacyRef);
+      NodeFS.appendFileSync(NodePath.join(legacy, "SKILL.md"), "Updated\n");
+      const second = yield* skills.importDirectory(legacy);
+      assert.isDefined(second.importedRef);
+      assert.equal((yield* skills.readFile(legacyRef)).content, "# Reviewer\n");
+      writeV2Package(v2, { dependencies: [second.importedRef, legacyRef, legacyRef] });
+      const sql = yield* LinxSqlClient;
+      yield* sql`
+        UPDATE skill_package_revisions SET manifest_json = json_set(manifest_json, '$.license', 'tampered')
+        WHERE package_id = ${legacyRef.packageId} AND revision = 1
+      `;
+      assert.equal((yield* skills.readFile(legacyRef)).content, "# Reviewer\n");
+      assert.equal(
+        (yield* Effect.flip(skills.previewDirectory(v2)))._tag,
+        "LinxSkillIntegrityError",
+      );
+      yield* sql`
+        UPDATE skill_package_revisions SET manifest_json = json_set(manifest_json, '$.license', '')
+        WHERE package_id = ${legacyRef.packageId} AND revision = 1
+      `;
+      const preview = yield* skills.previewDirectory(v2);
+      assert.deepEqual(preview.dependencies, [legacyRef, second.importedRef]);
+      assert.equal(
+        preview.contentHash,
+        "8b27b6e71086adc053547466a6a0e132d79da184cf29e4d7daf192b66d003e05",
+      );
+      writeV2Package(v2, { dependencies: [legacyRef, second.importedRef] });
+      const imported = yield* skills.importDirectory(v2, preview.contentHash);
+      assert.equal(imported.importedRef?.contentHash, preview.contentHash);
+      yield* skills.archive(first.packageId, 2);
+      const replayed = yield* skills.importDirectory(v2, preview.contentHash);
+      assert.deepEqual(replayed.importedRef, imported.importedRef);
+      NodeFS.appendFileSync(
+        NodePath.join(v2, "SKILL.md"),
+        "New revision with archived dependencies\n",
+      );
+      const updated = yield* skills.importDirectory(v2);
+      assert.equal(updated.currentRevision, 2);
+      writePackage(v2, { manifest: { name: "reviewer" }, files: {} });
+      const downgrade = yield* Effect.flip(skills.importDirectory(v2));
+      assert.equal(downgrade._tag, "LinxSkillInputError");
+      assert.equal((yield* skills.get(imported.packageId))?.currentRevision, 2);
+    }),
+  );
+});
+
+it.effect("keeps legacy dependencies and replays usable after a v2 promotion", () => {
+  const directory = makeTempDir("linx-skill-");
+  const legacy = NodePath.join(directory, "legacy");
+  const promoted = NodePath.join(directory, "reviewer");
+  const consumer = NodePath.join(directory, "consumer");
+  writePackage(legacy, { manifest: { name: "reviewer" }, files: { "SKILL.md": "# Legacy\n" } });
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const legacyRef = (yield* skills.importDirectory(legacy)).importedRef;
+      assert.isDefined(legacyRef);
+      writeV2Package(promoted, { dependencies: [legacyRef] });
+      const promotedRef = (yield* skills.importDirectory(promoted)).importedRef;
+      assert.isDefined(promotedRef);
+      assert.equal(promotedRef.packageId, legacyRef.packageId);
+      writePackage(consumer, {
+        manifest: { name: "consumer", dependencies: [legacyRef] },
+        files: { "SKILL.md": "# Consumer\n" },
+      });
+      assert.equal((yield* skills.importDirectory(consumer)).currentRevision, 1);
+      writePackage(consumer, {
+        manifest: { name: "consumer", dependencies: [promotedRef] },
+        files: {},
+      });
+      const incompatible = yield* Effect.flip(skills.importDirectory(consumer));
+      assert.propertyVal(incompatible, "category", "dependency-v2-requires-v2");
+      const replayed = yield* skills.importDirectory(legacy);
+      assert.deepEqual(replayed.importedRef, legacyRef);
+      assert.equal(replayed.currentRevision, promotedRef.revision);
+      NodeFS.appendFileSync(NodePath.join(legacy, "SKILL.md"), "New legacy bytes\n");
+      const downgrade = yield* Effect.flip(skills.importDirectory(legacy));
+      assert.equal(downgrade._tag, "LinxSkillInputError");
+      assert.equal(
+        (yield* skills.get(promotedRef.packageId))?.contentHash,
+        promotedRef.contentHash,
+      );
+    }),
+  );
+});
+
+it.effect("rejects v2 content or identity mismatches without creating revisions or sources", () => {
+  const directory = makeTempDir("linx-skill-");
+  const root = NodePath.join(directory, "reviewer");
+  writeV2Package(root);
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      const first = yield* skills.importDirectory(root);
+      const original = first.importedRef;
+      assert.isDefined(original);
+      const approved = yield* skills.previewDirectory(root);
+      assert.equal(
+        (yield* Effect.flip(skills.archive(original.packageId, 1)))._tag,
+        "LinxSkillInputError",
+      );
+      const [record] = yield* sql<{ readonly manifest_json: string }>`
+      SELECT manifest_json FROM skill_package_revisions WHERE package_id = ${original.packageId}
+    `;
+      assert.isDefined(record);
+      yield* sql`
+      UPDATE skill_package_revisions
+      SET manifest_json = json_set(manifest_json, '$.description', 'Changed metadata')
+      WHERE package_id = ${original.packageId}
+    `;
+      const reused = yield* Effect.flip(skills.importDirectory(root, approved.contentHash));
+      assert.equal(reused._tag, "LinxSkillIntegrityError");
+      assert.equal(
+        (yield* Effect.flip(skills.get(original.packageId, 1)))._tag,
+        "LinxSkillIntegrityError",
+      );
+      assert.equal(
+        (yield* Effect.flip(skills.archive(original.packageId, 1, 2)))._tag,
+        "LinxSkillIntegrityError",
+      );
+      assert.deepEqual(yield* sql`SELECT archived_at FROM skill_packages`, [{ archived_at: null }]);
+      yield* sql`
+      UPDATE skill_package_revisions
+      SET manifest_json = json_set(${record.manifest_json}, '$.category', 'meta')
+      WHERE package_id = ${original.packageId}
+    `;
+      assert.equal((yield* Effect.flip(skills.readFile(original)))._tag, "LinxSkillIntegrityError");
+      yield* sql`
+      UPDATE skill_package_revisions SET manifest_json = ${record.manifest_json}
+      WHERE package_id = ${original.packageId}
+    `;
+      assert.isTrue((yield* skills.archive(original.packageId, 1, 2)).archived);
+      yield* sql`UPDATE skill_packages SET name = 'another-skill' WHERE package_id = ${original.packageId}`;
+      const stored = NodeFS.readdirSync(NodePath.join(directory, "resources"), { recursive: true });
+      NodeFS.appendFileSync(NodePath.join(root, "SKILL.md"), "New revision\n");
+      assert.equal(
+        (yield* Effect.flip(skills.importDirectory(root)))._tag,
+        "LinxSkillIntegrityError",
+      );
+      assert.deepEqual(yield* sql`SELECT revision FROM skill_package_revisions`, [{ revision: 1 }]);
+      assert.deepEqual(yield* sql`SELECT revision FROM skill_package_sources`, [{ revision: 1 }]);
+      assert.deepEqual(
+        NodeFS.readdirSync(NodePath.join(directory, "resources"), { recursive: true }),
+        stored,
+      );
+    }),
+  );
+});
+
+it.effect("rejects invalid v2 manifests, frontmatter, and paths before publishing", () => {
+  const directory = makeTempDir("linx-skill-");
+  const root = NodePath.join(directory, "reviewer");
+  writeV2Package(root);
+  const manifestPath = NodePath.join(root, "linx-skill.json");
+  const valid = NodeFS.readFileSync(manifestPath, "utf8");
+  const validObject = JSON.parse(valid) as Record<string, unknown>;
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const dependency = {
+        packageId: `skill_${"a".repeat(24)}`,
+        revision: 1,
+        contentHash: "a".repeat(64),
+      };
+      const invalid = [
+        valid.replace('"name":', '"na\\u006de":"reviewer","name":'),
+        valid.replace('"version":"1.0.0"', '"version":"\\ud800"'),
+        valid.replace(
+          /}$/,
+          `,"dependencies":[${JSON.stringify(dependency).replace('"revision":1', '"revision":2,"revision":1')}]}`,
+        ),
+        ...[
+          { schemaVersion: 3 },
+          { name: "another-skill" },
+          { name: "Reviewer" },
+          { version: "" },
+          { category: "unknown" },
+          { entry: "../SKILL.md" },
+          { entry: "/SKILL.md" },
+          { entry: "C:/SKILL.md" },
+          { license: "MIT" },
+          { dependencies: [{ ...dependency, revision: "latest" }] },
+          { dependencies: [{ ...dependency, revision: 0 }] },
+          { dependencies: [{ ...dependency, revision: Number.MAX_SAFE_INTEGER + 1 }] },
+          { dependencies: [{ ...dependency, contentHash: "A".repeat(64) }] },
+          { dependencies: [{ ...dependency, range: "*" }] },
+        ].map((change) => JSON.stringify({ ...validObject, ...change })),
+      ];
+      for (const malformed of invalid) {
+        NodeFS.writeFileSync(manifestPath, malformed);
+        const error = yield* Effect.flip(skills.importDirectory(root));
+        assert.equal(error._tag, "LinxSkillInputError", malformed);
+      }
+      NodeFS.writeFileSync(manifestPath, valid);
+      const entryPath = NodePath.join(root, "SKILL.md");
+      NodeFS.writeFileSync(entryPath, "---\nname: another-skill\ndescription: Test\n---\n");
+      assert.equal((yield* Effect.flip(skills.importDirectory(root)))._tag, "LinxSkillInputError");
+      NodeFS.writeFileSync(entryPath, "---\nname: reviewer\n---\n");
+      assert.equal((yield* Effect.flip(skills.importDirectory(root)))._tag, "LinxSkillInputError");
+      writeV2Package(root);
+      if (NodePath.sep === "/") {
+        const driveName = "C:notes.md";
+        NodeFS.writeFileSync(NodePath.join(root, driveName), "Notes\n");
+        const invalidPath = yield* Effect.flip(skills.importDirectory(root));
+        assert.propertyVal(invalidPath, "id", `./${driveName}`);
+        NodeFS.rmSync(NodePath.join(root, driveName));
+      }
+      const longDirectory = "d".repeat(105);
+      const longFile = `${"e".repeat(105)}${"0\u0344".repeat(10)}`;
+      const overlong = `${longDirectory}/${longFile}`;
+      NodeFS.mkdirSync(NodePath.join(root, longDirectory));
+      NodeFS.writeFileSync(NodePath.join(root, overlong), "Notes\n");
+      const overlongPath = yield* Effect.flip(skills.importDirectory(root));
+      assert.propertyVal(overlongPath, "category", "path-invalid");
+      NodeFS.rmSync(NodePath.join(root, longDirectory), { recursive: true });
+      NodeFS.symlinkSync(entryPath, NodePath.join(root, "linked.md"));
+      assert.equal(
+        (yield* Effect.flip(skills.importDirectory(root)))._tag,
+        "LinxDependencyMissingError",
+      );
+      assert.deepEqual(yield* skills.list(), []);
+      assert.deepEqual(NodeFS.readdirSync(NodePath.join(directory, "resources")), []);
+    }),
+  );
+});
+
 it.effect("publishes a new revision only when package content changes", () => {
   const directory = makeTempDir("linx-skill-");
   const packageDir = NodePath.join(directory, "package");
@@ -126,18 +509,23 @@ it.effect("rejects symlinks and missing entry files", () => {
 
 it.effect("rejects a dependency whose recorded hash does not match", () => {
   const directory = makeTempDir("linx-skill-");
-  const packageDir = NodePath.join(directory, "package");
-  writePackage(packageDir, {
-    manifest: {
-      dependencies: [{ packageId: "skill_missing", revision: 1, contentHash: "a".repeat(64) }],
-    },
-    files: { "SKILL.md": "# Reviewer\n" },
-  });
+  const dependencyRoot = NodePath.join(directory, "installed");
+  const packageDir = NodePath.join(directory, "reviewer");
+  writeV2Package(dependencyRoot);
   return withService(directory, () =>
     Effect.gen(function* () {
       const skills = yield* SkillPackageService;
+      const ref = (yield* skills.importDirectory(dependencyRoot)).importedRef;
+      assert.isDefined(ref);
+      writeV2Package(packageDir, { dependencies: [{ ...ref, contentHash: "a".repeat(64) }] });
+      const resources = NodePath.join(directory, "resources");
+      const stored = NodeFS.readdirSync(resources, { recursive: true });
       const error = yield* Effect.flip(skills.importDirectory(packageDir));
       assert.equal(error._tag, "LinxDependencyMissingError");
+      assert.propertyVal(error, "id", ref.packageId);
+      assert.propertyVal(error, "category", "dependency-revision-1-unresolved");
+      assert.deepEqual(NodeFS.readdirSync(resources, { recursive: true }), stored);
+      assert.equal((yield* skills.list()).length, 1);
     }),
   );
 });
@@ -184,19 +572,46 @@ it.effect("reads the entry or a named file and rejects paths outside the frozen 
   const directory = makeTempDir("linx-skill-");
   const packageDir = NodePath.join(directory, "package");
   writePackage(packageDir, {
-    files: { "SKILL.md": "# Reviewer\n", "notes/tone.md": "Be direct.\n" },
+    manifest: { version: " 1.0.0 " },
+    files: {
+      "SKILL.md": "# Reviewer\n",
+      "notes/tone.md": "Be direct.\n",
+      "notes/large.md": "x".repeat(256 * 1024 + 1),
+    },
   });
+  if (NodePath.sep === "/")
+    NodeFS.writeFileSync(NodePath.join(packageDir, "C:note.md"), "Legacy\n");
   return withService(directory, () =>
     Effect.gen(function* () {
       const skills = yield* SkillPackageService;
       const imported = yield* skills.importDirectory(packageDir);
       const revision = imported.revisions[0];
       assert.isDefined(revision);
+      assert.equal(revision.version, "1.0.0");
+      if (NodePath.sep === "/") {
+        assert.equal(
+          (yield* skills.readFile({ ...revision, relativePath: "C:note.md" })).content,
+          "Legacy\n",
+        );
+      }
       const entry = yield* skills.readFile(revision);
       assert.equal(entry.path, "SKILL.md");
       assert.equal(entry.content, "# Reviewer\n");
       const named = yield* skills.readFile({ ...revision, relativePath: "notes/tone.md" });
       assert.equal(named.content, "Be direct.\n");
+      const sql = yield* LinxSqlClient;
+      yield* sql`
+        UPDATE skill_package_revisions
+        SET manifest_json = json_set(manifest_json, '$.files[0].bytes', 1, '$.files[1].bytes', 1,
+          '$.files[2].bytes', 1, '$.files[3].bytes', 1)
+        WHERE package_id = ${revision.packageId}
+      `;
+      const actual = yield* skills.readFile({ ...revision, relativePath: "notes/tone.md" });
+      assert.equal(actual.bytes, Buffer.byteLength(named.content));
+      const oversized = yield* Effect.flip(
+        skills.readFile({ ...revision, relativePath: "notes/large.md" }),
+      );
+      assert.propertyVal(oversized, "category", "file-too-large-to-read");
       const missing = yield* Effect.flip(
         skills.readFile({ ...revision, relativePath: "../outside.md" }),
       );

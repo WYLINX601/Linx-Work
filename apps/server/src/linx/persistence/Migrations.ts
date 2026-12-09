@@ -9,6 +9,7 @@ import Migration004 from "./Migrations/004_McpConnectionAuth.ts";
 import Migration005 from "./Migrations/005_Suites.ts";
 import Migration006 from "./Migrations/006_SuiteDelegationRecovery.ts";
 import Migration007 from "./Migrations/007_IdentityIcons.ts";
+import Migration008 from "./Migrations/008_SkillV2Sources.ts";
 import { LinxSqlClient } from "./LinxSqlite.ts";
 
 const migrations = Migrator.fromRecord({
@@ -19,6 +20,7 @@ const migrations = Migrator.fromRecord({
   "005_Suites": Migration005,
   "006_SuiteDelegationRecovery": Migration006,
   "007_IdentityIcons": Migration007,
+  "008_SkillV2Sources": Migration008,
 });
 
 const run = Migrator.make({});

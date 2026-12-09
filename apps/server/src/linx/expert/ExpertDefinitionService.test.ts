@@ -153,6 +153,41 @@ it.effect("stores a skill selection only when the frozen hash matches", () => {
   );
 });
 
+it.effect("rejects v2 skills in a legacy expert selection before saving", () => {
+  const directory = makeTempDir();
+  const packageDir = NodePath.join(directory, "reviewer");
+  NodeFS.mkdirSync(packageDir);
+  NodeFS.writeFileSync(
+    NodePath.join(packageDir, "linx-skill.json"),
+    JSON.stringify({
+      schemaVersion: 2,
+      name: "reviewer",
+      version: "1.0.0",
+      category: "professional",
+      entry: "SKILL.md",
+    }),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(packageDir, "SKILL.md"),
+    "---\nname: reviewer\ndescription: Review the evidence.\n---\n",
+  );
+
+  return withServices(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const definitions = yield* ExpertDefinitionService;
+      const registered = yield* skills.importDirectory(packageDir);
+      assert.isDefined(registered.importedRef);
+
+      const error = yield* Effect.flip(
+        definitions.save({ ...baseInput, skillSelection: [registered.importedRef] }),
+      );
+      assert.equal(error._tag, "LinxDependencyMissingError");
+      assert.deepEqual(yield* definitions.list(), []);
+    }),
+  );
+});
+
 it.effect("stores references only when the resource hash resolves", () => {
   const directory = makeTempDir();
   return withServices(directory, () =>

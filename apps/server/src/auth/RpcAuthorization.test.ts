@@ -57,6 +57,12 @@ describe("RPC authorization scopes", () => {
     );
   });
 
+  it("requires provider management access to scan local skill directories", () => {
+    for (const method of [WS_METHODS.linxSkillsPreview, WS_METHODS.linxSkillsImport]) {
+      expect(requiredScopeForRpcMethod(method)).toBe(AuthProvidersManageScope);
+    }
+  });
+
   it("keeps webhook delivery logs, which hold request bodies, behind operate scope", () => {
     for (const method of [
       WS_METHODS.scheduledTasksListWebhookDeliveries,

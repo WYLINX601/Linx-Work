@@ -67,11 +67,13 @@ import {
   LinxLaunchThreadInput,
   LinxMcpConnectionDetail,
   LinxMcpConnectionSummary,
+  LinxPreviewSkillInput,
   LinxSaveMcpConnectionInput,
   LinxTestMcpConnectionInput,
   LinxTestMcpConnectionResult,
   LinxLaunchThreadResult,
   LinxSaveExpertInput,
+  LinxSkillImportPreview,
   LinxSkillPackageDetail,
   LinxSkillPackageSummary,
   LinxThreadBinding,
@@ -778,6 +780,7 @@ export const WS_METHODS = {
   linxExpertsSave: "linx.experts.save",
   linxExpertsArchive: "linx.experts.archive",
   linxAvatarsUpload: "linx.avatars.upload",
+  linxSkillsPreview: "linx.skills.preview",
   linxSkillsImport: "linx.skills.import",
   linxSkillsList: "linx.skills.list",
   linxSkillsGet: "linx.skills.get",
@@ -2551,6 +2554,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
   Rpc.make(WS_METHODS.linxAvatarsUpload, {
     payload: LinxUploadAvatarInput,
     success: LinxUploadAvatarResult,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsPreview, {
+    payload: LinxPreviewSkillInput,
+    success: LinxSkillImportPreview,
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxSkillsImport, {

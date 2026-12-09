@@ -107,6 +107,42 @@ export class LinxLimitExceededError extends Schema.TaggedError<LinxLimitExceeded
   }
 }
 
+export class LinxSkillInputError extends Schema.TaggedError<LinxSkillInputError>()(
+  "LinxSkillInputError",
+  {
+    location: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Skill package validation failed at ${this.location} (${this.reason}).`;
+  }
+}
+
+export class LinxSkillPreviewChangedError extends Schema.TaggedError<LinxSkillPreviewChangedError>()(
+  "LinxSkillPreviewChangedError",
+  {
+    expectedContentHash: Schema.String,
+    actualContentHash: Schema.String,
+  },
+) {
+  override get message(): string {
+    return "The skill package changed after preview. Preview the package again before importing.";
+  }
+}
+
+export class LinxSkillIntegrityError extends Schema.TaggedError<LinxSkillIntegrityError>()(
+  "LinxSkillIntegrityError",
+  {
+    packageId: Schema.String,
+    revision: Schema.Number,
+  },
+) {
+  override get message(): string {
+    return `Skill package ${this.packageId} revision ${this.revision} failed its content integrity check.`;
+  }
+}
+
 export class LinxSecretStoreError extends Schema.TaggedError<LinxSecretStoreError>()(
   "LinxSecretStoreError",
   {

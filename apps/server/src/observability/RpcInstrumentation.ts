@@ -276,6 +276,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.linxExpertsSave]: "linx",
   [WS_METHODS.linxExpertsArchive]: "linx",
   [WS_METHODS.linxAvatarsUpload]: "linx",
+  [WS_METHODS.linxSkillsPreview]: "linx",
   [WS_METHODS.linxSkillsImport]: "linx",
   [WS_METHODS.linxSkillsList]: "linx",
   [WS_METHODS.linxSkillsGet]: "linx",

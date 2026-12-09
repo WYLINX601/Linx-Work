@@ -6,6 +6,7 @@ import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import Migration001 from "./Migrations/001_Initial.ts";
+import Migration002 from "./Migrations/002_ExpertDefinitionsSkills.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "./LinxSqlite.ts";
 import { runLinxMigrations } from "./Migrations.ts";
 
@@ -24,6 +25,7 @@ it.effect("creates only Linx tables under the Linx migration ledger", () => {
     assert.include(names, "expert_revisions");
     assert.include(names, "skill_packages");
     assert.include(names, "skill_package_revisions");
+    assert.include(names, "skill_package_sources");
     assert.include(names, "run_skill_assemblies");
     assert.include(names, "mcp_connections");
     assert.include(names, "mcp_connection_revisions");
@@ -51,7 +53,43 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 7);
+    assert.equal(rows[0]?.count, 8);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("preserves a legacy skill revision during the sources migration", () => {
+  const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
+  return Effect.gen(function* () {
+    const client = yield* LinxSqlClient;
+    yield* Effect.provideService(
+      Migrator.make({})({
+        loader: Migrator.fromRecord({
+          "001_Initial": Migration001,
+          "002_ExpertDefinitionsSkills": Migration002,
+        }),
+        table: "linx_migrations",
+      }),
+      SqlClient.SqlClient,
+      client,
+    );
+    const legacyManifest =
+      '{"name":"Legacy","version":"1","entry":"entry.md","license":"","files":[]}';
+    const legacyHash = "a".repeat(64);
+    yield* client`
+      INSERT INTO skill_packages (package_id, name, current_revision, created_at, updated_at)
+      VALUES ('skill_legacy', 'Legacy', 1, '2026-11-01', '2026-11-01')
+    `;
+    yield* client`
+      INSERT INTO skill_package_revisions
+        (package_id, revision, content_hash, manifest_json, dependencies_json, file_count, total_bytes, source, created_at)
+      VALUES ('skill_legacy', 1, ${legacyHash}, ${legacyManifest}, '[]', 0, 0, 'directory', '2026-11-01')
+    `;
+    yield* runLinxMigrations;
+    assert.deepEqual(
+      yield* client`SELECT content_hash, manifest_json, schema_version FROM skill_package_revisions`,
+      [{ content_hash: legacyHash, manifest_json: legacyManifest, schema_version: 1 }],
+    );
+    assert.deepEqual(yield* client`SELECT source_id FROM skill_package_sources`, []);
   }).pipe(Effect.provide(layer));
 });
 

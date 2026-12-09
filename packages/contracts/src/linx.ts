@@ -160,18 +160,39 @@ export const LinxArchiveExpertInput = Schema.Struct({
 });
 export type LinxArchiveExpertInput = typeof LinxArchiveExpertInput.Type;
 
+export const LinxSkillCategory = Schema.Literals([
+  "meta",
+  "foundation",
+  "professional",
+  "execution",
+]);
+export type LinxSkillCategory = typeof LinxSkillCategory.Type;
+
+export const LinxSkillRef = Schema.Struct({
+  packageId: Schema.String.check(Schema.isPattern(/^skill_[0-9a-f]{24}$/), Schema.isMaxLength(30)),
+  revision: Schema.Int.check(Schema.isGreaterThan(0)),
+  contentHash: Sha256Hex.check(Schema.isMaxLength(64)),
+});
+export type LinxSkillRef = typeof LinxSkillRef.Type;
+
+const SkillVersion = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
+
 export const LinxSkillPackageRevision = Schema.Struct({
   packageId: TrimmedNonEmptyString,
   revision: NonNegativeInt,
   contentHash: Sha256Hex,
   name: TrimmedNonEmptyString,
-  version: TrimmedNonEmptyString,
+  version: SkillVersion,
   entryPath: TrimmedNonEmptyString,
   fileCount: NonNegativeInt,
   totalBytes: NonNegativeInt,
   license: Schema.String,
   source: TrimmedNonEmptyString,
   createdAt: TrimmedNonEmptyString,
+  schemaVersion: Schema.optionalKey(Schema.Literal(2)),
+  category: Schema.optionalKey(LinxSkillCategory),
+  description: Schema.optionalKey(Schema.String),
+  compatibility: Schema.optionalKey(Schema.String),
 });
 export type LinxSkillPackageRevision = typeof LinxSkillPackageRevision.Type;
 
@@ -188,8 +209,26 @@ export type LinxSkillPackageSummary = typeof LinxSkillPackageSummary.Type;
 export const LinxSkillPackageDetail = Schema.Struct({
   ...LinxSkillPackageSummary.fields,
   revisions: Schema.Array(LinxSkillPackageRevision),
+  importedRef: Schema.optionalKey(LinxSkillRef),
 });
 export type LinxSkillPackageDetail = typeof LinxSkillPackageDetail.Type;
+
+export const LinxSkillImportPreview = Schema.Struct({
+  packageId: LinxSkillRef.fields.packageId,
+  contentHash: LinxSkillRef.fields.contentHash,
+  name: Schema.String,
+  version: SkillVersion,
+  entryPath: Schema.String,
+  fileCount: NonNegativeInt,
+  totalBytes: NonNegativeInt,
+  license: Schema.String,
+  schemaVersion: Schema.Literals([1, 2]),
+  category: Schema.optionalKey(LinxSkillCategory),
+  description: Schema.optionalKey(Schema.String),
+  compatibility: Schema.optionalKey(Schema.String),
+  dependencies: Schema.Array(LinxSkillRef),
+});
+export type LinxSkillImportPreview = typeof LinxSkillImportPreview.Type;
 
 export const LinxMcpTool = Schema.Struct({
   name: TrimmedNonEmptyString,
@@ -252,14 +291,20 @@ export const LinxDisableMcpConnectionInput = Schema.Struct({
 });
 export type LinxDisableMcpConnectionInput = typeof LinxDisableMcpConnectionInput.Type;
 
-export const LinxImportSkillInput = Schema.Struct({
+export const LinxPreviewSkillInput = Schema.Struct({
   path: TrimmedNonEmptyString,
+});
+
+export const LinxImportSkillInput = Schema.Struct({
+  ...LinxPreviewSkillInput.fields,
+  expectedContentHash: Schema.optionalKey(LinxSkillRef.fields.contentHash),
 });
 export type LinxImportSkillInput = typeof LinxImportSkillInput.Type;
 
 export const LinxArchiveSkillInput = Schema.Struct({
   packageId: TrimmedNonEmptyString,
   expectedRevision: NonNegativeInt,
+  schemaVersion: Schema.optionalKey(Schema.Literal(2)),
 });
 export type LinxArchiveSkillInput = typeof LinxArchiveSkillInput.Type;
 

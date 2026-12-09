@@ -42,6 +42,11 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
       return failure("idempotency_conflict", "This expert revision already has different content.");
     case "LinxSnapshotIntegrityError":
       return failure("snapshot_integrity", "A Linx snapshot failed its integrity check.");
+    case "LinxSkillIntegrityError":
+      return failure(
+        "invalid_request",
+        "A registered skill package failed its content integrity check.",
+      );
     case "LinxResourcePathError":
       return failure("invalid_request", "A Linx resource path was rejected.");
     case "LinxSuitePolicyError":
@@ -55,6 +60,30 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
 
 const mapped = <A, E extends { readonly _tag: string }>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError(mapError));
+
+const mapSkillRegistrationError = (
+  error: Effect.Error<ReturnType<SkillPackageService["Service"]["importDirectory" | "archive"]>>,
+): LinxFailure => {
+  switch (error._tag) {
+    case "LinxSkillInputError":
+      return failure("invalid_request", error.message);
+    case "LinxSkillPreviewChangedError":
+      return failure("revision_conflict", error.message);
+    case "LinxLimitExceededError":
+      return failure("limit_exceeded", error.message);
+    case "LinxDependencyMissingError": {
+      const code = error.category.startsWith("dependency-")
+        ? "dependency_missing"
+        : "invalid_request";
+      return failure(
+        code,
+        `Skill package ${JSON.stringify(error.id)} failed validation (${error.category}).`,
+      );
+    }
+    default:
+      return mapError(error);
+  }
+};
 
 const importFailureCode = (failure: LinxWorkspaceImportAttachmentFailure): LinxFailure["code"] => {
   switch (failure) {
@@ -98,6 +127,14 @@ export const layer = LinxWsRpcGroup.toLayer(
             );
             if (filename?.split(".", 1)[0] !== reference.sha256) return yield* Effect.fail(invalid);
             yield* resources.read(reference.relativePath).pipe(Effect.mapError(() => invalid));
+          }
+          for (const skill of input.skillSelection) {
+            const installed = yield* mapped(skills.get(skill.packageId, skill.revision));
+            if (installed?.revisions[0]?.schemaVersion === 2) {
+              return yield* Effect.fail(
+                failure("invalid_request", "Skill v2 requires an approved v2 assembly."),
+              );
+            }
           }
           return yield* snapshots.create(input).pipe(
             Effect.mapError((error) => {
@@ -157,7 +194,12 @@ export const layer = LinxWsRpcGroup.toLayer(
           bytes: bytes.byteLength,
         };
       }),
-      [WS_METHODS.linxSkillsImport]: ({ path }) => mapped(skills.importDirectory(path)),
+      [WS_METHODS.linxSkillsPreview]: ({ path }) =>
+        skills.previewDirectory(path).pipe(Effect.mapError(mapSkillRegistrationError)),
+      [WS_METHODS.linxSkillsImport]: ({ path, expectedContentHash }) =>
+        skills
+          .importDirectory(path, expectedContentHash)
+          .pipe(Effect.mapError(mapSkillRegistrationError)),
       [WS_METHODS.linxWorkspaceImportAttachment]: (input) =>
         assetImports
           .importAttachment(input)
@@ -167,8 +209,10 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSkillsList]: () => mapped(skills.list()),
       [WS_METHODS.linxSkillsGet]: ({ packageId, revision }) =>
         mapped(skills.get(packageId, revision)),
-      [WS_METHODS.linxSkillsArchive]: ({ packageId, expectedRevision }) =>
-        mapped(skills.archive(packageId, expectedRevision)),
+      [WS_METHODS.linxSkillsArchive]: ({ packageId, expectedRevision, schemaVersion }) =>
+        skills
+          .archive(packageId, expectedRevision, schemaVersion)
+          .pipe(Effect.mapError(mapSkillRegistrationError)),
       [WS_METHODS.linxSuitesList]: () => mapped(suites.list()),
       [WS_METHODS.linxSuitesGet]: ({ suiteId }) => mapped(suites.get(suiteId)),
       [WS_METHODS.linxSuitesSave]: (input) => mapped(suites.save(input)),

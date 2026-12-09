@@ -1,0 +1,143 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthProvidersManageScope,
+  LinxImportSkillInput,
+  LinxSkillPackageDetail,
+  LinxWsRpcGroup,
+  WS_METHODS,
+} from "@t3tools/contracts";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as RpcTest from "effect/rpc/RpcTest";
+
+import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import { ExpertDefinitionService } from "./expert/ExpertDefinitionService.ts";
+import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
+import { McpConnectionService } from "./mcp/McpConnectionService.ts";
+import * as LinxResourceStore from "./persistence/LinxResourceStore.ts";
+import * as LinxSqlite from "./persistence/LinxSqlite.ts";
+import { runLinxMigrations } from "./persistence/Migrations.ts";
+import * as LinxRpc from "./rpc.ts";
+import * as SkillPackageService from "./skill/SkillPackageService.ts";
+import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
+import { SuiteService } from "./suite/SuiteService.ts";
+import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
+import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
+
+const decodeImport = Schema.decodeUnknownSync(LinxImportSkillInput);
+const encodePackageDetail = Schema.encodeSync(LinxSkillPackageDetail);
+
+it.effect("enforces the approved preview hash through the registered Skill RPC handlers", () =>
+  Effect.gen(function* () {
+    const files = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* files.makeTempDirectoryScoped();
+    const directory = path.join(root, "reviewer");
+    const storage = path.join(root, "resources");
+    yield* files.makeDirectory(directory);
+    yield* files.makeDirectory(storage);
+    yield* files.writeFileString(
+      path.join(directory, "linx-skill.json"),
+      '{"schemaVersion":2,"name":"reviewer","version":"1","category":"professional","entry":"SKILL.md"}',
+    );
+    const entryPath = path.join(directory, "SKILL.md");
+    const entry = "---\nname: reviewer\ndescription: Review the evidence.\n---\n";
+    yield* files.writeFileString(entryPath, entry);
+
+    const resources = LinxResourceStore.layer(storage);
+    const database = Layer.effectDiscard(runLinxMigrations).pipe(
+      Layer.provideMerge(LinxSqlite.layer(":memory:")),
+    );
+    const services = Layer.mergeAll(
+      SkillPackageService.layer.pipe(Layer.provide(resources)),
+      resources,
+      Layer.mock(ExpertSnapshotService)({}),
+      Layer.mock(ExpertDefinitionService)({}),
+      Layer.mock(McpConnectionService)({}),
+      Layer.mock(SuiteLaunchService)({}),
+      Layer.mock(SuiteService)({}),
+      Layer.mock(LinxLaunchService)({}),
+      Layer.mock(ThreadBindingRepository)({}),
+      Layer.mock(WorkspaceAssetImport)({}),
+    ).pipe(Layer.provide(database));
+
+    yield* Effect.gen(function* () {
+      const client = yield* RpcTest.makeClient(LinxWsRpcGroup);
+      const approved = yield* client[WS_METHODS.linxSkillsPreview]({ path: directory });
+      const original = yield* client[WS_METHODS.linxSkillsImport](
+        decodeImport({
+          path: directory,
+          expectedContentHash: approved.contentHash,
+        }),
+      );
+      assert.equal(original.importedRef?.revision, 1);
+
+      yield* files.writeFileString(entryPath, `${entry}\nNew revision.\n`);
+      const stale = yield* Effect.flip(
+        client[WS_METHODS.linxSkillsImport](
+          decodeImport({
+            path: directory,
+            expectedContentHash: approved.contentHash,
+          }),
+        ),
+      );
+      assert.propertyVal(stale, "code", "revision_conflict");
+      const preserved = yield* client[WS_METHODS.linxSkillsGet]({
+        packageId: approved.packageId,
+      });
+      assert.equal(preserved?.currentRevision, 1);
+
+      const revised = yield* client[WS_METHODS.linxSkillsPreview]({ path: directory });
+      const published = yield* client[WS_METHODS.linxSkillsImport]({
+        path: directory,
+        expectedContentHash: revised.contentHash,
+      });
+      const wire = encodePackageDetail(published);
+      assert.deepEqual(wire.importedRef, {
+        packageId: approved.packageId,
+        revision: 2,
+        contentHash: revised.contentHash,
+      });
+
+      assert.isDefined(wire.importedRef);
+      const legacyWrite = yield* Effect.flip(
+        client[WS_METHODS.linxExpertsCreateSnapshot]({
+          expertId: "legacy",
+          revision: 1,
+          persona: "Review carefully.",
+          references: [],
+          skillSelection: [wire.importedRef],
+          mcpGrants: [],
+          connectionRevisions: {},
+        }),
+      );
+      assert.propertyVal(legacyWrite, "code", "invalid_request");
+      const archive = { packageId: approved.packageId, expectedRevision: 2 };
+      const legacyArchive = yield* Effect.flip(client[WS_METHODS.linxSkillsArchive](archive));
+      assert.propertyVal(legacyArchive, "code", "invalid_request");
+      const archived = yield* client[WS_METHODS.linxSkillsArchive]({
+        ...archive,
+        schemaVersion: 2,
+      });
+      assert.isTrue(archived.archived);
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          LinxRpc.layer.pipe(Layer.provide(services)),
+          RpcAuthorization.layer([
+            AuthProvidersManageScope,
+            AuthOrchestrationReadScope,
+            AuthOrchestrationOperateScope,
+          ]),
+        ),
+      ),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

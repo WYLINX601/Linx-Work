@@ -22,6 +22,7 @@ import {
   LinxDefinitionMissingError,
   LinxResourcePathError,
   LinxRevisionConflictError,
+  LinxSkillIntegrityError,
   LinxSnapshotConflictError,
   LinxSnapshotIntegrityError,
   LinxStorageError,
@@ -110,6 +111,7 @@ export class ExpertDefinitionService extends Context.Service<
       | LinxDependencyMissingError
       | LinxDefinitionMissingError
       | LinxRevisionConflictError
+      | LinxSkillIntegrityError
       | LinxSnapshotConflictError
       | LinxSnapshotIntegrityError
       | LinxResourcePathError
@@ -200,6 +202,13 @@ export const layer = Layer.effect(
             entity: "skill",
             id: skill.packageId,
             category: "hash-mismatch",
+          });
+        }
+        if (revision.schemaVersion === 2) {
+          return yield* new LinxDependencyMissingError({
+            entity: "skill",
+            id: skill.packageId,
+            category: "skill-v2-assembly-required",
           });
         }
       }
