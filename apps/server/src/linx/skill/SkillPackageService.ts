@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { LinxSkillRef as LinxSkillRefSchema } from "@t3tools/contracts";
 import { readOnly } from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -14,6 +15,7 @@ import type * as PlatformError from "effect/PlatformError";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type {
+  LinxSkillAssembly,
   LinxSkillCatalogEntry,
   LinxSkillCategory,
   LinxSkillImportPreview,
@@ -37,6 +39,12 @@ import {
 } from "../persistence/Errors.ts";
 import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import {
+  canonicalSkillRefs,
+  resolveSkillDependencies,
+  skillRefTuple,
+  type LinxSkillResolutionError,
+} from "./SkillDependencyResolver.ts";
 import { decodeSkillManifest, MANIFEST_FILE, readSkillFrontmatter } from "./SkillManifest.ts";
 
 export interface LinxSkillFile {
@@ -78,6 +86,23 @@ const MAX_DEPTH = 16;
 const MAX_PATH_LENGTH = 240;
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_DEPENDENCY_DEPTH = 8;
+const isAssemblyManifest = Schema.is(
+  Schema.Struct({
+    name: Schema.String,
+    version: Schema.String,
+    entry: Schema.String,
+    license: Schema.String,
+    dependencies: Schema.Array(LinxSkillRefSchema),
+    files: Schema.Array(
+      Schema.Struct({
+        path: Schema.String,
+        sha256: LinxSkillRefSchema.fields.contentHash,
+        resourcePath: Schema.String,
+        bytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+      }),
+    ),
+  }),
+);
 const isSkillInputError = Schema.is(LinxSkillInputError);
 
 const sha256 = (value: string | Uint8Array): string =>
@@ -186,17 +211,6 @@ const contentHashFor = (input: Parameters<typeof canonicalSkillContent>[0]): str
 const compareUtf8 = (left: string, right: string): number =>
   Buffer.compare(Buffer.from(left), Buffer.from(right));
 
-const refTuple = ({ packageId, revision, contentHash }: LinxSkillRef) =>
-  [packageId, revision, contentHash] as const;
-
-const canonicalDependencies = (dependencies: ReadonlyArray<LinxSkillRef>) =>
-  [...new Map(dependencies.map((ref) => [JSON.stringify(refTuple(ref)), ref])).values()].sort(
-    (left, right) =>
-      compareUtf8(left.packageId, right.packageId) ||
-      left.revision - right.revision ||
-      compareUtf8(left.contentHash, right.contentHash),
-  );
-
 const canonicalV2Content = (input: {
   readonly name: string;
   readonly version: string;
@@ -210,7 +224,7 @@ const canonicalV2Content = (input: {
     input.version,
     input.category,
     input.entry,
-    input.dependencies.map(refTuple),
+    input.dependencies.map(skillRefTuple),
     input.files.map((file) => [file.path, file.sha256]),
   ]);
 
@@ -350,6 +364,9 @@ export class SkillPackageService extends Context.Service<
       | LinxStorageError
       | SqlError.SqlError
     >;
+    readonly resolveV2Assembly: (
+      roots: ReadonlyArray<LinxSkillRef>,
+    ) => Effect.Effect<LinxSkillAssembly, LinxSkillResolutionError | SqlError.SqlError>;
     readonly resolveAssembly: (
       selection: ReadonlyArray<{
         readonly packageId: string;
@@ -676,7 +693,7 @@ export const layer = Layer.effect(
       const packageId = packageIdFor(name, version);
       const dependencies =
         decoded.schemaVersion === 2
-          ? canonicalDependencies(decoded.dependencies ?? [])
+          ? canonicalSkillRefs(decoded.dependencies ?? [])
           : [...(decoded.dependencies ?? [])].sort(
               (left, right) =>
                 left.packageId.localeCompare(right.packageId) || left.revision - right.revision,
@@ -1064,6 +1081,42 @@ export const layer = Layer.effect(
       );
     });
 
+    const loadDependency = Effect.fn("SkillPackageService.loadDependency")(function* (
+      ref: LinxSkillRef,
+    ) {
+      const [pkg] = yield* selectPackage(ref.packageId);
+      const [row] = yield* selectRevision(ref.packageId, ref.revision);
+      if (pkg === undefined || row === undefined) return "missing" as const;
+      if (row.content_hash !== ref.contentHash) return "integrity" as const;
+      if (pkg.archived_at !== null) return "archived" as const;
+
+      return yield* Effect.gen(function* () {
+        const manifest = yield* readManifest(row);
+        if (
+          !isAssemblyManifest(manifest) ||
+          packageIdFor(manifest.name, manifest.version) !== ref.packageId ||
+          !manifest.files.some((file) => file.path === manifest.entry)
+        )
+          return "integrity" as const;
+        yield* verifyManifest(row, manifest, true);
+
+        for (const file of manifest.files) {
+          if (row.schema_version === 2 && file.path === manifest.entry) continue;
+          const bytes = yield* resources.read(file.resourcePath);
+          if (sha256(bytes) !== file.sha256 || bytes.byteLength !== file.bytes) {
+            return "integrity" as const;
+          }
+        }
+        return { name: manifest.name, dependencies: manifest.dependencies };
+      }).pipe(Effect.orElseSucceed(() => "integrity" as const));
+    });
+
+    const resolveV2Assembly = Effect.fn("SkillPackageService.resolveV2Assembly")(function* (
+      roots: ReadonlyArray<LinxSkillRef>,
+    ) {
+      return yield* readOnly(sql.withTransaction(resolveSkillDependencies(roots, loadDependency)));
+    });
+
     const resolveAssembly = Effect.fn("SkillPackageService.resolveAssembly")(function* (
       selection: ReadonlyArray<{
         readonly packageId: string;
@@ -1178,6 +1231,7 @@ export const layer = Layer.effect(
       getByRef,
       get,
       archive,
+      resolveV2Assembly,
       resolveAssembly,
       filesFor,
       readFile,

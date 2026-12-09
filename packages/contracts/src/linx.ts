@@ -181,6 +181,16 @@ export const LinxSkillRef = Schema.Struct({
 });
 export type LinxSkillRef = typeof LinxSkillRef.Type;
 
+export const LinxSkillAssembly = Schema.Struct({
+  schemaVersion: Schema.Literal(2),
+  roots: Schema.Array(LinxSkillRef),
+  nodes: Schema.Array(LinxSkillRef),
+  edges: Schema.Array(Schema.Tuple([LinxSkillRef, LinxSkillRef])),
+  assemblyHash: Sha256Hex,
+  assemblyJson: Schema.String,
+});
+export type LinxSkillAssembly = typeof LinxSkillAssembly.Type;
+
 const SkillVersion = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
 
 export const LinxSkillPackageRevision = Schema.Struct({

@@ -4,7 +4,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { LinxSkillCatalogEntry } from "@t3tools/contracts";
+import { LinxSkillCatalogEntry, type LinxSkillRef } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -232,6 +232,108 @@ it.effect(
     );
   },
 );
+
+it.effect("resolves the frozen diamond and locates integrity and archive failures", () => {
+  const directory = makeTempDir("linx-skill-");
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      const install = (name: string, dependencies: ReadonlyArray<LinxSkillRef> = []) => {
+        const root = NodePath.join(directory, name);
+        writeV2Package(root, { dependencies }, { "notes.md": `Notes for ${name}\n` });
+        return skills.importDirectory(root).pipe(
+          Effect.map((installed) => {
+            assert.isDefined(installed.importedRef);
+            return installed.importedRef;
+          }),
+        );
+      };
+
+      const d = yield* install("delta");
+      const b = yield* install("bravo", [d]);
+      const c = yield* install("charlie", [d]);
+      const a = yield* install("alpha", [c, b, b]);
+      const e = yield* install("echo");
+      const bNew = yield* install("bravo", [e]);
+      assert.equal(bNew.revision, b.revision + 1);
+
+      const missingRef = { ...d, revision: d.revision + 1 };
+      const missing = yield* Effect.flip(skills.resolveV2Assembly([missingRef]));
+      assert.deepInclude(missing, { reason: "missing", path: [missingRef] });
+      const wrongRef = { ...d, contentHash: "0".repeat(64) };
+      const wrong = yield* Effect.flip(skills.resolveV2Assembly([wrongRef]));
+      assert.deepInclude(wrong, { reason: "integrity", path: [wrongRef] });
+
+      const closure = yield* skills.resolveV2Assembly([a]);
+      assert.deepEqual(closure.roots, [a]);
+      assert.sameDeepMembers([...closure.nodes], [a, b, c, d]);
+      assert.sameDeepMembers(
+        [...closure.edges],
+        [
+          [a, b],
+          [a, c],
+          [b, d],
+          [c, d],
+        ],
+      );
+      const first = yield* skills.resolveV2Assembly([a, c]);
+      const second = yield* sql.withTransaction(skills.resolveV2Assembly([c, a, a]));
+      assert.deepEqual(first, second);
+
+      const legacyRoot = NodePath.join(directory, "legacy");
+      writePackage(legacyRoot, { files: { "SKILL.md": "# Legacy reviewer\n" } });
+      const legacy = yield* skills.importDirectory(legacyRoot);
+      assert.isDefined(legacy.importedRef);
+      const withLegacy = yield* skills.resolveV2Assembly([a, legacy.importedRef]);
+      assert.sameDeepMembers([...withLegacy.nodes], [a, b, c, d, legacy.importedRef]);
+
+      const [resource] = yield* sql<{ readonly path: string }>`
+        SELECT json_extract(file.value, '$.resourcePath') AS path
+        FROM skill_package_revisions AS revision, json_each(revision.manifest_json, '$.files') AS file
+        WHERE revision.package_id = ${d.packageId}
+          AND json_extract(file.value, '$.path') = 'notes.md'
+      `;
+      assert.isDefined(resource);
+      const notes = NodePath.join(directory, "resources", resource.path);
+      const bytes = NodeFS.readFileSync(notes);
+      NodeFS.writeFileSync(notes, Buffer.alloc(bytes.length));
+      const integrity = yield* Effect.flip(skills.resolveV2Assembly([a]));
+      assert.include(integrity, { _tag: "LinxSkillResolutionError", reason: "integrity" });
+      if (integrity._tag === "LinxSkillResolutionError") {
+        assert.deepEqual(integrity.path, [a, b.packageId < c.packageId ? b : c, d]);
+      }
+      NodeFS.writeFileSync(notes, bytes);
+
+      const [revision] = yield* sql<{ readonly manifest_json: string }>`
+        SELECT manifest_json FROM skill_package_revisions
+        WHERE package_id = ${d.packageId} AND revision = ${d.revision}
+      `;
+      assert.isDefined(revision);
+      yield* sql`
+        UPDATE skill_package_revisions
+        SET manifest_json = json_set(manifest_json, '$.files[0].resourcePath',
+          json_array(json_extract(manifest_json, '$.files[0].resourcePath')))
+        WHERE package_id = ${d.packageId} AND revision = ${d.revision}
+      `;
+      const malformed = yield* Effect.flip(skills.resolveV2Assembly([d]));
+      assert.deepInclude(malformed, { reason: "integrity", path: [d] });
+      yield* sql`
+        UPDATE skill_package_revisions SET manifest_json = ${revision.manifest_json}
+        WHERE package_id = ${d.packageId} AND revision = ${d.revision}
+      `;
+
+      yield* skills.archive(d.packageId, d.revision, 2);
+      const archived = yield* Effect.flip(skills.resolveV2Assembly([a]));
+      assert.deepInclude(archived, {
+        _tag: "LinxSkillResolutionError",
+        reason: "archived",
+        path: [a, b.packageId < c.packageId ? b : c, d],
+      });
+      assert.deepEqual((yield* skills.getByRef(d))?.ref, d);
+    }),
+  );
+});
 
 it.effect("discovers current skills and resolves archived history only by exact ref", () => {
   const directory = makeTempDir("linx-skill-");
