@@ -21,7 +21,8 @@ import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
-import { ThreadLauncher, type LinxStandaloneContext } from "./ThreadLauncher.ts";
+import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
+import { ThreadLauncher } from "./ThreadLauncher.ts";
 
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -139,7 +140,7 @@ export const layer = Layer.effect(
           ? input.clientRequestId
           : `expert-v2:${sha256(stableJson([authority.environmentId, authority.actor, input.clientRequestId]))}`;
       const commandId = commandIdFor(idempotencyKey);
-      const threadId = commandId;
+      const threadId = authority === undefined ? commandId : standaloneExpertThreadId(commandId);
       const messageId = commandId;
       const requestHash = requestHashFor(input);
       let lockedModel: ModelSelection | undefined;
@@ -227,7 +228,10 @@ export const layer = Layer.effect(
           const legacy = yield* skills.resolveAssembly(snapshot.skillSelection);
           return { ...legacy, access: undefined };
         }
-        const environment = yield* launcher.isolatedSkillEnvironment(resolvedInput);
+        const environment = yield* launcher.isolatedSkillEnvironment(
+          resolvedInput,
+          snapshot.schemaVersion === 2,
+        );
         if (snapshot.schemaVersion === 2 && environment?.expertPolicyEnforced !== true) {
           return yield* Effect.fail(
             failure("incompatible", "This harness cannot enforce the standalone Expert policy."),
@@ -258,54 +262,6 @@ export const layer = Layer.effect(
           return failure("launch_failed", "The expert skill assembly could not be resolved.");
         }),
       );
-
-      const expertContext =
-        snapshot.schemaVersion === 2
-          ? yield* Effect.gen(function* () {
-              const { roleType, persona, instructions, references, nativeTools } =
-                snapshot.configuration;
-              const nodes = yield* skills.frozenNodes(snapshot.assemblyHash);
-              const descriptions = yield* Effect.forEach(nodes, (ref) => skills.getByRef(ref));
-              if (descriptions.some((description) => description === null)) {
-                return yield* Effect.fail(
-                  failure(
-                    "dependency_missing",
-                    "An Expert skill description could not be resolved.",
-                  ),
-                );
-              }
-              return {
-                snapshotId: snapshot.snapshotId,
-                assemblyHash: snapshot.assemblyHash,
-                roleType,
-                persona,
-                instructions,
-                references: references.map(({ name, sha256 }) => ({ name, sha256 })),
-                skills: descriptions.flatMap((entry) =>
-                  entry === null
-                    ? []
-                    : [
-                        {
-                          name: entry.name,
-                          ...(entry.description === undefined
-                            ? {}
-                            : { description: entry.description }),
-                        },
-                      ],
-                ),
-                nativeTools,
-              } satisfies LinxStandaloneContext;
-            }).pipe(
-              Effect.mapError((error) =>
-                "_tag" in error
-                  ? failure(
-                      "snapshot_integrity",
-                      "The standalone Expert context could not be verified.",
-                    )
-                  : error,
-              ),
-            )
-          : undefined;
 
       const bound = yield* bindings
         .bindAndEnqueue({
@@ -364,7 +320,6 @@ export const layer = Layer.effect(
           threadId,
           messageId: MessageId.make(messageId),
           input: resolvedInput,
-          ...(expertContext === undefined ? {} : { expertContext }),
           ...(assembly.access === undefined ? {} : { skillAccess: assembly.access }),
         })
         .pipe(Effect.result);

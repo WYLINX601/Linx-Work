@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import {
   CommandId,
   type LinxFailure,
+  type ModelSelection,
   MessageId,
   ThreadId,
   resolveProjectProviderInstanceEnabled,
@@ -20,7 +21,13 @@ import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageInt
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import { ProjectStoreV2 } from "../../../orchestration-v2/ProjectStore.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
+import { ProviderInstanceRegistry } from "../../../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import {
+  assertStandaloneExpertProvider,
+  isStandaloneExpertThread,
+  standaloneSkillEnvironment,
+} from "../../thread/StandaloneExpertPolicy.ts";
 import {
   ThreadLauncher,
   type LinxThreadLaunchOutcome,
@@ -47,6 +54,7 @@ export const layer = Layer.effect(
     const serverConfig = yield* ServerConfig.ServerConfig;
     const projects = yield* Effect.serviceOption(ProjectStoreV2);
     const providers = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const providerInstances = yield* ProviderInstanceRegistry;
     const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const projectFor = Effect.fn("LinxT3ThreadLauncher.projectFor")(function* (
       projectId: LinxThreadLaunchRequest["input"]["projectId"],
@@ -93,46 +101,73 @@ export const layer = Layer.effect(
           );
           const configured = resolveProjectSettings(current, input.projectId, project).settings
             .defaultModelSelection;
-          const requested = input.modelSelection ?? preferred ?? configured;
-          if (requested !== null && requested !== undefined) {
+          const resolveSelection = (requested: ModelSelection | null) => {
+            if (requested === null) return undefined;
             const provider = candidates.find(
               (candidate) => candidate.instanceId === requested.instanceId,
             );
+            const model = provider?.models.find(
+              (entry) =>
+                (provider.driver !== "pi" || entry.slug !== "default") &&
+                (entry.slug === requested.model || entry.aliases?.includes(requested.model)),
+            );
+            return model === undefined ? undefined : { ...requested, model: model.slug };
+          };
+          if (input.modelSelection !== undefined) {
+            const explicit = resolveSelection(input.modelSelection);
+            if (explicit !== undefined) return explicit;
+            return yield* Effect.fail({
+              code: "provider_unavailable",
+              message: "The explicitly selected model is unavailable for this project.",
+            } satisfies LinxFailure);
+          }
+          const selection = resolveSelection(preferred) ?? resolveSelection(configured ?? null);
+          if (selection !== undefined) return selection;
+          for (const provider of candidates) {
+            if (provider.driver !== "pi") continue;
+            const models = provider.models.filter((entry) => entry.slug !== "default");
+            const model = models.find((entry) => entry.isDefault) ?? models[0];
+            if (model === undefined) continue;
+            const selection = { instanceId: provider.instanceId, model: model.slug };
             if (
-              provider?.models.some(
-                (model) =>
-                  model.slug === requested.model || model.aliases?.includes(requested.model),
+              yield* assertStandaloneExpertProvider(providerInstances, selection).pipe(
+                Effect.isSuccess,
               )
-            )
-              return requested;
-            if (input.modelSelection !== undefined || preferred !== null) {
-              return yield* Effect.fail({
-                code: "provider_unavailable",
-                message:
-                  input.modelSelection !== undefined
-                    ? "The explicitly selected model is unavailable for this project."
-                    : "The Expert's preferred model is unavailable for this project.",
-              } satisfies LinxFailure);
+            ) {
+              return selection;
             }
           }
-          for (const provider of candidates) {
-            const model = provider.models.find((entry) => entry.isDefault) ?? provider.models[0];
-            if (model !== undefined) return { instanceId: provider.instanceId, model: model.slug };
-          }
           return yield* Effect.fail({
-            code: "provider_unavailable",
-            message: "No enabled model is available for this project.",
+            code: candidates.length === 0 ? "provider_unavailable" : "incompatible",
+            message: "No enabled model supports isolated Expert execution for this project.",
           } satisfies LinxFailure);
         },
       ),
-      // The generic provider launch API cannot confine native Skill discovery.
-      isolatedSkillEnvironment: Effect.fn("LinxT3ThreadLauncher.isolatedSkillEnvironment")(() =>
-        Effect.succeed(null),
+      isolatedSkillEnvironment: Effect.fn("LinxT3ThreadLauncher.isolatedSkillEnvironment")(
+        function* (input, expertV2) {
+          if (!expertV2) return null;
+          return yield* assertStandaloneExpertProvider(
+            providerInstances,
+            input.modelSelection,
+          ).pipe(
+            Effect.as(standaloneSkillEnvironment),
+            Effect.mapError(
+              (error) =>
+                ({
+                  code: "incompatible",
+                  message: error.message,
+                }) satisfies LinxFailure,
+            ),
+          );
+        },
       ),
       launch: Effect.fn("LinxT3ThreadLauncher.launch")(function* (
         request: LinxThreadLaunchRequest,
       ): Effect.fn.Return<LinxThreadLaunchOutcome, LinxFailure> {
-        if (request.skillAccess !== undefined) {
+        const standalone = isStandaloneExpertThread(ThreadId.make(request.threadId));
+        if (
+          standalone ? request.skillAccess?.mode !== "toolkit" : request.skillAccess !== undefined
+        ) {
           return yield* Effect.fail(
             failure(
               "incompatible",

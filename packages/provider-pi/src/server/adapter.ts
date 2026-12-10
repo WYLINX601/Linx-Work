@@ -77,10 +77,13 @@ import {
 import {
   buildPiRpcLaunch,
   materializePiT3McpExtension,
+  PI_STANDALONE_EXPERT_VERSION,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
+import { parseCliVersionResult } from "@t3tools/provider-core/server/snapshotProbe";
+import { runPiVersionCommand } from "./status.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
 const PI_DRIVER_KIND = PI_PROVIDER;
@@ -498,6 +501,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
+      const expertInstructions = input.runtimePolicy.standaloneExpertInstructions;
+      if (expertInstructions !== undefined && mcpSession === undefined) {
+        return yield* protocolError("The authenticated standalone Expert toolkit is unavailable.");
+      }
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -514,7 +521,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const extensionPath = yield* provideCacheFs(
         materializePiT3McpExtension(host.paths.providerStatusCacheDir),
       );
-      const resolvedLaunchArgs = resolvePiLaunchArgs(options.settings.launchArgs);
+      const resolvedLaunchArgs = resolvePiLaunchArgs(
+        expertInstructions === undefined ? options.settings.launchArgs : "",
+      );
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
       }
@@ -542,6 +551,33 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
+          let expertPromptPath: string | undefined;
+          if (expertInstructions !== undefined) {
+            const version = yield* runPiVersionCommand(
+              options.settings,
+              options.environment,
+              cwd,
+            ).pipe(
+              Effect.timeoutOption("10 seconds"),
+              Effect.orElseSucceed(() => Option.none()),
+            );
+            if (
+              Option.isNone(version) ||
+              version.value.code !== 0 ||
+              parseCliVersionResult(version.value) !== PI_STANDALONE_EXPERT_VERSION
+            ) {
+              return yield* protocolError(
+                "This Pi runtime cannot enforce standalone Expert isolation.",
+              );
+            }
+            const directory = yield* fileSystem.makeTempDirectoryScoped({
+              prefix: "t3-expert-prompt-",
+            });
+            expertPromptPath = path.join(directory, "SYSTEM.md");
+            yield* fileSystem.writeFileString(expertPromptPath, expertInstructions, {
+              mode: 0o600,
+            });
+          }
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
@@ -550,6 +586,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             extensionPath,
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
+            standaloneExpertPromptPath: expertPromptPath,
           });
           const scopedLaunch = yield* agentScope.wrap({
             command: options.settings.binaryPath || "pi",
@@ -3446,6 +3483,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }),
         startTurn: Effect.fn("PiAdapter.startTurn")(
           function* (turnInput) {
+            if (turnInput.runtimePolicy.standaloneExpertInstructions !== expertInstructions) {
+              return yield* protocolError(
+                "The Pi session does not match the standalone Expert policy.",
+              );
+            }
             if (registrationInProgress)
               return yield* protocolError("Cannot start a Pi turn during registration");
             if (rollbackBarrier !== null)
@@ -3917,6 +3959,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         ),
         rollbackThread: Effect.fn("PiAdapter.rollbackThread")(
           function* (rollbackInput) {
+            if (expertInstructions !== undefined) {
+              return yield* protocolError(
+                "Pi history rewriting is unavailable for standalone Expert threads.",
+              );
+            }
             if (registrationInProgress)
               return yield* protocolError("Cannot roll back a Pi thread during registration");
             // A fresh runtime (restart or idle release) must load the persisted session before forking.

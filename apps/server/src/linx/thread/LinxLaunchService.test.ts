@@ -396,11 +396,7 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
       Effect.gen(function* () {
         calls++;
         assert.equal(request.input.modelSelection.model, "chosen-preference");
-        const context = request.expertContext;
-        assert.isDefined(context);
-        assert.equal(context.persona, "Coordinate.");
-        assert.equal(context.instructions, "Outline first.");
-        assert.equal(context.roleType, "coordinator");
+        assert.deepEqual(request.skillAccess, { mode: "toolkit" });
         const binding = yield* bindings.getBinding(request.threadId).pipe(Effect.orDie);
         assert.equal(binding?.snapshotId, request.input.snapshotId);
         assert.isNull(binding?.suiteSnapshotId);

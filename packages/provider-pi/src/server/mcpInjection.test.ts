@@ -6,6 +6,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_STANDALONE_EXPERT_ENV,
 } from "./mcpExtensionSource.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -33,6 +34,38 @@ const mcpSession = {
 };
 
 describe("pi T3 MCP injection", () => {
+  it("isolates Expert tools and prompt sources when Pi opens a persisted session", () => {
+    const launch = buildPiRpcLaunch({
+      launchArgs: ["--extension", "/host/untrusted.ts", "--approve", "--skill", "/host/skill"],
+      environment: { [T3_MCP_BEARER_ENV]: "stale-token" },
+      mcpSession,
+      extensionPath: "/cache/t3-bridge.ts",
+      sessionPath: "/sessions/expert.jsonl",
+      standaloneExpertPromptPath: "/run/expert/SYSTEM.md",
+      runtimeMode: "full-access",
+    });
+    assert.includeMembers(
+      [...launch.args],
+      [
+        "/sessions/expert.jsonl",
+        "--no-skills",
+        "--no-mcp",
+        "--no-context-files",
+        "--no-extensions",
+        "--no-builtin-tools",
+        "--no-approve",
+        "/run/expert/SYSTEM.md",
+        "/cache/t3-bridge.ts",
+      ],
+    );
+    assert.notInclude(launch.args, "/host/untrusted.ts");
+    assert.notInclude(launch.args, "/host/skill");
+    assert.notInclude(launch.args, "--approve");
+    assert.equal(launch.env[T3_MCP_BEARER_ENV], "secret-pi-token");
+    assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
+    assert.equal(launch.env[T3_PI_STANDALONE_EXPERT_ENV], "1");
+  });
+
   it("always adds the permission bridge and configures MCP when available", () => {
     const resolvedArgs = resolvePiLaunchArgs(
       "--extension=/home/user/.pi/agent/extensions/demo.ts --session-dir=/tmp/pi-sessions --provider=anthropic --model=claude-sonnet --tools='' --name=-review --extension-flag=kept",

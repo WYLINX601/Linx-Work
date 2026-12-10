@@ -65,6 +65,7 @@ import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
 import { expertNativeToolCapability } from "../linx/expert/ExpertNativeTools.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import { SuiteExecutionPolicy, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
+import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
 import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
@@ -322,13 +323,28 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const expertToolScope = Effect.fn("McpHttpServer.expertToolScope")(function* (
     thread: McpInvocationContext.McpThreadCaller | undefined,
   ) {
-    if (thread === undefined || Option.isNone(bindings) || Option.isNone(expertSnapshots))
-      return undefined;
+    if (thread === undefined) return undefined;
+    const missing = isStandaloneExpertThread(thread.threadId) ? null : undefined;
+    if (Option.isNone(bindings) || Option.isNone(expertSnapshots)) return missing;
     const binding = yield* bindings.value.getBinding(thread.threadId);
-    if (binding === null) return undefined;
+    if (binding === null) return missing;
+    if (missing === null) {
+      if (Option.isNone(projections)) return null;
+      const shell = yield* projections.value.getThreadShell(thread.threadId);
+      if (
+        shell === null ||
+        shell.projectId !== binding.projectId ||
+        shell.lineage.relationshipToParent !== null ||
+        binding.parentThreadId !== null ||
+        binding.suiteSnapshotId !== null ||
+        binding.memberKey !== null
+      ) {
+        return null;
+      }
+    }
     const snapshot = yield* expertSnapshots.value.getById(binding.snapshotId);
-    if (snapshot === null) return new Set<string>();
-    return snapshot.schemaVersion === 2 ? new Set(snapshot.configuration.nativeTools) : undefined;
+    if (snapshot === null) return missing === null ? null : new Set<string>();
+    return snapshot.schemaVersion === 2 ? new Set(snapshot.configuration.nativeTools) : missing;
   });
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
@@ -408,7 +424,19 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
     const expertNativeTools = yield* expertToolScope(
       limited.client === undefined ? limited.thread : undefined,
-    ).pipe(Effect.orElseSucceed(() => new Set<string>()));
+    ).pipe(
+      Effect.orElseSucceed(() =>
+        limited.thread !== undefined && isStandaloneExpertThread(limited.thread.threadId)
+          ? null
+          : new Set<string>(),
+      ),
+    );
+    if (expertNativeTools === null) {
+      return HttpServerResponse.jsonUnsafe(
+        { error: "expert_identity_unavailable" },
+        { status: 403 },
+      );
+    }
     return {
       ...limited,
       linkedEnvironments,

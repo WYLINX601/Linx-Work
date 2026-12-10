@@ -209,6 +209,7 @@ import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
+import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import {
   SuiteDelegationAuthority,
   SuiteProvisioningThread,
@@ -16540,6 +16541,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const threadId = commandThreadId(command);
     const role = suiteThreadRole(threadId);
+    const standaloneExpert = isStandaloneExpertThread(threadId);
+    if (
+      (standaloneExpert &&
+        (command.type === "delegated_task.request" ||
+          command.type === "provider.switch" ||
+          command.type === "thread.project.adopt-folder" ||
+          command.type === "thread.guest-share.open" ||
+          (command.type === "thread.metadata.update" &&
+            command.worktreePath !== undefined &&
+            (yield* SuiteProvisioningThread) !== threadId))) ||
+      ((command.type === "thread.fork" || command.type === "thread.merge_back") &&
+        (standaloneExpert || isStandaloneExpertThread(command.sourceThreadId)))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "This command is not authorized for a standalone Expert thread.",
+      });
+    }
     const suiteRefusal = () =>
       new OrchestratorDispatchError({
         commandId: command.commandId,

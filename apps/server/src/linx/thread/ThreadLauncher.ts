@@ -9,23 +9,11 @@ export type ResolvedLinxLaunchInput = LinxLaunchThreadInput & {
   readonly modelSelection: ModelSelection;
 };
 
-export interface LinxStandaloneContext {
-  readonly snapshotId: string;
-  readonly roleType: "coordinator" | "specialist";
-  readonly persona: string;
-  readonly instructions: string;
-  readonly assemblyHash: string;
-  readonly skills: ReadonlyArray<{ readonly name: string; readonly description?: string }>;
-  readonly references: ReadonlyArray<{ readonly name: string; readonly sha256: string }>;
-  readonly nativeTools: ReadonlyArray<string>;
-}
-
 export interface LinxThreadLaunchRequest {
   readonly commandId: string;
   readonly threadId: string;
   readonly messageId: string;
   readonly input: ResolvedLinxLaunchInput;
-  readonly expertContext?: LinxStandaloneContext;
   readonly skillAccess?: FrozenSkillAccess;
 }
 
@@ -48,6 +36,7 @@ export class ThreadLauncher extends Context.Service<
     /** Null until the adapter can enforce and verify the selected run's isolation. */
     readonly isolatedSkillEnvironment: (
       input: ResolvedLinxLaunchInput,
+      expertV2: boolean,
     ) => Effect.Effect<IsolatedSkillEnvironment | null, LinxFailure>;
     readonly launch: (
       request: LinxThreadLaunchRequest,
