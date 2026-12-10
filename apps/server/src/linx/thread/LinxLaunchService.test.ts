@@ -39,7 +39,7 @@ const input = (clientRequestId: string): LinxLaunchThreadInput => ({
   modelSelection: {
     instanceId: "codex",
     model: "gpt-5",
-  } as LinxLaunchThreadInput["modelSelection"],
+  } as NonNullable<LinxLaunchThreadInput["modelSelection"]>,
   runtimeMode: "full-access",
   interactionMode: "default",
   workspaceStrategy: { type: "root" },
@@ -52,6 +52,7 @@ const stack = (
     bindings: ThreadBindingRepository["Service"],
   ) => Effect.Effect<LinxThreadLaunchOutcome, LinxFailure>,
   isolatedSkillEnvironment: () => IsolatedSkillEnvironment | null = () => null,
+  expertAdapter?: Pick<ThreadLauncher["Service"], "assertProjectAccess" | "resolveExpertModel">,
 ) => {
   const resourceDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-launch-"));
   const resources = resourcesLayer(resourceDir);
@@ -67,6 +68,7 @@ const stack = (
     Effect.gen(function* () {
       const bindings = yield* ThreadBindingRepository;
       return ThreadLauncher.of({
+        ...expertAdapter,
         isolatedSkillEnvironment: () => Effect.sync(isolatedSkillEnvironment),
         launch: (request) => launch(request, bindings),
       });
@@ -380,5 +382,101 @@ it.effect("retries a retryable launch with the original thread id", () => {
     });
     assert.equal(calls, 2);
     assert.isTrue(retried.resumed);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("binds Expert v2 identity before dispatch and rechecks access before replay", () => {
+  const principal = { environmentId: "environment", actor: "actor", canManageExperts: true };
+  const explicit = input("explicit").modelSelection!;
+  let denied = false;
+  let calls = 0;
+  let supported = false;
+  const layer = stack(
+    (request, bindings) =>
+      Effect.gen(function* () {
+        calls++;
+        assert.equal(request.input.modelSelection.model, "chosen-preference");
+        const context = request.expertContext;
+        assert.isDefined(context);
+        assert.equal(context.persona, "Coordinate.");
+        assert.equal(context.instructions, "Outline first.");
+        assert.equal(context.roleType, "coordinator");
+        const binding = yield* bindings.getBinding(request.threadId).pipe(Effect.orDie);
+        assert.equal(binding?.snapshotId, request.input.snapshotId);
+        assert.isNull(binding?.suiteSnapshotId);
+        assert.isNull(binding?.memberKey);
+        assert.isNull(binding?.parentThreadId);
+        return { resumed: false, runId: "expert-v2-run" };
+      }),
+    () =>
+      supported
+        ? {
+            nativeSkillDiscoveryDisabled: true,
+            authenticatedTextToolkit: true,
+            expertPolicyEnforced: true,
+          }
+        : null,
+    {
+      assertProjectAccess: () =>
+        denied
+          ? Effect.fail({ code: "forbidden", message: "Project access changed." })
+          : Effect.void,
+      resolveExpertModel: ({ modelSelection }, preferred) => {
+        if (modelSelection !== undefined)
+          return Effect.fail({ code: "provider_unavailable", message: "Explicit model is stale." });
+        return Effect.succeed(preferred ?? explicit);
+      },
+    },
+  );
+  return Effect.gen(function* () {
+    yield* runLinxMigrations;
+    const definitions = yield* ExpertDefinitionService;
+    const launches = yield* LinxLaunchService;
+    const sql = yield* LinxSqlClient;
+    const { assembly } = yield* definitions.previewSkills({ skillRoots: [] });
+    const expert = yield* definitions.publishV2(
+      {
+        clientRequestId: "publish",
+        approvedAssemblyHash: assembly.assemblyHash,
+        configuration: {
+          title: "Coordinator",
+          description: "",
+          roleType: "coordinator",
+          persona: "Coordinate.",
+          instructions: "Outline first.",
+          roleSource: null,
+          skillRoots: [],
+          references: [],
+          nativeTools: [],
+          mcpGrants: [],
+          preferredModel: { ...explicit, model: "chosen-preference" },
+        },
+      },
+      principal,
+    );
+    const { modelSelection: _explicit, ...defaultRequest } = input("standalone");
+    const request = { ...defaultRequest, snapshotId: expert.snapshotId };
+    assert.equal((yield* Effect.flip(launches.launch(request, principal))).code, "incompatible");
+    assert.deepEqual(yield* sql`SELECT idempotency_key FROM linx_outbox`, []);
+    supported = true;
+    assert.equal(
+      (yield* Effect.flip(launches.launch({ ...request, modelSelection: explicit }, principal)))
+        .code,
+      "provider_unavailable",
+    );
+    const first = yield* launches.launch(request, principal);
+    const replay = yield* launches.launch(request, principal);
+    assert.equal(replay.threadId, first.threadId);
+    assert.isTrue(replay.resumed);
+    assert.equal(calls, 1);
+    assert.equal(
+      (yield* Effect.flip(launches.launch({ ...request, title: "Changed" }, principal))).code,
+      "idempotency_conflict",
+    );
+    denied = true;
+    assert.equal((yield* Effect.flip(launches.launch(request, principal))).code, "forbidden");
+    assert.deepEqual(yield* sql`SELECT environment_id, run_id FROM expert_run_identities`, [
+      { environment_id: principal.environmentId, run_id: "expert-v2-run" },
+    ]);
   }).pipe(Effect.provide(layer));
 });

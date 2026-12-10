@@ -12,6 +12,8 @@ import {
   type LinxLaunchThreadInput,
   type LinxLaunchThreadResult,
   MessageId,
+  ModelSelection,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -19,7 +21,7 @@ import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
-import { ThreadLauncher } from "./ThreadLauncher.ts";
+import { ThreadLauncher, type LinxStandaloneContext } from "./ThreadLauncher.ts";
 
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -64,6 +66,13 @@ const failure = (code: LinxFailure["code"], message: string, threadId?: string):
 const retryable = (code: LinxFailure["code"]): boolean =>
   code === "provider_unavailable" || code === "launch_failed";
 
+const decodeStoredModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+
+interface LaunchPrincipal {
+  readonly environmentId: string;
+  readonly actor: string;
+}
+
 const isFailureCode = Schema.is(LinxFailureCode);
 const terminalFailure = (code: LinxFailure["code"], threadId: string) =>
   failure(code, "The thread launch was rejected.", threadId);
@@ -73,6 +82,7 @@ export class LinxLaunchService extends Context.Service<
   {
     readonly launch: (
       input: LinxLaunchThreadInput,
+      principal?: LaunchPrincipal,
     ) => Effect.Effect<LinxLaunchThreadResult, LinxFailure>;
   }
 >()("t3/linx/thread/LinxLaunchService") {}
@@ -86,7 +96,10 @@ export const layer = Layer.effect(
     const bindings = yield* ThreadBindingRepository;
     const launcher = yield* ThreadLauncher;
 
-    const launch = Effect.fn("LinxLaunchService.launch")(function* (input: LinxLaunchThreadInput) {
+    const launch = Effect.fn("LinxLaunchService.launch")(function* (
+      input: LinxLaunchThreadInput,
+      principal?: LaunchPrincipal,
+    ) {
       const snapshot = yield* snapshots
         .getById(input.snapshotId)
         .pipe(
@@ -108,14 +121,32 @@ export const layer = Layer.effect(
             failure("snapshot_missing", "The selected expert is archived or no longer exists."),
           ),
         );
-      const commandId = commandIdFor(input.clientRequestId);
+      const authority = snapshot.schemaVersion === 2 ? principal : undefined;
+      if (snapshot.schemaVersion === 2) {
+        if (
+          authority === undefined ||
+          launcher.assertProjectAccess === undefined ||
+          launcher.resolveExpertModel === undefined
+        ) {
+          return yield* Effect.fail(
+            failure("forbidden", "An authenticated Expert launch context is required."),
+          );
+        }
+        yield* launcher.assertProjectAccess(input);
+      }
+      const idempotencyKey =
+        authority === undefined
+          ? input.clientRequestId
+          : `expert-v2:${sha256(stableJson([authority.environmentId, authority.actor, input.clientRequestId]))}`;
+      const commandId = commandIdFor(idempotencyKey);
       const threadId = commandId;
       const messageId = commandId;
       const requestHash = requestHashFor(input);
+      let lockedModel: ModelSelection | undefined;
 
       if (snapshot.assemblyHash !== undefined) {
         const previous = yield* bindings
-          .getOutbox(input.clientRequestId)
+          .getOutbox(idempotencyKey)
           .pipe(
             Effect.mapError(() =>
               failure("launch_failed", "The launch receipt could not be read.", threadId),
@@ -152,6 +183,14 @@ export const layer = Layer.effect(
             resumed: true,
           };
         }
+        if (previous?.launchModelJson != null) {
+          const locked = decodeStoredModel(previous.launchModelJson);
+          if (locked._tag === "None")
+            return yield* Effect.fail(
+              failure("launch_failed", "The stored Expert model selection is invalid."),
+            );
+          lockedModel = locked.value;
+        }
         if (previous?.state === "failed") {
           return yield* Effect.fail(
             terminalFailure(
@@ -161,12 +200,39 @@ export const layer = Layer.effect(
           );
         }
       }
+      const preferred =
+        snapshot.schemaVersion === 2 && snapshot.configuration.preferredModel !== null
+          ? {
+              ...snapshot.configuration.preferredModel,
+              instanceId: ProviderInstanceId.make(snapshot.configuration.preferredModel.instanceId),
+            }
+          : null;
+      const modelSelection =
+        snapshot.schemaVersion === 2 && launcher.resolveExpertModel !== undefined
+          ? yield* launcher.resolveExpertModel(
+              lockedModel === undefined ? input : { ...input, modelSelection: lockedModel },
+              preferred,
+            )
+          : input.modelSelection;
+      if (modelSelection === undefined) {
+        return yield* Effect.fail(
+          failure("invalid_request", "This legacy Expert launch requires an explicit model."),
+        );
+      }
+      const resolvedInput = { ...input, modelSelection };
+      const launchModelJson = authority === undefined ? undefined : stableJson(modelSelection);
+
       const assembly = yield* Effect.gen(function* () {
         if (snapshot.assemblyHash === undefined) {
           const legacy = yield* skills.resolveAssembly(snapshot.skillSelection);
           return { ...legacy, access: undefined };
         }
-        const environment = yield* launcher.isolatedSkillEnvironment(input);
+        const environment = yield* launcher.isolatedSkillEnvironment(resolvedInput);
+        if (snapshot.schemaVersion === 2 && environment?.expertPolicyEnforced !== true) {
+          return yield* Effect.fail(
+            failure("incompatible", "This harness cannot enforce the standalone Expert policy."),
+          );
+        }
         const frozen = yield* skills.prepareFrozenRuntime(snapshot.assemblyHash, environment);
         if (frozen === null) {
           return yield* Effect.fail(
@@ -193,9 +259,58 @@ export const layer = Layer.effect(
         }),
       );
 
+      const expertContext =
+        snapshot.schemaVersion === 2
+          ? yield* Effect.gen(function* () {
+              const { roleType, persona, instructions, references, nativeTools } =
+                snapshot.configuration;
+              const nodes = yield* skills.frozenNodes(snapshot.assemblyHash);
+              const descriptions = yield* Effect.forEach(nodes, (ref) => skills.getByRef(ref));
+              if (descriptions.some((description) => description === null)) {
+                return yield* Effect.fail(
+                  failure(
+                    "dependency_missing",
+                    "An Expert skill description could not be resolved.",
+                  ),
+                );
+              }
+              return {
+                snapshotId: snapshot.snapshotId,
+                assemblyHash: snapshot.assemblyHash,
+                roleType,
+                persona,
+                instructions,
+                references: references.map(({ name, sha256 }) => ({ name, sha256 })),
+                skills: descriptions.flatMap((entry) =>
+                  entry === null
+                    ? []
+                    : [
+                        {
+                          name: entry.name,
+                          ...(entry.description === undefined
+                            ? {}
+                            : { description: entry.description }),
+                        },
+                      ],
+                ),
+                nativeTools,
+              } satisfies LinxStandaloneContext;
+            }).pipe(
+              Effect.mapError((error) =>
+                "_tag" in error
+                  ? failure(
+                      "snapshot_integrity",
+                      "The standalone Expert context could not be verified.",
+                    )
+                  : error,
+              ),
+            )
+          : undefined;
+
       const bound = yield* bindings
         .bindAndEnqueue({
-          idempotencyKey: input.clientRequestId,
+          idempotencyKey,
+          ...(launchModelJson === undefined ? {} : { launchModelJson }),
           kind: "launch",
           requestHash,
           commandId,
@@ -230,6 +345,15 @@ export const layer = Layer.effect(
           ),
         );
       }
+      if (launchModelJson !== undefined && bound.outbox.launchModelJson !== launchModelJson) {
+        return yield* Effect.fail(
+          failure(
+            "launch_failed",
+            "The selected model changed during launch. Retry using the same request id.",
+            threadId,
+          ),
+        );
+      }
       const recordError = Effect.mapError(() =>
         failure("launch_failed", "The launch outcome could not be persisted.", threadId),
       );
@@ -239,7 +363,8 @@ export const layer = Layer.effect(
           commandId,
           threadId,
           messageId: MessageId.make(messageId),
-          input,
+          input: resolvedInput,
+          ...(expertContext === undefined ? {} : { expertContext }),
           ...(assembly.access === undefined ? {} : { skillAccess: assembly.access }),
         })
         .pipe(Effect.result);
@@ -247,15 +372,15 @@ export const layer = Layer.effect(
       if (outcome._tag === "Failure") {
         const launchFailure = outcome.failure;
         if (retryable(launchFailure.code)) {
-          yield* bindings.markPending(input.clientRequestId, launchFailure.code).pipe(recordError);
+          yield* bindings.markPending(idempotencyKey, launchFailure.code).pipe(recordError);
           return yield* Effect.fail(launchFailure);
         }
-        yield* bindings.markFailed(input.clientRequestId, launchFailure.code).pipe(recordError);
+        yield* bindings.markFailed(idempotencyKey, launchFailure.code).pipe(recordError);
         return yield* Effect.fail(terminalFailure(launchFailure.code, threadId));
       }
 
       if (assembly.access !== undefined && outcome.success.runId === null) {
-        yield* bindings.markPending(input.clientRequestId, "launch_failed").pipe(recordError);
+        yield* bindings.markPending(idempotencyKey, "launch_failed").pipe(recordError);
         return yield* Effect.fail(
           failure(
             "launch_failed",
@@ -266,10 +391,11 @@ export const layer = Layer.effect(
       }
 
       yield* bindings
-        .markSent(input.clientRequestId, outcome.success.runId, {
+        .markSent(idempotencyKey, outcome.success.runId, {
           snapshotId: snapshot.snapshotId,
           assemblyJson: assembly.assemblyJson,
           assemblyHash: assembly.assemblyHash,
+          ...(authority === undefined ? {} : { environmentId: authority.environmentId }),
         })
         .pipe(recordError);
       return {

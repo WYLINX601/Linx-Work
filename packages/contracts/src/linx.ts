@@ -659,7 +659,7 @@ export const LinxLaunchThreadInput = Schema.Struct({
   snapshotId: TrimmedNonEmptyString,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
-  modelSelection: ModelSelection,
+  modelSelection: Schema.optionalKey(ModelSelection),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,

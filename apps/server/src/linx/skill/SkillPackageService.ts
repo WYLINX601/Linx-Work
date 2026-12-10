@@ -84,6 +84,8 @@ export interface LinxResolvedAssembly {
 /** A server-owned adapter must enforce this boundary on launch and continuation. */
 export interface IsolatedSkillEnvironment {
   readonly nativeSkillDiscoveryDisabled: true;
+  /** The adapter enforces the Expert tool and prompt policy for launch and continuation. */
+  readonly expertPolicyEnforced?: true;
   /** The adapter must expose only the selected view and its exact link targets. */
   readonly fileDiscovery?: {
     readonly root: string;

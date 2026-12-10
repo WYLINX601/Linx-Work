@@ -390,7 +390,9 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxConnectionsSave]: (input) => mapped(connections.save(input)),
       [WS_METHODS.linxConnectionsDisable]: ({ connectionId, expectedRevision }) =>
         mapped(connections.disable(connectionId, expectedRevision)),
-      [WS_METHODS.linxThreadsLaunch]: launches.launch,
+      [WS_METHODS.linxThreadsLaunch]: Effect.fn("LinxRpc.launchExpert")(function* (input) {
+        return yield* launches.launch(input, yield* ExpertRpcActor);
+      }),
       [WS_METHODS.linxThreadsGetBinding]: Effect.fn("LinxRpc.getBinding")(function* ({ threadId }) {
         const binding = yield* bindings
           .getBinding(threadId)
