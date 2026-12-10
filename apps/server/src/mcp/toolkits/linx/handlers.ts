@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as ExpertSnapshotService from "../../../linx/expert/ExpertSnapshotService.ts";
 import * as ExternalMcpClient from "../../../linx/mcp/ExternalMcpClient.ts";
 import * as McpConnectionService from "../../../linx/mcp/McpConnectionService.ts";
+import type { LinxSkillIntegrityError } from "../../../linx/persistence/Errors.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
 import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
@@ -61,6 +62,14 @@ const resolveContext = Effect.gen(function* () {
   return snapshot satisfies LinxExpertSnapshot;
 });
 
+const boundSkills = Effect.fn("linx.boundSkills")(function* (snapshot: LinxExpertSnapshot) {
+  if (snapshot.assemblyHash === undefined) return snapshot.skillSelection;
+  const skills = yield* SkillPackageService.SkillPackageService;
+  return yield* skills
+    .frozenNodes(snapshot.assemblyHash)
+    .pipe(Effect.mapError(() => invalid("The frozen skill assembly could not be verified.")));
+});
+
 interface SkillMatch {
   readonly packageId: string;
   readonly revision: number;
@@ -69,6 +78,19 @@ interface SkillMatch {
   readonly path: string;
   readonly sha256: string;
 }
+
+const legacySearchPackage = Effect.fn("linx.legacySearchPackage")(function* (
+  choice: LinxExpertSnapshot["skillSelection"][number],
+) {
+  const skills = yield* SkillPackageService.SkillPackageService;
+  const installed = yield* skills.get(choice.packageId, choice.revision);
+  const revision = installed?.revisions.find((entry) => entry.revision === choice.revision);
+  if (installed === null || revision === undefined || revision.contentHash !== choice.contentHash) {
+    return yield* invalid("A selected skill package is missing or its hash changed.");
+  }
+  const files = yield* skills.filesFor(choice.packageId, choice.revision, choice.contentHash);
+  return { name: installed.name, version: revision.version, entryPath: revision.entryPath, files };
+});
 
 const searchSkills = Effect.fn("linx.skillSearch")(function* (input: {
   readonly query: string;
@@ -86,59 +108,56 @@ const searchSkills = Effect.fn("linx.skillSearch")(function* (input: {
   const snapshot = yield* resolveContext;
   const skills = yield* SkillPackageService.SkillPackageService;
   const needle = query.toLowerCase();
-  const matches = new Map<string, SkillMatch>();
-  for (const choice of snapshot.skillSelection) {
-    const installed = yield* skills
-      .get(choice.packageId, choice.revision)
-      .pipe(Effect.mapError(() => invalid("A selected skill package could not be read.")));
-    const revision = installed?.revisions.find((entry) => entry.revision === choice.revision);
-    if (
-      installed === null ||
-      revision === undefined ||
-      revision.contentHash !== choice.contentHash
-    ) {
-      return yield* invalid("A selected skill package is missing or its hash changed.");
-    }
-    const files = yield* skills
-      .filesFor(choice.packageId, choice.revision, choice.contentHash)
-      .pipe(
-        Effect.mapError(() => invalid("A selected skill package is missing or its hash changed.")),
-      );
+  const matches = new Map<
+    string,
+    { match: SkillMatch; verify?: (path: string) => Effect.Effect<void, LinxSkillIntegrityError> }
+  >();
+  const selection = yield* boundSkills(snapshot);
+  for (const choice of selection) {
+    const frozen = snapshot.assemblyHash !== undefined;
+    const invalidPackage = Effect.mapError(() =>
+      invalid("A selected skill package is missing or its hash changed."),
+    );
+    const pkg = frozen
+      ? yield* skills.frozenPackage(choice).pipe(invalidPackage)
+      : yield* legacySearchPackage(choice).pipe(invalidPackage);
     const packageMatches =
-      installed.name.toLowerCase().includes(needle) ||
-      revision.version.toLowerCase().includes(needle) ||
+      pkg.name.toLowerCase().includes(needle) ||
+      pkg.version.toLowerCase().includes(needle) ||
       choice.packageId.toLowerCase().includes(needle);
-    if (packageMatches) {
-      const entry = files.find((candidate) => candidate.path === revision.entryPath);
-      if (entry !== undefined) {
-        matches.set(`${choice.packageId}\0${entry.path}`, {
+    for (const file of pkg.files) {
+      const entryMatch = packageMatches && file.path === pkg.entryPath;
+      if (
+        !entryMatch &&
+        ((!frozen && packageMatches) || !file.path.toLowerCase().includes(needle))
+      ) {
+        continue;
+      }
+      matches.set(`${choice.packageId}\0${file.path}`, {
+        match: {
           packageId: choice.packageId,
           revision: choice.revision,
-          name: installed.name,
-          version: revision.version,
-          path: entry.path,
-          sha256: entry.sha256,
-        });
-      }
-      continue;
-    }
-    for (const file of files) {
-      if (!file.path.toLowerCase().includes(needle)) continue;
-      matches.set(`${choice.packageId}\0${file.path}`, {
-        packageId: choice.packageId,
-        revision: choice.revision,
-        name: installed.name,
-        version: revision.version,
-        path: file.path,
-        sha256: file.sha256,
+          name: pkg.name,
+          version: pkg.version,
+          path: file.path,
+          sha256: file.sha256,
+        },
+        ...("verifyFile" in pkg ? { verify: pkg.verifyFile } : {}),
       });
     }
   }
   const ordered = [...matches.values()].sort(
-    (left, right) =>
+    ({ match: left }, { match: right }) =>
       left.packageId.localeCompare(right.packageId) || left.path.localeCompare(right.path),
   );
-  const page = ordered.slice(offset, offset + PAGE_SIZE);
+  const page = yield* Effect.forEach(
+    ordered.slice(offset, offset + PAGE_SIZE),
+    ({ match, verify }) =>
+      (verify?.(match.path) ?? Effect.void).pipe(
+        Effect.mapError(() => invalid("A selected skill file is missing or its hash changed.")),
+        Effect.as(match),
+      ),
+  );
   const next = offset + PAGE_SIZE < ordered.length ? String(offset + PAGE_SIZE) : null;
   return { matches: page, nextCursor: next };
 });
@@ -148,7 +167,8 @@ const readSkill = Effect.fn("linx.skillRead")(function* (input: {
   readonly path?: string;
 }) {
   const snapshot = yield* resolveContext;
-  const choice = snapshot.skillSelection.find((entry) => entry.packageId === input.packageId);
+  const selection = yield* boundSkills(snapshot);
+  const choice = selection.find((entry) => entry.packageId === input.packageId);
   if (choice === undefined) {
     return yield* invalid("This skill package is not selected by the thread's expert snapshot.");
   }
@@ -158,6 +178,7 @@ const readSkill = Effect.fn("linx.skillRead")(function* (input: {
       packageId: choice.packageId,
       revision: choice.revision,
       contentHash: choice.contentHash,
+      verifyFrozen: snapshot.assemblyHash !== undefined,
       ...(input.path === undefined ? {} : { relativePath: input.path }),
     })
     .pipe(
@@ -188,7 +209,7 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
         contentHash: snapshot.contentHash,
         persona: snapshot.persona,
         references: snapshot.references,
-        skillSelection: snapshot.skillSelection,
+        skillSelection: yield* boundSkills(snapshot),
         mcpGrants: snapshot.mcpGrants,
       };
     }),

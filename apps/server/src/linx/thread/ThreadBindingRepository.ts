@@ -270,6 +270,23 @@ export const layer = Layer.effect(
                 WHERE outbox.idempotency_key = ${idempotencyKey}
                 ON CONFLICT(t3_run_id) DO NOTHING
               `;
+              const [stored] = yield* sql<{ readonly t3_run_id: string }>`
+                SELECT a.t3_run_id
+                FROM run_skill_assemblies AS a
+                JOIN linx_outbox AS o ON o.t3_thread_id = a.t3_thread_id
+                WHERE o.idempotency_key = ${idempotencyKey} AND a.t3_run_id = ${runId}
+                  AND a.snapshot_id = ${assembly.snapshotId}
+                  AND a.assembly_json = ${assembly.assemblyJson}
+                  AND a.assembly_hash = ${assembly.assemblyHash}
+                  AND a.continuation_of_run_id IS ${assembly.continuationOfRunId ?? null}
+              `;
+              if (stored === undefined) {
+                return yield* new LinxStorageError({
+                  operation: "write",
+                  entity: "run_skill_assemblies",
+                  category: "run-assembly-conflict",
+                });
+              }
             }
           }
           yield* sql`

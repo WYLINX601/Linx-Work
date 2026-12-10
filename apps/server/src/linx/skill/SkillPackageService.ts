@@ -26,6 +26,7 @@ import type {
   LinxSkillSearchInput,
 } from "@t3tools/contracts";
 
+import { readExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import {
   LinxDependencyMissingError,
   LinxDefinitionMissingError,
@@ -45,6 +46,7 @@ import {
   skillRefTuple,
   type LinxSkillResolutionError,
 } from "./SkillDependencyResolver.ts";
+import { prepareFrozenSkillProjection } from "./FrozenSkillProjection.ts";
 import { decodeSkillManifest, MANIFEST_FILE, readSkillFrontmatter } from "./SkillManifest.ts";
 
 export interface LinxSkillFile {
@@ -79,6 +81,22 @@ export interface LinxResolvedAssembly {
   readonly assemblyHash: string;
 }
 
+/** A server-owned adapter must enforce this boundary on launch and continuation. */
+export interface IsolatedSkillEnvironment {
+  readonly nativeSkillDiscoveryDisabled: true;
+  /** The adapter must expose only the selected view and its exact link targets. */
+  readonly fileDiscovery?: {
+    readonly root: string;
+    readonly worktree: string;
+    readonly authorizedScriptExecution?: true;
+  };
+  readonly authenticatedTextToolkit?: true;
+}
+
+export type FrozenSkillAccess =
+  | { readonly mode: "files"; readonly directory: string }
+  | { readonly mode: "toolkit" };
+
 const MAX_FILES = 512;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
@@ -104,6 +122,7 @@ const isAssemblyManifest = Schema.is(
   }),
 );
 const isSkillInputError = Schema.is(LinxSkillInputError);
+const isSkillIntegrityError = Schema.is(LinxSkillIntegrityError);
 
 const sha256 = (value: string | Uint8Array): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -377,6 +396,26 @@ export class SkillPackageService extends Context.Service<
       LinxResolvedAssembly,
       LinxDependencyMissingError | LinxStorageError | SqlError.SqlError
     >;
+    readonly frozenNodes: (
+      hash: string,
+    ) => Effect.Effect<ReadonlyArray<LinxSkillRef>, LinxStorageError | SqlError.SqlError>;
+    readonly prepareFrozenRuntime: (
+      hash: string,
+      environment: IsolatedSkillEnvironment | null,
+    ) => Effect.Effect<
+      (LinxResolvedAssembly & { readonly access: FrozenSkillAccess }) | null,
+      LinxDependencyMissingError | LinxSkillIntegrityError | LinxStorageError | SqlError.SqlError
+    >;
+    readonly frozenPackage: (ref: LinxSkillRef) => Effect.Effect<
+      {
+        readonly name: string;
+        readonly version: string;
+        readonly entryPath: string;
+        readonly files: ReadonlyArray<LinxSkillFileSummary>;
+        readonly verifyFile: (path: string) => Effect.Effect<void, LinxSkillIntegrityError>;
+      },
+      LinxDependencyMissingError | LinxSkillIntegrityError | LinxStorageError | SqlError.SqlError
+    >;
     readonly filesFor: (
       packageId: string,
       revision: number,
@@ -390,6 +429,7 @@ export class SkillPackageService extends Context.Service<
       readonly revision: number;
       readonly contentHash: string;
       readonly relativePath?: string;
+      readonly verifyFrozen?: boolean;
     }) => Effect.Effect<
       {
         readonly path: string;
@@ -454,9 +494,9 @@ export const layer = Layer.effect(
       });
       if (row.schema_version === 2) {
         const entry = manifest.files.find((file) => file.path === manifest.entry);
-        if (entry === undefined) return yield* integrityError;
+        if (entry === undefined || entry.bytes > MAX_FILE_BYTES) return yield* integrityError;
         const bytes = yield* resources
-          .read(entry.resourcePath)
+          .read(entry.resourcePath, entry.bytes)
           .pipe(Effect.mapError(() => integrityError));
         if (
           bytes.byteLength > MAX_FILE_BYTES ||
@@ -1168,7 +1208,7 @@ export const layer = Layer.effect(
     });
 
     const selectVerifiedManifest = Effect.fn("SkillPackageService.selectVerifiedManifest")(
-      function* (packageId: string, revision: number, contentHash: string) {
+      function* (packageId: string, revision: number, contentHash: string, verifyFrozen = false) {
         const row = (yield* selectRevision(packageId, revision))[0];
         if (row === undefined) {
           return yield* dependency(packageId, "skill-revision-missing");
@@ -1176,9 +1216,141 @@ export const layer = Layer.effect(
         if (row.content_hash !== contentHash) {
           return yield* dependency(packageId, "skill-hash-mismatch");
         }
-        return yield* verifiedManifest(row);
+        const manifest = yield* readManifest(row);
+        if (
+          verifyFrozen &&
+          (!isAssemblyManifest(manifest) ||
+            packageIdFor(manifest.name, manifest.version) !== packageId ||
+            !manifest.files.some((file) => file.path === manifest.entry) ||
+            manifest.files.some((file) => file.bytes > MAX_FILE_BYTES))
+        ) {
+          return yield* new LinxSkillIntegrityError({ packageId, revision });
+        }
+        return yield* verifyManifest(row, manifest, verifyFrozen);
       },
     );
+
+    const verifiedResource = Effect.fn("SkillPackageService.verifiedResource")(function* (
+      file: LinxSkillFile,
+      requireRegisteredSize: boolean,
+    ) {
+      const bytes = yield* resources.read(
+        file.resourcePath,
+        requireRegisteredSize ? file.bytes : undefined,
+      );
+      if (
+        sha256(bytes) !== file.sha256 ||
+        (requireRegisteredSize && bytes.byteLength !== file.bytes)
+      ) {
+        return yield* dependency(file.path, "file-hash-mismatch");
+      }
+      return bytes;
+    });
+
+    const fileText = (file: LinxSkillFile, bytes: Uint8Array, frozen: boolean) =>
+      bytes.byteLength > 256 * 1024
+        ? Effect.fail(dependency(file.path, "file-too-large-to-read"))
+        : frozen && bytes.includes(0)
+          ? Effect.fail(dependency(file.path, "not-text"))
+          : Effect.try({
+              try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: frozen }).decode(bytes),
+              catch: () => dependency(file.path, "not-text"),
+            });
+
+    const prepareFrozenRuntime = Effect.fn("SkillPackageService.prepareFrozenRuntime")(function* (
+      hash: string,
+      environment: IsolatedSkillEnvironment | null,
+    ) {
+      if (environment?.nativeSkillDiscoveryDisabled !== true) return null;
+      const { nodes, assemblyHash, assemblyJson } = yield* readExpertAssembly(sql, hash);
+      const packages = yield* Effect.forEach(nodes, (ref) =>
+        selectVerifiedManifest(ref.packageId, ref.revision, ref.contentHash, true).pipe(
+          Effect.map((manifest) => ({
+            ref,
+            name: manifest.name,
+            entryPath: manifest.entry,
+            files: manifest.files,
+          })),
+        ),
+      );
+
+      const hasScripts = packages.some((pkg) =>
+        pkg.files.some((file) => file.path.toLowerCase().startsWith("scripts/")),
+      );
+      const fileDiscovery = environment.fileDiscovery;
+      if (
+        fileDiscovery !== undefined &&
+        (!hasScripts || fileDiscovery.authorizedScriptExecution === true)
+      ) {
+        const runResourceRead = Effect.runPromiseWith(yield* Effect.context<never>());
+        const projected = yield* Effect.tryPromise({
+          try: () =>
+            prepareFrozenSkillProjection(
+              { ...fileDiscovery, assemblyHash, packages },
+              (path, size) => runResourceRead(resources.read(path, size)),
+            ),
+          catch: (error) =>
+            isSkillIntegrityError(error)
+              ? error
+              : new LinxStorageError({
+                  operation: "write",
+                  entity: "skill_projection",
+                  category: "projection-unavailable",
+                }),
+        }).pipe(Effect.catchTags({ LinxStorageError: () => Effect.succeed(null) }));
+        if (projected !== null) {
+          return {
+            assemblyHash,
+            assemblyJson,
+            access: { mode: "files", directory: projected } satisfies FrozenSkillAccess,
+          };
+        }
+      }
+      if (environment.authenticatedTextToolkit !== true || hasScripts) return null;
+
+      // Toolkit v1 can supply text only. The standard scripts directory requires
+      // a separate, authorised execution capability before Toolkit can be equivalent.
+      for (const pkg of packages) {
+        for (const file of pkg.files) {
+          const bytes = yield* verifiedResource(file, true).pipe(
+            Effect.mapError(() => new LinxSkillIntegrityError(pkg.ref)),
+          );
+          const readable = yield* fileText(file, bytes, true).pipe(Effect.isSuccess);
+          if (!readable) return null;
+        }
+      }
+      return {
+        assemblyHash,
+        assemblyJson,
+        access: { mode: "toolkit" } satisfies FrozenSkillAccess,
+      };
+    });
+
+    const fileSummaries = (manifest: LinxSkillManifest) =>
+      manifest.files.map(({ path, sha256, bytes }) => ({ path, sha256, bytes }));
+
+    const frozenPackage = Effect.fn("SkillPackageService.frozenPackage")(function* (
+      ref: LinxSkillRef,
+    ) {
+      const manifest = yield* selectVerifiedManifest(
+        ref.packageId,
+        ref.revision,
+        ref.contentHash,
+        true,
+      );
+      return {
+        name: manifest.name,
+        version: manifest.version,
+        entryPath: manifest.entry,
+        files: fileSummaries(manifest),
+        verifyFile: Effect.fn("SkillPackageService.verifyFrozenFile")(function* (path: string) {
+          const file = manifest.files.find((entry) => entry.path === path);
+          const integrity = new LinxSkillIntegrityError(ref);
+          if (file === undefined) return yield* integrity;
+          yield* verifiedResource(file, true).pipe(Effect.mapError(() => integrity));
+        }),
+      };
+    });
 
     const filesFor = Effect.fn("SkillPackageService.filesFor")(function* (
       packageId: string,
@@ -1186,11 +1358,7 @@ export const layer = Layer.effect(
       contentHash: string,
     ) {
       const manifest = yield* selectVerifiedManifest(packageId, revision, contentHash);
-      return manifest.files.map((file) => ({
-        path: file.path,
-        sha256: file.sha256,
-        bytes: file.bytes,
-      }));
+      return fileSummaries(manifest);
     });
 
     const readFile = Effect.fn("SkillPackageService.readFile")(function* (input: {
@@ -1198,28 +1366,21 @@ export const layer = Layer.effect(
       readonly revision: number;
       readonly contentHash: string;
       readonly relativePath?: string;
+      readonly verifyFrozen?: boolean;
     }) {
       const manifest = yield* selectVerifiedManifest(
         input.packageId,
         input.revision,
         input.contentHash,
+        input.verifyFrozen,
       );
       const path = input.relativePath ?? manifest.entry;
       const file = manifest.files.find((entry) => entry.path === path);
       if (file === undefined) {
         return yield* dependency(path, "file-not-in-package");
       }
-      const bytes = yield* resources.read(file.resourcePath);
-      if (sha256(bytes) !== file.sha256) {
-        return yield* dependency(path, "file-hash-mismatch");
-      }
-      if (bytes.byteLength > 256 * 1024) {
-        return yield* dependency(path, "file-too-large-to-read");
-      }
-      const content = yield* Effect.try({
-        try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-        catch: () => dependency(path, "not-text"),
-      });
+      const bytes = yield* verifiedResource(file, input.verifyFrozen === true);
+      const content = yield* fileText(file, bytes, input.verifyFrozen === true);
       return { path: file.path, content, sha256: file.sha256, bytes: bytes.byteLength };
     });
 
@@ -1233,6 +1394,11 @@ export const layer = Layer.effect(
       archive,
       resolveV2Assembly,
       resolveAssembly,
+      frozenNodes: Effect.fn("SkillPackageService.frozenNodes")((hash) =>
+        readExpertAssembly(sql, hash).pipe(Effect.map(({ nodes }) => nodes)),
+      ),
+      prepareFrozenRuntime,
+      frozenPackage,
       filesFor,
       readFile,
     });

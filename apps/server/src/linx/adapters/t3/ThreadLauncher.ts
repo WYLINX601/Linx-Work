@@ -35,9 +35,22 @@ export const layer = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
     const serverConfig = yield* ServerConfig.ServerConfig;
     return ThreadLauncher.of({
+      // The generic provider launch API cannot confine native Skill discovery.
+      isolatedSkillEnvironment: Effect.fn("LinxT3ThreadLauncher.isolatedSkillEnvironment")(() =>
+        Effect.succeed(null),
+      ),
       launch: Effect.fn("LinxT3ThreadLauncher.launch")(function* (
         request: LinxThreadLaunchRequest,
       ): Effect.fn.Return<LinxThreadLaunchOutcome, LinxFailure> {
+        if (request.skillAccess !== undefined) {
+          return yield* Effect.fail(
+            failure(
+              "incompatible",
+              "This harness cannot isolate Skill discovery.",
+              request.threadId,
+            ),
+          );
+        }
         const result = yield* ThreadMessageIntake.launchThread({
           commandId: CommandId.make(request.commandId),
           threadId: ThreadId.make(request.threadId),

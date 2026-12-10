@@ -1,4 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test runs a real local MCP endpoint.
+// @effect-diagnostics nodeBuiltinImport:off - fixtures use local files and a local MCP endpoint.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeHttp from "node:http";
 
 import {
@@ -15,10 +17,12 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../../../config.ts";
 import { ExpertSnapshotService } from "../../../linx/expert/ExpertSnapshotService.ts";
+import { freezeExpertAssembly } from "../../../linx/expert/ExpertSkillAssembly.ts";
 import * as LinxStorage from "../../../linx/LinxMcpServices.ts";
 import { McpConnectionService } from "../../../linx/mcp/McpConnectionService.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { layer as linxSqliteLayer, LinxSqlClient } from "../../../linx/persistence/LinxSqlite.ts";
+import { SkillPackageService } from "../../../linx/skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../../../linx/thread/ThreadBindingRepository.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -46,6 +50,37 @@ it.effect(
       });
       const snapshots = yield* ExpertSnapshotService;
       const bindings = yield* ThreadBindingRepository;
+      const config = yield* ServerConfig.ServerConfig;
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      const importSkill = Effect.fn("LinxContextTest.importSkill")(function* (
+        name: string,
+        entry: string,
+        body: string,
+        dependencies: ReadonlyArray<object> = [],
+        files: Readonly<Record<string, string>> = {},
+      ) {
+        const root = NodeFS.mkdtempSync(NodePath.join(NodePath.dirname(config.linxDbPath), name));
+        NodeFS.writeFileSync(
+          NodePath.join(root, "linx-skill.json"),
+          JSON.stringify({ name, version: "1.0.0", entry, dependencies }),
+        );
+        for (const [path, text] of Object.entries({ [entry]: body, ...files })) {
+          NodeFS.writeFileSync(NodePath.join(root, path), text);
+        }
+        const { importedRef } = yield* skills.importDirectory(root);
+        if (importedRef === undefined)
+          throw new Error("Skill fixture did not return an exact ref.");
+        return importedRef;
+      });
+      const dependency = yield* importSkill("helper", "helper.md", "Frozen helper.", [], {
+        helper: "\uFEFFFrozen extra.",
+      });
+      const root = yield* importSkill("root-skill", "SKILL.md", "Root skill.", [dependency]);
+      const outsider = yield* importSkill("other", "SKILL.md", "Another thread's skill.");
+      const assembly = yield* skills.resolveV2Assembly([root]);
+      yield* freezeExpertAssembly(sql, assembly);
+      yield* skills.archive(dependency.packageId, dependency.revision);
       const stored = new Map<string, string>();
       for (const id of ["parent", "child-a", "child-b"]) {
         const snapshot = yield* snapshots.create({
@@ -53,7 +88,8 @@ it.effect(
           revision: 1,
           persona: id,
           references: [],
-          skillSelection: [],
+          skillSelection: id.startsWith("child") ? [outsider] : [],
+          ...(id === "child-a" ? { assemblyHash: assembly.assemblyHash, skillRoots: [root] } : {}),
           mcpGrants: [],
           connectionRevisions: {},
         });
@@ -71,7 +107,12 @@ it.effect(
       }
       yield* Layer.build(
         HttpRouter.serve(
-          McpHttpServer.layerMcpTransport(McpHttpServer.layerLinxExpertContextToolkit).pipe(
+          McpHttpServer.layerMcpTransport(
+            Layer.merge(
+              McpHttpServer.layerLinxExpertContextToolkit,
+              McpHttpServer.layerLinxSkillToolkit,
+            ),
+          ).pipe(
             Layer.provide(ServerSettings.layerTest()),
             Layer.provide(liveThreadsLayer),
             Layer.provide(
@@ -155,7 +196,81 @@ it.effect(
       const direct = yield* call("outside", "tools/call", { name: tool, arguments: {} });
       expect(direct.error !== undefined || direct.result?.isError === true).toBe(true);
 
-      const config = yield* ServerConfig.ServerConfig;
+      const childContext = yield* call("child-a", "tools/call", { name: tool, arguments: {} });
+      expect(childContext.result?.structuredContent).toMatchObject({
+        skillSelection: assembly.nodes,
+      });
+      const read = (id: string, packageId: string, path?: string) =>
+        call(id, "tools/call", {
+          name: "linx_skill_read",
+          arguments: { packageId, ...(path === undefined ? {} : { path }) },
+        });
+      const search = (id: string, query: string) =>
+        call(id, "tools/call", { name: "linx_skill_search", arguments: { query } });
+      expect((yield* search("child-a", "helper")).result?.structuredContent).toMatchObject({
+        matches: [
+          { packageId: dependency.packageId, path: "helper" },
+          { packageId: dependency.packageId, path: "helper.md" },
+        ],
+      });
+      expect(
+        (yield* read("child-a", dependency.packageId)).result?.structuredContent,
+      ).toMatchObject({
+        path: "helper.md",
+        content: "Frozen helper.",
+      });
+      expect((yield* read("child-a", dependency.packageId, "../helper.md")).result?.isError).toBe(
+        true,
+      );
+      expect(
+        (yield* read("child-a", dependency.packageId, "helper")).result?.structuredContent,
+      ).toMatchObject({
+        content: "\uFEFFFrozen extra.",
+      });
+      expect((yield* search("child-a", "other")).result?.structuredContent).toMatchObject({
+        matches: [],
+      });
+      expect((yield* search("child-b", "other")).result?.structuredContent).toMatchObject({
+        matches: [{ packageId: outsider.packageId, path: "SKILL.md" }],
+      });
+      expect((yield* read("child-a", outsider.packageId)).result?.isError).toBe(true);
+      expect((yield* read("child-b", dependency.packageId)).result?.isError).toBe(true);
+      expect((yield* read("child-b", outsider.packageId)).result?.structuredContent).toMatchObject({
+        content: "Another thread's skill.",
+      });
+      expect(listed.result?.tools?.map(({ name }) => name)).not.toContain("linx_skill_read");
+      const outsideSkill = yield* read("outside", dependency.packageId);
+      expect(outsideSkill.error !== undefined || outsideSkill.result?.isError === true).toBe(true);
+
+      const [row] = yield* sql<{ readonly manifest_json: string }>`
+        SELECT manifest_json FROM skill_package_revisions
+        WHERE package_id = ${dependency.packageId} AND revision = ${dependency.revision}
+      `;
+      const uri = (
+        JSON.parse(row!.manifest_json) as {
+          files: Array<{ path: string; resourcePath: string }>;
+        }
+      ).files.find((file) => file.path === "helper.md")!.resourcePath;
+      const resource = NodePath.join(config.linxResourceDir, uri);
+      const replacement = `${resource}.replacement`;
+      NodeFS.renameSync(resource, replacement);
+      if (process.geteuid === undefined) {
+        NodeFS.writeFileSync(resource, "Substituted helper.");
+      } else {
+        NodeFS.symlinkSync(replacement, resource);
+      }
+      expect((yield* search("child-a", "helper")).result?.isError).toBe(true);
+      expect((yield* read("child-a", dependency.packageId)).result?.isError).toBe(true);
+      NodeFS.unlinkSync(resource);
+      NodeFS.renameSync(replacement, resource);
+
+      yield* sql`
+        UPDATE skill_assembly_locks SET assembly_json = '[2,[],[],[]]'
+        WHERE assembly_hash = ${assembly.assemblyHash}
+      `;
+      expect((yield* search("child-a", "helper")).result?.isError).toBe(true);
+      expect((yield* read("child-a", outsider.packageId)).result?.isError).toBe(true);
+
       yield* Effect.gen(function* () {
         const sql = yield* LinxSqlClient;
         yield* sql`

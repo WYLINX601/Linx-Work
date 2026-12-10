@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { freezeExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
@@ -160,6 +161,96 @@ it.effect("previews a canonical v2 hash and publishes the verified bytes by exac
         ["SKILL.md", "references/Z.txt", "references/a.txt", "references/é.txt"],
       );
     }),
+  );
+});
+
+it.effect("admits only a verified projection or an equivalent authenticated text Toolkit", () => {
+  const dir = NodeFS.realpathSync(makeTempDir("linx-skill-runtime-"));
+  const worktree = NodePath.join(dir, "worktree");
+  NodeFS.mkdirSync(worktree);
+  const projection = { root: NodePath.join(dir, "projection"), worktree };
+  const fixtures = [
+    { name: "standard", entry: "SKILL.md", files: {} },
+    { name: "legacy", entry: "GUIDE.md", files: {} },
+    {
+      name: "with-binary",
+      entry: "GUIDE.md",
+      files: { "assets/image.bin": new Uint8Array([0, 255]) },
+    },
+    { name: "with-script", entry: "SKILL.md", files: { "scripts/task.sh": "echo hi" } },
+  ] as const;
+  for (const { name, entry, files } of fixtures) {
+    writePackage(NodePath.join(dir, name), {
+      manifest: { name, entry },
+      files: { [entry]: `# ${name}\n`, ...files },
+    });
+  }
+
+  return withService(dir, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      for (const { name } of fixtures) {
+        const imported = yield* skills.importDirectory(NodePath.join(dir, name));
+        assert.isDefined(imported.importedRef);
+        const assembly = yield* skills.resolveV2Assembly([imported.importedRef]);
+        yield* freezeExpertAssembly(sql, assembly);
+        const hash = assembly.assemblyHash;
+        assert.isNull(yield* skills.prepareFrozenRuntime(hash, null));
+        const textToolkit = yield* skills.prepareFrozenRuntime(hash, {
+          nativeSkillDiscoveryDisabled: true,
+          authenticatedTextToolkit: true,
+        });
+        const both = yield* skills.prepareFrozenRuntime(hash, {
+          fileDiscovery: projection,
+          nativeSkillDiscoveryDisabled: true,
+          authenticatedTextToolkit: true,
+        });
+        if (name === "with-binary" || name === "with-script") {
+          assert.isNull(textToolkit);
+          assert.isNull(both);
+          continue;
+        }
+        assert.deepEqual(textToolkit?.access, { mode: "toolkit" });
+        assert.equal(textToolkit?.assemblyHash, hash);
+        if (
+          name === "standard" &&
+          process.geteuid !== undefined &&
+          NodeFS.constants.O_NOFOLLOW !== undefined
+        ) {
+          assert.equal(both?.access.mode, "files");
+          if (both?.access.mode === "files") {
+            const link = NodePath.join(both.access.directory, name);
+            assert.isTrue(NodeFS.lstatSync(link).isSymbolicLink());
+            assert.equal(
+              NodeFS.readFileSync(NodePath.join(link, "SKILL.md"), "utf8"),
+              "# standard\n",
+            );
+          }
+        } else {
+          assert.deepEqual(both?.access, { mode: "toolkit" });
+          assert.isNull(
+            yield* skills.prepareFrozenRuntime(hash, {
+              nativeSkillDiscoveryDisabled: true,
+              fileDiscovery: projection,
+            }),
+          );
+        }
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          const unseal = (path: string) => {
+            if (!NodeFS.existsSync(path)) return;
+            NodeFS.chmodSync(path, 0o700);
+            for (const entry of NodeFS.readdirSync(path, { withFileTypes: true })) {
+              if (entry.isDirectory()) unseal(NodePath.join(path, entry.name));
+            }
+          };
+          unseal(projection.root);
+        }),
+      ),
+    ),
   );
 });
 

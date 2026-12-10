@@ -45,7 +45,7 @@ const selectLock = Effect.fn("ExpertSkillAssembly.selectLock")(function* (
   return row?.assembly_json;
 });
 
-export const readExpertAssemblyNodes = Effect.fn("ExpertSkillAssembly.readNodes")(function* (
+export const readExpertAssembly = Effect.fn("ExpertSkillAssembly.read")(function* (
   sql: LinxSqlClient["Service"],
   hash: string,
 ) {
@@ -67,8 +67,19 @@ export const readExpertAssemblyNodes = Effect.fn("ExpertSkillAssembly.readNodes"
         }),
     ),
   );
-  return nodes.map(([packageId, revision, contentHash]) => ({ packageId, revision, contentHash }));
+  return {
+    assemblyHash: hash,
+    assemblyJson: json,
+    nodes: nodes.map(([packageId, revision, contentHash]) => ({
+      packageId,
+      revision,
+      contentHash,
+    })),
+  };
 });
+
+export const readExpertAssemblyNodes = (sql: LinxSqlClient["Service"], hash: string) =>
+  readExpertAssembly(sql, hash).pipe(Effect.map(({ nodes }) => nodes));
 
 export const freezeExpertAssembly = Effect.fn("ExpertSkillAssembly.freeze")(function* (
   sql: LinxSqlClient["Service"],

@@ -1453,7 +1453,7 @@ export const layerLinxExpertContextToolkit = toolkitRegistration(
   LinxExpertContextHandlers.layer,
 ).pipe(Layer.provide(LinxMcpServices.layer));
 
-const layerLinxSkillToolkit = toolkitRegistration(
+export const layerLinxSkillToolkit = toolkitRegistration(
   LinxSkillToolkit,
   LinxExpertContextHandlers.skillLayer,
 ).pipe(Layer.provide(LinxMcpServices.layer));

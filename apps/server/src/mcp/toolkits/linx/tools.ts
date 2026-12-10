@@ -57,6 +57,7 @@ export const LinxExpertContextToolkit = Toolkit.make(
       McpInvocationContext.McpInvocationContext,
       ExpertSnapshotService.ExpertSnapshotService,
       ThreadBindingRepository.ThreadBindingRepository,
+      SkillPackageService.SkillPackageService,
     ],
   })
     .annotate(Tool.Readonly, true)

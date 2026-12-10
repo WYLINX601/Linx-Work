@@ -565,6 +565,7 @@ export const LinxFailureCode = Schema.Literals([
   "binding_missing",
   "launch_failed",
   "provider_unavailable",
+  "incompatible",
   "unsupported",
   "forbidden",
 ]);

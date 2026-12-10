@@ -101,11 +101,6 @@ export const layer = Layer.effect(
           failure("snapshot_missing", "The expert snapshot does not exist."),
         );
       }
-      if (snapshot.assemblyHash !== undefined) {
-        return yield* Effect.fail(
-          failure("unsupported", "This Expert requires the Skill assembly runtime."),
-        );
-      }
       yield* definitions
         .assertSelectable(snapshot.expertId)
         .pipe(
@@ -113,23 +108,90 @@ export const layer = Layer.effect(
             failure("snapshot_missing", "The selected expert is archived or no longer exists."),
           ),
         );
-      const assembly = yield* skills
-        .resolveAssembly(snapshot.skillSelection)
-        .pipe(
-          Effect.mapError((error) =>
-            error._tag === "LinxDependencyMissingError"
-              ? failure(
-                  "dependency_missing",
-                  "A skill selected by the expert snapshot is missing or its hash changed.",
-                )
-              : failure("launch_failed", "The expert skill assembly could not be resolved."),
-          ),
-        );
-
       const commandId = commandIdFor(input.clientRequestId);
       const threadId = commandId;
       const messageId = commandId;
       const requestHash = requestHashFor(input);
+
+      if (snapshot.assemblyHash !== undefined) {
+        const previous = yield* bindings
+          .getOutbox(input.clientRequestId)
+          .pipe(
+            Effect.mapError(() =>
+              failure("launch_failed", "The launch receipt could not be read.", threadId),
+            ),
+          );
+        if (previous !== null && previous.requestHash !== requestHash) {
+          return yield* Effect.fail(
+            failure(
+              "idempotency_conflict",
+              "This client request id was already used with a different payload.",
+              threadId,
+            ),
+          );
+        }
+        if (previous?.state === "sent") {
+          const binding = yield* bindings
+            .getBinding(threadId)
+            .pipe(
+              Effect.mapError(() =>
+                failure("launch_failed", "The launch identity could not be read.", threadId),
+              ),
+            );
+          if (
+            binding?.snapshotId !== snapshot.snapshotId ||
+            binding.projectId !== input.projectId
+          ) {
+            return yield* Effect.fail(
+              failure("binding_missing", "The launch receipt has no matching binding.", threadId),
+            );
+          }
+          return {
+            threadId: ThreadId.make(threadId),
+            snapshotId: snapshot.snapshotId,
+            resumed: true,
+          };
+        }
+        if (previous?.state === "failed") {
+          return yield* Effect.fail(
+            terminalFailure(
+              isFailureCode(previous.lastError) ? previous.lastError : "launch_failed",
+              threadId,
+            ),
+          );
+        }
+      }
+      const assembly = yield* Effect.gen(function* () {
+        if (snapshot.assemblyHash === undefined) {
+          const legacy = yield* skills.resolveAssembly(snapshot.skillSelection);
+          return { ...legacy, access: undefined };
+        }
+        const environment = yield* launcher.isolatedSkillEnvironment(input);
+        const frozen = yield* skills.prepareFrozenRuntime(snapshot.assemblyHash, environment);
+        if (frozen === null) {
+          return yield* Effect.fail(
+            failure(
+              "incompatible",
+              "This harness cannot provide isolated access to the frozen Skills.",
+            ),
+          );
+        }
+        return frozen;
+      }).pipe(
+        Effect.mapError((error) => {
+          if (!("_tag" in error)) return error;
+          if (
+            error._tag === "LinxDependencyMissingError" ||
+            error._tag === "LinxSkillIntegrityError"
+          ) {
+            return failure(
+              "dependency_missing",
+              "A selected skill package is missing or its hash changed.",
+            );
+          }
+          return failure("launch_failed", "The expert skill assembly could not be resolved.");
+        }),
+      );
 
       const bound = yield* bindings
         .bindAndEnqueue({
@@ -178,6 +240,7 @@ export const layer = Layer.effect(
           threadId,
           messageId: MessageId.make(messageId),
           input,
+          ...(assembly.access === undefined ? {} : { skillAccess: assembly.access }),
         })
         .pipe(Effect.result);
 
@@ -189,6 +252,17 @@ export const layer = Layer.effect(
         }
         yield* bindings.markFailed(input.clientRequestId, launchFailure.code).pipe(recordError);
         return yield* Effect.fail(terminalFailure(launchFailure.code, threadId));
+      }
+
+      if (assembly.access !== undefined && outcome.success.runId === null) {
+        yield* bindings.markPending(input.clientRequestId, "launch_failed").pipe(recordError);
+        return yield* Effect.fail(
+          failure(
+            "launch_failed",
+            "The frozen Skill launch did not return a run identity.",
+            threadId,
+          ),
+        );
       }
 
       yield* bindings
