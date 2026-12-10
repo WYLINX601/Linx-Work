@@ -2713,7 +2713,7 @@ export const LinxWsRpcGroup = RpcGroup.make(
     payload: LinxLaunchSuiteInput,
     success: LinxSuiteLaunchResult,
     error: LinxFailure,
-  }),
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesGetBinding, {
     payload: { threadId: ThreadId },
     success: Schema.NullOr(LinxSuiteBinding),

@@ -50,7 +50,8 @@ const isExpertV2Write = (
   (value.tag === WS_METHODS.linxExpertsPublishV2 ||
     value.tag === WS_METHODS.linxExpertsArchiveV2 ||
     value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
-    value.tag === WS_METHODS.linxExpertsPinReference);
+    value.tag === WS_METHODS.linxExpertsPinReference ||
+    value.tag === WS_METHODS.linxSuitesLaunch);
 
 export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
   ...RpcSerialization.json,
@@ -105,7 +106,9 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
       return failure("snapshot_integrity", "A Linx snapshot failed its integrity check.");
     case "LinxSkillInputError":
       return failure(
-        "invalid_request",
+        isSkillInputError(error) && error.location === "expert schemaVersion"
+          ? "incompatible"
+          : "invalid_request",
         "message" in error && typeof error.message === "string"
           ? error.message
           : "The Expert configuration is invalid.",
@@ -124,6 +127,11 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
       return failure("invalid_request", "A Linx resource path was rejected.");
     case "LinxSuitePolicyError":
       return failure("invalid_request", "The suite execution policy is not supported.");
+    case "LinxVersionIncompatibleError":
+      return failure(
+        "incompatible",
+        "The selected entity is incompatible with this legacy entry point.",
+      );
     case "LinxIdempotencyConflictError":
       return failure("idempotency_conflict", "This request was already used with different input.");
     default:
@@ -139,7 +147,10 @@ const mapSkillRegistrationError = (
 ): LinxFailure => {
   switch (error._tag) {
     case "LinxSkillInputError":
-      return failure("invalid_request", error.message);
+      return failure(
+        error.location === "expert schemaVersion" ? "incompatible" : "invalid_request",
+        error.message,
+      );
     case "LinxSkillPreviewChangedError":
       return failure("revision_conflict", error.message);
     case "LinxLimitExceededError":
@@ -177,7 +188,10 @@ const mapExpertSkillError = (
         "The Expert is archived. Choose an active Expert and preview again.",
       );
     case "LinxSkillInputError":
-      return failure("invalid_request", error.message);
+      return failure(
+        error.location === "expert schemaVersion" ? "incompatible" : "invalid_request",
+        error.message,
+      );
     case "LinxSkillResolutionError": {
       const { reason, path, conflictingPath, limit, rootIndex } = error;
       const code =

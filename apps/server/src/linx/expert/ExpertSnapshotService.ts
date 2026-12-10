@@ -312,19 +312,6 @@ export const layer = Layer.effect(
       const raced = yield* selectByRevision(input.expertId, input.revision);
       const row = raced[0];
       if (row === undefined) {
-        if (schemaVersion === 1) {
-          const [v2] = yield* sql`
-            SELECT 1 FROM expert_snapshots
-            WHERE expert_id = ${input.expertId} AND schema_version = 2
-            LIMIT 1
-          `;
-          if (v2 !== undefined) {
-            return yield* new LinxSkillInputError({
-              location: "expert schemaVersion",
-              reason: "Use Expert v2 publication for this identity",
-            });
-          }
-        }
         return yield* new LinxStorageError({
           operation: "write",
           entity: "expert_snapshots",
@@ -348,12 +335,26 @@ export const layer = Layer.effect(
       input: LinxCreateExpertSnapshotInput,
     ) {
       const contentJson = canonicalSnapshotContent(input);
-      return yield* persistSnapshot(
-        input,
-        contentJson,
-        sha256(contentJson),
-        1,
-        input.assemblyHash !== undefined,
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [v2] = yield* sql`
+          SELECT 1 FROM expert_snapshots
+          WHERE expert_id = ${input.expertId} AND schema_version = 2 LIMIT 1
+        `;
+          if (v2 !== undefined) {
+            return yield* new LinxSkillInputError({
+              location: "expert schemaVersion",
+              reason: "Use Expert v2 publication for this identity",
+            });
+          }
+          return yield* persistSnapshot(
+            input,
+            contentJson,
+            sha256(contentJson),
+            1,
+            input.assemblyHash !== undefined,
+          );
+        }),
       );
     });
 

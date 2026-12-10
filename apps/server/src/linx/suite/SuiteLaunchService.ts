@@ -108,6 +108,8 @@ export const layer = Layer.effect(
         .pipe(
           Effect.mapError((error) => {
             switch (error._tag) {
+              case "LinxVersionIncompatibleError":
+                return failure("incompatible", error.message);
               case "LinxDefinitionArchivedError":
                 return failure("snapshot_missing", "The selected suite is archived.");
               case "LinxDefinitionMissingError":

@@ -321,6 +321,26 @@ export const layer = Layer.effect(
       return yield* previewExpertSkills(skills, roots, previous, row?.current_revision ?? null);
     });
 
+    const readP1Head = Effect.fn("ExpertDefinitionService.readP1Head")(function* (
+      expertId: string,
+    ) {
+      const [latest] = yield* sql<{ readonly snapshot_id: string }>`
+        SELECT snapshot_id FROM expert_snapshots WHERE expert_id = ${expertId}
+        ORDER BY revision DESC LIMIT 1
+      `;
+      if (latest === undefined)
+        return yield* new LinxDefinitionMissingError({ entity: "expert", id: expertId });
+      const snapshot = yield* snapshots.getById(latest.snapshot_id);
+      if (
+        snapshot === null ||
+        snapshot.schemaVersion === 2 ||
+        snapshot.assemblyHash !== undefined
+      ) {
+        return yield* new LinxSnapshotIntegrityError({ snapshotId: latest.snapshot_id });
+      }
+      return snapshot;
+    });
+
     const previewSkills = Effect.fn("ExpertDefinitionService.previewSkills")(function* (
       input: LinxPreviewExpertSkillsInput,
     ) {
@@ -330,10 +350,13 @@ export const layer = Layer.effect(
             if (input.expertId === undefined) return yield* previewFor(input.skillRoots);
             const [row] = yield* selectDefinition(input.expertId);
             if (row === undefined) {
-              return yield* new LinxDefinitionMissingError({
-                entity: "expert",
-                id: input.expertId,
-              });
+              const snapshot = yield* readP1Head(input.expertId);
+              return yield* previewExpertSkills(
+                skills,
+                input.skillRoots,
+                snapshot.skillSelection,
+                snapshot.revision,
+              );
             }
             if (row.archived_at !== null) {
               return yield* new LinxDefinitionArchivedError({
@@ -551,8 +574,6 @@ export const layer = Layer.effect(
       input: LinxSaveExpertInput,
       approval?: Pick<LinxPublishExpertSkillsInput, "skillRoots" | "approvedAssemblyHash">,
     ) {
-      const content = yield* contentFromInput(input);
-      yield* validateContent(input);
       return yield* sql
         .withTransaction(
           Effect.gen(function* () {
@@ -571,6 +592,8 @@ export const layer = Layer.effect(
                 return yield* revisionConflict(input.expectedRevision, row);
               }
             }
+            const content = yield* contentFromInput(input);
+            yield* validateContent(input);
             const frozen = yield* freezeForSave(approval, row);
             const saved = yield* writeRevision(
               row,
@@ -612,6 +635,33 @@ export const layer = Layer.effect(
       contentHash: snapshot.contentHash,
       assemblyHash: snapshot.assemblyHash,
       configuration: snapshot.configuration,
+    });
+
+    // The surrounding write transaction serializes this transition with legacy createSnapshot.
+    const upgradeP1Head = Effect.fn("ExpertDefinitionService.upgradeP1Head")(function* (
+      expertId: string,
+      expectedRevision: number | undefined,
+    ) {
+      const p1 = yield* readP1Head(expertId);
+      if (expectedRevision !== p1.revision) {
+        return yield* new LinxRevisionConflictError({
+          entity: "expert",
+          expectedRevision: expectedRevision ?? 0,
+          actualRevision: p1.revision,
+        });
+      }
+      const now = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`
+        INSERT INTO expert_definitions
+          (expert_id, current_revision, title, created_at, updated_at)
+        VALUES (${expertId}, ${p1.revision}, ${expertId}, ${p1.createdAt}, ${now})
+      `;
+      yield* sql`
+        INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at)
+        SELECT expert_id, revision, snapshot_id, created_at FROM expert_snapshots
+        WHERE expert_id = ${expertId} AND schema_version = 1
+      `;
+      return yield* findDefinition(expertId);
     });
 
     const publishV2 = Effect.fn("ExpertDefinitionService.publishV2")(function* (
@@ -677,8 +727,12 @@ export const layer = Layer.effect(
               return v2Definition(snapshot, false, receipt.icon_json);
             }
 
-            const row =
-              input.expertId === undefined ? undefined : yield* findDefinition(input.expertId);
+            let row: DefinitionRow | undefined;
+            if (input.expertId !== undefined) {
+              [row] = yield* selectDefinition(input.expertId);
+              if (row === undefined)
+                row = yield* upgradeP1Head(input.expertId, input.expectedRevision);
+            }
             if (row !== undefined) {
               yield* checkActive(row);
               if (row.current_revision !== input.expectedRevision) {
@@ -810,10 +864,10 @@ export const layer = Layer.effect(
       schemaVersion: 1 | 2,
     ) {
       const row = yield* findDefinition(expertId);
-      if (row.current_revision !== expectedRevision)
-        return yield* revisionConflict(expectedRevision, row);
       const current = yield* selectCurrentRevision(row);
       if (current.schema_version !== schemaVersion) return yield* versionError;
+      if (row.current_revision !== expectedRevision)
+        return yield* revisionConflict(expectedRevision, row);
       const snapshot = yield* readRevision(current);
       if (schemaVersion === 2 && row.archived_at !== null) return { row, snapshot };
       const now = DateTime.formatIso(yield* DateTime.now);

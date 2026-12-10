@@ -7,6 +7,7 @@ import {
   LinxExpertConfiguration,
   LinxExpertDefinitionV2,
   LinxExpertRevisionV2,
+  LinxLaunchSuiteInput,
   LinxLaunchThreadInput,
   LinxPublishExpertV2Input,
 } from "./linx.ts";
@@ -165,4 +166,27 @@ it("rejects repeated Expert capability identifiers even when the rest of their r
   ]) {
     expect(() => decodeConfiguration({ ...valid, ...patch })).toThrow();
   }
+});
+
+it("rejects v2 routing fields on the legacy Suite launch RPC", () => {
+  const rpc = LinxWsRpcGroup.requests.get(WS_METHODS.linxSuitesLaunch)!;
+  const decode = Schema.decodeUnknownSync(
+    LinxLaunchSuiteInput,
+    Context.get(rpc.annotations, Rpc.ParseOptions),
+  );
+  const input = {
+    clientRequestId: "request",
+    suiteId: "suite",
+    projectId: "project",
+    title: "Suite",
+    modelSelection: { instanceId: "codex", model: "test" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workspaceStrategy: { type: "root" },
+    initialMessage: { text: "Hello" },
+  };
+  expect(decode(input)).toEqual(input);
+  expect(() => decode({ ...input, memberKey: "member" })).toThrow();
+  expect(() => decode({ ...input, suiteContextId: "context" })).toThrow();
+  expect(() => decode({ ...input, schemaVersion: 2 })).toThrow();
 });

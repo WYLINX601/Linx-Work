@@ -163,7 +163,7 @@ export const LinxExpertConfiguration = Schema.Struct({
   ),
   references: Schema.Array(LinxExpertV2Reference).check(
     uniqueBy(
-      (reference: typeof LinxExpertV2Reference.Type) => reference.name,
+      (reference: LinxExpertV2Reference) => reference.name,
       "Reference names must be unique.",
     ),
   ),
@@ -208,7 +208,9 @@ export type LinxExpertRevisionV2 = typeof LinxExpertRevisionV2.Type;
 
 export const LinxPublishExpertV2Input = Schema.Struct({
   expertId: Schema.optionalKey(LinxExpertV2Identifier),
-  expectedRevision: Schema.optionalKey(LinxExpertV2Revision),
+  expectedRevision: Schema.optionalKey(
+    NonNegativeInt.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),
+  ),
   clientRequestId: LinxExpertV2Identifier,
   configuration: LinxExpertConfiguration,
   approvedAssemblyHash: Sha256Hex,

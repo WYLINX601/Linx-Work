@@ -908,3 +908,54 @@ it.effect("rejects inconsistent MCP grants", () => {
     }),
   );
 });
+
+it.effect("serializes a snapshot-only P1 upgrade against the legacy snapshot writer", () =>
+  withServices(makeTempDir(), () =>
+    Effect.gen(function* () {
+      const snapshots = yield* ExpertSnapshotService;
+      const definitions = yield* ExpertDefinitionService;
+      const expertId = "p1-only";
+      const legacy = {
+        expertId,
+        revision: 0,
+        persona: "Old role.",
+        references: [],
+        skillSelection: [],
+        mcpGrants: [],
+        connectionRevisions: {},
+      };
+      const original = yield* snapshots.create(legacy);
+      assert.deepEqual(yield* definitions.list(), []);
+      const preview = yield* definitions.previewSkills({ expertId, skillRoots: [] });
+      assert.equal(preview.baseRevision, 0);
+      const request = {
+        expertId,
+        expectedRevision: 0,
+        clientRequestId: "upgrade-p1",
+        configuration: v2Configuration,
+        approvedAssemblyHash: preview.assembly.assemblyHash,
+      };
+      const [upgraded, competing] = yield* Effect.all(
+        [
+          definitions.publishV2(request, writer).pipe(Effect.result),
+          snapshots.create({ ...legacy, revision: 1 }).pipe(Effect.result),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (upgraded._tag === "Success") {
+        assert.equal(upgraded.success.currentRevision, 1);
+        assert.equal(competing._tag, "Failure");
+      } else {
+        assert.equal(upgraded.failure._tag, "LinxRevisionConflictError");
+        assert.equal(competing._tag, "Success");
+        const refreshed = yield* definitions.previewSkills({ expertId, skillRoots: [] });
+        assert.equal(refreshed.baseRevision, 1);
+        const retried = yield* definitions.publishV2({ ...request, expectedRevision: 1 }, writer);
+        assert.equal(retried.currentRevision, 2);
+      }
+      assert.deepEqual(yield* snapshots.getById(original.snapshotId), original);
+      assert.equal((yield* Effect.flip(snapshots.create(legacy)))._tag, "LinxSkillInputError");
+      assert.isNotNull(yield* definitions.getV2(expertId));
+    }),
+  ),
+);

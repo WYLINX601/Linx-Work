@@ -13,6 +13,7 @@ import Migration008 from "./Migrations/008_SkillV2Sources.ts";
 import Migration009 from "./Migrations/009_ExpertSkillAssemblies.ts";
 import Migration010 from "./Migrations/010_ExpertV2Publication.ts";
 import Migration011 from "./Migrations/011_ExpertRunIdentity.ts";
+import Migration012 from "./Migrations/012_SuiteSchemaVersion.ts";
 import { LinxSqlClient } from "./LinxSqlite.ts";
 
 const migrations = Migrator.fromRecord({
@@ -27,6 +28,7 @@ const migrations = Migrator.fromRecord({
   "009_ExpertSkillAssemblies": Migration009,
   "010_ExpertV2Publication": Migration010,
   "011_ExpertRunIdentity": Migration011,
+  "012_SuiteSchemaVersion": Migration012,
 });
 
 const run = Migrator.make({});

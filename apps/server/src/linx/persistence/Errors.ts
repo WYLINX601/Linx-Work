@@ -187,3 +187,12 @@ export class LinxExpertWriteForbiddenError extends Schema.TaggedError<
     return "Current credentials do not permit Expert configuration changes.";
   }
 }
+
+export class LinxVersionIncompatibleError extends Schema.TaggedError<
+  LinxVersionIncompatibleError,
+  { readonly brand: unique symbol }
+>()("LinxVersionIncompatibleError", { entity: Schema.String }) {
+  override get message(): string {
+    return `Use the matching configuration API for this ${this.entity} version.`;
+  }
+}
