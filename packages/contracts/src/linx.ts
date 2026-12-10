@@ -108,6 +108,113 @@ export const LinxSkillRef = Schema.Struct({
 });
 export type LinxSkillRef = typeof LinxSkillRef.Type;
 
+const LinxExpertV2Text = Schema.String.check(Schema.isPattern(/^\P{Surrogate}*$/u));
+const LinxExpertV2Identifier = LinxExpertV2Text.check(Schema.isPattern(/^\S(?:.*\S)?$/u));
+const LinxExpertV2Revision = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(1),
+  Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER),
+);
+
+const uniqueBy = <A>(key: (value: A) => string, error: string) =>
+  Schema.makeFilter(
+    (values: ReadonlyArray<A>) => new Set(values.map(key)).size === values.length || error,
+  );
+
+const LinxExpertV2SkillRef = Schema.Struct({
+  ...LinxSkillRef.fields,
+  revision: LinxExpertV2Revision,
+});
+const LinxExpertV2Reference = Schema.Struct({
+  name: LinxExpertV2Identifier,
+  relativePath: Schema.String.check(
+    Schema.isPattern(/^[a-z0-9-]+\/[0-9a-f]{2}\/[0-9a-f]{64}(?:\.[a-z0-9]{1,10})?$/),
+  ),
+  sha256: Sha256Hex,
+  sourceLabel: Schema.optionalKey(LinxExpertV2Identifier),
+});
+const LinxExpertV2McpGrant = Schema.Struct({
+  connectionId: LinxExpertV2Identifier,
+  revision: LinxExpertV2Revision,
+  tools: Schema.Array(LinxExpertV2Identifier).check(
+    Schema.isMinLength(1),
+    uniqueBy((tool: string) => tool, "MCP tool names must be unique."),
+  ),
+});
+
+export const LinxExpertConfiguration = Schema.Struct({
+  title: LinxExpertV2Identifier,
+  description: LinxExpertV2Text,
+  roleType: Schema.Literals(["coordinator", "specialist"]),
+  persona: LinxExpertV2Text.check(Schema.isPattern(/\S/u)),
+  instructions: LinxExpertV2Text,
+  roleSource: Schema.NullOr(Schema.Struct({ label: LinxExpertV2Identifier, sha256: Sha256Hex })),
+  skillRoots: Schema.Array(LinxExpertV2SkillRef).check(
+    uniqueBy(
+      (ref: LinxSkillRef) => [ref.packageId, ref.revision, ref.contentHash].join(":"),
+      "Skill roots must be unique.",
+    ),
+  ),
+  references: Schema.Array(LinxExpertV2Reference).check(
+    uniqueBy(
+      (reference: typeof LinxExpertV2Reference.Type) => reference.name,
+      "Reference names must be unique.",
+    ),
+  ),
+  nativeTools: Schema.Array(LinxExpertV2Identifier).check(
+    uniqueBy((tool: string) => tool, "Native tools must be unique."),
+  ),
+  mcpGrants: Schema.Array(LinxExpertV2McpGrant).check(
+    uniqueBy(
+      (grant: typeof LinxExpertV2McpGrant.Type) => grant.connectionId,
+      "MCP connection IDs must be unique.",
+    ),
+  ),
+  preferredModel: Schema.NullOr(
+    Schema.Struct({ instanceId: LinxExpertV2Identifier, model: LinxExpertV2Identifier }),
+  ),
+});
+export type LinxExpertConfiguration = typeof LinxExpertConfiguration.Type;
+
+const expertV2RevisionFields = {
+  schemaVersion: Schema.Literal(2),
+  expertId: LinxExpertV2Identifier,
+  snapshotId: LinxExpertV2Identifier,
+  contentHash: Sha256Hex,
+  assemblyHash: Sha256Hex,
+  configuration: LinxExpertConfiguration,
+};
+
+export const LinxExpertDefinitionV2 = Schema.Struct({
+  ...expertV2RevisionFields,
+  currentRevision: LinxExpertV2Revision,
+  archived: Schema.Boolean,
+  icon: Schema.NullOr(LinxIdentityIcon),
+});
+export type LinxExpertDefinitionV2 = typeof LinxExpertDefinitionV2.Type;
+
+export const LinxExpertRevisionV2 = Schema.Struct({
+  ...expertV2RevisionFields,
+  revision: LinxExpertV2Revision,
+  createdAt: LinxExpertV2Identifier,
+});
+export type LinxExpertRevisionV2 = typeof LinxExpertRevisionV2.Type;
+
+export const LinxPublishExpertV2Input = Schema.Struct({
+  expertId: Schema.optionalKey(LinxExpertV2Identifier),
+  expectedRevision: Schema.optionalKey(LinxExpertV2Revision),
+  clientRequestId: LinxExpertV2Identifier,
+  configuration: LinxExpertConfiguration,
+  approvedAssemblyHash: Sha256Hex,
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
+}).check(
+  Schema.makeFilter(
+    ({ expertId, expectedRevision }) =>
+      (expertId === undefined) === (expectedRevision === undefined) ||
+      "Updates require both expertId and expectedRevision.",
+  ),
+);
+export type LinxPublishExpertV2Input = typeof LinxPublishExpertV2Input.Type;
+
 export const LinxExpertSnapshot = Schema.Struct({
   snapshotId: TrimmedNonEmptyString,
   expertId: TrimmedNonEmptyString,

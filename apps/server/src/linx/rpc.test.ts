@@ -160,6 +160,57 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       assert.equal(expert.assemblyHash, request.approvedAssemblyHash);
       assert.deepEqual(expert.skillRoots, draft.skillRoots);
 
+      const publishV2 = {
+        clientRequestId: "publish-expert-v2",
+        approvedAssemblyHash: request.approvedAssemblyHash,
+        configuration: {
+          title: draft.title,
+          description: "Review a change.",
+          roleType: "specialist" as const,
+          persona: draft.persona,
+          instructions: "Check the frozen Skill.",
+          roleSource: null,
+          skillRoots: draft.skillRoots,
+          references: [],
+          nativeTools: [],
+          mcpGrants: [],
+          preferredModel: null,
+        },
+      };
+      const v2 = yield* client[WS_METHODS.linxExpertsPublishV2](publishV2);
+      assert.deepEqual(yield* client[WS_METHODS.linxExpertsPublishV2](publishV2), v2);
+      assert.deepEqual(yield* reader[WS_METHODS.linxExpertsGetV2]({ expertId: v2.expertId }), v2);
+      const historical = yield* reader[WS_METHODS.linxExpertsGetRevisionV2]({
+        expertId: v2.expertId,
+        revision: v2.currentRevision,
+      });
+      assert.equal(historical?.snapshotId, v2.snapshotId);
+      assert.deepEqual(historical?.configuration, v2.configuration);
+      const replayWithoutWriteScope = yield* Effect.flip(
+        reader[WS_METHODS.linxExpertsPublishV2](publishV2),
+      );
+      assert.propertyVal(replayWithoutWriteScope, "_tag", "EnvironmentAuthorizationError");
+      const legacyV2Write = yield* Effect.flip(
+        client[WS_METHODS.linxExpertsCreateSnapshot]({
+          expertId: v2.expertId,
+          revision: v2.currentRevision + 1,
+          persona: "Legacy write",
+          references: [],
+          skillSelection: [],
+          mcpGrants: [],
+          connectionRevisions: {},
+        }),
+      );
+      assert.propertyVal(legacyV2Write, "code", "incompatible");
+      const archiveV2 = { expertId: v2.expertId, expectedRevision: v2.currentRevision };
+      const archiveWithoutWriteScope = yield* Effect.flip(
+        reader[WS_METHODS.linxExpertsArchiveV2](archiveV2),
+      );
+      assert.propertyVal(archiveWithoutWriteScope, "_tag", "EnvironmentAuthorizationError");
+      const v2Archived = yield* client[WS_METHODS.linxExpertsArchiveV2](archiveV2);
+      assert.isTrue(v2Archived.archived);
+      assert.deepEqual(yield* client[WS_METHODS.linxExpertsPublishV2](publishV2), v2);
+
       const archive = { packageId: approved.packageId, expectedRevision: 2 };
       const legacyArchive = yield* Effect.flip(client[WS_METHODS.linxSkillsArchive](archive));
       assert.propertyVal(legacyArchive, "code", "invalid_request");
@@ -182,9 +233,15 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
         reason: "archived",
         path: draft.skillRoots,
       });
+      assert.deepEqual(yield* client[WS_METHODS.linxExpertsPublishV2](publishV2), v2);
       assert.equal(history?.archived, true);
       assert.deepEqual(history?.ref, wire.importedRef);
     }).pipe(
+      Effect.provideService(LinxRpc.ExpertRpcActor, {
+        environmentId: "rpc-test-environment",
+        actor: "rpc-test-session",
+        canManageExperts: true,
+      }),
       Effect.provide(
         Layer.merge(
           LinxRpc.layer.pipe(Layer.provide(services)),

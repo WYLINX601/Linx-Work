@@ -943,6 +943,95 @@ const layerConfigSources = Layer.mergeAll(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
+const serveRpcSocketFixture = Effect.fn("serveRpcSocketFixture")(function* (
+  authenticateWebSocketUpgrade: EnvironmentAuth.EnvironmentAuth["Service"]["authenticateWebSocketUpgrade"],
+) {
+  const services = Layer.mergeAll(
+    layerUnusedConfigRpcServices,
+    Layer.mock(ServerBrowser.ServerBrowser)({
+      profileReporter: Effect.succeed(() => Effect.void),
+    }),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({ authenticateWebSocketUpgrade }),
+    Layer.mock(SessionStore.SessionStore)({
+      cookieName: "socket-fixture",
+      legacyCookieName: undefined,
+      markConnected: () => Effect.void,
+      markDisconnected: () => Effect.void,
+      awaitInvalidation: () => Effect.never,
+    }),
+    Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: process.cwd(),
+    }),
+    Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+    Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+    Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+    Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({
+      getEnvironmentId: Effect.succeed(EnvironmentId.make("socket-fixture-env")),
+    }),
+    Layer.mock(VcsProcess.VcsProcess)({
+      run: (input) =>
+        Effect.fail(
+          new VcsProcessSpawnError({
+            operation: input.operation,
+            command: input.command,
+            cwd: input.cwd,
+            cause: "No VCS commands in the socket fixture",
+          }),
+        ),
+    }),
+    ProviderInstallationGate.layer,
+    FetchHttpClient.layer,
+  );
+  const context = yield* Layer.build(
+    HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+      Layer.provideMerge(
+        NodeHttpServer.layer(NodeHttp.createServer, {
+          host: "127.0.0.1",
+          port: 0,
+          websocket: { perMessageDeflate: true },
+        }),
+      ),
+      Layer.provide(LinxServices.layer),
+      Layer.provide(services),
+      Layer.provide(layerConfigSources),
+    ),
+  );
+  const server = Context.get(context, HttpServer.HttpServer);
+  return HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+});
+
+const connectRpcSocketFixture = Effect.fn("connectRpcSocketFixture")(function* (
+  origin: string,
+  framed: boolean,
+  session?: string,
+) {
+  const socket = yield* Effect.acquireRelease(
+    Effect.sync(
+      () =>
+        new WebSocket(
+          `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
+          {
+            origin: "linx://app",
+            ...(session === undefined ? {} : { headers: { "x-fixture-session": session } }),
+          },
+        ),
+    ),
+    (socket) => Effect.sync(() => socket.terminate()),
+  );
+  yield* Effect.promise(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        socket.once("open", resolve);
+        socket.once("error", reject);
+      }),
+  );
+  return socket;
+});
+
 it.live.each([
   { subject: "desktop-bootstrap", extensions: "", framed: false },
   { subject: "desktop-bootstrap", extensions: "", framed: true },
@@ -952,89 +1041,106 @@ it.live.each([
   "negotiates compression for $subject sessions (framed=$framed)",
   ({ subject, extensions, framed }) =>
     Effect.gen(function* () {
-      const services = Layer.mergeAll(
-        layerUnusedConfigRpcServices,
-        Layer.mock(ServerBrowser.ServerBrowser)({
-          profileReporter: Effect.succeed(() => Effect.void),
+      const origin = yield* serveRpcSocketFixture(() =>
+        Effect.succeed({
+          sessionId: AuthSessionId.make("compression-test"),
+          subject,
+          method: "bearer-access-token",
+          scopes: [],
         }),
-        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-          authenticateWebSocketUpgrade: () =>
-            Effect.succeed({
-              sessionId: AuthSessionId.make("compression-test"),
-              subject,
-              method: "bearer-access-token",
-              scopes: [],
-            }),
-        }),
-        Layer.mock(SessionStore.SessionStore)({
-          cookieName: "compression-test",
-          legacyCookieName: undefined,
-          markConnected: () => Effect.void,
-          markDisconnected: () => Effect.void,
-          awaitInvalidation: () => Effect.never,
-        }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
-        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-          namedProjectsRoot: process.cwd(),
-        }),
-        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-        Layer.mock(VcsProcess.VcsProcess)({
-          run: (input) =>
-            Effect.fail(
-              new VcsProcessSpawnError({
-                operation: input.operation,
-                command: input.command,
-                cwd: input.cwd,
-                cause: "No VCS commands in the compression fixture",
-              }),
-            ),
-        }),
-        ProviderInstallationGate.layer,
-        FetchHttpClient.layer,
       );
-      const context = yield* Layer.build(
-        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
-          Layer.provideMerge(
-            NodeHttpServer.layer(NodeHttp.createServer, {
-              host: "127.0.0.1",
-              port: 0,
-              websocket: { perMessageDeflate: true },
-            }),
-          ),
-          Layer.provide(LinxServices.layer),
-          Layer.provide(services),
-          Layer.provide(layerConfigSources),
-        ),
-      );
-      const server = Context.get(context, HttpServer.HttpServer);
-      const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
-      const socket = yield* Effect.acquireRelease(
-        Effect.sync(
-          () =>
-            new WebSocket(
-              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
-              {
-                origin: "linx://app",
-              },
-            ),
-        ),
-        (socket) => Effect.sync(() => socket.terminate()),
-      );
-      yield* Effect.promise(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            socket.once("open", resolve);
-            socket.once("error", reject);
-          }),
-      );
+      const socket = yield* connectRpcSocketFixture(origin, framed);
       assert.equal(socket.extensions, extensions);
     }).pipe(Effect.scoped),
+);
+
+it.live("keys Expert publication receipts by the authenticated WebSocket session", () =>
+  Effect.gen(function* () {
+    const origin = yield* serveRpcSocketFixture((request) => {
+      const session = request.headers["x-fixture-session"] ?? "reader";
+      return Effect.succeed({
+        sessionId: AuthSessionId.make(session),
+        subject: "one-time-token",
+        method: "bearer-access-token",
+        scopes:
+          session === "reader"
+            ? [AuthOrchestrationReadScope]
+            : [AuthOrchestrationReadScope, AuthProvidersManageScope],
+      });
+    });
+    const input = {
+      clientRequestId: "publish",
+      approvedAssemblyHash: "2a8cda2d583841aae2bb54a580932a5610f2413ddbbff4e6c2605d3e46ffe2b4",
+      configuration: {
+        title: "Reviewer",
+        description: "",
+        roleType: "specialist",
+        persona: "Review evidence.",
+        instructions: "",
+        roleSource: null,
+        skillRoots: [],
+        references: [],
+        nativeTools: [],
+        mcpGrants: [],
+        preferredModel: null,
+      },
+    };
+    const call = (
+      socket: WebSocket,
+      payload: object,
+      editJson: (frame: string) => string | Uint8Array = (frame) => frame,
+    ) =>
+      Effect.promise(
+        () =>
+          new Promise<RpcMessage.ResponseExitEncoded["exit"]>((resolve) => {
+            socket.once("message", (data) =>
+              resolve((JSON.parse(data.toString()) as RpcMessage.ResponseExitEncoded).exit),
+            );
+            socket.send(
+              editJson(
+                JSON.stringify({
+                  _tag: "Request",
+                  id: "1",
+                  tag: WS_METHODS.linxExpertsPublishV2,
+                  payload,
+                  headers: [],
+                }),
+              ),
+            );
+          }),
+      );
+    const first = yield* call(yield* connectRpcSocketFixture(origin, false, "writer-a"), input);
+    assert.equal(first._tag, "Success");
+    const replay = yield* call(yield* connectRpcSocketFixture(origin, false, "writer-a"), input);
+    assert.deepEqual(replay, first);
+    const other = yield* call(yield* connectRpcSocketFixture(origin, false, "writer-b"), input);
+    assert.equal(other._tag, "Success");
+    assert.notDeepEqual(other, first);
+    const denied = yield* call(yield* connectRpcSocketFixture(origin, false, "reader"), input);
+    assert.match(JSON.stringify(denied), /EnvironmentAuthorizationError/);
+    const forged = yield* call(yield* connectRpcSocketFixture(origin, false, "writer-a"), {
+      ...input,
+      actor: "writer-b",
+    });
+    assert.equal(forged._tag, "Failure");
+    assert.notMatch(JSON.stringify(forged), /idempotency_conflict|EnvironmentAuthorizationError/);
+    const duplicateTitle = yield* call(
+      yield* connectRpcSocketFixture(origin, false, "writer-a"),
+      input,
+      (frame) => frame.replace('"title":"Reviewer"', '"title":"Earlier title","title":"Reviewer"'),
+    );
+    assert.equal(duplicateTitle._tag, "Failure");
+    const invalidUtf8 = yield* call(
+      yield* connectRpcSocketFixture(origin, false, "writer-a"),
+      { ...input, clientRequestId: "invalid-utf8" },
+      (frame) => {
+        const bytes = Buffer.from(frame);
+        bytes[bytes.indexOf("Reviewer")] = 0xff;
+        return bytes;
+      },
+    );
+    assert.equal(invalidUtf8._tag, "Failure");
+  }).pipe(Effect.scoped),
 );
 
 it.effect.each([

@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - hash a stored legacy snapshot vector.
+import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -5,10 +7,27 @@ import * as Layer from "effect/Layer";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  ExpertSnapshotService,
+  layer as expertSnapshots,
+} from "../expert/ExpertSnapshotService.ts";
 import Migration001 from "./Migrations/001_Initial.ts";
 import Migration002 from "./Migrations/002_ExpertDefinitionsSkills.ts";
+import Migration003 from "./Migrations/003_McpConnections.ts";
+import Migration004 from "./Migrations/004_McpConnectionAuth.ts";
+import Migration005 from "./Migrations/005_Suites.ts";
+import Migration006 from "./Migrations/006_SuiteDelegationRecovery.ts";
+import Migration007 from "./Migrations/007_IdentityIcons.ts";
+import Migration008 from "./Migrations/008_SkillV2Sources.ts";
+import Migration009 from "./Migrations/009_ExpertSkillAssemblies.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "./LinxSqlite.ts";
 import { runLinxMigrations } from "./Migrations.ts";
+import {
+  ExpertDefinitionService,
+  layer as expertDefinitions,
+} from "../expert/ExpertDefinitionService.ts";
+import { LinxResourceStore } from "./LinxResourceStore.ts";
+import { SkillPackageService } from "../skill/SkillPackageService.ts";
 
 it.effect("creates only Linx tables under the Linx migration ledger", () => {
   const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
@@ -23,6 +42,7 @@ it.effect("creates only Linx tables under the Linx migration ledger", () => {
     assert.include(names, "expert_snapshots");
     assert.include(names, "expert_definitions");
     assert.include(names, "expert_revisions");
+    assert.include(names, "expert_publish_receipts");
     assert.include(names, "skill_packages");
     assert.include(names, "skill_package_revisions");
     assert.include(names, "skill_package_sources");
@@ -54,7 +74,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 9);
+    assert.equal(rows[0]?.count, 10);
   }).pipe(Effect.provide(layer));
 });
 
@@ -107,16 +127,31 @@ it.effect("backfills every existing P1 snapshot as a readable definition revisio
       SqlClient.SqlClient,
       client,
     );
-    const contentHash = "a".repeat(64);
+    const content =
+      '{"persona":"Legacy.","references":[],"skillSelection":[],"mcpGrants":[],"connectionRevisions":{}}';
+    const contentHash = NodeCrypto.createHash("sha256").update(content).digest("hex");
     yield* client`
       INSERT INTO expert_snapshots
         (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
       VALUES
-        ('snap-legacy', 'expert-legacy', 3, '{"persona":"Legacy."}',
+        ('snap-legacy', 'expert-legacy', 3, ${content},
          ${contentHash}, '2026-11-01T00:00:00.000Z')
     `;
 
     yield* runLinxMigrations;
+
+    assert.deepEqual(
+      yield* client`SELECT snapshot_id, schema_version, content_hash FROM expert_snapshots`,
+      [{ snapshot_id: "snap-legacy", schema_version: 1, content_hash: contentHash }],
+    );
+    assert.deepEqual(yield* client`SELECT client_request_id FROM expert_publish_receipts`, []);
+
+    const stored = yield* Effect.gen(function* () {
+      const snapshots = yield* ExpertSnapshotService;
+      return yield* snapshots.getById("snap-legacy");
+    }).pipe(Effect.provide(expertSnapshots));
+    assert.equal(stored?.persona, "Legacy.");
+    assert.equal(stored?.contentHash, contentHash);
 
     const definitions = yield* client<{
       readonly expert_id: string;
@@ -132,5 +167,71 @@ it.effect("backfills every existing P1 snapshot as a readable definition revisio
       readonly assembly_hash: string | null;
     }>`SELECT revision, snapshot_id, assembly_hash FROM expert_revisions`;
     assert.deepEqual(revisions, [{ revision: 3, snapshot_id: "snap-legacy", assembly_hash: null }]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("keeps the interim Skill assembly and snapshot readable after migration 010", () => {
+  const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
+  return Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    yield* Effect.provideService(
+      Migrator.make({})({
+        loader: Migrator.fromRecord({
+          "001_Initial": Migration001,
+          "002_ExpertDefinitionsSkills": Migration002,
+          "003_McpConnections": Migration003,
+          "004_McpConnectionAuth": Migration004,
+          "005_Suites": Migration005,
+          "006_SuiteDelegationRecovery": Migration006,
+          "007_IdentityIcons": Migration007,
+          "008_SkillV2Sources": Migration008,
+          "009_ExpertSkillAssemblies": Migration009,
+        }),
+        table: "linx_migrations",
+      }),
+      SqlClient.SqlClient,
+      sql,
+    );
+    const assemblyHash = "2a8cda2d583841aae2bb54a580932a5610f2413ddbbff4e6c2605d3e46ffe2b4";
+    const json = `{"persona":"Interim.","references":[],"skillSelection":[],"mcpGrants":[],"assemblyHash":"${assemblyHash}","skillRoots":[],"connectionRevisions":{}}`;
+    const hash = NodeCrypto.createHash("sha256").update(json).digest("hex");
+    yield* sql`
+      INSERT INTO skill_assembly_locks (assembly_hash, assembly_json) VALUES (${assemblyHash}, '[2,[],[],[]]')
+    `;
+    yield* sql`
+      INSERT INTO expert_definitions (expert_id, current_revision, title, created_at, updated_at)
+      VALUES ('interim', 1, 'Interim', '2026-12-09', '2026-12-09')
+    `;
+    yield* sql`
+      INSERT INTO expert_snapshots (snapshot_id, expert_id, revision, content_hash, content_json, created_at)
+      VALUES ('interim-snapshot', 'interim', 1, ${hash}, ${json}, '2026-12-09')
+    `;
+    yield* sql`
+      INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at, assembly_hash)
+      VALUES ('interim', 1, 'interim-snapshot', '2026-12-09', ${assemblyHash})
+    `;
+    yield* runLinxMigrations;
+    assert.deepEqual(
+      yield* sql`SELECT content_json, content_hash, schema_version FROM expert_snapshots`,
+      [{ content_json: json, content_hash: hash, schema_version: 1 }],
+    );
+    const definition = yield* Effect.gen(function* () {
+      const definitions = yield* ExpertDefinitionService;
+      return yield* definitions.get("interim");
+    }).pipe(
+      Effect.provide(
+        expertDefinitions.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              expertSnapshots,
+              Layer.mock(SkillPackageService)({}),
+              Layer.mock(LinxResourceStore)({}),
+            ),
+          ),
+        ),
+      ),
+    );
+    assert.equal(definition?.snapshotId, "interim-snapshot");
+    assert.equal(definition?.assemblyHash, assemblyHash);
   }).pipe(Effect.provide(layer));
 });

@@ -117,7 +117,7 @@ import {
   HttpServerRespondable,
   HttpServerResponse,
 } from "effect/http";
-import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
+import { RpcGroup, RpcServer } from "effect/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
@@ -3790,6 +3790,8 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
     const linxHandlers = yield* Layer.build(LinxRpc.layer);
+    const environment = yield* ServerEnvironment.ServerEnvironment;
+    const environmentId = yield* environment.getEnvironmentId;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3866,7 +3868,7 @@ export const layer = Layer.unwrap(
               reportProfiles,
               readSettingsClient(url.value),
             ).pipe(
-              Layer.provideMerge(RpcSerialization.layerJson),
+              Layer.provideMerge(LinxRpc.socketSerialization),
               // Handler-context reporters see only request defects, not server-wide defects.
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
@@ -3916,6 +3918,11 @@ export const layer = Layer.unwrap(
         );
         const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
         const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
+          Effect.provideService(LinxRpc.ExpertRpcActor, {
+            environmentId,
+            actor: session.sessionId,
+            canManageExperts: session.scopes.includes(AuthProvidersManageScope),
+          }),
           Effect.provideService(
             HttpServerRequest.HttpServerRequest,
             // The RPC server upgrades the request itself, so its socket is

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - test hashes and temp dirs use node builtins.
 import * as NodeCrypto from "node:crypto";
 
+import type { LinxExpertConfiguration } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -127,4 +128,183 @@ it.effect("lists the highest revision per expert, ordered by expert id", () =>
       });
     }),
   ),
+);
+
+const emptyAssemblyHash = "2a8cda2d583841aae2bb54a580932a5610f2413ddbbff4e6c2605d3e46ffe2b4";
+const analyst: LinxExpertConfiguration = {
+  title: "需求分析师",
+  description: "整理用户需求和验收条件",
+  roleType: "specialist",
+  persona: "从产品经理的角度识别需求、约束和待确认事项。",
+  instructions: "把用户原话和推断分开记录。每项需求给出一个可观察的验收条件。",
+  roleSource: null,
+  skillRoots: [],
+  references: [],
+  nativeTools: [],
+  mcpGrants: [],
+  preferredModel: null,
+};
+
+it.effect("matches the architecture's Expert v2 fingerprint and reads it by either identity", () =>
+  withService(() =>
+    Effect.gen(function* () {
+      const service = yield* ExpertSnapshotService;
+      const snapshot = yield* service.createV2({
+        expertId: "analyst",
+        revision: 1,
+        configuration: analyst,
+        assemblyHash: emptyAssemblyHash,
+      });
+      assert.equal(snapshot.schemaVersion, 2);
+      assert.equal(
+        snapshot.contentHash,
+        "e2f8f823b29a5d45e110762519d1c84bce82329a3634880654e15d3d7270a596",
+      );
+      assert.deepEqual(snapshot.configuration, analyst);
+      assert.deepEqual(yield* service.getById(snapshot.snapshotId), snapshot);
+      assert.deepEqual(yield* service.getByRevision(snapshot.expertId, 1), snapshot);
+      assert.equal((yield* service.listLatest())[0]?.title, analyst.title);
+
+      const sql = yield* LinxSqlClient;
+      const [stored] = yield* sql<{ schema_version: number; content_json: string }>`
+        SELECT schema_version, content_json FROM expert_snapshots WHERE snapshot_id = ${snapshot.snapshotId}
+      `;
+      assert.equal(stored?.schema_version, 2);
+      assert.deepEqual(JSON.parse(stored!.content_json), [analyst, emptyAssemblyHash]);
+    }),
+  ),
+);
+
+it.effect("canonicalizes Expert v2 sets in UTF-8 order and preserves source bytes", () =>
+  withService(() =>
+    Effect.gen(function* () {
+      const service = yield* ExpertSnapshotService;
+      const lower = "\uE000";
+      const higher = "😀";
+      const hash = "f".repeat(64);
+      const configuration = {
+        ...analyst,
+        roleType: "coordinator",
+        roleSource: { label: "e\u0301", sha256: hash },
+        nativeTools: [higher, lower],
+        skillRoots: [
+          { packageId: `skill_${"b".repeat(24)}`, contentHash: hash, revision: 1 },
+          { packageId: `skill_${"a".repeat(24)}`, contentHash: hash, revision: 1 },
+        ],
+        references: [higher, lower].map((name) => ({
+          name,
+          sourceLabel: "e\u0301",
+          sha256: hash,
+          relativePath: `references/ff/${hash}.txt`,
+        })),
+        mcpGrants: [
+          { connectionId: higher, revision: 1, tools: [higher, lower] },
+          { connectionId: lower, revision: 2, tools: [higher, lower] },
+        ],
+        preferredModel: { model: "test-model", instanceId: "test-provider" },
+      } as const satisfies LinxExpertConfiguration;
+      const draft = { expertId: "coordinator", revision: 1, assemblyHash: emptyAssemblyHash };
+      const first = yield* service.createV2({ ...draft, configuration });
+      const retry = yield* service.createV2({
+        ...draft,
+        configuration: {
+          ...configuration,
+          nativeTools: [...configuration.nativeTools].reverse(),
+          skillRoots: [...configuration.skillRoots].reverse(),
+          references: [...configuration.references].reverse(),
+          mcpGrants: [...configuration.mcpGrants].reverse().map((grant) => ({
+            ...grant,
+            tools: [...grant.tools].reverse(),
+          })),
+        },
+      });
+      assert.deepEqual(retry, first);
+      assert.deepEqual(first.configuration.nativeTools, [lower, higher]);
+      assert.deepEqual(
+        first.references.map(({ name }) => name),
+        [lower, higher],
+      );
+      assert.equal(first.configuration.references[0]?.sourceLabel, "e\u0301");
+      assert.equal(first.configuration.roleSource?.label, "e\u0301");
+      assert.deepEqual(first.mcpGrants[0]?.tools, [lower, higher]);
+      assert.deepEqual(first.connectionRevisions, { [lower]: 2, [higher]: 1 });
+
+      const conflict = yield* Effect.flip(
+        service.createV2({
+          ...draft,
+          configuration: { ...configuration, roleSource: { label: "é", sha256: hash } },
+        }),
+      );
+      assert.equal(conflict._tag, "LinxSnapshotConflictError");
+    }),
+  ),
+);
+
+it.effect("rejects invalid v2 inputs and verifies stored snapshot identity", () =>
+  withService(() =>
+    Effect.gen(function* () {
+      const service = yield* ExpertSnapshotService;
+      const sql = yield* LinxSqlClient;
+      const draft = {
+        expertId: "expert",
+        revision: 1,
+        configuration: analyst,
+        assemblyHash: emptyAssemblyHash,
+      };
+      assert.equal(
+        (yield* Effect.flip(
+          service.createV2({
+            ...draft,
+            configuration: { ...analyst, instructions: "\uD800" },
+          }),
+        ))._tag,
+        "LinxSkillInputError",
+      );
+      assert.equal(
+        (yield* Effect.flip(
+          service.createV2({
+            ...draft,
+            configuration: { ...analyst, nativeTools: ["tool", "tool"] },
+          }),
+        ))._tag,
+        "LinxSkillInputError",
+      );
+      assert.isNull(yield* service.getByRevision(draft.expertId, 1));
+
+      const snapshot = yield* service.createV2(draft);
+      yield* sql`
+        UPDATE expert_snapshots SET revision = 3 WHERE snapshot_id = ${snapshot.snapshotId}
+      `;
+      const error = yield* Effect.flip(service.getById(snapshot.snapshotId));
+      assert.equal(error._tag, "LinxSnapshotIntegrityError");
+    }),
+  ),
+);
+
+it.effect(
+  "keeps interim assembly snapshots readable while blocking a legacy write on the v2 identity",
+  () =>
+    withService(() =>
+      Effect.gen(function* () {
+        const service = yield* ExpertSnapshotService;
+        const old = yield* service.create({
+          ...input,
+          assemblyHash: emptyAssemblyHash,
+          skillRoots: [],
+        });
+        yield* service.createV2({
+          expertId: old.expertId,
+          revision: 2,
+          configuration: analyst,
+          assemblyHash: emptyAssemblyHash,
+        });
+        assert.equal(old.schemaVersion, 1);
+        assert.deepEqual(yield* service.getById(old.snapshotId), old);
+        assert.equal((yield* service.listLatest())[0]?.revision, 2);
+        yield* Effect.flip(
+          service.create({ ...input, revision: 3, assemblyHash: emptyAssemblyHash }),
+        );
+        assert.isNull(yield* service.getByRevision(old.expertId, 3));
+      }),
+    ),
 );

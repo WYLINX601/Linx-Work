@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { parse as parseYaml } from "yaml";
 
 import { LinxSkillInputError } from "../persistence/Errors.ts";
+import { invalidJsonToken } from "../persistence/JsonValidation.ts";
 
 export const MANIFEST_FILE = "linx-skill.json";
 const ENTRY_FILE = "SKILL.md";
@@ -60,34 +61,9 @@ export const decodeSkillManifest = (bytes: Uint8Array) => {
     });
   }
 
-  // Syntax is already validated. Scan decoded tokens before JSON.parse's last-key-wins result is used.
-  const objects: Set<string>[] = [];
-  for (const [token, quoted, keySeparator] of text.matchAll(
-    /("(?:[^"\\]|\\.)*")([ \t\r\n]*:)?|[{}]/g,
-  )) {
-    if (token === "{") {
-      objects.push(new Set());
-    } else if (token === "}") {
-      objects.pop();
-    } else if (quoted !== undefined) {
-      const string = JSON.parse(quoted) as string;
-      if (!string.isWellFormed()) {
-        throw new LinxSkillInputError({
-          location: MANIFEST_FILE,
-          reason: "JSON strings must not contain unpaired surrogates",
-        });
-      }
-      if (keySeparator !== undefined) {
-        const keys = objects.at(-1);
-        if (keys?.has(string)) {
-          throw new LinxSkillInputError({
-            location: MANIFEST_FILE,
-            reason: "duplicate JSON object key",
-          });
-        }
-        keys?.add(string);
-      }
-    }
+  const invalidToken = invalidJsonToken(text);
+  if (invalidToken !== null) {
+    throw new LinxSkillInputError({ location: MANIFEST_FILE, reason: invalidToken });
   }
 
   const version =

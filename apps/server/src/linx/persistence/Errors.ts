@@ -178,3 +178,12 @@ export class LinxResourcePathError extends Schema.TaggedError<LinxResourcePathEr
     return `Linx resource ${this.operation} rejected the path (${this.category}).`;
   }
 }
+
+export class LinxExpertWriteForbiddenError extends Schema.TaggedError<
+  LinxExpertWriteForbiddenError,
+  { readonly brand: unique symbol }
+>()("LinxExpertWriteForbiddenError", {}) {
+  override get message(): string {
+    return "Current credentials do not permit Expert configuration changes.";
+  }
+}

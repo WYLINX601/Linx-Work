@@ -327,6 +327,25 @@ export const layer = Layer.effect(
       } satisfies LinxSuiteDetail;
     });
 
+    const checkSelectedExperts = Effect.fn("SuiteService.checkSelectedExperts")(function* (
+      input: LinxSaveSuiteInput,
+    ) {
+      const expertIds = [
+        ...new Set([input.leadExpertId, ...input.members.map((member) => member.expertId)]),
+      ];
+      const [archived] = yield* sql<{ readonly expert_id: string }>`
+        SELECT d.expert_id FROM expert_definitions AS d
+        JOIN expert_revisions AS r ON r.expert_id = d.expert_id AND r.revision = d.current_revision
+        JOIN expert_snapshots AS s ON s.snapshot_id = r.snapshot_id
+        WHERE d.expert_id IN ${sql.in(expertIds)}
+          AND d.archived_at IS NOT NULL AND s.schema_version = 2
+        LIMIT 1
+      `;
+      if (archived !== undefined) {
+        return yield* new LinxDefinitionArchivedError({ entity: "expert", id: archived.expert_id });
+      }
+    });
+
     const save = Effect.fn("SuiteService.save")(function* (input: LinxSaveSuiteInput) {
       yield* validateMembers(input.members);
       const lead = yield* snapshots.getByRevision(input.leadExpertId, input.leadExpertRevision);
@@ -362,6 +381,7 @@ export const layer = Layer.effect(
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              yield* checkSelectedExperts(input);
               const now = DateTime.formatIso(yield* DateTime.now);
               yield* sql`
                 INSERT INTO suite_definitions
@@ -417,6 +437,7 @@ export const layer = Layer.effect(
               actualRevision: definition.current_revision,
             });
           }
+          yield* checkSelectedExperts(input);
           const nextRevision = definition.current_revision + 1;
           const now = DateTime.formatIso(yield* DateTime.now);
           // An absent icon keeps whatever the definition had; only an explicit null clears it.

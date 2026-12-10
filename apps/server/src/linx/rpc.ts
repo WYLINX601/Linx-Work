@@ -7,19 +7,70 @@ import {
   type LinxExpertSkillFailure,
   type LinxWorkspaceImportAttachmentFailure,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { RpcSerialization } from "effect/rpc";
 
 import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
-import { ExpertDefinitionService } from "./expert/ExpertDefinitionService.ts";
+import {
+  ExpertDefinitionService,
+  type ExpertMutationActor,
+} from "./expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
 import { sniffAvatarImage } from "./persistence/IdentityIcon.ts";
+import { invalidJsonToken } from "./persistence/JsonValidation.ts";
 import { LinxResourceStore } from "./persistence/LinxResourceStore.ts";
 import { SkillPackageService } from "./skill/SkillPackageService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
+
+/** Set by the authenticated server connection, never by an RPC payload. */
+export const ExpertRpcActor = Context.Reference<ExpertMutationActor | undefined>(
+  "t3/linx/rpc/ExpertRpcActor",
+  { defaultValue: () => undefined },
+);
+
+const isExpertV2Write = (
+  value: unknown,
+): value is { readonly tag: string; readonly payload: unknown } =>
+  typeof value === "object" &&
+  value !== null &&
+  "_tag" in value &&
+  value._tag === "Request" &&
+  "tag" in value &&
+  "payload" in value &&
+  (value.tag === WS_METHODS.linxExpertsPublishV2 || value.tag === WS_METHODS.linxExpertsArchiveV2);
+
+export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
+  ...RpcSerialization.json,
+  makeUnsafe: () => {
+    const parser = RpcSerialization.json.makeUnsafe();
+    const decoder = new TextDecoder();
+    const strictDecoder = new TextDecoder("utf-8", { fatal: true });
+    return {
+      ...parser,
+      decode: (data) => {
+        const text = typeof data === "string" ? data : decoder.decode(data);
+        const messages = parser.decode(text);
+        if (!messages.some(isExpertV2Write)) return messages;
+        try {
+          const source = typeof data === "string" ? text : strictDecoder.decode(data);
+          if (invalidJsonToken(source) === null) return messages;
+        } catch {
+          // Malformed byte sequences must not be silently replaced in a publication.
+        }
+        // A null payload uses the ordinary RPC validation failure, with the original request ID.
+        return messages.map((message) =>
+          isExpertV2Write(message) ? { ...message, payload: null } : message,
+        );
+      },
+    };
+  },
+});
 
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 
@@ -44,7 +95,17 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
     case "LinxSnapshotIntegrityError":
       return failure("snapshot_integrity", "A Linx snapshot failed its integrity check.");
     case "LinxSkillInputError":
-      return failure("invalid_request", "This Expert requires an approved Skill assembly.");
+      return failure(
+        "invalid_request",
+        "message" in error && typeof error.message === "string"
+          ? error.message
+          : "The Expert configuration is invalid.",
+      );
+    case "LinxExpertWriteForbiddenError":
+      return failure(
+        "forbidden",
+        "Current credentials do not permit Expert configuration changes.",
+      );
     case "LinxSkillIntegrityError":
       return failure(
         "invalid_request",
@@ -90,12 +151,22 @@ const mapSkillRegistrationError = (
 
 const mapExpertSkillError = (
   error: Effect.Error<
-    ReturnType<ExpertDefinitionService["Service"]["publishSkills" | "previewSkills"]>
+    ReturnType<ExpertDefinitionService["Service"]["publishSkills" | "previewSkills" | "publishV2"]>
   >,
 ): LinxExpertSkillFailure => {
   switch (error._tag) {
     case "LinxExpertSkillApprovalError":
       return { ...failure("revision_conflict", error.message), preview: error.preview };
+    case "LinxRevisionConflictError":
+      return failure(
+        "revision_conflict",
+        "The Expert changed. Review the current revision and preview again.",
+      );
+    case "LinxDefinitionArchivedError":
+      return failure(
+        "revision_conflict",
+        "The Expert is archived. Choose an active Expert and preview again.",
+      );
     case "LinxSkillInputError":
       return failure("invalid_request", error.message);
     case "LinxSkillResolutionError": {
@@ -186,6 +257,8 @@ export const layer = LinxWsRpcGroup.toLayer(
                     "snapshot_integrity",
                     "The expert snapshot failed its integrity check.",
                   );
+                case "LinxSkillInputError":
+                  return failure("incompatible", error.message);
                 default:
                   return failure("launch_failed", "The expert snapshot could not be created.");
               }
@@ -210,6 +283,24 @@ export const layer = LinxWsRpcGroup.toLayer(
         definitions.previewSkills(input).pipe(Effect.mapError(mapExpertSkillError)),
       [WS_METHODS.linxExpertsPublishSkills]: (input) =>
         definitions.publishSkills(input).pipe(Effect.mapError(mapExpertSkillError)),
+      [WS_METHODS.linxExpertsPublishV2]: Effect.fn("LinxRpc.publishExpertV2")(function* (input) {
+        const actor = yield* ExpertRpcActor;
+        return yield* definitions
+          .publishV2(input, actor)
+          .pipe(Effect.mapError(mapExpertSkillError));
+      }),
+      [WS_METHODS.linxExpertsGetV2]: ({ expertId }) => mapped(definitions.getV2(expertId)),
+      [WS_METHODS.linxExpertsGetRevisionV2]: ({ expertId, revision }) =>
+        mapped(definitions.getRevisionV2(expertId, revision)),
+      [WS_METHODS.linxExpertsArchiveV2]: Effect.fn("LinxRpc.archiveExpertV2")(function* ({
+        expertId,
+        expectedRevision,
+      }) {
+        const actor = yield* ExpertRpcActor;
+        return yield* definitions
+          .archiveV2(expertId, expectedRevision, actor)
+          .pipe(Effect.mapError(mapExpertSkillError));
+      }),
       [WS_METHODS.linxExpertsArchive]: ({ expertId, expectedRevision }) =>
         mapped(definitions.archive(expertId, expectedRevision)),
       [WS_METHODS.linxAvatarsUpload]: Effect.fn("LinxRpc.uploadAvatar")(function* ({ base64 }) {
