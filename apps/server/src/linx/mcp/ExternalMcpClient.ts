@@ -99,6 +99,11 @@ const asRecord = (value: unknown): Record<string, unknown> | null =>
     ? (value as Record<string, unknown>)
     : null;
 
+interface VerifiedMcpCall {
+  readonly sessionId: string | null;
+  readonly authorize: Effect.Effect<void, TransportError>;
+}
+
 export class ExternalMcpClient extends Context.Service<
   ExternalMcpClient,
   {
@@ -106,11 +111,19 @@ export class ExternalMcpClient extends Context.Service<
       endpoint: string,
       bearerToken?: string,
     ) => Effect.Effect<ReadonlyArray<ExternalMcpTool>, TransportError>;
+    readonly listVerifiedTools: (
+      endpoint: string,
+      bearerToken?: string,
+    ) => Effect.Effect<
+      { readonly tools: ReadonlyArray<ExternalMcpTool>; readonly sessionId: string | null },
+      TransportError
+    >;
     readonly callTool: (input: {
       readonly endpoint: string;
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
       readonly bearerToken?: string;
+      readonly verified?: VerifiedMcpCall;
     }) => Effect.Effect<ExternalMcpCallResult, TransportError>;
     readonly forget: (endpoint: string) => Effect.Effect<void>;
   }
@@ -154,11 +167,13 @@ export const layer = Layer.effect(
       body: unknown,
       headers: Readonly<Record<string, string>>,
       timeoutMs: number,
+      authorize?: Effect.Effect<void, TransportError>,
     ) {
       return yield* Effect.gen(function* () {
         const controller = new AbortController();
         yield* registerCall(endpoint, controller);
         return yield* Effect.gen(function* () {
+          if (authorize !== undefined) yield* authorize;
           const response = yield* Effect.tryPromise({
             try: (signal) =>
               fetch(endpoint, {
@@ -264,6 +279,7 @@ export const layer = Layer.effect(
       method: string,
       params: unknown,
       timeoutMs: number,
+      authorize?: Effect.Effect<void, TransportError>,
     ) {
       return yield* post(
         endpoint,
@@ -274,17 +290,21 @@ export const layer = Layer.effect(
           "mcp-protocol-version": PROTOCOL_VERSION,
         },
         timeoutMs,
+        authorize,
       );
     });
 
-    const listTools = Effect.fn("ExternalMcpClient.listTools")(function* (
+    const readCatalog = Effect.fn("ExternalMcpClient.readCatalog")(function* (
       endpoint: string,
-      bearerToken?: string,
+      bearerToken: string | undefined,
+      strict: boolean,
     ) {
       const tools: ExternalMcpTool[] = [];
+      const seen = new Set<string>();
+      let sessionId = yield* sessionFor(endpoint, bearerToken);
       let cursor: string | undefined;
       for (let page = 0; page < MAX_TOOL_PAGES; page += 1) {
-        let sessionId = yield* sessionFor(endpoint, bearerToken);
+        if (!strict && page > 0) sessionId = yield* sessionFor(endpoint, bearerToken);
         let response = yield* request(
           endpoint,
           bearerToken,
@@ -294,7 +314,7 @@ export const layer = Layer.effect(
           cursor === undefined ? {} : { cursor },
           REQUEST_TIMEOUT_MS,
         );
-        if (response.status === 404) {
+        if (response.status === 404 && (!strict || page === 0)) {
           sessionId = yield* openSession(endpoint, bearerToken);
           yield* Ref.update(sessions, (current) =>
             new Map(current).set(sessionKey(endpoint, bearerToken), sessionId),
@@ -332,10 +352,16 @@ export const layer = Layer.effect(
           if (tool === null) continue;
           const name = typeof tool.name === "string" ? tool.name : null;
           if (name === null || !TOOL_NAME_PATTERN.test(name)) continue;
-          if (tools.some((existing) => existing.name === name)) continue;
+          if (seen.has(name)) {
+            if (strict) return yield* transport(endpoint, "tools-list-duplicate-name");
+            continue;
+          }
+          seen.add(name);
           const description =
             typeof tool.description === "string" ? tool.description.slice(0, 4096) : "";
-          const inputSchema = asRecord(tool.inputSchema) ?? { type: "object", properties: {} };
+          const schema = asRecord(tool.inputSchema);
+          if (strict && schema?.type !== "object") continue;
+          const inputSchema = schema ?? { type: "object", properties: {} };
           const schemaJson = canonicalJson(inputSchema);
           if (schemaJson.length > 64 * 1024) continue;
           tools.push({ name, description, inputSchema, schemaHash: sha256(schemaJson) });
@@ -345,7 +371,21 @@ export const layer = Layer.effect(
         if (next === undefined || next === cursor || tools.length >= MAX_TOOLS) break;
         cursor = next;
       }
-      return tools;
+      return { tools, sessionId };
+    });
+
+    const listTools = Effect.fn("ExternalMcpClient.listTools")(function* (
+      endpoint: string,
+      bearerToken?: string,
+    ) {
+      return (yield* readCatalog(endpoint, bearerToken, false)).tools;
+    });
+
+    const listVerifiedTools = Effect.fn("ExternalMcpClient.listVerifiedTools")(function* (
+      endpoint: string,
+      bearerToken?: string,
+    ) {
+      return yield* readCatalog(endpoint, bearerToken, true);
     });
 
     const callTool = Effect.fn("ExternalMcpClient.callTool")(function* (input: {
@@ -353,8 +393,12 @@ export const layer = Layer.effect(
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
       readonly bearerToken?: string;
+      readonly verified?: VerifiedMcpCall;
     }) {
-      let sessionId = yield* sessionFor(input.endpoint, input.bearerToken);
+      let sessionId =
+        input.verified === undefined
+          ? yield* sessionFor(input.endpoint, input.bearerToken)
+          : input.verified.sessionId;
       const send = (session: string | null) =>
         request(
           input.endpoint,
@@ -364,9 +408,10 @@ export const layer = Layer.effect(
           "tools/call",
           { name: input.tool, arguments: input.arguments },
           CALL_TIMEOUT_MS,
+          input.verified?.authorize,
         );
       let response = yield* send(sessionId);
-      if (response.status === 404) {
+      if (response.status === 404 && input.verified === undefined) {
         sessionId = yield* openSession(input.endpoint, input.bearerToken);
         yield* Ref.update(sessions, (current) =>
           new Map(current).set(sessionKey(input.endpoint, input.bearerToken), sessionId),
@@ -423,6 +468,6 @@ export const layer = Layer.effect(
       });
     });
 
-    return ExternalMcpClient.of({ listTools, callTool, forget });
+    return ExternalMcpClient.of({ listTools, listVerifiedTools, callTool, forget });
   }),
 );

@@ -79,6 +79,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxExpertsGetV2]: AuthOrchestrationReadScope,
   [WS_METHODS.linxExpertsGetRevisionV2]: AuthOrchestrationReadScope,
   [WS_METHODS.linxExpertsArchiveV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPreviewRoleImport]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPinReference]: AuthProvidersManageScope,
   [WS_METHODS.linxAvatarsUpload]: AuthProvidersManageScope,
   [WS_METHODS.linxSkillsPreview]: AuthProvidersManageScope,
   [WS_METHODS.linxSkillsImport]: AuthProvidersManageScope,

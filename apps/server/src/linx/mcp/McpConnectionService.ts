@@ -64,6 +64,11 @@ export interface ResolvedMcpConnection {
   readonly readOnlyTools: ReadonlyArray<string>;
 }
 
+export interface EffectiveMcpGrant extends ResolvedMcpConnection {
+  readonly policyRevision: number;
+  readonly revokedGeneration: number;
+}
+
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
 
@@ -238,6 +243,14 @@ export class McpConnectionService extends Context.Service<
       LinxMcpConnectionSummary,
       LinxDefinitionMissingError | LinxRevisionConflictError | LinxStorageError | SqlError.SqlError
     >;
+    readonly resolveCurrentGrant: (
+      connectionId: string,
+      revision: number,
+    ) => Effect.Effect<ResolvedMcpConnection | null, LinxStorageError | SqlError.SqlError>;
+    readonly resolveEffectiveGrant: (
+      connectionId: string,
+      revision: number,
+    ) => Effect.Effect<EffectiveMcpGrant | null, LinxStorageError | SqlError.SqlError>;
     readonly resolveRevision: (
       connectionId: string,
       revision: number,
@@ -693,6 +706,73 @@ export const layer = Layer.effect(
       } satisfies ResolvedMcpConnection;
     });
 
+    const resolveV2Grant = Effect.fn("McpConnectionService.resolveV2Grant")(function* (
+      connectionId: string,
+      revision: number,
+      currentOnly: boolean,
+    ) {
+      const [row] = yield* sql<{
+        readonly name: string;
+        readonly current_revision: number;
+        readonly revoked_generation: number;
+        readonly endpoint: string;
+        readonly auth_kind: "none" | "bearer";
+        readonly secret_ref: string | null;
+        readonly frozen_tools_json: string;
+        readonly current_tools_json: string;
+      }>`
+        SELECT c.name, c.current_revision, c.revoked_generation, current.endpoint,
+               current.auth_kind, current.secret_ref, frozen.tools_json AS frozen_tools_json,
+               current.tools_json AS current_tools_json
+        FROM mcp_connections AS c
+        JOIN mcp_connection_revisions AS frozen
+          ON frozen.connection_id = c.connection_id AND frozen.revision = ${revision}
+        JOIN mcp_connection_revisions AS current
+          ON current.connection_id = c.connection_id AND current.revision = c.current_revision
+        WHERE c.connection_id = ${connectionId} AND c.disabled_at IS NULL
+          AND (${currentOnly ? 1 : 0} = 0 OR c.current_revision = ${revision})
+          AND frozen.endpoint = current.endpoint AND frozen.auth_kind = current.auth_kind
+      `;
+      if (row === undefined) return null;
+      return yield* Effect.try({
+        try: () => {
+          const frozen = JSON.parse(row.frozen_tools_json) as ReadonlyArray<StoredMcpTool>;
+          const approved = new Map(
+            (JSON.parse(row.current_tools_json) as ReadonlyArray<StoredMcpTool>).map((tool) => [
+              tool.name,
+              tool,
+            ]),
+          );
+          const tools = frozen.filter(
+            (tool) => approved.get(tool.name)?.schemaHash === tool.schemaHash,
+          );
+          return {
+            connectionId,
+            name: row.name,
+            revision,
+            policyRevision: row.current_revision,
+            revokedGeneration: row.revoked_generation,
+            endpoint: row.endpoint,
+            authKind: row.auth_kind,
+            secretRef: row.secret_ref,
+            disabled: false,
+            tools,
+            readOnlyTools: tools
+              .filter(
+                (tool) => tool.readOnly === true && approved.get(tool.name)?.readOnly === true,
+              )
+              .map((tool) => tool.name),
+          } satisfies EffectiveMcpGrant;
+        },
+        catch: () =>
+          new LinxStorageError({
+            operation: "read",
+            entity: "mcp_connection_revisions",
+            category: "invalid-tool-catalog",
+          }),
+      });
+    });
+
     return McpConnectionService.of({
       test,
       save,
@@ -700,6 +780,12 @@ export const layer = Layer.effect(
       get,
       disable,
       resolveRevision,
+      resolveCurrentGrant: Effect.fn("McpConnectionService.resolveCurrentGrant")(
+        (connectionId, revision) => resolveV2Grant(connectionId, revision, true),
+      ),
+      resolveEffectiveGrant: Effect.fn("McpConnectionService.resolveEffectiveGrant")(
+        (connectionId, revision) => resolveV2Grant(connectionId, revision, false),
+      ),
     });
   }),
 );

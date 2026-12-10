@@ -6,6 +6,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   LinxExpertSkillPreview as LinxExpertSkillPreviewSchema,
@@ -38,6 +39,9 @@ import {
   type LinxExpertSnapshot,
   type LinxExpertSnapshotV2,
 } from "./ExpertSnapshotService.ts";
+import { expertNativeToolCapability } from "./ExpertNativeTools.ts";
+import { readExpertReference } from "./ExpertReference.ts";
+import { McpConnectionService } from "../mcp/McpConnectionService.ts";
 import { canonicalExpertV2Json, normalizeExpertV2Configuration } from "./ExpertV2Fingerprint.ts";
 import {
   LinxDefinitionArchivedError,
@@ -257,6 +261,7 @@ export const layer = Layer.effect(
     const snapshots = yield* ExpertSnapshotService;
     const resources = yield* LinxResourceStore;
     const skills = yield* SkillPackageService;
+    const connections = yield* Effect.serviceOption(McpConnectionService);
 
     const selectDefinition = (expertId: string) =>
       sql<DefinitionRow>`
@@ -680,7 +685,32 @@ export const layer = Layer.effect(
                 return yield* revisionConflict(input.expectedRevision, row);
               }
             }
-            yield* validateReferences(configuration.references);
+            for (const reference of configuration.references) {
+              yield* readExpertReference(resources, reference);
+            }
+            for (const tool of configuration.nativeTools) {
+              if (expertNativeToolCapability(tool) === undefined) {
+                return yield* new LinxSkillInputError({
+                  location: "expert nativeTools",
+                  reason: "The selected host tool cannot be confined to the Expert thread",
+                });
+              }
+            }
+            for (const grant of configuration.mcpGrants) {
+              const connection = Option.isSome(connections)
+                ? yield* connections.value.resolveCurrentGrant(grant.connectionId, grant.revision)
+                : null;
+              if (
+                connection === null ||
+                !grant.tools.every((name) => connection.tools.some((tool) => tool.name === name))
+              ) {
+                return yield* new LinxDependencyMissingError({
+                  entity: "connection",
+                  id: grant.connectionId,
+                  category: "grant-stale-or-outside-current-catalog",
+                });
+              }
+            }
             const { assemblyHash } = yield* freezeApproved(
               {
                 skillRoots: configuration.skillRoots,

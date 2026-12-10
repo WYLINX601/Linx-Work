@@ -10,6 +10,7 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { RpcSerialization } from "effect/rpc";
 
 import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
@@ -17,6 +18,9 @@ import {
   ExpertDefinitionService,
   type ExpertMutationActor,
 } from "./expert/ExpertDefinitionService.ts";
+import { pinExpertReference } from "./expert/ExpertReference.ts";
+import { previewExpertRoleImport } from "./expert/ExpertRoleImport.ts";
+import { LinxSkillInputError } from "./persistence/Errors.ts";
 import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
 import { sniffAvatarImage } from "./persistence/IdentityIcon.ts";
@@ -43,7 +47,10 @@ const isExpertV2Write = (
   value._tag === "Request" &&
   "tag" in value &&
   "payload" in value &&
-  (value.tag === WS_METHODS.linxExpertsPublishV2 || value.tag === WS_METHODS.linxExpertsArchiveV2);
+  (value.tag === WS_METHODS.linxExpertsPublishV2 ||
+    value.tag === WS_METHODS.linxExpertsArchiveV2 ||
+    value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
+    value.tag === WS_METHODS.linxExpertsPinReference);
 
 export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
   ...RpcSerialization.json,
@@ -71,6 +78,8 @@ export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerializati
     };
   },
 });
+
+const isSkillInputError = Schema.is(LinxSkillInputError);
 
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 
@@ -301,6 +310,26 @@ export const layer = LinxWsRpcGroup.toLayer(
           .archiveV2(expertId, expectedRevision, actor)
           .pipe(Effect.mapError(mapExpertSkillError));
       }),
+      [WS_METHODS.linxExpertsPreviewRoleImport]: Effect.fn("LinxRpc.previewRoleImport")(
+        function* (input) {
+          const previous =
+            input.expertId === undefined ? null : yield* mapped(definitions.getV2(input.expertId));
+          if (input.expertId !== undefined && previous === null) {
+            return yield* Effect.fail(
+              failure("not_found", "The Expert v2 configuration does not exist."),
+            );
+          }
+          return yield* Effect.try({
+            try: () => previewExpertRoleImport(input, previous?.configuration),
+            catch: (error) =>
+              failure(
+                "invalid_request",
+                isSkillInputError(error) ? error.message : "Invalid role source.",
+              ),
+          });
+        },
+      ),
+      [WS_METHODS.linxExpertsPinReference]: (input) => mapped(pinExpertReference(resources, input)),
       [WS_METHODS.linxExpertsArchive]: ({ expertId, expectedRevision }) =>
         mapped(definitions.archive(expertId, expectedRevision)),
       [WS_METHODS.linxAvatarsUpload]: Effect.fn("LinxRpc.uploadAvatar")(function* ({ base64 }) {

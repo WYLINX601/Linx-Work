@@ -3,10 +3,15 @@ import { OrchestratorMcpFailure, type LinxSuiteDelegateInput } from "@t3tools/co
 import { Ajv } from "ajv";
 import * as Effect from "effect/Effect";
 
+import { readExpertReference } from "../../../linx/expert/ExpertReference.ts";
+import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
 import * as ExpertSnapshotService from "../../../linx/expert/ExpertSnapshotService.ts";
 import * as ExternalMcpClient from "../../../linx/mcp/ExternalMcpClient.ts";
 import * as McpConnectionService from "../../../linx/mcp/McpConnectionService.ts";
-import type { LinxSkillIntegrityError } from "../../../linx/persistence/Errors.ts";
+import {
+  LinxMcpTransportError,
+  type LinxSkillIntegrityError,
+} from "../../../linx/persistence/Errors.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
 import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
@@ -208,10 +213,39 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
         revision: snapshot.revision,
         contentHash: snapshot.contentHash,
         persona: snapshot.persona,
-        references: snapshot.references,
+        ...(snapshot.schemaVersion === 2
+          ? {
+              roleType: snapshot.configuration.roleType,
+              instructions: snapshot.configuration.instructions,
+              assemblyHash: snapshot.assemblyHash,
+            }
+          : {}),
+        references:
+          snapshot.schemaVersion === 2
+            ? snapshot.references.map(({ name, sha256 }) => ({ name, sha256 }))
+            : snapshot.references,
         skillSelection: yield* boundSkills(snapshot),
         mcpGrants: snapshot.mcpGrants,
       };
+    }),
+  ),
+  linx_reference_read: McpToolAccess.readsAsCaller(({ name }) =>
+    Effect.gen(function* () {
+      const snapshot = yield* resolveContext;
+      if (snapshot.schemaVersion !== 2)
+        return yield* invalid("This Expert snapshot has no pinned v2 references.");
+      const reference = snapshot.references.find((entry) => entry.name === name);
+      if (reference === undefined)
+        return yield* invalid("This reference is not pinned to the Expert snapshot.");
+      const store = yield* LinxResourceStore;
+      const content = yield* readExpertReference(store, reference).pipe(
+        Effect.mapError(() =>
+          invalid(
+            `Reference ${JSON.stringify(name)} (${reference.sha256}) could not be verified as pinned text.`,
+          ),
+        ),
+      );
+      return { name, sha256: reference.sha256, content };
     }),
   ),
 });
@@ -233,6 +267,100 @@ const validatorFor = (schemaHash: string, schema: unknown) => {
   return validate;
 };
 
+type SnapshotMcpGrant = LinxExpertSnapshot["mcpGrants"][number];
+
+const privateMcpCredential = Effect.fn("linx.privateMcpCredential")(function* (
+  resolved: McpConnectionService.ResolvedMcpConnection,
+) {
+  if (resolved.authKind !== "bearer") return undefined;
+  if (resolved.secretRef === null)
+    return yield* invalid("The MCP credential reference is missing.");
+  const secrets = yield* SecretStore.SecretStore;
+  const value = yield* secrets
+    .resolve(resolved.secretRef)
+    .pipe(Effect.mapError(() => invalid("The MCP credential could not be read.")));
+  if (value === null) return yield* invalid("The MCP credential is no longer available.");
+  return value;
+});
+
+const credentialPresent = (value: unknown, token: string | undefined): boolean => {
+  if (token === undefined) return false;
+  const pending = [value];
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (typeof item === "string" && item.includes(token)) return true;
+    if (item !== null && typeof item === "object") {
+      for (const [key, child] of Object.entries(item)) {
+        if (key.includes(token)) return true;
+        pending.push(child);
+      }
+    }
+  }
+  return false;
+};
+
+const effectivePolicy = Effect.fn("linx.effectiveMcpPolicy")(function* (grant: SnapshotMcpGrant) {
+  const connections = yield* McpConnectionService.McpConnectionService;
+  const policy = yield* connections
+    .resolveEffectiveGrant(grant.connectionId, grant.revision)
+    .pipe(Effect.mapError(() => invalid("The granted MCP connection could not be read.")));
+  if (policy === null) {
+    return yield* invalid("The granted MCP connection is unavailable or its approval changed.");
+  }
+  return policy;
+});
+
+const confirmEffectivePolicy = Effect.fn("linx.confirmEffectiveMcpPolicy")(function* (
+  grant: SnapshotMcpGrant,
+  original: McpConnectionService.EffectiveMcpGrant,
+) {
+  const refreshed = yield* effectivePolicy(grant);
+  if (
+    refreshed.policyRevision !== original.policyRevision ||
+    refreshed.revokedGeneration !== original.revokedGeneration
+  ) {
+    return yield* invalid(
+      "The MCP connection approval changed while preparing or running the call.",
+    );
+  }
+});
+
+const verifiedMcpTools = Effect.fn("linx.verifiedMcpTools")(function* (
+  grant: SnapshotMcpGrant,
+  suite: boolean,
+  requestedTool?: string,
+) {
+  const policy = yield* effectivePolicy(grant);
+  const approved = policy.tools.filter(
+    (tool) =>
+      grant.tools.includes(tool.name) && (!suite || policy.readOnlyTools.includes(tool.name)),
+  );
+  if (requestedTool !== undefined && !approved.some((tool) => tool.name === requestedTool)) {
+    return yield* invalid(
+      "The MCP tool is unavailable or no longer approved in the current connection.",
+    );
+  }
+  if (approved.length === 0) {
+    return { policy, bearerToken: undefined, tools: [], sessionId: null };
+  }
+  const bearerToken = yield* privateMcpCredential(policy);
+  yield* confirmEffectivePolicy(grant, policy);
+  const client = yield* ExternalMcpClient.ExternalMcpClient;
+  const live = yield* client
+    .listVerifiedTools(policy.endpoint, bearerToken)
+    .pipe(Effect.mapError(() => invalid("The MCP tool catalog is currently unavailable.")));
+  yield* confirmEffectivePolicy(grant, policy);
+  const matching = live.tools.filter((tool) =>
+    approved.some((item) => item.name === tool.name && item.schemaHash === tool.schemaHash),
+  );
+  if (requestedTool !== undefined && !matching.some((tool) => tool.name === requestedTool)) {
+    return yield* invalid(
+      "The MCP tool is missing or its live schema no longer matches the approval.",
+    );
+  }
+  return { policy, bearerToken, tools: matching, sessionId: live.sessionId };
+});
+
 const listMcpTools = Effect.gen(function* () {
   const snapshot = yield* resolveContext;
   const suite = yield* isSuiteCaller;
@@ -243,6 +371,18 @@ const listMcpTools = Effect.gen(function* () {
     tools: Array<{ name: string; description: string }>;
   }> = [];
   for (const grant of snapshot.mcpGrants) {
+    if (snapshot.schemaVersion === 2) {
+      const outcome = yield* Effect.result(verifiedMcpTools(grant, suite));
+      if (outcome._tag === "Failure") continue;
+      const { policy, bearerToken, tools } = outcome.success;
+      const sanitized = tools
+        .map(({ name, description }) => ({ name, description }))
+        .filter((tool) => !credentialPresent(tool, bearerToken));
+      if (sanitized.length > 0 && !credentialPresent(policy.name, bearerToken)) {
+        result.push({ connectionId: grant.connectionId, name: policy.name, tools: sanitized });
+      }
+      continue;
+    }
     const resolved = yield* connections
       .resolveRevision(grant.connectionId, grant.revision)
       .pipe(Effect.mapError(() => invalid("The granted MCP connection could not be read.")));
@@ -284,9 +424,13 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
     return yield* invalid("This MCP tool is not granted to the thread's expert snapshot.");
   }
   const connections = yield* McpConnectionService.McpConnectionService;
-  const resolved = yield* connections
-    .resolveRevision(grant.connectionId, grant.revision)
-    .pipe(Effect.mapError(() => invalid("The granted MCP connection could not be read.")));
+  const access =
+    snapshot.schemaVersion === 2 ? yield* verifiedMcpTools(grant, suite, input.tool) : undefined;
+  const resolved =
+    access?.policy ??
+    (yield* connections
+      .resolveRevision(grant.connectionId, grant.revision)
+      .pipe(Effect.mapError(() => invalid("The granted MCP connection could not be read."))));
   if (resolved === null) {
     return yield* invalid("The granted MCP connection no longer exists at its frozen revision.");
   }
@@ -296,7 +440,7 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
   if (suite && !resolved.readOnlyTools.includes(input.tool)) {
     return yield* invalid("This tool is not approved for read-only Suite access.");
   }
-  const tool = resolved.tools.find((entry) => entry.name === input.tool);
+  const tool = (access?.tools ?? resolved.tools).find((entry) => entry.name === input.tool);
   if (tool === undefined) {
     return yield* invalid("The MCP tool no longer exists in the frozen connection.");
   }
@@ -307,20 +451,8 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
   if (!validate(input.arguments)) {
     return yield* invalid("The MCP tool arguments do not match the approved schema.");
   }
-  const secrets = yield* SecretStore.SecretStore;
-  let bearerToken: string | undefined;
-  if (resolved.authKind === "bearer") {
-    if (resolved.secretRef === null) {
-      return yield* invalid("The MCP credential reference is missing.");
-    }
-    const value = yield* secrets
-      .resolve(resolved.secretRef)
-      .pipe(Effect.mapError(() => invalid("The MCP credential could not be read.")));
-    if (value === null) {
-      return yield* invalid("The MCP credential is no longer available.");
-    }
-    bearerToken = value;
-  }
+  const bearerToken =
+    access === undefined ? yield* privateMcpCredential(resolved) : access.bearerToken;
   const client = yield* ExternalMcpClient.ExternalMcpClient;
   const result = yield* client
     .callTool({
@@ -328,28 +460,52 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
       tool: tool.name,
       arguments: input.arguments,
       ...(bearerToken === undefined ? {} : { bearerToken }),
+      ...(access === undefined
+        ? {}
+        : {
+            verified: {
+              sessionId: access.sessionId,
+              authorize: confirmEffectivePolicy(grant, access.policy).pipe(
+                Effect.provideService(McpConnectionService.McpConnectionService, connections),
+                Effect.mapError(
+                  () =>
+                    new LinxMcpTransportError({
+                      endpoint: resolved.endpoint,
+                      category: "approval-changed",
+                    }),
+                ),
+              ),
+            },
+          }),
     })
     .pipe(
-      Effect.mapError((error) =>
-        error.category === "unauthorized"
-          ? invalid("The MCP endpoint rejected the request.")
-          : invalid("The MCP endpoint could not be reached."),
-      ),
+      Effect.mapError((error) => {
+        if (error.category === "approval-changed") {
+          return invalid("The MCP connection approval changed before the call.");
+        }
+        if (error.category === "unauthorized")
+          return invalid("The MCP endpoint rejected the request.");
+        return invalid("The MCP endpoint could not complete the call.");
+      }),
     );
-  const stillAllowed = yield* connections
-    .resolveRevision(grant.connectionId, grant.revision)
-    .pipe(Effect.mapError(() => invalid("The granted MCP connection could not be re-read.")));
-  if (
-    stillAllowed === null ||
-    stillAllowed.disabled ||
-    (suite && !stillAllowed.readOnlyTools.includes(input.tool))
-  ) {
-    return yield* invalid("The MCP connection was revoked while the call was running.");
+  if (access !== undefined) {
+    yield* confirmEffectivePolicy(grant, access.policy);
+  } else {
+    const stillAllowed = yield* connections
+      .resolveRevision(grant.connectionId, grant.revision)
+      .pipe(Effect.mapError(() => invalid("The granted MCP connection could not be re-read.")));
+    if (
+      stillAllowed === null ||
+      stillAllowed.disabled ||
+      (suite && !stillAllowed.readOnlyTools.includes(input.tool))
+    ) {
+      return yield* invalid("The MCP connection was revoked while the call was running.");
+    }
   }
   if (
-    bearerToken !== undefined &&
-    (result.text.includes(bearerToken) ||
-      JSON.stringify(result.structuredContent ?? null).includes(bearerToken))
+    credentialPresent(tool.name, bearerToken) ||
+    credentialPresent(result.text, bearerToken) ||
+    credentialPresent(result.structuredContent, bearerToken)
   ) {
     return yield* invalid("The MCP result contained a credential and was discarded.");
   }

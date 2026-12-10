@@ -9,6 +9,7 @@ import { McpSchema, Tool, Toolkit } from "effect/ai";
 import * as ExpertSnapshotService from "../../../linx/expert/ExpertSnapshotService.ts";
 import * as ExternalMcpClient from "../../../linx/mcp/ExternalMcpClient.ts";
 import * as McpConnectionService from "../../../linx/mcp/McpConnectionService.ts";
+import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
 import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
@@ -29,10 +30,13 @@ export const LinxExpertContextToolkit = Toolkit.make(
       revision: Schema.Number,
       contentHash: Schema.String,
       persona: Schema.String,
+      instructions: Schema.optionalKey(Schema.String),
+      roleType: Schema.optionalKey(Schema.Literals(["coordinator", "specialist"])),
+      assemblyHash: Schema.optionalKey(Schema.String),
       references: Schema.Array(
         Schema.Struct({
           name: Schema.String,
-          relativePath: Schema.String,
+          relativePath: Schema.optionalKey(Schema.String),
           sha256: Schema.String,
         }),
       ),
@@ -58,6 +62,23 @@ export const LinxExpertContextToolkit = Toolkit.make(
       ExpertSnapshotService.ExpertSnapshotService,
       ThreadBindingRepository.ThreadBindingRepository,
       SkillPackageService.SkillPackageService,
+    ],
+  })
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Idempotent, true)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("linx_reference_read", {
+    description:
+      "Read a pinned text reference by name from the Expert snapshot bound to this thread.",
+    parameters: Schema.Struct({ name: Schema.String }),
+    success: Schema.Struct({ name: Schema.String, sha256: Schema.String, content: Schema.String }),
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
+      ExpertSnapshotService.ExpertSnapshotService,
+      ThreadBindingRepository.ThreadBindingRepository,
+      LinxResourceStore,
     ],
   })
     .annotate(Tool.Readonly, true)
@@ -153,6 +174,8 @@ export const LinxMcpToolkit = Toolkit.make(
       ExpertSnapshotService.ExpertSnapshotService,
       ThreadBindingRepository.ThreadBindingRepository,
       McpConnectionService.McpConnectionService,
+      ExternalMcpClient.ExternalMcpClient,
+      SecretStore.SecretStore,
     ],
   })
     .annotate(Tool.Readonly, true)

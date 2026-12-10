@@ -94,7 +94,7 @@ const v2Configuration = {
   roleSource: null,
   skillRoots: [],
   references: [],
-  nativeTools: ["read_note", "open_project"],
+  nativeTools: ["list_thread_issues", "list_thread_pull_requests"],
   mcpGrants: [],
   preferredModel: null,
 } satisfies LinxExpertConfiguration;

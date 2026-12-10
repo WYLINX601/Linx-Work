@@ -168,6 +168,8 @@ export interface McpInvocationScope {
   readonly origin?: string | undefined;
   /** False when the calling thread's project is on no forge T3 reads; `/mcp` reads it per request. */
   readonly forge?: boolean;
+  /** Native tool ceiling from a verified Expert v2 thread binding. */
+  readonly expertNativeTools?: ReadonlySet<string>;
 }
 
 /**

@@ -32,6 +32,7 @@ export class LinxResourceStore extends Context.Service<
     readonly read: (
       relativePath: string,
       expectedBytes?: number,
+      maxBytes?: number,
     ) => Effect.Effect<Uint8Array, ResourceError>;
   }
 >()("t3/linx/persistence/LinxResourceStore") {}
@@ -138,6 +139,7 @@ export const layer = (resourceDir: string) =>
       const read = Effect.fn("LinxResourceStore.read")(function* (
         relativePath: string,
         expectedBytes?: number,
+        maxBytes?: number,
       ) {
         const match = RELATIVE_PATH_PATTERN.exec(relativePath);
         if (match === null || match[2] !== match[3]?.slice(0, 2)) {
@@ -174,6 +176,8 @@ export const layer = (resourceDir: string) =>
               return stat;
             };
             const before = await assertPath();
+            if (maxBytes !== undefined && before.size > maxBytes)
+              throw failPath("read", "size-limit");
             if (expectedBytes !== undefined && before.size !== expectedBytes) {
               throw failPath("read", "size-mismatch");
             }

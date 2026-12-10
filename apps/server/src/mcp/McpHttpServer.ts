@@ -61,6 +61,9 @@ import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
+import { expertNativeToolCapability } from "../linx/expert/ExpertNativeTools.ts";
+import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import { SuiteExecutionPolicy, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -314,6 +317,19 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
+  const bindings = yield* Effect.serviceOption(ThreadBindingRepository);
+  const expertSnapshots = yield* Effect.serviceOption(ExpertSnapshotService);
+  const expertToolScope = Effect.fn("McpHttpServer.expertToolScope")(function* (
+    thread: McpInvocationContext.McpThreadCaller | undefined,
+  ) {
+    if (thread === undefined || Option.isNone(bindings) || Option.isNone(expertSnapshots))
+      return undefined;
+    const binding = yield* bindings.value.getBinding(thread.threadId);
+    if (binding === null) return undefined;
+    const snapshot = yield* expertSnapshots.value.getById(binding.snapshotId);
+    if (snapshot === null) return new Set<string>();
+    return snapshot.schemaVersion === 2 ? new Set(snapshot.configuration.nativeTools) : undefined;
+  });
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
   // `notifications/events/terminated`, which cutting the body here would lose.
@@ -390,6 +406,9 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
+    const expertNativeTools = yield* expertToolScope(
+      limited.client === undefined ? limited.thread : undefined,
+    ).pipe(Effect.orElseSucceed(() => new Set<string>()));
     return {
       ...limited,
       linkedEnvironments,
@@ -397,6 +416,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       workflows,
       origin,
       ...(forge === undefined ? {} : { forge }),
+      ...(expertNativeTools === undefined ? {} : { expertNativeTools }),
     };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
@@ -1531,6 +1551,7 @@ const suiteContextTools = {
   linx_expert_context: true,
   linx_skill_search: true,
   linx_skill_read: true,
+  linx_reference_read: true,
   linx_mcp_list_tools: true,
   linx_mcp_call: true,
 };
@@ -1564,18 +1585,49 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
   );
 });
 
+const expertToolAllowed = Effect.fnUntraced(function* (name: string, payload?: unknown) {
+  const scope = Option.getOrUndefined(
+    yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+  );
+  if (scope?.expertNativeTools === undefined) return true;
+  if (Object.hasOwn(suiteContextTools, name)) return true;
+  const capability = expertNativeToolCapability(name);
+  if (
+    capability === undefined ||
+    !scope.capabilities.has(capability) ||
+    !scope.expertNativeTools.has(name)
+  )
+    return false;
+  if (payload === undefined) return true;
+  if (typeof payload !== "object" || payload === null || !("arguments" in payload)) return false;
+  const args = payload.arguments;
+  return (
+    args === undefined ||
+    (typeof args === "object" &&
+      args !== null &&
+      (!("threadId" in args) || args.threadId === scope.thread?.threadId))
+  );
+});
+
 const layerSuiteToolPolicy = Layer.merge(
   McpServer.visibility(
     ({ method, target }) =>
-      method === "tools/list" ? suiteToolAllowed(target) : Effect.succeed(true),
+      method === "tools/list"
+        ? Effect.flatMap(suiteToolAllowed(target), (allowed) =>
+            allowed ? expertToolAllowed(target) : Effect.succeed(false),
+          )
+        : Effect.succeed(true),
     { global: true },
   ),
   McpServer.middleware(
-    (handle, { method, target }) =>
+    (handle, { method, target, payload }) =>
       Effect.gen(function* () {
-        if (method === "tools/call" && !(yield* suiteToolAllowed(target, true))) {
+        if (
+          method === "tools/call" &&
+          (!(yield* suiteToolAllowed(target, true)) || !(yield* expertToolAllowed(target, payload)))
+        ) {
           return yield* new McpSchema.Forbidden({
-            message: "This tool is not available to the Suite thread.",
+            message: "This tool is not available to the bound Linx thread.",
           });
         }
         return yield* handle;
@@ -1650,6 +1702,8 @@ const layerDeferredListing = McpServer.visibility(
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      if (Option.getOrUndefined(scope)?.expertNativeTools !== undefined)
+        return target !== McpToolExposure.TOOL_SEARCH;
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH;
@@ -1729,4 +1783,4 @@ export const layerMilestoneEvents = Layer.effectDiscard(
 
 export const layer = layerMcpTransport(
   Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents),
-);
+).pipe(Layer.provide(LinxMcpServices.layer));

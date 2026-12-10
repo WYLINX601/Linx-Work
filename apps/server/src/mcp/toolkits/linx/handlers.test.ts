@@ -17,6 +17,8 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../../../config.ts";
 import { ExpertSnapshotService } from "../../../linx/expert/ExpertSnapshotService.ts";
+import { pinExpertReference } from "../../../linx/expert/ExpertReference.ts";
+import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
 import { freezeExpertAssembly } from "../../../linx/expert/ExpertSkillAssembly.ts";
 import * as LinxStorage from "../../../linx/LinxMcpServices.ts";
 import { McpConnectionService } from "../../../linx/mcp/McpConnectionService.ts";
@@ -81,6 +83,38 @@ it.effect(
       const assembly = yield* skills.resolveV2Assembly([root]);
       yield* freezeExpertAssembly(sql, assembly);
       yield* skills.archive(dependency.packageId, dependency.revision);
+      const resources = yield* LinxResourceStore;
+      const reference = yield* pinExpertReference(resources, {
+        name: "Evidence",
+        base64: Buffer.from("Pinned evidence.").toString("base64"),
+      });
+      const v2 = yield* snapshots.createV2({
+        expertId: "pinned-expert",
+        revision: 1,
+        assemblyHash: assembly.assemblyHash,
+        configuration: {
+          title: "Reviewer",
+          description: "",
+          roleType: "specialist",
+          persona: "Review.",
+          instructions: "Use evidence.",
+          roleSource: null,
+          skillRoots: [root],
+          references: [reference],
+          nativeTools: [],
+          mcpGrants: [],
+          preferredModel: null,
+        },
+      });
+      yield* bindings.bindAndEnqueue({
+        idempotencyKey: "pinned",
+        requestHash: "pinned",
+        kind: "launch",
+        commandId: "pinned",
+        threadId: "pinned",
+        projectId: "project",
+        snapshotId: v2.snapshotId,
+      });
       const stored = new Map<string, string>();
       for (const id of ["parent", "child-a", "child-b"]) {
         const snapshot = yield* snapshots.create({
@@ -181,6 +215,28 @@ it.effect(
           result: { structuredContent: { snapshotId: stored.get(id), persona: id } },
         });
       }
+      const pinned = yield* call("pinned", "tools/call", { name: tool, arguments: {} });
+      expect(pinned.result?.structuredContent).toMatchObject({
+        instructions: "Use evidence.",
+        references: [{ name: "Evidence", sha256: reference.sha256 }],
+      });
+      expect(JSON.stringify(pinned)).not.toContain(reference.relativePath);
+      const readPinned = (id: string) =>
+        call(id, "tools/call", {
+          name: "linx_reference_read",
+          arguments: { name: "Evidence" },
+        });
+      expect((yield* readPinned("pinned")).result?.structuredContent).toMatchObject({
+        content: "Pinned evidence.",
+      });
+      expect((yield* readPinned("child-a")).result?.isError).toBe(true);
+      NodeFS.writeFileSync(
+        NodePath.join(config.linxResourceDir, reference.relativePath),
+        "Replaced.",
+      );
+      const changed = yield* readPinned("pinned");
+      expect(changed.result?.isError).toBe(true);
+      expect(JSON.stringify(changed)).toContain(reference.sha256);
       const forged = yield* call("child-a", "tools/call", {
         name: tool,
         arguments: { threadId: "parent" },
@@ -310,6 +366,8 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       capabilities: new Set(["orchestration"]),
       issuedAt: 0,
     });
+    let changedSchema = false;
+    let remoteCalls = 0;
     const tools = [
       {
         name: "echo",
@@ -359,10 +417,19 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
                 return;
               }
               if (body.method === "tools/list") {
-                reply({ jsonrpc: "2.0", id: body.id, result: { tools } });
+                reply({
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    tools: changedSchema
+                      ? [{ ...tools[0]!, inputSchema: { type: "object" } }]
+                      : tools,
+                  },
+                });
                 return;
               }
               if (body.method === "tools/call") {
+                remoteCalls++;
                 const text = body.params?.arguments?.text;
                 reply({
                   jsonrpc: "2.0",
@@ -431,6 +498,33 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       snapshotId: snapshot.snapshotId,
     });
 
+    const snapshotV2 = yield* snapshots.createV2({
+      expertId: "mcp-expert-v2",
+      revision: 1,
+      assemblyHash: "0".repeat(64),
+      configuration: {
+        title: "Expert",
+        description: "",
+        roleType: "specialist",
+        persona: "Use the grant.",
+        instructions: "",
+        roleSource: null,
+        skillRoots: [],
+        references: [],
+        nativeTools: [],
+        mcpGrants: snapshot.mcpGrants,
+        preferredModel: null,
+      },
+    });
+    yield* bindings.bindAndEnqueue({
+      idempotencyKey: "mcp-v2",
+      requestHash: "mcp-v2",
+      kind: "launch",
+      commandId: "mcp-v2",
+      threadId: "mcp-v2",
+      projectId: "project",
+      snapshotId: snapshotV2.snapshotId,
+    });
     yield* Layer.build(
       HttpRouter.serve(
         McpHttpServer.layerMcpTransport(McpHttpServer.layerLinxMcpToolkit).pipe(
@@ -517,6 +611,24 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       isError: false,
     });
 
+    const externalCall = {
+      name: "linx_mcp_call",
+      arguments: { connectionId: created.connectionId, tool: "echo", arguments: { text: "v2" } },
+    };
+    expect(
+      (yield* call("mcp-v2", "tools/call", externalCall)).result?.structuredContent?.text,
+    ).toBe("v2");
+    const beforeDrift = remoteCalls;
+    changedSchema = true;
+    expect(
+      (yield* call("mcp-v2", "tools/call", {
+        name: "linx_mcp_list_tools",
+        arguments: {},
+      })).result?.structuredContent?.connections,
+    ).toEqual([]);
+    expect((yield* call("mcp-v2", "tools/call", externalCall)).result?.isError).toBe(true);
+    expect(remoteCalls).toBe(beforeDrift);
+    changedSchema = false;
     const invalid = yield* call("mcp-parent", "tools/call", {
       name: "linx_mcp_call",
       arguments: { connectionId: created.connectionId, tool: "echo", arguments: { text: 1 } },

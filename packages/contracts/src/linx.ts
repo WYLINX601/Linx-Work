@@ -124,7 +124,7 @@ const LinxExpertV2SkillRef = Schema.Struct({
   ...LinxSkillRef.fields,
   revision: LinxExpertV2Revision,
 });
-const LinxExpertV2Reference = Schema.Struct({
+export const LinxExpertV2Reference = Schema.Struct({
   name: LinxExpertV2Identifier,
   relativePath: Schema.String.check(
     Schema.isPattern(/^[a-z0-9-]+\/[0-9a-f]{2}\/[0-9a-f]{64}(?:\.[a-z0-9]{1,10})?$/),
@@ -132,6 +132,13 @@ const LinxExpertV2Reference = Schema.Struct({
   sha256: Sha256Hex,
   sourceLabel: Schema.optionalKey(LinxExpertV2Identifier),
 });
+export type LinxExpertV2Reference = typeof LinxExpertV2Reference.Type;
+
+const LinxExpertRoleSource = Schema.Struct({
+  label: LinxExpertV2Identifier,
+  sha256: Sha256Hex,
+});
+
 const LinxExpertV2McpGrant = Schema.Struct({
   connectionId: LinxExpertV2Identifier,
   revision: LinxExpertV2Revision,
@@ -147,7 +154,7 @@ export const LinxExpertConfiguration = Schema.Struct({
   roleType: Schema.Literals(["coordinator", "specialist"]),
   persona: LinxExpertV2Text.check(Schema.isPattern(/\S/u)),
   instructions: LinxExpertV2Text,
-  roleSource: Schema.NullOr(Schema.Struct({ label: LinxExpertV2Identifier, sha256: Sha256Hex })),
+  roleSource: Schema.NullOr(LinxExpertRoleSource),
   skillRoots: Schema.Array(LinxExpertV2SkillRef).check(
     uniqueBy(
       (ref: LinxSkillRef) => [ref.packageId, ref.revision, ref.contentHash].join(":"),
@@ -214,6 +221,36 @@ export const LinxPublishExpertV2Input = Schema.Struct({
   ),
 );
 export type LinxPublishExpertV2Input = typeof LinxPublishExpertV2Input.Type;
+
+export const LINX_EXPERT_ROLE_IMPORT_MAX_BYTES = 128 * 1024;
+export const LINX_EXPERT_REFERENCE_MAX_BYTES = 256 * 1024;
+
+const linxUploadBase64 = (maxBytes: number) =>
+  Schema.String.check(
+    Schema.isMaxLength(Math.ceil(maxBytes / 3) * 4),
+    Schema.isPattern(/^[A-Za-z0-9+/]+={0,2}$/),
+  );
+
+export const LinxPreviewExpertRoleImportInput = Schema.Struct({
+  label: LinxExpertRoleSource.fields.label,
+  base64: linxUploadBase64(LINX_EXPERT_ROLE_IMPORT_MAX_BYTES),
+  expertId: Schema.optionalKey(LinxExpertV2Identifier),
+});
+export type LinxPreviewExpertRoleImportInput = typeof LinxPreviewExpertRoleImportInput.Type;
+
+export const LinxExpertRoleImportPreview = Schema.Struct({
+  persona: LinxExpertConfiguration.fields.persona,
+  instructions: LinxExpertConfiguration.fields.instructions,
+  roleSource: LinxExpertRoleSource,
+  changes: Schema.Array(Schema.Literals(["persona", "instructions", "roleSource"])),
+});
+export type LinxExpertRoleImportPreview = typeof LinxExpertRoleImportPreview.Type;
+
+export const LinxPinExpertReferenceInput = Schema.Struct({
+  name: LinxExpertV2Reference.fields.name,
+  base64: linxUploadBase64(LINX_EXPERT_REFERENCE_MAX_BYTES),
+  sourceLabel: LinxExpertV2Reference.fields.sourceLabel,
+});
 
 export const LinxExpertSnapshot = Schema.Struct({
   snapshotId: TrimmedNonEmptyString,
