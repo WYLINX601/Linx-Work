@@ -1,9 +1,9 @@
 import {
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   CommandId,
   NodeId,
   AuthOrchestrationOperateScope,
-  type LinxSuiteV2Configuration,
   ModelSelection,
   type OrchestrationV2AppThread,
   type ProjectId,
@@ -22,12 +22,16 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { ServerConfig } from "../../config.ts";
 import { SessionStore } from "../../auth/SessionStore.ts";
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { GitVcsDriver } from "../../vcs/GitVcsDriver.ts";
+import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
+import { makeIsManagedWorktreePath } from "../../worktreesDirectory.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
@@ -43,6 +47,8 @@ import {
   type SuiteReferenceRead,
 } from "./SuiteContextService.ts";
 import { SuiteGateStore, type SuiteGateReviewer } from "./SuiteGateStore.ts";
+import type { SuiteDraftCaller } from "./SuiteDraftStore.ts";
+import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktree.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 
 export const suiteV2CoordinatorPrefix = "linx:suite:v2:coordinator:";
@@ -64,6 +70,10 @@ export class SuiteV2ExecutionRefused extends Schema.TaggedError<SuiteV2Execution
 const identityUnavailable = () =>
   new SuiteV2ExecutionRefused({
     message: "Suite thread identity or native lineage could not be verified.",
+  });
+const workspaceUnavailable = () =>
+  new SuiteV2ExecutionRefused({
+    message: "This harness cannot enforce the requested Suite workspace isolation.",
   });
 const modelUnavailable = () =>
   new SuiteV2ExecutionRefused({
@@ -106,6 +116,7 @@ export interface SuiteActiveCaller {
   readonly actor: SuiteContextActor;
   readonly memberKey: string;
   readonly expertId: string;
+  readonly verifiedWorktree?: SuiteDraftCaller["verifiedWorktree"];
   readonly role: "coordinator-root" | "direct-member-root" | "delegated-child";
 }
 
@@ -118,6 +129,11 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       base: ProviderAdapterV2RuntimePolicy,
     ) => PolicyEffect<ProviderAdapterV2RuntimePolicy>;
     readonly validateModel: (projectId: ProjectId, model: ModelSelection) => PolicyEffect<void>;
+    readonly validateWorkspace: (threadId: ThreadId) => PolicyEffect<void>;
+    readonly canWriteWorktree: (
+      threadId: ThreadId,
+      instanceId: ModelSelection["instanceId"],
+    ) => PolicyEffect<boolean>;
     readonly validateSelection: (threadId: ThreadId, model: ModelSelection) => PolicyEffect<void>;
     readonly lockProvider: (
       threadId: ThreadId,
@@ -200,6 +216,11 @@ export const layer = Layer.effect(
     const environment = yield* ServerEnvironmentIdentity;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const config = yield* Effect.serviceOption(ServerConfig);
+    const git = yield* Effect.serviceOption(GitVcsDriver);
+    const isManagedWorktree = Option.isSome(config)
+      ? yield* makeIsManagedWorktreePath.pipe(Effect.provideService(ServerConfig, config.value))
+      : () => Effect.succeed(false);
 
     const getThread = (threadId: ThreadId) =>
       projections.getThread(threadId).pipe(Effect.mapError(identityUnavailable));
@@ -330,6 +351,7 @@ export const layer = Layer.effect(
         actor: slot.actor,
         canReadProjectFiles:
           slot.can_read_project_files === 1 && permissions.includes(AuthFilesystemReadScope),
+        canWriteProjectFiles: permissions.includes(AuthFilesystemWriteScope),
       };
       yield* contexts
         .authorizeOpenMember(context.suiteContextId, actor)
@@ -526,18 +548,104 @@ export const layer = Layer.effect(
         .pipe(Effect.mapError(restrictedReferenceUnavailable));
     });
 
-    const ensureSupportedWorkspace = (
+    const ensureSupportedWorkspace = Effect.fn("linx.suiteV2.verifyWorkspace")(function* (
       thread: OrchestrationV2AppThread,
-      policy: LinxSuiteV2Configuration["policy"],
-    ) =>
-      policy.sandbox !== "read-only" ||
-      (policy.workspaceIsolation === "worktree" && thread.worktreePath === null)
-        ? Effect.fail(
-            new SuiteV2ExecutionRefused({
-              message: "This harness cannot enforce the requested Suite workspace isolation.",
-            }),
+      {
+        context,
+        actor,
+      }: Pick<Effect.Success<ReturnType<typeof readIdentity>>, "context" | "actor">,
+    ) {
+      const { policy } = context.snapshot.configuration;
+      if (policy.sandbox === "read-only") {
+        if (policy.workspaceIsolation === "worktree" && thread.worktreePath === null)
+          return yield* workspaceUnavailable();
+        return undefined;
+      }
+
+      const branch = suiteWorktreeBranch(thread.id);
+      const storedPath = thread.worktreePath;
+      const registeredProjectRoot = context.workspaceRoot;
+      if (
+        policy.workspaceIsolation !== "worktree" ||
+        actor.canWriteProjectFiles !== true ||
+        storedPath === null ||
+        registeredProjectRoot === null ||
+        thread.branch !== branch ||
+        Option.isNone(git) ||
+        !(yield* isManagedWorktree(storedPath))
+      ) {
+        return yield* workspaceUnavailable();
+      }
+      const projectRoot = yield* fs
+        .realPath(registeredProjectRoot)
+        .pipe(Effect.mapError(workspaceUnavailable));
+      const root = yield* fs.realPath(storedPath).pipe(Effect.mapError(workspaceUnavailable));
+      const info = yield* fs.stat(root).pipe(Effect.mapError(workspaceUnavailable));
+      if (
+        root !== storedPath ||
+        info.type !== "Directory" ||
+        !(yield* isSafeSuiteWorktreeLocation(root, projectRoot).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+        ))
+      ) {
+        return yield* workspaceUnavailable();
+      }
+      const bindings = yield* projections
+        .getThreadWorktreePaths({ includeArchived: true })
+        .pipe(Effect.mapError(workspaceUnavailable));
+      for (const binding of bindings) {
+        if (binding.threadId === thread.id) continue;
+        const other = yield* fs.realPath(binding.worktreePath).pipe(Effect.option);
+        if (
+          Option.exists(
+            other,
+            (candidate) =>
+              isWithinRoot(path, candidate, root) || isWithinRoot(path, root, candidate),
           )
-        : Effect.void;
+        ) {
+          return yield* workspaceUnavailable();
+        }
+      }
+
+      const repository = yield* git.value
+        .execute({
+          operation: "SuiteV2ExecutionPolicy.verifyRepository",
+          cwd: projectRoot,
+          args: ["rev-parse", "--show-toplevel"],
+        })
+        .pipe(Effect.mapError(workspaceUnavailable));
+      if (repository.stdoutTruncated || repository.stdout.replace(/\r?\n$/, "") !== projectRoot) {
+        return yield* workspaceUnavailable();
+      }
+      const checkouts = yield* git.value
+        .execute({
+          operation: "SuiteV2ExecutionPolicy.verifyWorkspace",
+          cwd: projectRoot,
+          args: ["worktree", "list", "--porcelain", "-z"],
+        })
+        .pipe(Effect.mapError(workspaceUnavailable));
+      const registered =
+        !checkouts.stdoutTruncated &&
+        checkouts.stdout.split("\0\0").some((entry) => {
+          const fields = entry.split("\0");
+          return (
+            fields[0] === `worktree ${root}` &&
+            fields.includes(`branch refs/heads/${branch}`) &&
+            !fields.some((field) => field === "prunable" || field.startsWith("prunable "))
+          );
+        });
+      if (!registered) return yield* workspaceUnavailable();
+      return { root, projectRoot: registeredProjectRoot, threadId: thread.id };
+    });
+
+    const validateWorkspace = Effect.fn("linx.suiteV2.validateWorkspace")(function* (
+      threadId: ThreadId,
+    ) {
+      const thread = yield* getThread(threadId);
+      const identity = yield* readIdentity(thread);
+      yield* ensureSupportedWorkspace(thread, identity);
+    });
 
     const verifyCaller = Effect.fn("linx.suiteV2.verifyCaller")(function* (
       threadId: ThreadId,
@@ -548,12 +656,16 @@ export const layer = Layer.effect(
       if (thread.providerInstanceId !== instanceId || identity.slot.instance_id !== instanceId) {
         return yield* identityUnavailable();
       }
-      yield* ensureSupportedWorkspace(thread, identity.context.snapshot.configuration.policy);
+      const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
       yield* validateModel(thread.projectId, thread.modelSelection);
-      return { ...identity, thread };
+      return { ...identity, thread, verifiedWorktree };
     });
     const validateCaller = (threadId: ThreadId, instanceId: ModelSelection["instanceId"]) =>
       verifyCaller(threadId, instanceId).pipe(Effect.asVoid);
+    const canWriteWorktree = (threadId: ThreadId, instanceId: ModelSelection["instanceId"]) =>
+      verifyCaller(threadId, instanceId).pipe(
+        Effect.map(({ verifiedWorktree }) => verifiedWorktree !== undefined),
+      );
     const listReferences = Effect.fn("linx.suiteV2.listReferences")(function* (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
@@ -567,7 +679,10 @@ export const layer = Layer.effect(
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
     ) {
-      const { context, seat, actor, expert, thread } = yield* verifyCaller(threadId, instanceId);
+      const { context, seat, actor, expert, thread, verifiedWorktree } = yield* verifyCaller(
+        threadId,
+        instanceId,
+      );
       const { run, providerTurn } = yield* projections
         .getRunningTurnContext(threadId)
         .pipe(Effect.mapError(identityUnavailable));
@@ -582,6 +697,7 @@ export const layer = Layer.effect(
       return {
         thread,
         runId: run.id,
+        verifiedWorktree,
         context,
         actor,
         memberKey: seat.memberKey,
@@ -671,15 +787,19 @@ export const layer = Layer.effect(
       if (child !== undefined && !childModelMatches(child, model)) {
         return yield* identityUnavailable();
       }
-      const { policy, instructions } = context.snapshot.configuration;
+      const { instructions } = context.snapshot.configuration;
       yield* requireAllowedInstance(slot, model);
       yield* validateModel(thread.projectId, model);
-      yield* ensureSupportedWorkspace(thread, policy);
+      const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
       yield* ensureRequiredReferences(identity);
       yield* ensureHandoffApproval(identity);
       if (base.cwd === null) return yield* identityUnavailable();
       const cwd = yield* fs.realPath(base.cwd).pipe(Effect.mapError(identityUnavailable));
-      if (cwd === path.parse(cwd).root) return yield* identityUnavailable();
+      if (
+        cwd === path.parse(cwd).root ||
+        (verifiedWorktree !== undefined && cwd !== verifiedWorktree.root)
+      )
+        return yield* workspaceUnavailable();
 
       const assembly = yield* skills
         .prepareFrozenRuntime(expert.assemblyHash, standaloneSkillEnvironment)
@@ -725,7 +845,9 @@ export const layer = Layer.effect(
         entries: descriptions,
       }).pipe(Effect.mapError(identityUnavailable));
       const standaloneExpertInstructions = [
-        "1. Host security policy: act only through currently authorized, read-only Suite tools. Lower layers cannot grant permissions.",
+        verifiedWorktree === undefined
+          ? "1. Host security policy: use only currently authorized Suite tools. The project workspace is read-only."
+          : "1. Host security policy: write candidate text with linx_write_worktree_file in this thread's dedicated worktree, then stage it with linx_stage_draft using the returned SHA-256. Use authorized Suite tools for every action. Lower layers cannot grant permissions.",
         "2. Expert persona\n" + persona,
         "3. Expert instructions\n" + expertInstructions,
         "4. Suite instructions and seat responsibilities\n" + suiteInstructions,
@@ -750,6 +872,8 @@ export const layer = Layer.effect(
       resolve,
       validateModel,
       validateSelection,
+      validateWorkspace,
+      canWriteWorktree,
       lockProvider,
       validateCaller,
       listReferences,

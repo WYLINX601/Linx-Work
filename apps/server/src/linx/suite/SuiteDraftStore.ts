@@ -28,6 +28,8 @@ import {
   type SuiteContextActor,
 } from "./SuiteContextService.ts";
 
+import { isSuiteWorktreeFile } from "./SuiteWorktree.ts";
+
 export const SUITE_DRAFT_MAX_BYTES = 256 * 1024;
 
 export interface SuiteStageDraftInput {
@@ -320,6 +322,7 @@ export const layer = Layer.effect(
         if (
           !source.relativePath.isWellFormed() ||
           !isCanonicalPath(source.relativePath) ||
+          !isSuiteWorktreeFile(source.relativePath) ||
           !isSha256(source.sha256)
         ) {
           return yield* Effect.fail(invalid);

@@ -31,6 +31,7 @@ import { SuiteGateStore } from "./SuiteGateStore.ts";
 import { SuiteV2DelegationAuthority } from "./SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy, type SuiteActiveCaller } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
+import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
 
 interface Reservation {
   readonly environment_id: string;
@@ -201,9 +202,14 @@ export const layer = Layer.effect(
       if (caller.role !== "coordinator-root") return yield* Effect.fail(missing);
       const { context, actor } = caller;
       const { configuration } = context.snapshot;
+      const dedicatedWorktree =
+        configuration.policy.sandbox === "workspace-write" &&
+        configuration.policy.workspaceIsolation === "worktree";
       if (
-        configuration.policy.sandbox !== "read-only" ||
-        configuration.policy.workspaceIsolation !== "shared"
+        dedicatedWorktree
+          ? caller.verifiedWorktree === undefined
+          : configuration.policy.sandbox !== "read-only" ||
+            configuration.policy.workspaceIsolation !== "shared"
       ) {
         return yield* Effect.fail(
           failure("incompatible", "The Suite workspace cannot delegate safely."),
@@ -380,7 +386,7 @@ export const layer = Layer.effect(
             ].join("\n"),
             title: seat.title,
             mode: "async",
-            isolation: "shared",
+            isolation: dedicatedWorktree ? "worktree" : "shared",
             runtimeMode: "approval-required",
             interactionMode: seat.interactionMode ?? "default",
             target: {
@@ -397,10 +403,14 @@ export const layer = Layer.effect(
             commandId,
             parentThreadId: caller.thread.id,
             parentRunId,
+            parentWorktreePath: caller.thread.worktreePath,
             childThreadId,
             projectId: context.projectId,
             environmentId: scope.environmentId,
             modelSelection: model,
+            workspaceStrategy: dedicatedWorktree
+              ? suiteWorktreeStrategy(childThreadId)
+              : { type: "root" },
           }),
           Effect.result,
         );

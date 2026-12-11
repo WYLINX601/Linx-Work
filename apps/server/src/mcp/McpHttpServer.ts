@@ -1594,6 +1594,7 @@ const suiteV2ReferenceTools = {
   linx_list_context_refs: true,
   linx_read_context_ref: true,
   linx_stage_draft: true,
+  linx_write_worktree_file: true,
   linx_read_draft: true,
   linx_issue_gate_receipt: true,
   linx_revoke_gate_receipt: true,
@@ -1625,12 +1626,15 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
     )
       return false;
     const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
-    return (
-      Option.isSome(policy) &&
-      (yield* policy.value
-        .validateCaller(caller.threadId, caller.providerInstanceId)
-        .pipe(Effect.isSuccess))
-    );
+    if (Option.isNone(policy)) return false;
+    if (name === "linx_write_worktree_file") {
+      return yield* policy.value
+        .canWriteWorktree(caller.threadId, caller.providerInstanceId)
+        .pipe(Effect.orElseSucceed(() => false));
+    }
+    return yield* policy.value
+      .validateCaller(caller.threadId, caller.providerInstanceId)
+      .pipe(Effect.isSuccess);
   }
   if (Object.hasOwn(suiteV2ReferenceTools, name) || Object.hasOwn(suiteV2HandoffTools, name))
     return false;

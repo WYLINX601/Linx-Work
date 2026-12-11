@@ -654,6 +654,7 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provideMerge(
     SuiteV2ExecutionPolicy.layer.pipe(
+      Layer.provide(GitVcsDriver.layer),
       Layer.provide(LinxServices.layerSuiteContext),
       Layer.provide(LinxServices.layerSuiteGate),
       Layer.provide(LinxMcpServices.layer),

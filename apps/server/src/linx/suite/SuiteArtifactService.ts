@@ -27,6 +27,7 @@ import {
 } from "./SuiteContextService.ts";
 import { SuiteDraftStore, type SuiteDraft } from "./SuiteDraftStore.ts";
 import { SuiteGateStore, type SuiteGateReviewer, type SuiteGateTarget } from "./SuiteGateStore.ts";
+import { SuiteProjectIndexRefresh } from "./SuiteProjectIndexRefresh.ts";
 
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 const unavailable = failure("not_found", "The Suite artifact is unavailable.");
@@ -103,6 +104,7 @@ export const layer = Layer.effect(
     const drafts = yield* SuiteDraftStore;
     const gates = yield* SuiteGateStore;
     const sessions = yield* SessionStore;
+    const index = yield* SuiteProjectIndexRefresh;
 
     const activeReader = Effect.fn("SuiteArtifact.activeReader")(function* (
       environmentId: string,
@@ -179,7 +181,7 @@ export const layer = Layer.effect(
       const requestHash = NodeCrypto.createHash("sha256")
         .update(canonicalExpertV2Json(input))
         .digest("hex");
-      return yield* sql
+      const published = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             const context = yield* contexts.authorizeOpenMember(input.suiteContextId, actor);
@@ -192,7 +194,7 @@ export const layer = Layer.effect(
       `;
             if (prior !== undefined) {
               if (prior.request_hash !== requestHash) return yield* Effect.fail(conflict);
-              return artifact(prior);
+              return { artifact: artifact(prior), context };
             }
             if (input.expectedContextRevision !== context.contextRevision)
               return yield* Effect.fail(stale);
@@ -300,15 +302,21 @@ export const layer = Layer.effect(
           ${canonicalExpertV2Json(input.gateReceiptIds)}, ${canonicalExpertV2Json(input.readers)},
           ${confirmationId}, ${now})
       `;
+            yield* index.enqueue(context.environmentId, context.projectId);
             return {
-              refId: input.refId,
-              version: String(version),
-              sha256: draft.sha256,
-              contextRevision,
+              artifact: {
+                refId: input.refId,
+                version: String(version),
+                sha256: draft.sha256,
+                contextRevision,
+              },
+              context,
             };
           }),
         )
         .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
+      yield* index.refreshProject(published.context.environmentId, published.context.projectId);
+      return published.artifact;
     });
 
     // The project index is a live projection over the durable publication records.

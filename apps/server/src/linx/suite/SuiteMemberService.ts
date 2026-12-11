@@ -26,8 +26,10 @@ import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
 import { SuiteContextService, type SuiteContextActor } from "./SuiteContextService.ts";
+import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteV2LaunchAuthority } from "./SuiteV2LaunchAuthority.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
+import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
 
 interface FrontstageSlot {
   readonly generation: number;
@@ -72,6 +74,7 @@ export const layer = Layer.effect(
     const threads = yield* ThreadManagementService;
     const modelResolver = yield* ThreadLauncher;
     const instances = yield* ProviderInstanceRegistry;
+    const executionPolicy = yield* SuiteV2ExecutionPolicy;
 
     const readShell = (id: string) =>
       projects.getThreadShell(ThreadId.make(id)).pipe(Effect.mapError(() => storage));
@@ -107,12 +110,23 @@ export const layer = Layer.effect(
         ),
       );
       yield* verifyActive;
-      if (config.policy.sandbox !== "read-only" || config.policy.workspaceIsolation !== "shared") {
+      const dedicatedWorktree =
+        config.policy.sandbox === "workspace-write" &&
+        config.policy.workspaceIsolation === "worktree";
+      if (
+        !dedicatedWorktree &&
+        (config.policy.sandbox !== "read-only" || config.policy.workspaceIsolation !== "shared")
+      ) {
         return yield* Effect.fail(
           failure(
             "incompatible",
-            "The available Suite runtime requires a shared read-only workspace.",
+            "The Suite workspace isolation does not match its sandbox policy.",
           ),
+        );
+      }
+      if (dedicatedWorktree && actor.canWriteProjectFiles !== true) {
+        return yield* Effect.fail(
+          failure("forbidden", "Opening a writable Suite seat requires project write access."),
         );
       }
 
@@ -275,9 +289,9 @@ export const layer = Layer.effect(
         input.initialMessage?.clientRequestId === slot.initial_message_key
           ? slot.initial_message_text
           : null;
+      let native = yield* readShell(slot.thread_id);
       if (outbox.state !== "sent") {
-        const native = yield* readShell(slot.thread_id);
-        if (native === null) {
+        if (native === null || (dedicatedWorktree && native.worktreePath === null)) {
           // Keep the launch payload identical for a 0-Run open and a racing first-message open.
           yield* launches
             .launch({
@@ -289,7 +303,9 @@ export const layer = Layer.effect(
               modelSelection: model.value,
               runtimeMode: "approval-required",
               interactionMode: seat.interactionMode ?? "default",
-              workspaceStrategy: { type: "root" },
+              workspaceStrategy: dedicatedWorktree
+                ? suiteWorktreeStrategy(threadId)
+                : { type: "root" },
               createdBy: "user",
               creationSource: "web",
             })
@@ -297,9 +313,18 @@ export const layer = Layer.effect(
               Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId }),
               Effect.mapError(() => storage),
             );
+          native = yield* readShell(slot.thread_id);
         }
+      }
+      if (native === null) return yield* Effect.fail(storage);
+      if (dedicatedWorktree) {
+        yield* executionPolicy
+          .validateWorkspace(threadId)
+          .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
+      }
+      if (outbox.state !== "sent") {
         yield* bindings
-          .markSent(slot.thread_id, native?.latestRunId)
+          .markSent(slot.thread_id, native.latestRunId)
           .pipe(Effect.mapError(() => storage));
       }
       if (initialText !== null) {

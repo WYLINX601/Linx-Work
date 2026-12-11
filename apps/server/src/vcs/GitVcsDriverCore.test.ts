@@ -7311,6 +7311,43 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("isolates managed worktree creation from Git hooks and checkout filters", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* writeTextFile(cwd, ".gitattributes", "asset.txt filter=test\n");
+        yield* writeTextFile(cwd, "asset.txt", "original\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "filtered asset"]);
+        yield* git(cwd, ["config", "filter.test.smudge", "sed s/original/filtered/g"]);
+        yield* git(cwd, ["config", "filter.test.required", "true"]);
+        for (const hook of ["post-checkout", "reference-transaction"]) {
+          const relativePath = `.git/hooks/${hook}`;
+          yield* writeTextFile(cwd, relativePath, "#!/bin/sh\nexit 1\n");
+          yield* fs.chmod(path.join(cwd, relativePath), 0o755);
+        }
+        const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "isolated");
+
+        yield* driver
+          .createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/isolated",
+          })
+          .pipe(Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true));
+
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "asset.txt")), "original\n");
+        assert.equal(
+          yield* git(worktreePath, ["rev-parse", "HEAD"]),
+          yield* git(cwd, ["rev-parse", "HEAD"]),
+        );
+      }),
+    );
+
     it.effect("uses parallel checkout without skipping filters or hooks", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

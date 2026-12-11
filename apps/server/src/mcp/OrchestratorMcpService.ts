@@ -2588,7 +2588,8 @@ const make = Effect.gen(function* () {
         !trusted.commandId.startsWith(IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX) ||
         v2Permit.childThreadId !==
           IdAllocator.derive.delegatedTaskThread({ commandId: trusted.commandId }) ||
-        input.isolation === "worktree" ||
+        input.isolation !==
+          (v2Permit.workspaceStrategy.type === "worktree" ? "worktree" : "shared") ||
         (input.role !== undefined && input.role !== "general")
       ) {
         return yield* failure(
@@ -2639,7 +2640,8 @@ const make = Effect.gen(function* () {
     const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
     if (
       v2Permit !== undefined &&
-      (parent.thread.projectId !== v2Permit.projectId || parent.thread.worktreePath !== null)
+      (parent.thread.projectId !== v2Permit.projectId ||
+        parent.thread.worktreePath !== v2Permit.parentWorktreePath)
     ) {
       return yield* failure("capability_denied", "The Suite delegation workspace is unavailable.");
     }
@@ -2706,7 +2708,9 @@ const make = Effect.gen(function* () {
       input.interactionMode,
     );
     let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-    if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+    if (v2Permit !== undefined) {
+      workspaceStrategy = v2Permit.workspaceStrategy;
+    } else if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
       const project = yield* requireProject(parent.thread.projectId);
       const base = yield* gitDriver
         .resolveCommit({

@@ -150,6 +150,25 @@ const suiteDraftMutationDependencies = [
 const suiteReviewId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
 
 export const LinxSuiteArtifactToolkit = Toolkit.make(
+  Tool.make("linx_write_worktree_file", {
+    description:
+      "Write UTF-8 candidate text in this thread's private Suite worktree. Use a null expectedSha256 to create a file, or the current SHA-256 to replace it. Stage using the returned SHA-256.",
+    parameters: Schema.Struct({
+      relativePath: LinxSuiteProjectRelativePath,
+      contents: Schema.String,
+      expectedSha256: Schema.NullOr(Sha256Hex),
+    }),
+    success: Schema.Struct({
+      relativePath: LinxSuiteProjectRelativePath,
+      sha256: Sha256Hex,
+      byteLength: Schema.Number,
+    }),
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+    dependencies: suiteDraftMutationDependencies,
+  })
+    .annotate(Tool.Readonly, false)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("linx_stage_draft", {
     description:
       "Stage immutable candidate text for private Suite review. This does not publish it. Retry with the same request key.",

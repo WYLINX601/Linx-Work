@@ -19,7 +19,8 @@ import {
 } from "../../../linx/persistence/Errors.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { draftGateTarget, SuiteArtifactService } from "../../../linx/suite/SuiteArtifactService.ts";
-import { SuiteDraftStore } from "../../../linx/suite/SuiteDraftStore.ts";
+import { isSuiteWorktreeFile } from "../../../linx/suite/SuiteWorktree.ts";
+import { SUITE_DRAFT_MAX_BYTES, SuiteDraftStore } from "../../../linx/suite/SuiteDraftStore.ts";
 import { SuiteGateStore, type SuiteGateReviewer } from "../../../linx/suite/SuiteGateStore.ts";
 import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
@@ -32,6 +33,7 @@ import {
 import type { LinxExpertSnapshot } from "../../../linx/expert/ExpertSnapshotService.ts";
 import * as SkillPackageService from "../../../linx/skill/SkillPackageService.ts";
 import * as ThreadBindingRepository from "../../../linx/thread/ThreadBindingRepository.ts";
+import { WorkspaceFileSystem } from "../../../workspace/WorkspaceFileSystem.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
@@ -375,12 +377,64 @@ const suiteGateStore = Effect.gen(function* () {
 });
 
 export const artifactLayer = McpToolAccess.toLayer(LinxSuiteArtifactToolkit, {
+  linx_write_worktree_file: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { verifiedWorktree } = yield* activeSuiteArtifactCaller;
+      const workspace = yield* Effect.serviceOption(WorkspaceFileSystem);
+      if (verifiedWorktree === undefined || Option.isNone(workspace)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Workspace writes require a verified private Suite worktree.",
+        });
+      }
+      if (
+        !isSuiteWorktreeFile(input.relativePath) ||
+        !input.contents.isWellFormed() ||
+        input.contents.includes("\0") ||
+        Buffer.byteLength(input.contents, "utf8") > SUITE_DRAFT_MAX_BYTES
+      ) {
+        return yield* invalid("Choose an ordinary worktree file and UTF-8 text up to 256 KiB.");
+      }
+      const { relativePath, sha256, byteLength } = yield* workspace.value
+        .writeFile({
+          ...input,
+          cwd: verifiedWorktree.root,
+          canonicalOnly: true,
+          maxBytes: SUITE_DRAFT_MAX_BYTES,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            invalid(
+              error._tag === "WorkspaceFileRevisionConflictError" ||
+                error._tag === "WorkspaceFileAlreadyExistsError"
+                ? "The worktree file already exists or its revision changed."
+                : "The private worktree file could not be written.",
+            ),
+          ),
+        );
+      if (sha256 === undefined || byteLength === undefined) {
+        return yield* invalid("The private worktree file revision is unavailable.");
+      }
+      return { relativePath, sha256, byteLength };
+    }),
+  ),
   linx_stage_draft: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
-      const { context, actor, memberKey, thread, runId } = yield* activeSuiteArtifactCaller;
+      const { context, actor, memberKey, thread, runId, verifiedWorktree } =
+        yield* activeSuiteArtifactCaller;
       const drafts = yield* suiteDraftStore;
       return yield* drafts
-        .stage({ context, actor, memberKey, threadId: thread.id, runId }, input)
+        .stage(
+          {
+            context,
+            actor,
+            memberKey,
+            threadId: thread.id,
+            runId,
+            ...(verifiedWorktree && { verifiedWorktree }),
+          },
+          input,
+        )
         .pipe(Effect.mapError(suiteArtifactFailure));
     }),
   ),

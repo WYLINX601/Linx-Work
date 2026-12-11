@@ -21,6 +21,7 @@ import Migration007 from "./Migrations/007_IdentityIcons.ts";
 import Migration008 from "./Migrations/008_SkillV2Sources.ts";
 import Migration009 from "./Migrations/009_ExpertSkillAssemblies.ts";
 import Migration016 from "./Migrations/016_SuiteProjectRegistry.ts";
+import Migration023 from "./Migrations/023_SuiteProjectIndexRefresh.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "./LinxSqlite.ts";
 import { runLinxMigrations } from "./Migrations.ts";
 import {
@@ -55,6 +56,7 @@ it.effect("creates only Linx tables under the Linx migration ledger", () => {
     assert.include(names, "suite_revisions");
     assert.include(names, "suite_snapshots");
     assert.include(names, "suite_delegations");
+    assert.include(names, "suite_project_index_refreshes");
     assert.include(names, "thread_expert_bindings");
     assert.include(names, "linx_outbox");
     assert.notInclude(names, "orchestration_events");
@@ -75,7 +77,36 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 22);
+    assert.equal(rows[0]?.count, 23);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("queues an Index refresh for existing published versions", () => {
+  const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
+  return Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    yield* sql`CREATE TABLE suite_contexts (suite_context_id TEXT, environment_id TEXT, project_id TEXT)`;
+    yield* sql`CREATE TABLE suite_artifact_versions (suite_context_id TEXT, ref_id TEXT, version INTEGER)`;
+    yield* sql`
+      INSERT INTO suite_contexts VALUES ('context-1', 'environment', 'project'),
+        ('context-2', 'environment', 'project'), ('empty', 'environment', 'empty')
+    `;
+    yield* sql`
+      INSERT INTO suite_artifact_versions VALUES ('context-1', 'ref-1', 1),
+        ('context-1', 'ref-1', 2), ('context-2', 'ref-2', 1)
+    `;
+    yield* Effect.provideService(Migration023, SqlClient.SqlClient, sql);
+    const rows = yield* sql`SELECT * FROM suite_project_index_refreshes`;
+    assert.deepEqual(rows, [
+      {
+        environment_id: "environment",
+        project_id: "project",
+        desired_revision: 3,
+        applied_revision: 0,
+        applied_root: null,
+        applied_path: null,
+      },
+    ]);
   }).pipe(Effect.provide(layer));
 });
 

@@ -16,6 +16,10 @@ import { layer as suiteDraftLayer } from "./suite/SuiteDraftStore.ts";
 import { layer as suiteGateLayer } from "./suite/SuiteGateStore.ts";
 import { layer as suiteContextLayer } from "./suite/SuiteContextService.ts";
 import { layer as suiteMemberLayer } from "./suite/SuiteMemberService.ts";
+import {
+  SuiteProjectIndexRefresh,
+  layer as suiteProjectIndexRefreshLayer,
+} from "./suite/SuiteProjectIndexRefresh.ts";
 import { layer as launchLayer } from "./thread/LinxLaunchService.ts";
 
 const definitions = expertDefinitionLayer;
@@ -28,7 +32,21 @@ export const layer = Layer.mergeAll(definitions, launch, suiteLaunch).pipe(
 
 export const layerSuiteContext = suiteContextLayer.pipe(Layer.provide(storageLayer));
 export const layerSuiteGate = suiteGateLayer.pipe(Layer.provide(storageLayer));
+const suiteProjectIndexRefresh = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const index = yield* SuiteProjectIndexRefresh;
+    yield* index
+      .reconcile()
+      .pipe(
+        Effect.ignore({ log: true }),
+        Effect.repeat(Schedule.spaced("5 seconds")),
+        Effect.forkScoped,
+      );
+  }),
+).pipe(Layer.provideMerge(suiteProjectIndexRefreshLayer));
+
 const suiteCollaboration = suiteArtifactLayer.pipe(
+  Layer.provide(suiteProjectIndexRefresh),
   Layer.provideMerge(Layer.mergeAll(suiteDraftLayer, suiteGateLayer)),
   Layer.provide(layerSuiteContext),
   Layer.provide(storageLayer),

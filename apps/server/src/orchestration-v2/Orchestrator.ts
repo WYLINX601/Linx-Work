@@ -212,10 +212,12 @@ import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePoli
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import {
   SuiteV2DelegationAuthority,
+  matchesSuiteV2DelegationWorkspace,
   suiteV2TaskOutcome,
 } from "../linx/suite/SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
+import { suiteWorktreeBranch } from "../linx/suite/SuiteWorktree.ts";
 import {
   SuiteDelegationAuthority,
   SuiteProvisioningThread,
@@ -10099,7 +10101,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) ||
         (suitePermit !== undefined &&
           (parentProjection.thread.projectId !== suitePermit.projectId ||
-            parentProjection.thread.worktreePath !== null ||
+            parentProjection.thread.worktreePath !== suitePermit.parentWorktreePath ||
             command.parentNodeId !== parentRun.rootNodeId))
       ) {
         return yield* new OrchestratorDispatchError({
@@ -16613,7 +16615,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           idAllocator.derive.delegatedTaskThread({ commandId: command.commandId }) ||
         !modelSelectionsEqual(authority.modelSelection, command.modelSelection) ||
         command.runtimeMode !== "approval-required" ||
-        command.workspaceStrategy?.type !== "root" ||
+        !matchesSuiteV2DelegationWorkspace(
+          authority.workspaceStrategy,
+          command.workspaceStrategy,
+        ) ||
         command.completionWake !== "always"
       ) {
         return yield* suiteRefusal();
@@ -16638,9 +16643,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "thread.fork" ||
         command.type === "thread.merge_back" ||
         command.type === "thread.project.adopt-folder" ||
+        (command.type === "thread.metadata.update" && command.expectedEmpty === true) ||
         (command.type === "thread.runtime-mode.set" &&
           command.runtimeMode !== "approval-required") ||
-        (command.type === "thread.metadata.update" && command.worktreePath != null)
+        (command.type === "message.dispatch" &&
+          command.dispatchMode.type === "defer_start" &&
+          command.dispatchMode.workspaceStrategy !== undefined)
+      )
+        return yield* suiteRefusal();
+
+      if (
+        command.type === "thread.metadata.update" &&
+        (command.worktreePath !== undefined || command.branch !== undefined) &&
+        ((yield* SuiteProvisioningThread) !== threadId ||
+          (command.worktreePath != null && command.branch !== suiteWorktreeBranch(threadId)))
       )
         return yield* suiteRefusal();
 

@@ -24,6 +24,7 @@ import Migration019 from "./Migrations/019_SuiteGates.ts";
 import Migration020 from "./Migrations/020_SuiteDelegatedChildren.ts";
 import Migration021 from "./Migrations/021_SuitePublications.ts";
 import Migration022 from "./Migrations/022_SuiteReferenceLinks.ts";
+import Migration023 from "./Migrations/023_SuiteProjectIndexRefresh.ts";
 import { LinxSqlClient } from "./LinxSqlite.ts";
 
 const migrations = Migrator.fromRecord({
@@ -49,6 +50,7 @@ const migrations = Migrator.fromRecord({
   "020_SuiteDelegatedChildren": Migration020,
   "021_SuitePublications": Migration021,
   "022_SuiteReferenceLinks": Migration022,
+  "023_SuiteProjectIndexRefresh": Migration023,
 });
 
 const run = Migrator.make({});
