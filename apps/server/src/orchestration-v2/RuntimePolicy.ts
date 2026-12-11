@@ -32,6 +32,11 @@ import {
   SuiteExecutionPolicy,
   SuiteExecutionRefused,
 } from "../linx/suite/SuiteExecutionPolicy.ts";
+import {
+  SuiteV2ExecutionPolicy,
+  SuiteV2ExecutionRefused,
+  suiteV2ThreadRole,
+} from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 
 export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyResolveError>()(
   "RuntimePolicyResolveError",
@@ -71,6 +76,7 @@ export const RuntimePolicyV2Error = Schema.Union([
   RuntimePolicyResolveError,
   RuntimePolicyAboveCeilingError,
   SuiteExecutionRefused,
+  SuiteV2ExecutionRefused,
   StandaloneExpertRefused,
 ]);
 export type RuntimePolicyV2Error = typeof RuntimePolicyV2Error.Type;
@@ -159,6 +165,7 @@ export const layerFromProjectStore: Layer.Layer<
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
     const suitePolicy = yield* Effect.serviceOption(SuiteExecutionPolicy);
+    const suiteV2Policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     const expertBindings = yield* Effect.serviceOption(ThreadBindingRepository);
     const expertSnapshots = yield* Effect.serviceOption(ExpertSnapshotService);
     const expertSkills = yield* Effect.serviceOption(SkillPackageService);
@@ -236,6 +243,14 @@ export const layerFromProjectStore: Layer.Layer<
             Effect.provideService(ExpertSnapshotService, expertSnapshots.value),
             Effect.provideService(SkillPackageService, expertSkills.value),
           );
+        }
+        if (suiteV2ThreadRole(input.thread.id) !== undefined) {
+          if (Option.isNone(suiteV2Policy)) {
+            return yield* new SuiteV2ExecutionRefused({
+              message: "Suite v2 execution policy is unavailable.",
+            });
+          }
+          return yield* suiteV2Policy.value.resolve(input.thread, input.modelSelection, base);
         }
         return yield* resolveSuitePolicy(suitePolicy, input.thread, input.modelSelection, base);
       }),

@@ -56,6 +56,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import { SuiteProvisioningThread, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import { suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -564,7 +565,8 @@ const make = Effect.gen(function* () {
     );
 
     const reused = input.reusedWorktree;
-    const standaloneExpert = isStandaloneExpertThread(threadId);
+    const restrictedExpert =
+      isStandaloneExpertThread(threadId) || suiteV2ThreadRole(threadId) !== undefined;
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
@@ -668,7 +670,7 @@ const make = Effect.gen(function* () {
           : null;
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
       const branchName =
-        !standaloneExpert &&
+        !restrictedExpert &&
         reused === undefined &&
         initialMessage !== undefined &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
@@ -912,7 +914,7 @@ const make = Effect.gen(function* () {
       workspaceRecorded = true;
 
       if (
-        !standaloneExpert &&
+        !restrictedExpert &&
         reused === undefined &&
         worktreePath !== null &&
         branch !== null &&
@@ -1040,7 +1042,7 @@ const make = Effect.gen(function* () {
       }
       yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
-        worktreePath === null || standaloneExpert || suiteThreadRole(threadId) !== undefined
+        worktreePath === null || restrictedExpert || suiteThreadRole(threadId) !== undefined
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1440,7 +1442,9 @@ const make = Effect.gen(function* () {
         }
 
         const workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-          input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+          input.workspaceStrategy.type === "root" &&
+          Option.isNone(launchReceipt) &&
+          suiteV2ThreadRole(candidateThreadId) === undefined
             ? Option.match(
                 yield* managedFolders
                   .folderForThread({

@@ -96,6 +96,7 @@ import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrid
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as LinxServices from "./linx/LinxServices.ts";
+import * as SuiteV2ExecutionPolicy from "./linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as LinxMcpServices from "./linx/LinxMcpServices.ts";
 import * as SuiteDelegationRecovery from "./linx/suite/SuiteDelegationRecovery.ts";
 import * as CommandReceiptStore from "./orchestration-v2/CommandReceiptStore.ts";
@@ -651,6 +652,13 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  Layer.provideMerge(
+    SuiteV2ExecutionPolicy.layer.pipe(
+      Layer.provide(LinxServices.layerSuiteContext),
+      Layer.provide(LinxMcpServices.layer),
+      Layer.provide(ProjectionStoreV2.layer),
+    ),
+  ),
   Layer.provide(
     WorkflowForge.layer.pipe(
       Layer.provide(layerIssueService),
@@ -978,7 +986,7 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(ServerHttp.layerHttpCompression),
   // Merged, not just provided: route handlers resolve services from the request context,
   // which carries the served app layer's outputs (the asset route reads LinxResourceStore).
-  Layer.provideMerge(LinxServices.layer),
+  Layer.provideMerge(LinxServices.layerProduction.pipe(Layer.provide(ProjectionStoreV2.layer))),
 );
 
 const layerMakeServer = Layer.unwrap(

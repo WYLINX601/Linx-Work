@@ -144,6 +144,7 @@ import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { SuiteDelegationService } from "../linx/suite/SuiteDelegationService.ts";
+import { suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import {
   SuiteDelegationAuthority,
   suiteLaunchEnabled,
@@ -2490,6 +2491,12 @@ const make = Effect.gen(function* () {
     input: OrchestratorMcpDelegateTaskInput,
     trusted?: { readonly commandId: CommandId; readonly parentRunId: RunId },
   ) {
+    if (
+      callerScope.thread !== undefined &&
+      suiteV2ThreadRole(callerScope.thread.threadId) !== undefined
+    ) {
+      return yield* failure("capability_denied", "Suite v2 threads cannot use generic delegation.");
+    }
     const callerRole =
       callerScope.thread === undefined ? undefined : suiteThreadRole(callerScope.thread.threadId);
     if (trusted === undefined && callerRole !== undefined) {

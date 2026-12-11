@@ -100,6 +100,10 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesArchive]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesGetBinding]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesPublishV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxSuitesGetRevisionV2]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesOpenContext]: AuthOrchestrationOperateScope,
+  [WS_METHODS.linxSuitesOpenMember]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxThreadsLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxThreadsGetBinding]: AuthOrchestrationReadScope,
   [WS_METHODS.linxWorkspaceImportAttachment]: AuthFilesystemWriteScope,
@@ -402,14 +406,22 @@ const requiredScopesForRpcCall = (
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
+  authorizeResource?: (
+    method: string,
+    payload: unknown,
+  ) => Effect.Effect<void, EnvironmentAuthorizationError>,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    const authorized =
+      authorizeResource === undefined
+        ? effect
+        : Effect.andThen(authorizeResource(rpc._tag, payload), effect);
     return onAuthorized === undefined
-      ? effect
-      : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+      ? authorized
+      : Effect.tap(authorized, () => onAuthorized(rpc._tag, payload));
   });
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */

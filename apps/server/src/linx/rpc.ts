@@ -1,5 +1,6 @@
 import {
   LINX_AVATAR_MAX_BYTES,
+  ORCHESTRATION_V2_WS_METHODS,
   LinxWsRpcGroup,
   ProjectId,
   WS_METHODS,
@@ -10,6 +11,7 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { RpcSerialization } from "effect/rpc";
 
@@ -29,6 +31,10 @@ import { LinxResourceStore } from "./persistence/LinxResourceStore.ts";
 import { SkillPackageService } from "./skill/SkillPackageService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
+import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
+import { SuiteContextService } from "./suite/SuiteContextService.ts";
+import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
+import { suiteV2ThreadRole } from "./suite/SuiteV2ExecutionPolicy.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
 
@@ -51,6 +57,9 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxExpertsArchiveV2 ||
     value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
     value.tag === WS_METHODS.linxExpertsPinReference ||
+    value.tag === WS_METHODS.linxSuitesPublishV2 ||
+    value.tag === WS_METHODS.linxSuitesOpenContext ||
+    value.tag === WS_METHODS.linxSuitesOpenMember ||
     value.tag === WS_METHODS.linxSuitesLaunch);
 
 export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
@@ -63,7 +72,28 @@ export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerializati
       ...parser,
       decode: (data) => {
         const text = typeof data === "string" ? data : decoder.decode(data);
-        const messages = parser.decode(text);
+        const messages = parser.decode(text).map((message) => {
+          if (
+            typeof message !== "object" ||
+            message === null ||
+            !("_tag" in message) ||
+            message._tag !== "Request" ||
+            !("tag" in message) ||
+            !("payload" in message) ||
+            (message.tag !== ORCHESTRATION_V2_WS_METHODS.launchThread &&
+              (message.tag !== ORCHESTRATION_V2_WS_METHODS.dispatchCommand ||
+                typeof message.payload !== "object" ||
+                message.payload === null ||
+                Reflect.get(message.payload, "type") !== "delegated_task.request"))
+          )
+            return message;
+          const payload = message.payload;
+          return typeof payload === "object" &&
+            payload !== null &&
+            (Object.hasOwn(payload, "memberKey") || Object.hasOwn(payload, "suiteContextId"))
+            ? { ...message, payload: null }
+            : message;
+        });
         if (!messages.some(isExpertV2Write)) return messages;
         try {
           const source = typeof data === "string" ? text : strictDecoder.decode(data);
@@ -242,6 +272,18 @@ export const layer = LinxWsRpcGroup.toLayer(
     const resources = yield* LinxResourceStore;
     const skills = yield* SkillPackageService;
     const suites = yield* SuiteService;
+    const suitesV2 = yield* Effect.serviceOption(SuiteV2Service);
+    const suiteContexts = yield* Effect.serviceOption(SuiteContextService);
+    const suiteMembers = yield* Effect.serviceOption(SuiteMemberService);
+    const suiteUnavailable = failure("incompatible", "The Suite v2 service is unavailable.");
+    const suiteActor = Effect.map(ExpertRpcActor, (actor) =>
+      actor === undefined
+        ? undefined
+        : {
+            ...actor,
+            canReadProjectFiles: actor.canReadProjectFiles === true,
+          },
+    );
     const suiteLaunches = yield* SuiteLaunchService;
     const connections = yield* McpConnectionService;
     const launches = yield* LinxLaunchService;
@@ -393,6 +435,22 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesList]: () => mapped(suites.list()),
       [WS_METHODS.linxSuitesGet]: ({ suiteId }) => mapped(suites.get(suiteId)),
       [WS_METHODS.linxSuitesSave]: (input) => mapped(suites.save(input)),
+      [WS_METHODS.linxSuitesPublishV2]: Effect.fn("LinxRpc.publishSuiteV2")(function* (input) {
+        if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
+        return yield* mapped(suitesV2.value.publish(input, yield* ExpertRpcActor));
+      }),
+      [WS_METHODS.linxSuitesGetRevisionV2]: ({ suiteId, revision }) =>
+        Option.isNone(suitesV2)
+          ? Effect.fail(suiteUnavailable)
+          : mapped(suitesV2.value.getRevision(suiteId, revision)),
+      [WS_METHODS.linxSuitesOpenContext]: Effect.fn("LinxRpc.openSuiteContext")(function* (input) {
+        if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteContexts.value.open(input, yield* suiteActor);
+      }),
+      [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {
+        if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteMembers.value.open(input, yield* suiteActor);
+      }),
       [WS_METHODS.linxSuitesArchive]: ({ suiteId, expectedRevision }) =>
         mapped(suites.archive(suiteId, expectedRevision)),
       [WS_METHODS.linxSuitesLaunch]: (input) => suiteLaunches.launch(input),
@@ -427,6 +485,21 @@ export const layer = LinxWsRpcGroup.toLayer(
           return yield* Effect.fail(
             failure("snapshot_missing", "The bound expert snapshot does not exist."),
           );
+        }
+        if (suiteV2ThreadRole(threadId) !== undefined) {
+          if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
+          const suite = yield* suiteMembers.value.getBinding(threadId, yield* suiteActor);
+          return {
+            threadId,
+            projectId: ProjectId.make(binding.projectId),
+            snapshotId: snapshot.snapshotId,
+            expertId: snapshot.expertId,
+            revision: snapshot.revision,
+            contentHash: snapshot.contentHash,
+            expertTitle: suite.memberTitle ?? snapshot.expertId,
+            suite,
+            createdAt: binding.createdAt,
+          };
         }
         const suite =
           binding.suiteSnapshotId === null

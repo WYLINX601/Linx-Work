@@ -2,6 +2,7 @@
 import { OrchestratorMcpFailure, type LinxSuiteDelegateInput } from "@t3tools/contracts";
 import { Ajv } from "ajv";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import { readExpertReference } from "../../../linx/expert/ExpertReference.ts";
 import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
@@ -15,7 +16,11 @@ import {
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
 import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
-import { suiteThreadRole } from "../../../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteExecutionPolicy, suiteThreadRole } from "../../../linx/suite/SuiteExecutionPolicy.ts";
+import {
+  SuiteV2ExecutionPolicy,
+  suiteV2ThreadRole,
+} from "../../../linx/suite/SuiteV2ExecutionPolicy.ts";
 import type { LinxExpertSnapshot } from "../../../linx/expert/ExpertSnapshotService.ts";
 import * as SkillPackageService from "../../../linx/skill/SkillPackageService.ts";
 import * as ThreadBindingRepository from "../../../linx/thread/ThreadBindingRepository.ts";
@@ -36,13 +41,30 @@ const PAGE_SIZE = 20;
 
 const isSuiteCaller = Effect.gen(function* () {
   const { thread } = yield* McpInvocationContext.McpInvocationContext;
-  return thread !== undefined && suiteThreadRole(thread.threadId) !== undefined;
+  return (
+    thread !== undefined &&
+    (suiteThreadRole(thread.threadId) !== undefined ||
+      suiteV2ThreadRole(thread.threadId) !== undefined)
+  );
 });
 
 const resolveContext = Effect.gen(function* () {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   if (scope.thread === undefined) {
     return yield* invalid("This tool requires a Linx thread.");
+  }
+  if (suiteV2ThreadRole(scope.thread.threadId) !== undefined) {
+    const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+    if (Option.isNone(policy)) return yield* invalid("The Suite thread identity is unavailable.");
+    yield* policy.value
+      .validateCaller(scope.thread.threadId, scope.thread.providerInstanceId)
+      .pipe(Effect.mapError(() => invalid("The Suite thread identity is unavailable.")));
+  } else if (suiteThreadRole(scope.thread.threadId) !== undefined) {
+    const policy = yield* Effect.serviceOption(SuiteExecutionPolicy);
+    if (Option.isNone(policy)) return yield* invalid("The Suite thread identity is unavailable.");
+    yield* policy.value
+      .validateCaller(scope.thread.threadId, scope.thread.providerInstanceId)
+      .pipe(Effect.mapError(() => invalid("The Suite thread identity is unavailable.")));
   }
   const bindings = yield* ThreadBindingRepository.ThreadBindingRepository;
   const binding = yield* bindings

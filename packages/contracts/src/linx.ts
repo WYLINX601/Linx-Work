@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import {
@@ -8,6 +9,7 @@ import {
   TrimmedString,
 } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "./orchestrationV2.ts";
 import { ProviderInteractionMode } from "./providerPolicy.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
@@ -556,6 +558,182 @@ export const LinxSuitePolicy = Schema.Struct({
 });
 export type LinxSuitePolicy = typeof LinxSuitePolicy.Type;
 
+const suiteV2ModelSelection = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  model: LinxExpertV2Identifier,
+  options: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: LinxExpertV2Identifier,
+        value: Schema.Union([LinxExpertV2Identifier, Schema.Boolean]),
+      }),
+    ),
+  ),
+});
+
+const suiteSeatFields = {
+  memberKey: LinxExpertV2Identifier,
+  expertId: LinxExpertV2Identifier,
+  expertRevision: LinxExpertV2Revision,
+  title: LinxExpertV2Identifier,
+  responsibilities: LinxExpertV2Identifier,
+  modelSelection: Schema.optionalKey(suiteV2ModelSelection),
+  runtimeMode: Schema.optionalKey(RuntimeMode),
+  interactionMode: Schema.optionalKey(ProviderInteractionMode),
+} as const;
+
+export const LinxSuiteV2Coordinator = Schema.Struct({
+  ...suiteSeatFields,
+  roleType: Schema.Literal("coordinator"),
+  enabled: Schema.Literal(true),
+});
+export const LinxSuiteV2Specialist = Schema.Struct({
+  ...suiteSeatFields,
+  roleType: Schema.Literal("specialist"),
+  enabled: Schema.Boolean,
+});
+export type LinxSuiteV2Seat =
+  | typeof LinxSuiteV2Coordinator.Type
+  | typeof LinxSuiteV2Specialist.Type;
+
+const LinxSuiteV2Policy = Schema.Struct({
+  maxActiveDelegations: Schema.Int.check(
+    Schema.isGreaterThanOrEqualTo(1),
+    Schema.isLessThanOrEqualTo(4),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(4))),
+  sandbox: Schema.Literals(["read-only", "workspace-write"]),
+  workspaceIsolation: Schema.Literals(["shared", "worktree"]),
+  approval: Schema.Literals(["never", "on-request"]),
+}).check(
+  Schema.makeFilter(
+    (policy) =>
+      policy.sandbox !== "workspace-write" ||
+      policy.workspaceIsolation === "worktree" ||
+      "Workspace writes require an isolated worktree.",
+  ),
+);
+
+const LinxSuiteV2Gate = Schema.Struct({
+  gateId: LinxExpertV2Identifier,
+  action: Schema.Literals(["handoff", "publish"]),
+  producerMemberKey: LinxExpertV2Identifier,
+  reviewerMemberKey: LinxExpertV2Identifier,
+  evidenceKinds: Schema.Array(LinxExpertV2Identifier).check(
+    Schema.isMinLength(1),
+    uniqueBy((kind: string) => kind, "Gate evidence kinds must be unique."),
+  ),
+});
+
+const LinxSuiteV2ReferenceSelector = Schema.Struct({
+  key: LinxExpertV2Identifier,
+  base: Schema.Literals(["project", "workScope"]),
+  relativePath: LinxExpertV2Text.check(
+    Schema.isPattern(/^(?!\/)(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?!.*\/\/)(?!.*\/$)[^\\:\x00-\x1f]+$/u),
+  ),
+  versionPolicy: Schema.Literals(["pinAtOpen", "follow"]),
+  requiredFor: Schema.Array(LinxExpertV2Identifier).check(
+    uniqueBy((key: string) => key, "Required seat keys must be unique."),
+  ),
+});
+
+export const LinxSuiteV2Configuration = Schema.Struct({
+  name: LinxExpertV2Identifier,
+  coordinator: LinxSuiteV2Coordinator,
+  specialists: Schema.Array(LinxSuiteV2Specialist).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(8),
+    Schema.makeFilter(
+      (seats) => seats.some((seat) => seat.enabled) || "Enable at least one Specialist.",
+    ),
+  ),
+  instructions: LinxExpertV2Text,
+  policy: LinxSuiteV2Policy,
+  gates: Schema.Array(LinxSuiteV2Gate).check(
+    uniqueBy((gate: typeof LinxSuiteV2Gate.Type) => gate.gateId, "Gate IDs must be unique."),
+  ),
+  referenceSelectors: Schema.Array(LinxSuiteV2ReferenceSelector).check(
+    uniqueBy(
+      (selector: typeof LinxSuiteV2ReferenceSelector.Type) => selector.key,
+      "Reference selector keys must be unique.",
+    ),
+  ),
+});
+export type LinxSuiteV2Configuration = typeof LinxSuiteV2Configuration.Type;
+
+export const LinxPublishSuiteV2Input = Schema.Struct({
+  suiteId: Schema.optionalKey(LinxExpertV2Identifier),
+  expectedRevision: Schema.optionalKey(LinxExpertV2Revision),
+  clientRequestId: LinxExpertV2Identifier,
+  configuration: LinxSuiteV2Configuration,
+});
+export type LinxPublishSuiteV2Input = typeof LinxPublishSuiteV2Input.Type;
+
+export const LinxSuiteV2Revision = Schema.Struct({
+  schemaVersion: Schema.Literal(2),
+  suiteId: LinxExpertV2Identifier,
+  revision: LinxExpertV2Revision,
+  configuration: LinxSuiteV2Configuration,
+  createdAt: LinxExpertV2Identifier,
+});
+export type LinxSuiteV2Revision = typeof LinxSuiteV2Revision.Type;
+
+export const LinxSuiteWorkScope = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("project") }),
+  Schema.Struct({ kind: Schema.Literal("initiative"), initiativeId: LinxExpertV2Identifier }),
+  Schema.Struct({
+    kind: Schema.Literal("task"),
+    taskId: LinxExpertV2Identifier,
+    initiativeId: Schema.optionalKey(LinxExpertV2Identifier),
+  }),
+]);
+export type LinxSuiteWorkScope = typeof LinxSuiteWorkScope.Type;
+
+export const LinxOpenSuiteContextInput = Schema.Struct({
+  suiteId: LinxExpertV2Identifier,
+  revision: LinxExpertV2Revision,
+  projectId: ProjectId,
+  scope: LinxSuiteWorkScope,
+  clientRequestId: LinxExpertV2Identifier,
+  modelSelection: Schema.optionalKey(suiteV2ModelSelection),
+});
+export type LinxOpenSuiteContextInput = typeof LinxOpenSuiteContextInput.Type;
+
+export const LinxOpenSuiteContextResult = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  suiteSnapshotId: LinxExpertV2Identifier,
+  contextRevision: LinxExpertV2Revision,
+  references: Schema.Array(
+    Schema.Struct({
+      key: LinxExpertV2Identifier,
+      relativePath: LinxExpertV2Text,
+      versionPolicy: Schema.Literals(["pinAtOpen", "follow"]),
+      sha256: Schema.NullOr(Sha256Hex),
+    }),
+  ),
+});
+export type LinxOpenSuiteContextResult = typeof LinxOpenSuiteContextResult.Type;
+
+export const LinxOpenSuiteMemberInput = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  memberKey: LinxExpertV2Identifier,
+  modelSelection: Schema.optionalKey(suiteV2ModelSelection),
+  initialMessage: Schema.optionalKey(
+    Schema.Struct({
+      clientRequestId: LinxExpertV2Identifier,
+      text: LinxExpertV2Identifier,
+    }),
+  ),
+});
+export type LinxOpenSuiteMemberInput = typeof LinxOpenSuiteMemberInput.Type;
+
+export const LinxOpenSuiteMemberResult = Schema.Struct({
+  threadId: ThreadId,
+  memberKey: LinxExpertV2Identifier,
+  generation: LinxExpertV2Revision,
+  reused: Schema.Boolean,
+});
+export type LinxOpenSuiteMemberResult = typeof LinxOpenSuiteMemberResult.Type;
+
 export const LinxSaveSuiteInput = Schema.Struct({
   suiteId: Schema.optionalKey(TrimmedNonEmptyString),
   expectedRevision: Schema.optionalKey(NonNegativeInt),
@@ -693,6 +871,12 @@ export const LinxThreadBinding = Schema.Struct({
       role: Schema.Literals(["lead", "member"]),
       memberTitle: Schema.optionalKey(TrimmedNonEmptyString),
       icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
+      suiteContextId: Schema.optionalKey(LinxExpertV2Identifier),
+      suiteSnapshotId: Schema.optionalKey(LinxExpertV2Identifier),
+      memberKey: Schema.optionalKey(LinxExpertV2Identifier),
+      entryKind: Schema.optionalKey(
+        Schema.Literals(["coordinator-root", "direct-member-root", "delegated-child"]),
+      ),
     }),
   ),
   createdAt: TrimmedNonEmptyString,

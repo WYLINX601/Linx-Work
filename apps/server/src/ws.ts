@@ -36,6 +36,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
+  AuthFilesystemReadScope,
   type AuthEnvironmentScope,
   ProviderDriverKind,
   type ScheduledTaskListResult,
@@ -257,6 +258,7 @@ import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAut
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as LinxRpc from "./linx/rpc.ts";
+import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "./linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
@@ -3790,6 +3792,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const sql = yield* SqlClient.SqlClient;
     const linxHandlers = yield* Layer.build(LinxRpc.layer);
+    const suiteV2Access = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const environmentId = yield* environment.getEnvironmentId;
     return HttpRouter.add(
@@ -3829,6 +3832,37 @@ export const layer = Layer.unwrap(
           ];
         }
         const clientAnalyticsProps = readClientAnalyticsProps(request);
+        const authorizeSuiteThreads = Effect.fn("ws.authorizeSuiteThreads")(function* (
+          _method: string,
+          payload: unknown,
+        ) {
+          if (typeof payload !== "object" || payload === null) return;
+          const ids = [
+            "threadId",
+            "sourceThreadId",
+            "targetThreadId",
+            "parentThreadId",
+            "threadIds",
+          ]
+            .flatMap((key) => {
+              const value = Reflect.get(payload, key);
+              return Array.isArray(value) ? value : [value];
+            })
+            .filter((value): value is string => typeof value === "string")
+            .map((id) => ThreadId.make(id))
+            .filter((id) => suiteV2ThreadRole(id) !== undefined);
+          for (const id of new Set(ids)) {
+            const deny = () =>
+              RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+            if (Option.isNone(suiteV2Access)) return yield* deny();
+            yield* suiteV2Access.value
+              .authorizeActor(id, {
+                environmentId,
+                actor: session.sessionId,
+              })
+              .pipe(Effect.mapError(deny));
+          }
+        });
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
@@ -3838,21 +3872,25 @@ export const layer = Layer.unwrap(
             Effect.provide(linxHandlers),
             Effect.provide(
               Layer.merge(
-                RpcAuthorization.layer(session.scopes, (method, payload) => {
-                  // Anonymous product signal: the feature and its enum variant,
-                  // credited to the connecting client's surface only.
-                  const usage = featureUsage(method, payload);
-                  return usage === undefined
-                    ? Effect.void
-                    : analytics
-                        .record("feature.used", {
-                          ...usage,
-                          ...(clientAnalyticsProps.surface === undefined
-                            ? {}
-                            : { surface: clientAnalyticsProps.surface }),
-                        })
-                        .pipe(Effect.ignore);
-                }),
+                RpcAuthorization.layer(
+                  session.scopes,
+                  (method, payload) => {
+                    // Anonymous product signal: the feature and its enum variant,
+                    // credited to the connecting client's surface only.
+                    const usage = featureUsage(method, payload);
+                    return usage === undefined
+                      ? Effect.void
+                      : analytics
+                          .record("feature.used", {
+                            ...usage,
+                            ...(clientAnalyticsProps.surface === undefined
+                              ? {}
+                              : { surface: clientAnalyticsProps.surface }),
+                          })
+                          .pipe(Effect.ignore);
+                  },
+                  authorizeSuiteThreads,
+                ),
                 rpcInstrumentationLayer,
               ),
             ),
@@ -3922,6 +3960,7 @@ export const layer = Layer.unwrap(
             environmentId,
             actor: session.sessionId,
             canManageExperts: session.scopes.includes(AuthProvidersManageScope),
+            canReadProjectFiles: session.scopes.includes(AuthFilesystemReadScope),
           }),
           Effect.provideService(
             HttpServerRequest.HttpServerRequest,

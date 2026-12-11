@@ -65,6 +65,7 @@ import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
 import { expertNativeToolCapability } from "../linx/expert/ExpertNativeTools.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import { SuiteExecutionPolicy, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -1595,6 +1596,16 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
   )?.thread;
   if (caller === undefined) return true;
+  if (suiteV2ThreadRole(caller.threadId) !== undefined) {
+    if (!Object.hasOwn(suiteContextTools, name)) return false;
+    const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+    return (
+      Option.isSome(policy) &&
+      (yield* policy.value
+        .validateCaller(caller.threadId, caller.providerInstanceId)
+        .pipe(Effect.isSuccess))
+    );
+  }
   const role = suiteThreadRole(caller.threadId);
   if (role === undefined) return true;
   if (
@@ -1641,7 +1652,7 @@ const layerSuiteToolPolicy = Layer.merge(
   McpServer.visibility(
     ({ method, target }) =>
       method === "tools/list"
-        ? Effect.flatMap(suiteToolAllowed(target), (allowed) =>
+        ? Effect.flatMap(suiteToolAllowed(target, true), (allowed) =>
             allowed ? expertToolAllowed(target) : Effect.succeed(false),
           )
         : Effect.succeed(true),
@@ -1650,6 +1661,24 @@ const layerSuiteToolPolicy = Layer.merge(
   McpServer.middleware(
     (handle, { method, target, payload }) =>
       Effect.gen(function* () {
+        if (
+          method === "tools/call" &&
+          target === "delegate_task" &&
+          typeof payload === "object" &&
+          payload !== null &&
+          "arguments" in payload
+        ) {
+          const args = payload.arguments;
+          if (
+            typeof args === "object" &&
+            args !== null &&
+            (Object.hasOwn(args, "memberKey") || Object.hasOwn(args, "suiteContextId"))
+          ) {
+            return yield* new McpSchema.Forbidden({
+              message: "Only the native Suite entry can establish seat identity.",
+            });
+          }
+        }
         if (
           method === "tools/call" &&
           (!(yield* suiteToolAllowed(target, true)) || !(yield* expertToolAllowed(target, payload)))

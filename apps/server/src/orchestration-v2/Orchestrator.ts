@@ -210,6 +210,8 @@ import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
 import {
   SuiteDelegationAuthority,
   SuiteProvisioningThread,
@@ -1694,6 +1696,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const suiteV2Policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
@@ -16566,6 +16569,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: "This command is not authorized by the frozen Suite policy.",
       });
+    if (
+      (command.type === "thread.fork" || command.type === "thread.merge_back") &&
+      suiteV2ThreadRole(command.sourceThreadId) !== undefined
+    ) {
+      return yield* suiteRefusal();
+    }
+    if (suiteV2ThreadRole(threadId) !== undefined) {
+      if (command.type === "thread.create") {
+        const authority = yield* SuiteV2LaunchAuthority;
+        if (authority?.threadId !== threadId || authority.commandId !== command.commandId) {
+          return yield* suiteRefusal();
+        }
+      }
+      if (
+        command.type === "provider.switch" ||
+        command.type === "delegated_task.request" ||
+        command.type === "thread.guest-share.open" ||
+        command.type === "thread.fork" ||
+        command.type === "thread.merge_back" ||
+        command.type === "thread.project.adopt-folder" ||
+        (command.type === "thread.runtime-mode.set" &&
+          command.runtimeMode !== "approval-required") ||
+        (command.type === "thread.metadata.update" && command.worktreePath != null)
+      )
+        return yield* suiteRefusal();
+
+      if (command.type === "message.dispatch" || command.type === "thread.model-selection.set") {
+        if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+        const model = command.modelSelection ?? (yield* findThread(threadId))?.modelSelection;
+        if (model === undefined) return yield* suiteRefusal();
+        yield* suiteV2Policy.value
+          .validateSelection(threadId, model)
+          .pipe(mapDispatchError(command));
+      }
+    }
     if (
       command.type === "delegated_task.request" &&
       (role !== undefined || command.commandId.startsWith(suiteDelegateIdPrefix))
