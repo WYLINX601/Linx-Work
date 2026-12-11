@@ -624,12 +624,23 @@ const LinxSuiteV2Gate = Schema.Struct({
   ),
 });
 
+const suiteSelectorPath = LinxExpertV2Text.check(
+  Schema.isPattern(/^(?!\/)(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?!.*\/\/)(?!.*\/$)[^\\:\x00-\x1f]+$/u),
+);
+
+export const LinxSuiteProjectRelativePath = suiteSelectorPath.check(
+  Schema.makeFilter(
+    (value) =>
+      !value.startsWith("~/") &&
+      !/[\u2028\u2029]/u.test(value) &&
+      value.split("/").every((segment) => segment !== "" && segment !== "." && segment !== ".."),
+  ),
+);
+
 const LinxSuiteV2ReferenceSelector = Schema.Struct({
   key: LinxExpertV2Identifier,
   base: Schema.Literals(["project", "workScope"]),
-  relativePath: LinxExpertV2Text.check(
-    Schema.isPattern(/^(?!\/)(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?!.*\/\/)(?!.*\/$)[^\\:\x00-\x1f]+$/u),
-  ),
+  relativePath: suiteSelectorPath,
   versionPolicy: Schema.Literals(["pinAtOpen", "follow"]),
   requiredFor: Schema.Array(LinxExpertV2Identifier).check(
     uniqueBy((key: string) => key, "Required seat keys must be unique."),
@@ -687,6 +698,65 @@ export const LinxSuiteWorkScope = Schema.Union([
   }),
 ]);
 export type LinxSuiteWorkScope = typeof LinxSuiteWorkScope.Type;
+
+const suiteReaders = Schema.NullOr(
+  Schema.Array(LinxExpertV2Identifier).check(
+    uniqueBy((actor: string) => actor, "Reader identities must be unique."),
+  ),
+);
+
+const suiteWorkFolder = {
+  root: LinxSuiteProjectRelativePath,
+  readers: suiteReaders,
+  definition: LinxSuiteProjectRelativePath,
+  index: LinxSuiteProjectRelativePath,
+};
+
+export const LinxSuiteProjectRegistry = Schema.Struct({
+  readers: suiteReaders,
+  projectEntry: LinxSuiteProjectRelativePath,
+  projectIndex: LinxSuiteProjectRelativePath,
+  initiatives: Schema.Array(
+    Schema.Struct({ initiativeId: LinxExpertV2Identifier, ...suiteWorkFolder }),
+  ).check(uniqueBy((item) => item.initiativeId, "Initiative IDs must be unique.")),
+  tasks: Schema.Array(
+    Schema.Struct({
+      taskId: LinxExpertV2Identifier,
+      initiativeId: Schema.optionalKey(LinxExpertV2Identifier),
+      ...suiteWorkFolder,
+    }),
+  ).check(uniqueBy((item) => item.taskId, "Task IDs must be unique.")),
+  references: Schema.Array(
+    Schema.Struct({
+      relativePath: LinxSuiteProjectRelativePath,
+      readers: suiteReaders,
+      seats: Schema.NullOr(
+        Schema.Array(
+          Schema.Struct({ suiteId: LinxExpertV2Identifier, memberKey: LinxExpertV2Identifier }),
+        ).check(
+          uniqueBy(
+            (seat) => JSON.stringify([seat.suiteId, seat.memberKey]),
+            "Seats must be unique.",
+          ),
+        ),
+      ),
+    }),
+  ).check(uniqueBy((item) => item.relativePath, "Reference paths must be unique.")),
+});
+export type LinxSuiteProjectRegistry = typeof LinxSuiteProjectRegistry.Type;
+
+export const LinxSuiteProjectRegistryRecord = Schema.Struct({
+  revision: LinxExpertV2Revision,
+  configuration: LinxSuiteProjectRegistry,
+});
+export type LinxSuiteProjectRegistryRecord = typeof LinxSuiteProjectRegistryRecord.Type;
+
+export const LinxSetSuiteProjectRegistryInput = Schema.Struct({
+  projectId: ProjectId,
+  expectedRevision: NonNegativeInt,
+  configuration: LinxSuiteProjectRegistry,
+});
+export type LinxSetSuiteProjectRegistryInput = typeof LinxSetSuiteProjectRegistryInput.Type;
 
 export const LinxOpenSuiteContextInput = Schema.Struct({
   suiteId: LinxExpertV2Identifier,

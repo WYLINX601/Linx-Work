@@ -14,6 +14,7 @@ export interface LinxThreadBinding {
   readonly runId: string | null;
   readonly parentThreadId: string | null;
   readonly suiteSnapshotId: string | null;
+  readonly suiteContextId?: string;
   readonly memberKey: string | null;
   readonly createdAt: string;
 }
@@ -45,6 +46,7 @@ export interface LinxBindAndEnqueueInput {
   readonly launchModelJson?: string;
   readonly parentThreadId?: string | null;
   readonly suiteSnapshotId?: string | null;
+  readonly suiteContextId?: string;
   readonly memberKey?: string | null;
 }
 
@@ -69,6 +71,7 @@ interface BindingRow {
   readonly t3_run_id: string | null;
   readonly parent_thread_id: string | null;
   readonly suite_snapshot_id: string | null;
+  readonly suite_context_id: string | null;
   readonly member_key: string | null;
   readonly created_at: string;
 }
@@ -95,6 +98,7 @@ const toBinding = (row: BindingRow): LinxThreadBinding => ({
   runId: row.t3_run_id,
   parentThreadId: row.parent_thread_id,
   suiteSnapshotId: row.suite_snapshot_id,
+  ...(row.suite_context_id === null ? {} : { suiteContextId: row.suite_context_id }),
   memberKey: row.member_key,
   createdAt: row.created_at,
 });
@@ -153,7 +157,7 @@ export const layer = Layer.effect(
     const selectBinding = (threadId: string) =>
       sql<BindingRow>`
         SELECT t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
-               suite_snapshot_id, member_key, created_at
+               suite_snapshot_id, suite_context_id, member_key, created_at
         FROM thread_expert_bindings
         WHERE t3_thread_id = ${threadId}
       `;
@@ -204,10 +208,10 @@ export const layer = Layer.effect(
           yield* sql`
             INSERT INTO thread_expert_bindings
               (t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
-               suite_snapshot_id, member_key, created_at)
+               suite_snapshot_id, suite_context_id, member_key, created_at)
             VALUES
               (${input.threadId}, ${input.snapshotId}, ${input.projectId}, ${input.runId ?? null},
-               ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null},
+               ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null}, ${input.suiteContextId ?? null},
                ${input.memberKey ?? null}, ${createdAt})
           `;
           yield* sql`

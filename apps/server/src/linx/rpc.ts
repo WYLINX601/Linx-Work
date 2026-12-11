@@ -58,6 +58,7 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
     value.tag === WS_METHODS.linxExpertsPinReference ||
     value.tag === WS_METHODS.linxSuitesPublishV2 ||
+    value.tag === WS_METHODS.linxSuitesSetProjectRegistry ||
     value.tag === WS_METHODS.linxSuitesOpenContext ||
     value.tag === WS_METHODS.linxSuitesOpenMember ||
     value.tag === WS_METHODS.linxSuitesLaunch);
@@ -443,6 +444,18 @@ export const layer = LinxWsRpcGroup.toLayer(
         Option.isNone(suitesV2)
           ? Effect.fail(suiteUnavailable)
           : mapped(suitesV2.value.getRevision(suiteId, revision)),
+      [WS_METHODS.linxSuitesGetProjectRegistry]: Effect.fn("LinxRpc.getSuiteProjectRegistry")(
+        function* ({ projectId }) {
+          if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+          return yield* suiteContexts.value.getProjectRegistry(projectId, yield* suiteActor);
+        },
+      ),
+      [WS_METHODS.linxSuitesSetProjectRegistry]: Effect.fn("LinxRpc.setSuiteProjectRegistry")(
+        function* (input) {
+          if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+          return yield* suiteContexts.value.setProjectRegistry(input, yield* suiteActor);
+        },
+      ),
       [WS_METHODS.linxSuitesOpenContext]: Effect.fn("LinxRpc.openSuiteContext")(function* (input) {
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.open(input, yield* suiteActor);

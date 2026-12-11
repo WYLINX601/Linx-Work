@@ -107,9 +107,12 @@ export const layer = Layer.effect(
         ),
       );
       yield* verifyActive;
-      if (config.policy.sandbox !== "read-only") {
+      if (config.policy.sandbox !== "read-only" || config.policy.workspaceIsolation !== "shared") {
         return yield* Effect.fail(
-          failure("incompatible", "The available Suite runtime requires read-only execution."),
+          failure(
+            "incompatible",
+            "The available Suite runtime requires a shared read-only workspace.",
+          ),
         );
       }
 
@@ -159,7 +162,7 @@ export const layer = Layer.effect(
       const claim = yield* sql
         .withTransaction(
           Effect.gen(function* () {
-            const liveContext = yield* contexts.read(context.suiteContextId);
+            const liveContext = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
             if (liveContext.suiteSnapshotId !== context.suiteSnapshotId)
               return yield* Effect.fail(missing);
             yield* verifyActive;
@@ -181,8 +184,13 @@ export const layer = Layer.effect(
               if (
                 prior.initial_message_key === null &&
                 input.initialMessage !== undefined &&
-                shell?.latestRunId === null
+                (shell === null || shell.latestRunId === null)
               ) {
+                yield* contexts.assertRequiredReferencesAvailable(
+                  liveContext,
+                  seat.memberKey,
+                  actor,
+                );
                 yield* sql`
             UPDATE suite_frontstage_slots SET initial_message_key = ${input.initialMessage.clientRequestId},
               initial_message_text = ${input.initialMessage.text}
@@ -200,6 +208,9 @@ export const layer = Layer.effect(
               return { slot: prior, reused: true };
             }
             if (selection === undefined) return yield* Effect.fail(storage);
+            if (input.initialMessage !== undefined) {
+              yield* contexts.assertRequiredReferencesAvailable(liveContext, seat.memberKey, actor);
+            }
             if (prior !== undefined) {
               yield* sql`UPDATE suite_frontstage_slots SET released_at = CURRENT_TIMESTAMP WHERE thread_id = ${prior.thread_id}`;
             }
@@ -227,6 +238,7 @@ export const layer = Layer.effect(
               projectId: context.projectId,
               snapshotId: frozen.snapshotId,
               suiteSnapshotId: context.suiteSnapshotId,
+              suiteContextId: context.suiteContextId,
               memberKey: seat.memberKey,
               launchModelJson: launchModel,
             });
@@ -259,54 +271,49 @@ export const layer = Layer.effect(
       if (Option.isNone(model)) return yield* Effect.fail(storage);
       const outbox = yield* bindings.getOutbox(slot.thread_id).pipe(Effect.mapError(() => storage));
       if (outbox === null) return yield* Effect.fail(storage);
+      const initialText =
+        input.initialMessage?.clientRequestId === slot.initial_message_key
+          ? slot.initial_message_text
+          : null;
       if (outbox.state !== "sent") {
-        if (slot.initial_message_text !== null) {
-          yield* contexts.assertRequiredReferencesAvailable(context.suiteContextId, seat.memberKey);
+        const native = yield* readShell(slot.thread_id);
+        if (native === null) {
+          // Keep the launch payload identical for a 0-Run open and a racing first-message open.
+          yield* launches
+            .launch({
+              threadId,
+              commandId,
+              projectId: context.projectId,
+              title: seat.title,
+              titleRenamed: true,
+              modelSelection: model.value,
+              runtimeMode: "approval-required",
+              interactionMode: seat.interactionMode ?? "default",
+              workspaceStrategy: { type: "root" },
+              createdBy: "user",
+              creationSource: "web",
+            })
+            .pipe(
+              Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId }),
+              Effect.mapError(() => storage),
+            );
         }
-        const result = yield* launches
-          .launch({
-            threadId,
-            commandId,
-            projectId: context.projectId,
-            title: seat.title,
-            titleRenamed: true,
-            modelSelection: model.value,
-            runtimeMode: "approval-required",
-            interactionMode: seat.interactionMode ?? "default",
-            workspaceStrategy: { type: "root" },
-            createdBy: "user",
-            creationSource: "web",
-            ...(slot.initial_message_text === null
-              ? {}
-              : {
-                  initialMessage: {
-                    messageId: MessageId.make(slot.thread_id),
-                    text: slot.initial_message_text,
-                    attachments: [],
-                  },
-                }),
-          })
-          .pipe(
-            Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId }),
-            Effect.mapError(() => storage),
-          );
         yield* bindings
-          .markSent(
-            slot.thread_id,
-            result.projection.runs.find((run) => run.userMessageId === slot.thread_id)?.id,
-          )
+          .markSent(slot.thread_id, native?.latestRunId)
           .pipe(Effect.mapError(() => storage));
-      } else if (slot.initial_message_text !== null) {
+      }
+      if (initialText !== null) {
         const current = yield* readShell(slot.thread_id);
-        if (current?.latestRunId === null) {
-          yield* contexts.assertRequiredReferencesAvailable(context.suiteContextId, seat.memberKey);
+        if (current === null) return yield* Effect.fail(storage);
+        if (current.latestRunId === null) {
+          yield* contexts.assertRequiredReferencesAvailable(context, seat.memberKey, actor);
           yield* threads
             .dispatch({
               type: "message.dispatch",
               threadId,
               commandId: CommandId.make(slot.thread_id + ":first"),
               messageId: MessageId.make(slot.thread_id + ":first"),
-              text: slot.initial_message_text,
+              text: initialText,
               attachments: [],
               createdBy: "user",
               creationSource: "web",
@@ -351,6 +358,7 @@ export const layer = Layer.effect(
         resolved === undefined ||
         binding?.snapshotId !== resolved.snapshotId ||
         binding.suiteSnapshotId !== context.suiteSnapshotId ||
+        binding.suiteContextId !== context.suiteContextId ||
         binding.memberKey !== slot.member_key ||
         binding.projectId !== context.projectId
       ) {

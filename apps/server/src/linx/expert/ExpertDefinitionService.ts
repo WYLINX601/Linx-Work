@@ -98,6 +98,7 @@ export interface ExpertMutationActor {
   readonly actor: string;
   readonly canManageExperts: boolean;
   readonly canReadProjectFiles?: boolean;
+  readonly canManageSuiteProjectAccess?: boolean;
 }
 
 const decodePublishV2 = Schema.decodeUnknownEffect(PublishExpertV2Schema, {

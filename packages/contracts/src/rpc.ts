@@ -45,7 +45,13 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { IsoDateTime, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  IsoDateTime,
+  NonNegativeInt,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 import {
   LinxArchiveExpertInput,
   LinxArchiveSkillInput,
@@ -71,6 +77,8 @@ import {
   LinxImportSkillInput,
   LinxLaunchSuiteInput,
   LinxOpenSuiteContextInput,
+  LinxSetSuiteProjectRegistryInput,
+  LinxSuiteProjectRegistryRecord,
   LinxOpenSuiteContextResult,
   LinxOpenSuiteMemberInput,
   LinxOpenSuiteMemberResult,
@@ -828,6 +836,8 @@ export const WS_METHODS = {
   linxSuitesGetBinding: "linx.suites.getBinding",
   linxSuitesPublishV2: "linx.suites.publishV2",
   linxSuitesGetRevisionV2: "linx.suites.getRevisionV2",
+  linxSuitesGetProjectRegistry: "linx.suites.getProjectRegistry",
+  linxSuitesSetProjectRegistry: "linx.suites.setProjectRegistry",
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
   linxThreadsLaunch: "linx.threads.launch",
@@ -2740,6 +2750,16 @@ export const LinxWsRpcGroup = RpcGroup.make(
       revision: LinxSuiteV2Revision.fields.revision,
     },
     success: Schema.NullOr(LinxSuiteV2Revision),
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesGetProjectRegistry, {
+    payload: { projectId: ProjectId },
+    success: Schema.NullOr(LinxSuiteProjectRegistryRecord),
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesSetProjectRegistry, {
+    payload: LinxSetSuiteProjectRegistryInput,
+    success: LinxSuiteProjectRegistryRecord,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesOpenContext, {

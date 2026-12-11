@@ -3307,7 +3307,8 @@ it.effect("SQL list older settled threads below a cursor", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const now = yield* DateTime.now;
-    const id = (name: string) => ThreadId.make(`thread:older:${name}`);
+    const id = (name: string) =>
+      ThreadId.make(name === "private" ? "linx:suite:v2:member:older" : `thread:older:${name}`);
     const at = (day: number) => DateTime.makeUnsafe(Date.UTC(2026, 9, day));
     const createThread = (input: {
       readonly name: string;
@@ -3394,6 +3395,28 @@ it.effect("SQL list older settled threads below a cursor", () =>
       threadIds: [],
       counts: [{ projectId: ProjectId.make("project:b"), count: 1 }],
     });
+    yield* createThread({ name: "private", settledDay: 6 });
+    const withoutSuite = yield* store.listOlderSettledThreads({
+      before,
+      limit: 2,
+      visibleSuiteThreadIds: [],
+    });
+    assert.deepEqual(withoutSuite.threadIds, [id("a"), id("b")]);
+    const visible = yield* store.listOlderSettledThreads({
+      before,
+      limit: 2,
+      visibleSuiteThreadIds: [id("private")],
+    });
+    assert.deepEqual(visible.threadIds, [id("private"), id("a")]);
+    assert.deepEqual(
+      (yield* store.listOlderSettledThreads({
+        before,
+        limit: 0,
+        projectIds: [ProjectId.make("project:a")],
+        visibleSuiteThreadIds: [],
+      })).counts,
+      [{ projectId: ProjectId.make("project:a"), count: 4 }],
+    );
   }).pipe(Effect.provide(layerTest)),
 );
 

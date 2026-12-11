@@ -37,6 +37,7 @@ import {
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   AuthFilesystemReadScope,
+  AuthAccessWriteScope,
   type AuthEnvironmentScope,
   ProviderDriverKind,
   type ScheduledTaskListResult,
@@ -258,7 +259,13 @@ import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAut
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as LinxRpc from "./linx/rpc.ts";
-import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "./linx/suite/SuiteV2ExecutionPolicy.ts";
+import {
+  canAccessSuiteThread,
+  SuiteV2ExecutionPolicy,
+  suiteV2ThreadRole,
+  visibleSuiteThread,
+  visibleSuiteThreadIds,
+} from "./linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
@@ -1175,6 +1182,25 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
   },
 );
 
+const canReadRpcThread = Effect.fn("ws.canReadRpcThread")(function* (threadId: ThreadId) {
+  if (suiteV2ThreadRole(threadId) === undefined) return true;
+  return yield* canAccessSuiteThread(
+    yield* Effect.serviceOption(SuiteV2ExecutionPolicy),
+    threadId,
+    yield* LinxRpc.ExpertRpcActor,
+  );
+});
+
+const listVisibleRpcSuiteThreads = Effect.gen(function* () {
+  return yield* visibleSuiteThreadIds(
+    yield* Effect.serviceOption(SuiteV2ExecutionPolicy),
+    yield* LinxRpc.ExpertRpcActor,
+  );
+});
+
+const filterRpcThreads = <T extends { readonly id: ThreadId }>(rows: ReadonlyArray<T>) =>
+  Effect.filter(rows, ({ id }) => canReadRpcThread(id));
+
 export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subscribeShell")(
   function* (input: {
     readonly afterSequence?: number;
@@ -1211,9 +1237,12 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       },
     );
     const loadSnapshot = Effect.fn("ws.orchestrationV2.loadShellSnapshot")(function* () {
+      const visible = new Set(yield* listVisibleRpcSuiteThreads);
       const forSubscriber = yield* loadSubscriberShellSnapshot({
         sql,
-        listShellIndex: threadManagement.listActiveShellIndex(),
+        listShellIndex: threadManagement
+          .listActiveShellIndex()
+          .pipe(Effect.map((rows) => rows.filter(({ id }) => visibleSuiteThread(visible, id)))),
         readThreads: (threadIds) =>
           threadManagement.readShellSnapshot({
             location: "active",
@@ -1231,6 +1260,8 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       return {
         snapshot: {
           ...forSubscriber.snapshot,
+          threads: yield* filterRpcThreads(forSubscriber.snapshot.threads),
+          archivedThreads: yield* filterRpcThreads(forSubscriber.snapshot.archivedThreads),
           projects: enriched.projects,
         } as OrchestrationV2ShellSnapshot,
         resolvedRepositoryIdentityRoots: enriched.resolvedRepositoryIdentityRoots,
@@ -1264,7 +1295,9 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
     const projectShellItems = Effect.fn("ws.orchestrationV2.projectShellItems")(function* (
       events: ReadonlyArray<ShellApplicationEvent>,
     ) {
-      const coalesced = coalesceShellApplicationEvents(events);
+      const coalesced = yield* Effect.filter(coalesceShellApplicationEvents(events), (stored) =>
+        "aggregateKind" in stored ? Effect.succeed(true) : canReadRpcThread(stored.event.threadId),
+      );
       const threadIds = coalesced.flatMap((stored) =>
         "aggregateKind" in stored ? [] : [stored.event.threadId],
       );
@@ -2001,7 +2034,7 @@ export const layerWsRpc = (
           schemaVersion: threads.schemaVersion,
           snapshotSequence,
           projects,
-          threads: threads.archivedThreads,
+          threads: yield* filterRpcThreads(threads.archivedThreads),
         } as const;
       }).pipe(
         Effect.flatMap((snapshot) =>
@@ -2034,7 +2067,7 @@ export const layerWsRpc = (
               (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
             ),
           );
-          return { snapshotSequence, threads: threads.threads };
+          return { snapshotSequence, threads: yield* filterRpcThreads(threads.threads) };
         },
       );
 
@@ -2159,15 +2192,31 @@ export const layerWsRpc = (
             .searchThreadStream(input)
             .pipe(Stream.mapError((cause) => new OrchestrationV2SearchThreadError({ cause }))),
         [ORCHESTRATION_V2_WS_METHODS.searchThreads]: (input) =>
-          ThreadSearch.searchThreadsWithOlderSettledRows({
-            request: input,
-            search: threadSearch.search,
-            searchOlderSettled: threadSearch.searchOlderSettled,
-            sql,
-            readThreads: (threadIds) =>
-              threadManagement.readShellSnapshot({ location: "active", threadIds }),
-            latestSequence: applicationEvents.latestApplicationSequence,
-          }).pipe(
+          listVisibleRpcSuiteThreads.pipe(
+            Effect.flatMap((visibleSuiteThreadIds) =>
+              ThreadSearch.searchThreadsWithOlderSettledRows({
+                request: input,
+                search: (query) => threadSearch.search({ ...query, visibleSuiteThreadIds }),
+                searchOlderSettled: (query) =>
+                  threadSearch.searchOlderSettled({ ...query, visibleSuiteThreadIds }),
+                sql,
+                readThreads: (threadIds) =>
+                  threadManagement.readShellSnapshot({ location: "active", threadIds }),
+                latestSequence: applicationEvents.latestApplicationSequence,
+              }),
+            ),
+            Effect.flatMap((result) =>
+              Effect.gen(function* () {
+                const matches = yield* Effect.filter(result.matches, ({ threadId }) =>
+                  canReadRpcThread(threadId),
+                );
+                const threads =
+                  result.threads === undefined
+                    ? undefined
+                    : yield* filterRpcThreads(result.threads);
+                return { ...result, matches, ...(threads === undefined ? {} : { threads }) };
+              }),
+            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationSearchThreadsError({
@@ -2201,13 +2250,22 @@ export const layerWsRpc = (
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: (input) =>
-          loadOlderSettledThreadsPage({
-            sql,
-            listThreads: threadManagement.listOlderSettledThreads(input),
-            readThreads: (threadIds) =>
-              threadManagement.readShellSnapshot({ location: "active", threadIds }),
-            latestSequence: applicationEvents.latestApplicationSequence,
-          }).pipe(
+          listVisibleRpcSuiteThreads.pipe(
+            Effect.flatMap((visibleSuiteThreadIds) =>
+              loadOlderSettledThreadsPage({
+                sql,
+                listThreads: threadManagement.listOlderSettledThreads({
+                  ...input,
+                  visibleSuiteThreadIds,
+                }),
+                readThreads: (threadIds) =>
+                  threadManagement.readShellSnapshot({ location: "active", threadIds }),
+                latestSequence: applicationEvents.latestApplicationSequence,
+              }),
+            ),
+            Effect.flatMap((page) =>
+              filterRpcThreads(page.threads).pipe(Effect.map((threads) => ({ ...page, threads }))),
+            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetShellSnapshotError({
@@ -2399,7 +2457,7 @@ export const layerWsRpc = (
               Effect.andThen(threadViewers.view(input.threadId)),
               Effect.andThen(subscribeOrchestrationV2Thread(input)),
             ),
-          ),
+          ).pipe(Stream.takeWhileEffect(() => canReadRpcThread(input.threadId))),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -3961,6 +4019,7 @@ export const layer = Layer.unwrap(
             actor: session.sessionId,
             canManageExperts: session.scopes.includes(AuthProvidersManageScope),
             canReadProjectFiles: session.scopes.includes(AuthFilesystemReadScope),
+            canManageSuiteProjectAccess: session.scopes.includes(AuthAccessWriteScope),
           }),
           Effect.provideService(
             HttpServerRequest.HttpServerRequest,

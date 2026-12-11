@@ -1501,10 +1501,19 @@ const make = Effect.gen(function* () {
         ? Effect.succeed(parent.thread.projectId)
         : Effect.fail(failure("target_required", missingMessage));
 
+  // Generic MCP operations have no Suite slot authority over other threads.
+  const canTargetThread = (scope: McpInvocationScope, threadId: ThreadId) =>
+    suiteV2ThreadRole(threadId) === undefined || scope.thread?.threadId === threadId;
+  const requireTargetThread = (scope: McpInvocationScope, threadId: ThreadId) =>
+    canTargetThread(scope, threadId)
+      ? Effect.void
+      : Effect.fail(failure("thread_not_found", "The thread is unavailable."));
+
   const loadTargetThread = Effect.fn("OrchestratorMcpService.loadTargetThread")(function* (
     scope: McpInvocationScope,
     threadId: ThreadId,
   ) {
+    yield* requireTargetThread(scope, threadId);
     const shell = yield* threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(threadManagementFailure));
@@ -1607,6 +1616,7 @@ const make = Effect.gen(function* () {
     runLimit: number,
   ) {
     const { parent } = yield* loadCaller(scope, []);
+    yield* requireTargetThread(scope, threadId);
     const shell = yield* threadManagement
       .getThreadShell(threadId)
       .pipe(Effect.mapError(threadManagementFailure));
@@ -3680,6 +3690,7 @@ const make = Effect.gen(function* () {
             )
           : null;
       const candidates = projectThreads
+        .filter((thread) => canTargetThread(scope, thread.id))
         .filter((thread) => mayBeLiveIds === null || mayBeLiveIds.has(thread.id))
         .filter(
           (thread) =>

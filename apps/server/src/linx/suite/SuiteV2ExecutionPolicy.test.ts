@@ -84,7 +84,7 @@ const services = layer.pipe(
 );
 
 it.effect(
-  "classified Suite v2 roots and children fail closed across policy entry points when the slot is absent",
+  "classified Suite v2 roots and children fail closed across policy entry points when the slot is absent or its storage fails",
   () =>
     Effect.gen(function* () {
       const sql = yield* LinxSqlClient;
@@ -95,16 +95,20 @@ it.effect(
         runtimeMode: "full-access",
         interactionMode: "default",
       } as const;
-      for (const prefix of [suiteV2CoordinatorPrefix, suiteV2MemberPrefix, suiteV2ChildPrefix]) {
-        const id = ThreadId.make(prefix + "synthetic");
-        for (const attempt of [
-          policy.resolve(makeThread(id), model, base),
-          policy.validateSelection(id, model),
-          policy.lockProvider(id, RunId.make("suite-run"), model),
-          policy.validateCaller(id, model.instanceId),
-          policy.authorizeActor(id, { actor: "synthetic", environmentId }),
-        ]) {
-          assert.equal((yield* Effect.flip(attempt))._tag, "SuiteV2ExecutionRefused");
+      for (const fault of ["missing slot", "storage failure"]) {
+        if (fault === "storage failure") yield* sql`DROP TABLE suite_frontstage_slots`;
+        for (const prefix of [suiteV2CoordinatorPrefix, suiteV2MemberPrefix, suiteV2ChildPrefix]) {
+          const id = ThreadId.make(prefix + "synthetic");
+          for (const attempt of [
+            policy.resolve(makeThread(id), model, base),
+            policy.validateSelection(id, model),
+            policy.lockProvider(id, RunId.make("suite-run"), model),
+            policy.validateCaller(id, model.instanceId),
+            policy.readReference(id, model.instanceId, "$project"),
+            policy.authorizeActor(id, { actor: "synthetic", environmentId }),
+          ]) {
+            assert.equal((yield* Effect.flip(attempt))._tag, "SuiteV2ExecutionRefused");
+          }
         }
       }
       assert.strictEqual(

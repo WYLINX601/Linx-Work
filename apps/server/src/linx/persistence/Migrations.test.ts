@@ -20,6 +20,7 @@ import Migration006 from "./Migrations/006_SuiteDelegationRecovery.ts";
 import Migration007 from "./Migrations/007_IdentityIcons.ts";
 import Migration008 from "./Migrations/008_SkillV2Sources.ts";
 import Migration009 from "./Migrations/009_ExpertSkillAssemblies.ts";
+import Migration016 from "./Migrations/016_SuiteProjectRegistry.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "./LinxSqlite.ts";
 import { runLinxMigrations } from "./Migrations.ts";
 import {
@@ -74,7 +75,36 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 15);
+    assert.equal(rows[0]?.count, 16);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("preserves project Context rows and backfills their native binding identity", () => {
+  const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
+  return Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    yield* sql`CREATE TABLE suite_contexts (suite_context_id TEXT PRIMARY KEY)`;
+    yield* sql`CREATE TABLE suite_frontstage_slots (thread_id TEXT PRIMARY KEY, suite_context_id TEXT NOT NULL)`;
+    yield* sql`CREATE TABLE thread_expert_bindings (t3_thread_id TEXT PRIMARY KEY)`;
+    yield* sql`INSERT INTO suite_contexts VALUES ('old-project-context')`;
+    yield* sql`INSERT INTO suite_frontstage_slots VALUES ('old-suite-thread', 'old-project-context')`;
+    yield* sql`INSERT INTO thread_expert_bindings VALUES ('old-suite-thread'), ('old-v1-thread')`;
+    yield* Effect.provideService(Migration016, SqlClient.SqlClient, sql);
+    const contexts =
+      yield* sql`SELECT suite_context_id, scope_root, workspace_root FROM suite_contexts`;
+    assert.deepEqual(contexts, [
+      {
+        suite_context_id: "old-project-context",
+        scope_root: "",
+        workspace_root: null,
+      },
+    ]);
+    const bindings =
+      yield* sql`SELECT t3_thread_id, suite_context_id FROM thread_expert_bindings ORDER BY t3_thread_id`;
+    assert.deepEqual(bindings, [
+      { t3_thread_id: "old-suite-thread", suite_context_id: "old-project-context" },
+      { t3_thread_id: "old-v1-thread", suite_context_id: null },
+    ]);
   }).pipe(Effect.provide(layer));
 });
 

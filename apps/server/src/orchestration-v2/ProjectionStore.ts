@@ -536,7 +536,12 @@ export type ActiveThreadListEntry = Pick<
   | "updatedAt"
 >;
 
+const encodeOlderSettledVisibleThreadIds = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(ThreadId)),
+);
+
 export interface OlderSettledThreadsQuery {
+  readonly visibleSuiteThreadIds?: ReadonlyArray<ThreadId>;
   readonly before: OrchestrationV2OlderSettledCursor;
   readonly projectIds?: ReadonlyArray<ProjectId> | undefined;
   readonly limit: number;
@@ -9755,8 +9760,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
-    )(function* ({ before, projectIds, limit }) {
+    )(function* ({ before, projectIds, limit, visibleSuiteThreadIds }) {
       // ISO strings in one format, so string order is time order.
+      const visibleIds =
+        visibleSuiteThreadIds === undefined
+          ? null
+          : yield* encodeOlderSettledVisibleThreadIds(visibleSuiteThreadIds);
       const older = sql`
         SELECT t.thread_id, t.project_id,
           json_extract(t.payload_json, '$.settledAt') AS settled_at
@@ -9767,8 +9776,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
           AND json_extract(t.payload_json, '$.settledOverride') = 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL${
-            projectIds === undefined ? sql`` : sql` AND t.project_id IN ${sql.in(projectIds)}`
-          }
+            visibleIds === null
+              ? sql``
+              : sql` AND (t.thread_id NOT GLOB 'linx:suite:v2:*'
+                OR t.thread_id IN (SELECT value FROM json_each(${visibleIds})))`
+          }${projectIds === undefined ? sql`` : sql` AND t.project_id IN ${sql.in(projectIds)}`}
       `;
       const belowCursor =
         before.threadId === undefined

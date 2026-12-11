@@ -183,6 +183,11 @@ export interface WorkspaceWriteBytesInput {
   readonly mimeType: WorkspaceImageMimeType;
 }
 
+type WorkspaceReadInput = ProjectReadFileInput & {
+  /** Server-internal read for resources whose authorization is keyed by canonical path. */
+  readonly canonicalOnly?: boolean;
+};
+
 export class WorkspaceFileSystem extends Context.Service<
   WorkspaceFileSystem,
   {
@@ -191,7 +196,7 @@ export class WorkspaceFileSystem extends Context.Service<
     ) => Effect.Effect<FilesystemGetMetadataResult>;
 
     readonly readFile: (
-      input: ProjectReadFileInput,
+      input: WorkspaceReadInput,
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
@@ -614,7 +619,7 @@ export const make = Effect.gen(function* () {
    * Windows signs in to its host with the user's NTLM credentials.
    */
   const resolveReadTarget = Effect.fn("WorkspaceFileSystem.resolveReadTarget")(function* (
-    input: ProjectReadFileInput,
+    input: WorkspaceReadInput,
   ) {
     const requestedPath = input.relativePath;
     const hostPath =
@@ -723,7 +728,11 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     });
-    if (!isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath)) {
+    if (
+      !isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath) ||
+      (input.canonicalOnly === true &&
+        path.join(realWorkspaceRoot, target.relativePath) !== resolved.realTargetPath)
+    ) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -763,7 +772,9 @@ export const make = Effect.gen(function* () {
         try: () =>
           NodeFSP.open(
             realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+            NodeFS.constants.O_RDONLY |
+              (NodeFS.constants.O_NONBLOCK ?? 0) |
+              (input.canonicalOnly === true ? (NodeFS.constants.O_NOFOLLOW ?? 0) : 0),
           ),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({
@@ -826,6 +837,43 @@ export const make = Effect.gen(function* () {
             });
             if (bytesRead <= 0) break;
             offset += bytesRead;
+          }
+          if (input.canonicalOnly === true) {
+            const unchanged = yield* Effect.tryPromise({
+              try: async () => {
+                const targetAfterRead = await NodeFSP.realpath(realTargetPath);
+                const [named, opened] = await Promise.all([
+                  NodeFSP.lstat(realTargetPath),
+                  handle.stat(),
+                ]);
+                return (
+                  targetAfterRead === realTargetPath &&
+                  named.isFile() &&
+                  stat.nlink === 1 &&
+                  named.nlink === 1 &&
+                  named.dev === stat.dev &&
+                  named.ino === stat.ino &&
+                  opened.size === stat.size &&
+                  opened.ctimeMs === stat.ctimeMs &&
+                  opened.mtimeMs === stat.mtimeMs
+                );
+              },
+              catch: () =>
+                new WorkspaceFilePathEscapeError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                  resolvedWorkspaceRoot: input.cwd,
+                  resolvedPath: realTargetPath,
+                }),
+            });
+            if (!unchanged) {
+              return yield* new WorkspaceFilePathEscapeError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedWorkspaceRoot: input.cwd,
+                resolvedPath: realTargetPath,
+              });
+            }
           }
           const fileBytes = buffer.subarray(0, offset);
           const truncated = stat.size > readLimit;

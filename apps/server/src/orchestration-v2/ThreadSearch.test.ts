@@ -1268,6 +1268,50 @@ it.layer(layerTest)("ThreadSearch.searchOlderSettled", (it) => {
 });
 
 it.layer(layerTest)("ThreadSearch.searchThreadsWithOlderSettledRows", (it) => {
+  it.effect("filters private Suite threads before filling the match limit", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const search = yield* ThreadSearch.ThreadSearch;
+      const project = ProjectId.make("project:suite-visibility");
+      const normal = ThreadId.make("thread:public-tern");
+      const privateThread = ThreadId.make("linx:suite:v2:member:tern");
+      yield* createProject(project);
+      yield* Effect.forEach(
+        [
+          thread(normal, project, { title: "Public tern", settledAt: at(10) }),
+          message(normal, "public-tern", "assistant", "spot a tern", { minute: 1 }),
+          thread(privateThread, project, { title: "Private tern", settledAt: at(10) }),
+          message(privateThread, "private-tern", "user", "spot a tern", { minute: 5 }),
+        ],
+        projections.apply,
+        { discard: true },
+      );
+      const hidden = yield* search.search({ query: "tern", limit: 1, visibleSuiteThreadIds: [] });
+      assert.deepEqual(
+        hidden.matches.map(({ threadId }) => threadId),
+        [normal],
+      );
+      const owned = yield* search.search({
+        query: "tern",
+        limit: 1,
+        visibleSuiteThreadIds: [privateThread],
+      });
+      assert.deepEqual(
+        owned.matches.map(({ threadId }) => threadId),
+        [privateThread],
+      );
+      assert.deepEqual(
+        yield* search.searchOlderSettled({
+          query: "tern",
+          before: DateTime.formatIso(at(30)),
+          messageThreadIds: [],
+          visibleSuiteThreadIds: [],
+        }),
+        [normal],
+      );
+    }),
+  );
+
   it.effect("adds older settled rows to message hits, or alone for titles only", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;

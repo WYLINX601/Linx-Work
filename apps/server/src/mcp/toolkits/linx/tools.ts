@@ -40,6 +40,14 @@ export const LinxExpertContextToolkit = Toolkit.make(
           sha256: Schema.String,
         }),
       ),
+      suiteReferences: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            name: Schema.String,
+            versionPolicy: Schema.Literals(["pinAtOpen", "follow"]),
+          }),
+        ),
+      ),
       skillSelection: Schema.Array(
         Schema.Struct({
           packageId: Schema.String,
@@ -69,8 +77,11 @@ export const LinxExpertContextToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("linx_reference_read", {
     description:
-      "Read a pinned text reference by name from the Expert snapshot bound to this thread.",
-    parameters: Schema.Struct({ name: Schema.String }),
+      "Read a text reference from the bound Expert snapshot, or a reference authorized for the calling Suite seat with source set to suite.",
+    parameters: Schema.Struct({
+      name: Schema.String,
+      source: Schema.optionalKey(Schema.Literals(["expert", "suite"])),
+    }),
     success: Schema.Struct({ name: Schema.String, sha256: Schema.String, content: Schema.String }),
     failure: OrchestratorMcpFailure,
     failureMode: "return",

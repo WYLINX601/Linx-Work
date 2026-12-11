@@ -1,8 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - publication identities use node:crypto.
+import { reservedSuiteReferenceKeys } from "./SuiteProjectRegistry.ts";
 import * as NodeCrypto from "node:crypto";
 
 import {
   LinxPublishSuiteV2Input,
+  LinxSuiteProjectRelativePath,
   LinxSuiteV2Configuration,
   type LinxSuiteV2Revision,
   type LinxSuiteV2Seat,
@@ -74,6 +76,8 @@ const seatsFor = (configuration: LinxSuiteV2Configuration): ReadonlyArray<LinxSu
 const digest = (domain: string, input: string) =>
   NodeCrypto.createHash("sha256").update(domain).update("\0").update(input).digest("hex");
 
+const isSafeReferencePath = Schema.is(LinxSuiteProjectRelativePath);
+
 const validateSeatReferences = Effect.fn("SuiteV2Service.validateSeatReferences")(function* (
   configuration: LinxSuiteV2Configuration,
 ) {
@@ -83,6 +87,16 @@ const validateSeatReferences = Effect.fn("SuiteV2Service.validateSeatReferences"
     return yield* new LinxSuitePolicyError({ message: "Suite seat keys must be unique." });
   }
   for (const selector of configuration.referenceSelectors) {
+    if (!isSafeReferencePath(selector.relativePath)) {
+      return yield* new LinxSuitePolicyError({
+        message: "A reference selector has an unsafe relative path.",
+      });
+    }
+    if (reservedSuiteReferenceKeys.has(selector.key)) {
+      return yield* new LinxSuitePolicyError({
+        message: "A reference selector uses a reserved project key.",
+      });
+    }
     if (selector.requiredFor.some((key) => !byKey.has(key))) {
       return yield* new LinxSuitePolicyError({
         message: `Reference selector ${selector.key} targets an unknown seat.`,

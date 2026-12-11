@@ -229,7 +229,18 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
   linx_expert_context: McpToolAccess.readsAsCaller(() =>
     Effect.gen(function* () {
       const snapshot = yield* resolveContext;
+      const { thread } = yield* McpInvocationContext.McpInvocationContext;
+      let suiteReferences;
+      if (thread !== undefined && suiteV2ThreadRole(thread.threadId) !== undefined) {
+        const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+        if (Option.isNone(policy))
+          return yield* invalid("The Suite thread identity is unavailable.");
+        suiteReferences = yield* policy.value
+          .listReferences(thread.threadId, thread.providerInstanceId)
+          .pipe(Effect.mapError(() => invalid("The Suite thread identity is unavailable.")));
+      }
       return {
+        ...(suiteReferences === undefined ? {} : { suiteReferences }),
         snapshotId: snapshot.snapshotId,
         expertId: snapshot.expertId,
         revision: snapshot.revision,
@@ -251,8 +262,22 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
       };
     }),
   ),
-  linx_reference_read: McpToolAccess.readsAsCaller(({ name }) =>
+  linx_reference_read: McpToolAccess.readsAsCaller(({ name, source }) =>
     Effect.gen(function* () {
+      if (source === "suite") {
+        const { thread } = yield* McpInvocationContext.McpInvocationContext;
+        const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+        if (
+          thread === undefined ||
+          suiteV2ThreadRole(thread.threadId) === undefined ||
+          Option.isNone(policy)
+        ) {
+          return yield* invalid("The Suite reference is unavailable.");
+        }
+        return yield* policy.value
+          .readReference(thread.threadId, thread.providerInstanceId, name)
+          .pipe(Effect.mapError(() => invalid("The Suite reference is unavailable.")));
+      }
       const snapshot = yield* resolveContext;
       if (snapshot.schemaVersion !== 2)
         return yield* invalid("This Expert snapshot has no pinned v2 references.");
