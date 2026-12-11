@@ -81,6 +81,7 @@ import {
   LinxMcpToolkit,
   LinxSkillToolkit,
   LinxSuiteToolkit,
+  LinxSuiteArtifactToolkit,
 } from "./toolkits/linx/tools.ts";
 import * as LinxExpertContextHandlers from "./toolkits/linx/handlers.ts";
 import * as LinxMcpServices from "../linx/LinxMcpServices.ts";
@@ -1517,6 +1518,11 @@ const layerLinxSuiteToolkit = toolkitRegistration(
   LinxExpertContextHandlers.suiteLayer,
 ).pipe(Layer.provide(orchestratorServiceLayer), Layer.provide(LinxMcpServices.layer));
 
+const layerLinxSuiteArtifactToolkit = toolkitRegistration(
+  LinxSuiteArtifactToolkit,
+  LinxExpertContextHandlers.artifactLayer,
+);
+
 export const layerProjectRegistration = toolkitRegistration(ProjectToolkit, ProjectHandlers.layer);
 
 // Reports may name any tool this server advertises, read when a report arrives.
@@ -1584,6 +1590,18 @@ const suiteContextTools = {
   linx_mcp_list_tools: true,
   linx_mcp_call: true,
 };
+const suiteV2ReferenceTools = {
+  linx_list_context_refs: true,
+  linx_read_context_ref: true,
+  linx_stage_draft: true,
+  linx_read_draft: true,
+  linx_issue_gate_receipt: true,
+  linx_revoke_gate_receipt: true,
+};
+const suiteV2HandoffTools = {
+  linx_list_handoff_drafts: true,
+  linx_record_handoff: true,
+};
 const suiteLeadTools = {
   linx_suite_members: true,
   linx_suite_delegate: true,
@@ -1596,8 +1614,16 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
   )?.thread;
   if (caller === undefined) return true;
-  if (suiteV2ThreadRole(caller.threadId) !== undefined) {
-    if (!Object.hasOwn(suiteContextTools, name)) return false;
+  const roleV2 = suiteV2ThreadRole(caller.threadId);
+  if (roleV2 !== undefined) {
+    const coordinatorTool =
+      Object.hasOwn(suiteV2HandoffTools, name) || Object.hasOwn(suiteLeadTools, name);
+    if (
+      !Object.hasOwn(suiteContextTools, name) &&
+      !Object.hasOwn(suiteV2ReferenceTools, name) &&
+      !(roleV2 === "coordinator-root" && coordinatorTool)
+    )
+      return false;
     const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     return (
       Option.isSome(policy) &&
@@ -1606,6 +1632,8 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
         .pipe(Effect.isSuccess))
     );
   }
+  if (Object.hasOwn(suiteV2ReferenceTools, name) || Object.hasOwn(suiteV2HandoffTools, name))
+    return false;
   const role = suiteThreadRole(caller.threadId);
   if (role === undefined) return true;
   if (
@@ -1629,7 +1657,14 @@ const expertToolAllowed = Effect.fnUntraced(function* (name: string, payload?: u
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
   );
   if (scope?.expertNativeTools === undefined) return true;
-  if (Object.hasOwn(suiteContextTools, name)) return true;
+  if (Object.hasOwn(suiteContextTools, name) || Object.hasOwn(suiteV2ReferenceTools, name))
+    return true;
+  if (
+    scope.thread !== undefined &&
+    suiteV2ThreadRole(scope.thread.threadId) === "coordinator-root" &&
+    (Object.hasOwn(suiteV2HandoffTools, name) || Object.hasOwn(suiteLeadTools, name))
+  )
+    return true;
   const capability = expertNativeToolCapability(name);
   if (
     capability === undefined ||
@@ -1725,6 +1760,7 @@ export const layerTools = Layer.mergeAll(
   layerLinxSkillToolkit,
   layerLinxMcpToolkit,
   layerLinxSuiteToolkit,
+  layerLinxSuiteArtifactToolkit,
 );
 
 const layerToolExposure = Layer.effect(

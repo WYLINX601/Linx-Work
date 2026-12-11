@@ -32,6 +32,7 @@ import { SkillPackageService } from "./skill/SkillPackageService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
+import { SuiteArtifactService } from "./suite/SuiteArtifactService.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
 import { suiteV2ThreadRole } from "./suite/SuiteV2ExecutionPolicy.ts";
@@ -61,6 +62,8 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxSuitesSetProjectRegistry ||
     value.tag === WS_METHODS.linxSuitesOpenContext ||
     value.tag === WS_METHODS.linxSuitesOpenMember ||
+    value.tag === WS_METHODS.linxSuitesConfirmDecisionOwner ||
+    value.tag === WS_METHODS.linxSuitesPublishArtifact ||
     value.tag === WS_METHODS.linxSuitesLaunch);
 
 export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
@@ -276,6 +279,7 @@ export const layer = LinxWsRpcGroup.toLayer(
     const suitesV2 = yield* Effect.serviceOption(SuiteV2Service);
     const suiteContexts = yield* Effect.serviceOption(SuiteContextService);
     const suiteMembers = yield* Effect.serviceOption(SuiteMemberService);
+    const suiteArtifacts = yield* Effect.serviceOption(SuiteArtifactService);
     const suiteUnavailable = failure("incompatible", "The Suite v2 service is unavailable.");
     const suiteActor = Effect.map(ExpertRpcActor, (actor) =>
       actor === undefined
@@ -460,6 +464,24 @@ export const layer = LinxWsRpcGroup.toLayer(
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.open(input, yield* suiteActor);
       }),
+      [WS_METHODS.linxSuitesConfirmDecisionOwner]: Effect.fn("LinxRpc.confirmSuiteDecisionOwner")(
+        function* (input) {
+          if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
+          return yield* suiteArtifacts.value.confirmDecision(input, yield* suiteActor);
+        },
+      ),
+      [WS_METHODS.linxSuitesGetProjectIndex]: Effect.fn("LinxRpc.getSuiteProjectIndex")(function* ({
+        projectId,
+      }) {
+        if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteArtifacts.value.listProjectIndex(projectId, yield* suiteActor);
+      }),
+      [WS_METHODS.linxSuitesPublishArtifact]: Effect.fn("LinxRpc.publishSuiteArtifact")(
+        function* (input) {
+          if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
+          return yield* suiteArtifacts.value.publish(input, yield* suiteActor);
+        },
+      ),
       [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {
         if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteMembers.value.open(input, yield* suiteActor);

@@ -273,8 +273,12 @@ const randomId =
 
 const DELEGATED_TASK_THREAD_PREFIX = joinId("thread", "delegated-task", "");
 
+export const SUITE_V2_DELEGATION_COMMAND_PREFIX = "linx:suite:v2:delegate:";
+export const SUITE_V2_DELEGATION_THREAD_PREFIX = "linx:suite:v2:child:";
+
 export const isDelegatedTaskThread = (threadId: ThreadId): boolean =>
-  threadId.startsWith(DELEGATED_TASK_THREAD_PREFIX);
+  threadId.startsWith(DELEGATED_TASK_THREAD_PREFIX) ||
+  threadId.startsWith(SUITE_V2_DELEGATION_THREAD_PREFIX);
 
 export const derive: IdAllocatorV2Derive = {
   providerSession: (input) =>
@@ -283,7 +287,12 @@ export const derive: IdAllocatorV2Derive = {
     ),
   delegatedTaskNode: (input) => NodeId.make(joinId("node", "delegated-task", input.commandId)),
   delegatedTaskThread: (input) =>
-    ThreadId.make(`${DELEGATED_TASK_THREAD_PREFIX}${encodePart(input.commandId)}`),
+    input.commandId.startsWith(SUITE_V2_DELEGATION_COMMAND_PREFIX)
+      ? ThreadId.make(
+          SUITE_V2_DELEGATION_THREAD_PREFIX +
+            encodePart(input.commandId.slice(SUITE_V2_DELEGATION_COMMAND_PREFIX.length)),
+        )
+      : ThreadId.make(`${DELEGATED_TASK_THREAD_PREFIX}${encodePart(input.commandId)}`),
   delegatedTaskMessage: (input) =>
     MessageId.make(joinId("message", "delegated-task", input.commandId)),
   delegatedTaskTurnItem: (input) =>

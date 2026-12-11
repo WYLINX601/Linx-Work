@@ -655,6 +655,7 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provideMerge(
     SuiteV2ExecutionPolicy.layer.pipe(
       Layer.provide(LinxServices.layerSuiteContext),
+      Layer.provide(LinxServices.layerSuiteGate),
       Layer.provide(LinxMcpServices.layer),
       Layer.provide(ProjectionStoreV2.layer),
     ),

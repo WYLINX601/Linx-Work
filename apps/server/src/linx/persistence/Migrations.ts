@@ -18,6 +18,12 @@ import Migration013 from "./Migrations/013_SuiteV2Publication.ts";
 import Migration014 from "./Migrations/014_SuiteContexts.ts";
 import Migration015 from "./Migrations/015_SuiteFrontstageSlots.ts";
 import Migration016 from "./Migrations/016_SuiteProjectRegistry.ts";
+import Migration017 from "./Migrations/017_SuiteReferenceReceipts.ts";
+import Migration018 from "./Migrations/018_SuiteDrafts.ts";
+import Migration019 from "./Migrations/019_SuiteGates.ts";
+import Migration020 from "./Migrations/020_SuiteDelegatedChildren.ts";
+import Migration021 from "./Migrations/021_SuitePublications.ts";
+import Migration022 from "./Migrations/022_SuiteReferenceLinks.ts";
 import { LinxSqlClient } from "./LinxSqlite.ts";
 
 const migrations = Migrator.fromRecord({
@@ -37,6 +43,12 @@ const migrations = Migrator.fromRecord({
   "014_SuiteContexts": Migration014,
   "015_SuiteFrontstageSlots": Migration015,
   "016_SuiteProjectRegistry": Migration016,
+  "017_SuiteReferenceReceipts": Migration017,
+  "018_SuiteDrafts": Migration018,
+  "019_SuiteGates": Migration019,
+  "020_SuiteDelegatedChildren": Migration020,
+  "021_SuitePublications": Migration021,
+  "022_SuiteReferenceLinks": Migration022,
 });
 
 const run = Migrator.make({});

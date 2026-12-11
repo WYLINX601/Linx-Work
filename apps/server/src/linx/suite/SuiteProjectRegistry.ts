@@ -1,4 +1,8 @@
-import { type LinxSuiteProjectRegistry, type LinxSuiteWorkScope } from "@t3tools/contracts";
+import {
+  type ProjectId,
+  type LinxSuiteProjectRegistry,
+  type LinxSuiteWorkScope,
+} from "@t3tools/contracts";
 
 export const reservedSuiteReferenceKeys = new Set([
   "$project",
@@ -15,6 +19,47 @@ type WorkFolder =
 const isBelow = (parent: string, child: string) => child.startsWith(parent + "/");
 const allowsReader = (readers: Readers, actor: string) =>
   readers === null || readers.includes(actor);
+
+const allowsScope = (readers: Readers, actor: string | undefined) =>
+  actor === undefined || allowsReader(readers, actor);
+
+export type SuiteWorkScope = { readonly parent?: WorkFolder; readonly folder?: WorkFolder };
+
+type ReferenceLinks = NonNullable<LinxSuiteProjectRegistry["referenceLinks"]>;
+export type SuiteOutboundReference = ReferenceLinks["outbound"][number];
+
+export function outgoingSuiteReference(
+  registry: LinxSuiteProjectRegistry | null,
+  alias: string,
+): SuiteOutboundReference | undefined {
+  return registry?.referenceLinks?.outbound.find(
+    (link) => link.alias.toLowerCase() === alias.toLowerCase(),
+  );
+}
+
+export function incomingSuiteReferenceGrant(
+  registry: LinxSuiteProjectRegistry,
+  sourceProjectId: ProjectId,
+  outgoing: SuiteOutboundReference,
+  actor?: string,
+) {
+  const incoming = registry.referenceLinks?.inbound.find(
+    (link) =>
+      link.sourceProjectId === sourceProjectId &&
+      link.alias === outgoing.alias &&
+      link.targetPath === outgoing.targetPath,
+  );
+  if (
+    incoming === undefined ||
+    outgoingSuiteReference(registry, incoming.targetPath) !== undefined
+  ) {
+    return null;
+  }
+  const scope = resolveSuiteScope(registry, incoming.targetScope, actor);
+  if (scope === null) return null;
+  const grant = suiteReferenceGrant(registry, scope, incoming.targetPath);
+  return grant === undefined ? null : { grant, scope: incoming.targetScope };
+}
 
 export function validSuiteProjectRegistry(registry: LinxSuiteProjectRegistry): boolean {
   const folders = [...registry.initiatives, ...registry.tasks];
@@ -49,15 +94,15 @@ export function validSuiteProjectRegistry(registry: LinxSuiteProjectRegistry): b
 export function resolveSuiteScope(
   registry: LinxSuiteProjectRegistry | null,
   scope: LinxSuiteWorkScope,
-  actor: string,
-): { readonly parent?: WorkFolder; readonly folder?: WorkFolder } | null {
-  if (registry !== null && !allowsReader(registry.readers, actor)) return null;
+  actor: string | undefined,
+): SuiteWorkScope | null {
+  if (registry !== null && !allowsScope(registry.readers, actor)) return null;
   if (scope.kind === "project") return {};
   if (registry === null) return null;
 
   const initiative = registry.initiatives.find((item) => item.initiativeId === scope.initiativeId);
   if (scope.kind === "initiative") {
-    return initiative !== undefined && allowsReader(initiative.readers, actor)
+    return initiative !== undefined && allowsScope(initiative.readers, actor)
       ? { folder: initiative }
       : null;
   }
@@ -66,9 +111,9 @@ export function resolveSuiteScope(
   if (
     task === undefined ||
     task.initiativeId !== scope.initiativeId ||
-    !allowsReader(task.readers, actor) ||
+    !allowsScope(task.readers, actor) ||
     (task.initiativeId !== undefined &&
-      (initiative === undefined || !allowsReader(initiative.readers, actor)))
+      (initiative === undefined || !allowsScope(initiative.readers, actor)))
   ) {
     return null;
   }
@@ -77,7 +122,7 @@ export function resolveSuiteScope(
 
 export function suiteReferenceGrant(
   registry: LinxSuiteProjectRegistry | null,
-  scope: NonNullable<ReturnType<typeof resolveSuiteScope>>,
+  scope: SuiteWorkScope,
   relativePath: string,
 ) {
   if (registry === null) {

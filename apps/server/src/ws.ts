@@ -37,6 +37,7 @@ import {
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthAccessWriteScope,
   type AuthEnvironmentScope,
   ProviderDriverKind,
@@ -4019,6 +4020,7 @@ export const layer = Layer.unwrap(
             actor: session.sessionId,
             canManageExperts: session.scopes.includes(AuthProvidersManageScope),
             canReadProjectFiles: session.scopes.includes(AuthFilesystemReadScope),
+            canWriteProjectFiles: session.scopes.includes(AuthFilesystemWriteScope),
             canManageSuiteProjectAccess: session.scopes.includes(AuthAccessWriteScope),
           }),
           Effect.provideService(

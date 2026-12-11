@@ -98,6 +98,7 @@ export interface ExpertMutationActor {
   readonly actor: string;
   readonly canManageExperts: boolean;
   readonly canReadProjectFiles?: boolean;
+  readonly canWriteProjectFiles?: boolean;
   readonly canManageSuiteProjectAccess?: boolean;
 }
 

@@ -210,6 +210,10 @@ import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import {
+  SuiteV2DelegationAuthority,
+  suiteV2TaskOutcome,
+} from "../linx/suite/SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
 import {
@@ -984,6 +988,12 @@ function delegatedCompletionWakeDetail(
   return taskIds
     .map((taskId) => {
       const task = tasks.find((candidate) => candidate.id === taskId);
+      if (
+        task?.childThreadId != null &&
+        suiteV2ThreadRole(task.childThreadId) === "delegated-child"
+      ) {
+        return `Delegated task ${taskId} in child thread ${task.childThreadId}. ${suiteV2TaskOutcome(task.status) ?? "Suite task reached a terminal state."}`;
+      }
       // A follow-up gets a fresh task id; the child thread links it to the task delegate_task returned.
       const thread = task?.childThreadId == null ? "" : ` in child thread ${task.childThreadId}`;
       const label = `Delegated task ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
@@ -10080,9 +10090,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = parentProjection.runs.find(
         (candidate) => candidate.id === command.parentRunId,
       );
+      const suitePermit = yield* SuiteV2DelegationAuthority;
       if (
         parentRun === undefined ||
-        !(isActiveRun(parentRun) || (yield* backgroundSubagentOutlivesRun(parentRun)))
+        !(
+          isActiveRun(parentRun) ||
+          (suitePermit === undefined && (yield* backgroundSubagentOutlivesRun(parentRun)))
+        ) ||
+        (suitePermit !== undefined &&
+          (parentProjection.thread.projectId !== suitePermit.projectId ||
+            parentProjection.thread.worktreePath !== null ||
+            command.parentNodeId !== parentRun.rootNodeId))
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -15556,7 +15574,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const now = yield* DateTime.now;
-      const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const result =
+        suiteV2ThreadRole(childThreadId) === "delegated-child"
+          ? { text: suiteV2TaskOutcome(terminalStatus), turnItemId: null }
+          : subagentResultForRun(childProjection, { ...childRun, status: outcome });
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -16575,16 +16596,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return yield* suiteRefusal();
     }
-    if (suiteV2ThreadRole(threadId) !== undefined) {
+    const suiteV2Role = suiteV2ThreadRole(threadId);
+    if (
+      command.type === "delegated_task.request" &&
+      (suiteV2Role !== undefined ||
+        command.commandId.startsWith(IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX))
+    ) {
+      const authority = yield* SuiteV2DelegationAuthority;
+      if (
+        suiteV2Role !== "coordinator-root" ||
+        !command.commandId.startsWith(IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX) ||
+        authority?.commandId !== command.commandId ||
+        authority.parentThreadId !== command.parentThreadId ||
+        authority.parentRunId !== command.parentRunId ||
+        authority.childThreadId !==
+          idAllocator.derive.delegatedTaskThread({ commandId: command.commandId }) ||
+        !modelSelectionsEqual(authority.modelSelection, command.modelSelection) ||
+        command.runtimeMode !== "approval-required" ||
+        command.workspaceStrategy?.type !== "root" ||
+        command.completionWake !== "always"
+      ) {
+        return yield* suiteRefusal();
+      }
+    }
+    if (suiteV2Role !== undefined) {
       if (command.type === "thread.create") {
         const authority = yield* SuiteV2LaunchAuthority;
-        if (authority?.threadId !== threadId || authority.commandId !== command.commandId) {
+        if (
+          suiteV2Role === "delegated-child" ||
+          authority?.threadId !== threadId ||
+          authority.commandId !== command.commandId
+        ) {
           return yield* suiteRefusal();
         }
       }
       if (
         command.type === "provider.switch" ||
-        command.type === "delegated_task.request" ||
+        (suiteV2Role === "delegated-child" &&
+          (command.type === "message.dispatch" || command.type === "thread.model-selection.set")) ||
         command.type === "thread.guest-share.open" ||
         command.type === "thread.fork" ||
         command.type === "thread.merge_back" ||

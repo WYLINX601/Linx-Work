@@ -107,6 +107,9 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesSetProjectRegistry]: AuthAccessWriteScope,
   [WS_METHODS.linxSuitesOpenContext]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesOpenMember]: AuthOrchestrationOperateScope,
+  [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthFilesystemReadScope,
+  [WS_METHODS.linxSuitesGetProjectIndex]: AuthFilesystemReadScope,
+  [WS_METHODS.linxSuitesPublishArtifact]: AuthFilesystemWriteScope,
   [WS_METHODS.linxThreadsLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxThreadsGetBinding]: AuthOrchestrationReadScope,
   [WS_METHODS.linxWorkspaceImportAttachment]: AuthFilesystemWriteScope,
@@ -359,6 +362,12 @@ const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
+  if (method === WS_METHODS.linxSuitesConfirmDecisionOwner) {
+    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope];
+  }
+  if (method === WS_METHODS.linxSuitesPublishArtifact) {
+    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
+  }
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }

@@ -11,6 +11,9 @@ import {
   type LinxOpenSuiteContextResult,
   type LinxSetSuiteProjectRegistryInput,
   type LinxSuiteProjectRegistryRecord,
+  type LinxSuiteDecisionTarget,
+  type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -18,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import { WorkspaceFileSystem } from "../../workspace/WorkspaceFileSystem.ts";
@@ -27,9 +31,12 @@ import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import {
   canReadSuiteReference,
+  incomingSuiteReferenceGrant,
+  outgoingSuiteReference,
   resolveSuiteScope,
   suiteReferenceGrant,
   validSuiteProjectRegistry,
+  type SuiteOutboundReference,
 } from "./SuiteProjectRegistry.ts";
 import { fingerprintSuiteV2, SuiteV2SnapshotContent } from "./SuiteV2Fingerprint.ts";
 
@@ -37,6 +44,7 @@ export interface SuiteContextActor {
   readonly environmentId: string;
   readonly actor: string;
   readonly canReadProjectFiles: boolean;
+  readonly canWriteProjectFiles?: boolean;
   readonly canManageSuiteProjectAccess?: boolean;
 }
 
@@ -62,8 +70,12 @@ interface ReferenceRow {
   readonly resource_path: string | null;
   readonly sha256: string | null;
   readonly available: 0 | 1;
+  readonly link_source_json: string | null;
 }
 
+const decodePublishedReaders = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.NullOr(Schema.Array(Schema.String))),
+);
 const isSafeReferencePath = Schema.is(LinxSuiteProjectRelativePath);
 const decodeRegistry = Schema.decodeUnknownOption(Schema.fromJsonString(LinxSuiteProjectRegistry), {
   onExcessProperty: "error",
@@ -98,6 +110,18 @@ export interface ResolvedSuiteContext {
   readonly contextRevision: number;
 }
 
+export interface SuiteReferenceRun {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+}
+
+export interface SuiteReferenceRead {
+  readonly refId: string;
+  readonly version: string;
+  readonly sha256: string;
+  readonly content: string;
+}
+
 export class SuiteContextService extends Context.Service<
   SuiteContextService,
   {
@@ -109,6 +133,19 @@ export class SuiteContextService extends Context.Service<
       input: LinxSetSuiteProjectRegistryInput,
       actor: SuiteContextActor | undefined,
     ) => Effect.Effect<LinxSuiteProjectRegistryRecord, LinxFailure>;
+    readonly canReview: (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+    ) => Effect.Effect<boolean, LinxFailure>;
+    readonly canPublish: (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+    ) => Effect.Effect<boolean, LinxFailure>;
+    readonly isDecisionOwner: (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+      target: LinxSuiteDecisionTarget,
+    ) => Effect.Effect<boolean, LinxFailure>;
     readonly open: (
       input: LinxOpenSuiteContextInput,
       actor: SuiteContextActor | undefined,
@@ -126,15 +163,45 @@ export class SuiteContextService extends Context.Service<
       ReadonlyArray<{ readonly name: string; readonly versionPolicy: "pinAtOpen" | "follow" }>,
       LinxFailure
     >;
+    readonly listRunReferences: (
+      context: ResolvedSuiteContext,
+      memberKey: string,
+      actor: SuiteContextActor,
+      run: SuiteReferenceRun,
+    ) => Effect.Effect<
+      ReadonlyArray<{
+        readonly refId: string;
+        readonly versionPolicy: "pinAtOpen" | "follow";
+        readonly version: string | null;
+      }>,
+      LinxFailure
+    >;
     readonly readSeatReference: (
       context: ResolvedSuiteContext,
       memberKey: string,
       actor: SuiteContextActor,
-      name: string,
-    ) => Effect.Effect<
-      { readonly name: string; readonly sha256: string; readonly content: string },
-      LinxFailure
-    >;
+      run: SuiteReferenceRun,
+      refId: string,
+      version?: string,
+    ) => Effect.Effect<SuiteReferenceRead, LinxFailure>;
+    readonly canReadDecisionDocument: (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+      documentPath: string,
+      memberKey?: string,
+    ) => Effect.Effect<boolean, LinxFailure>;
+    readonly assertRunReferencesAuthorized: (
+      context: ResolvedSuiteContext,
+      memberKey: string,
+      actor: SuiteContextActor,
+      run: SuiteReferenceRun,
+    ) => Effect.Effect<void, LinxFailure>;
+    readonly assertDelegatedReferencesAvailable: (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+      childThreadId: ThreadId,
+      memberKey: string,
+    ) => Effect.Effect<void, LinxFailure>;
     readonly assertRequiredReferencesAvailable: (
       context: ResolvedSuiteContext,
       memberKey: string,
@@ -150,6 +217,7 @@ export const layer = Layer.effect(
     const suite = yield* SuiteV2Service;
     const projects = yield* ProjectStoreV2;
     const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const workspace = yield* WorkspaceFileSystem;
     const resources = yield* LinxResourceStore;
 
@@ -285,9 +353,53 @@ export const layer = Layer.effect(
       return current;
     });
 
+    const canReview = Effect.fn("SuiteContext.canReview")(function* (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+    ) {
+      const { configuration } = yield* resolveContextWork(context, actor);
+      return (
+        actor.canReadProjectFiles &&
+        (configuration?.collaboration?.reviewers.includes(actor.actor) ?? false)
+      );
+    });
+
+    const canPublish = Effect.fn("SuiteContext.canPublish")(function* (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+    ) {
+      const { configuration } = yield* resolveContextWork(context, actor);
+      return (
+        actor.canWriteProjectFiles === true &&
+        (configuration?.collaboration?.writers.includes(actor.actor) ?? false)
+      );
+    });
+
+    const isDecisionOwner = Effect.fn("SuiteContext.isDecisionOwner")(function* (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+      target: LinxSuiteDecisionTarget,
+    ) {
+      const { configuration, work } = yield* resolveContextWork(context, actor);
+      const document = suiteReferenceGrant(configuration, work, target.documentPath);
+      return (
+        actor.canReadProjectFiles &&
+        document !== undefined &&
+        outgoingSuiteReference(configuration, target.documentPath) === undefined &&
+        canReadSuiteReference(document, actor.actor) &&
+        (configuration?.collaboration?.decisionOwners.some(
+          (owner) =>
+            owner.actor === actor.actor &&
+            owner.documentPath === target.documentPath &&
+            owner.factScope === target.factScope,
+        ) ??
+          false)
+      );
+    });
+
     const references = (id: string) =>
       sql<ReferenceRow>`
-    SELECT selector_key, relative_path, version_policy, required_for_json, resource_path, sha256, available
+    SELECT selector_key, relative_path, version_policy, required_for_json, resource_path, sha256, available, link_source_json
     FROM suite_context_references WHERE suite_context_id = ${id} ORDER BY selector_key
   `.pipe(Effect.mapError(() => storageFailure));
 
@@ -354,21 +466,117 @@ export const layer = Layer.effect(
       return context;
     });
 
+    const canonicalLinkPath = Effect.fn("SuiteContext.canonicalLinkPath")(function* (
+      cwd: string,
+      relativePath: string,
+    ) {
+      if (!isSafeReferencePath(relativePath)) return false;
+      const absolute = path.join(cwd, ...relativePath.split("/"));
+      const actual = yield* fs.realPath(absolute).pipe(Effect.option);
+      return Option.isSome(actual) && actual.value === absolute;
+    });
+
+    const within = (root: string, candidate: string) => {
+      const relative = path.relative(root, candidate);
+      return (
+        relative === "" ||
+        (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep))
+      );
+    };
+
+    const resolveLinkedSource = Effect.fn("SuiteContext.resolveLinkedSource")(function* (
+      sourceProjectId: ProjectId,
+      sourceRoot: string,
+      environmentId: string,
+      outgoing: SuiteOutboundReference,
+      actor?: string,
+    ) {
+      if (outgoing.targetProjectId === sourceProjectId) return null;
+      const target = yield* Effect.all([
+        projectRoot(outgoing.targetProjectId),
+        readRegistry(environmentId, outgoing.targetProjectId),
+      ]).pipe(Effect.option);
+      if (Option.isNone(target)) return null;
+      const [cwd, registry] = target.value;
+      if (
+        registry === null ||
+        registry.cwd !== cwd ||
+        within(sourceRoot, cwd) ||
+        within(cwd, sourceRoot)
+      ) {
+        return null;
+      }
+      const permission = incomingSuiteReferenceGrant(
+        registry.configuration,
+        sourceProjectId,
+        outgoing,
+        actor,
+      );
+      if (permission === null) return null;
+      return {
+        cwd,
+        relativePath: outgoing.targetPath,
+        grant: permission.grant,
+        binding: canonicalExpertV2Json({
+          projectId: outgoing.targetProjectId,
+          root: cwd,
+          path: outgoing.targetPath,
+          scope: permission.scope,
+        }),
+      };
+    });
+
+    const resolveReadableTarget = Effect.fn("SuiteContext.resolveReadableTarget")(function* (
+      resolved: Effect.Success<ReturnType<typeof resolveContextWork>>,
+      context: ResolvedSuiteContext,
+      entry: ReferenceRow,
+      actor: SuiteContextActor,
+      memberKey?: string,
+    ) {
+      if (!actor.canReadProjectFiles) return null;
+      const seat =
+        memberKey === undefined ? undefined : { suiteId: context.snapshot.suiteId, memberKey };
+      const grant = suiteReferenceGrant(resolved.configuration, resolved.work, entry.relative_path);
+      if (grant === undefined || !canReadSuiteReference(grant, actor.actor, seat)) return null;
+
+      const outgoing = outgoingSuiteReference(resolved.configuration, entry.relative_path);
+      if (entry.link_source_json === null) {
+        return outgoing === undefined
+          ? { cwd: resolved.cwd, relativePath: entry.relative_path }
+          : null;
+      }
+      if (outgoing?.alias !== entry.relative_path) return null;
+      const target = yield* resolveLinkedSource(
+        context.projectId,
+        resolved.cwd,
+        context.environmentId,
+        outgoing,
+        actor.actor,
+      );
+      if (
+        target === null ||
+        target.binding !== entry.link_source_json ||
+        !canReadSuiteReference(target.grant, actor.actor, seat) ||
+        !(yield* canonicalLinkPath(target.cwd, target.relativePath))
+      )
+        return null;
+      return target;
+    });
+
     const visibleCatalog = Effect.fn("SuiteContext.visibleCatalog")(function* (
       context: ResolvedSuiteContext,
       actor: SuiteContextActor,
     ) {
-      const { cwd, configuration, work } = yield* resolveContextWork(context, actor);
+      const resolved = yield* resolveContextWork(context, actor);
       const entries = actor.canReadProjectFiles ? yield* references(context.suiteContextId) : [];
-      const visible = yield* Effect.filter(entries, (entry) => {
-        const grant = suiteReferenceGrant(configuration, work, entry.relative_path);
-        if (grant === undefined || !canReadSuiteReference(grant, actor.actor))
-          return Effect.succeed(false);
-        if (entry.version_policy === "pinAtOpen") return Effect.succeed(entry.available === 1);
-        return readProjectReference(cwd, entry.relative_path).pipe(
-          Effect.map((bytes) => bytes !== null),
-        );
-      });
+      const visible = yield* Effect.filter(entries, (entry) =>
+        Effect.gen(function* () {
+          const target = yield* resolveReadableTarget(resolved, context, entry, actor);
+          if (target === null) return false;
+          if (entry.version_policy === "pinAtOpen") return entry.available === 1;
+          return (yield* readProjectReference(target.cwd, target.relativePath)) !== null;
+        }),
+      );
       return {
         suiteContextId: context.suiteContextId,
         suiteSnapshotId: context.suiteSnapshotId,
@@ -482,16 +690,30 @@ export const layer = Layer.effect(
       const directory = yield* Effect.forEach([...builtins, ...selectors], (entry) =>
         Effect.gen(function* () {
           // A caller's own grant does not determine which approved entries get pinned.
-          const grant = suiteReferenceGrant(configuration, work, entry.relativePath);
+          const sourceGrant = suiteReferenceGrant(configuration, work, entry.relativePath);
+          const outgoing = outgoingSuiteReference(configuration, entry.relativePath);
+          const linked =
+            outgoing?.alias === entry.relativePath && sourceGrant !== undefined
+              ? yield* resolveLinkedSource(input.projectId, cwd, actor.environmentId, outgoing)
+              : null;
+          const target =
+            outgoing === undefined ? { cwd, relativePath: entry.relativePath } : linked;
           const bytes =
-            grant === undefined ? null : yield* readProjectReference(cwd, entry.relativePath);
+            sourceGrant === undefined || target === null
+              ? null
+              : yield* readProjectReference(target.cwd, target.relativePath);
           const pin =
             bytes !== null && entry.versionPolicy === "pinAtOpen"
               ? yield* resources
                   .put({ kind: "suite-context-references", bytes })
                   .pipe(Effect.mapError(() => storageFailure))
               : null;
-          return { entry, available: bytes !== null, pin };
+          return {
+            entry,
+            available: bytes !== null,
+            pin,
+            linkSource: outgoing === undefined ? null : (linked?.binding ?? "null"),
+          };
         }),
       );
 
@@ -550,11 +772,11 @@ export const layer = Layer.effect(
         VALUES (${id}, ${actor.environmentId}, ${input.projectId}, ${actor.actor}, ${fixed.suiteSnapshotId},
           ${canonicalExpertV2Json(input.scope)}, ${scopeRoot}, ${cwd}, ${input.modelSelection === undefined ? null : canonicalExpertV2Json(input.modelSelection)}, ${now})
       `;
-            for (const { entry, available, pin } of directory) {
+            for (const { entry, available, pin, linkSource } of directory) {
               yield* sql`
-          INSERT INTO suite_context_references (suite_context_id, selector_key, relative_path, version_policy, required_for_json, resource_path, sha256, available)
+          INSERT INTO suite_context_references (suite_context_id, selector_key, relative_path, version_policy, required_for_json, resource_path, sha256, available, link_source_json)
           VALUES (${id}, ${entry.key}, ${entry.relativePath}, ${entry.versionPolicy},
-            ${canonicalExpertV2Json(entry.requiredFor)}, ${pin?.relativePath ?? null}, ${pin?.sha256 ?? null}, ${available ? 1 : 0})
+            ${canonicalExpertV2Json(entry.requiredFor)}, ${pin?.relativePath ?? null}, ${pin?.sha256 ?? null}, ${available ? 1 : 0}, ${linkSource})
         `;
             }
             yield* sql`
@@ -571,20 +793,59 @@ export const layer = Layer.effect(
 
     const denied = failure("dependency_missing", "A required Suite reference is unavailable.");
 
-    const canReadEntry = (
-      resolved: Effect.Success<ReturnType<typeof resolveContextWork>>,
+    const canReadDecisionDocument = Effect.fn("SuiteContext.canReadDecisionDocument")(function* (
       context: ResolvedSuiteContext,
-      entry: ReferenceRow,
       actor: SuiteContextActor,
-      memberKey: string,
-    ) => {
-      const grant = suiteReferenceGrant(resolved.configuration, resolved.work, entry.relative_path);
+      documentPath: string,
+      memberKey?: string,
+    ) {
+      const { configuration, work } = yield* resolveContextWork(context, actor);
+      const grant = suiteReferenceGrant(configuration, work, documentPath);
+      const seat =
+        memberKey === undefined ? undefined : { suiteId: context.snapshot.suiteId, memberKey };
       return (
         actor.canReadProjectFiles &&
         grant !== undefined &&
-        canReadSuiteReference(grant, actor.actor, { suiteId: context.snapshot.suiteId, memberKey })
+        outgoingSuiteReference(configuration, documentPath) === undefined &&
+        canReadSuiteReference(grant, actor.actor, seat)
       );
-    };
+    });
+
+    const publishedHead = Effect.fn("SuiteContext.publishedHead")(function* (
+      context: ResolvedSuiteContext,
+      refId: string,
+      actor: SuiteContextActor,
+      memberKey?: string,
+    ) {
+      const [row] = yield* sql<{
+        version: number;
+        sha256: string;
+        resource_path: string;
+        readers_json: string;
+        confirmation_id: string | null;
+        document_path: string | null;
+      }>`
+        SELECT version.version, version.sha256, version.resource_path, version.readers_json, version.confirmation_id, owner.document_path
+        FROM suite_artifact_versions AS version
+        LEFT JOIN suite_decision_confirmations AS owner ON owner.confirmation_id = version.confirmation_id
+        WHERE version.suite_context_id = ${context.suiteContextId} AND version.ref_id = ${refId}
+        ORDER BY version.version DESC LIMIT 1
+      `.pipe(Effect.mapError(() => storageFailure));
+      if (!actor.canReadProjectFiles || row === undefined) return null;
+      const readers = decodePublishedReaders(row.readers_json);
+      if (
+        Option.isNone(readers) ||
+        (readers.value !== null && !readers.value.includes(actor.actor))
+      )
+        return null;
+      if (
+        row.confirmation_id !== null &&
+        (row.document_path === null ||
+          !(yield* canReadDecisionDocument(context, actor, row.document_path, memberKey)))
+      )
+        return null;
+      return row;
+    });
 
     const readGrantedReference = Effect.fn("SuiteContext.readGrantedReference")(function* (
       resolved: Effect.Success<ReturnType<typeof resolveContextWork>>,
@@ -593,9 +854,16 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       memberKey: string,
     ) {
-      if (!canReadEntry(resolved, context, entry, actor, memberKey)) return null;
+      if (entry.relative_path === "") {
+        const head = yield* publishedHead(context, entry.selector_key, actor, memberKey);
+        if (head === null) return null;
+        const bytes = yield* resources.read(head.resource_path).pipe(Effect.option);
+        return Option.isSome(bytes) && hash(bytes.value) === head.sha256 ? bytes.value : null;
+      }
+      const target = yield* resolveReadableTarget(resolved, context, entry, actor, memberKey);
+      if (target === null) return null;
       if (entry.version_policy === "follow") {
-        return yield* readProjectReference(resolved.cwd, entry.relative_path);
+        return yield* readProjectReference(target.cwd, target.relativePath);
       }
       if (entry.available !== 1 || entry.resource_path === null || entry.sha256 === null)
         return null;
@@ -610,38 +878,234 @@ export const layer = Layer.effect(
     ) {
       const resolved = yield* resolveContextWork(context, actor);
       const entries = yield* references(context.suiteContextId);
-      const visible = yield* Effect.filter(entries, (entry) => {
-        if (!canReadEntry(resolved, context, entry, actor, memberKey)) return Effect.succeed(false);
-        if (entry.version_policy === "pinAtOpen") return Effect.succeed(entry.available === 1);
-        return readProjectReference(resolved.cwd, entry.relative_path).pipe(
-          Effect.map((bytes) => bytes !== null),
-        );
-      });
+      const visible = yield* Effect.filter(entries, (entry) =>
+        Effect.gen(function* () {
+          if (entry.relative_path === "") {
+            return (yield* publishedHead(context, entry.selector_key, actor, memberKey)) !== null;
+          }
+          const target = yield* resolveReadableTarget(resolved, context, entry, actor, memberKey);
+          if (target === null) return false;
+          if (entry.version_policy === "pinAtOpen") return entry.available === 1;
+          return (yield* readProjectReference(target.cwd, target.relativePath)) !== null;
+        }),
+      );
       return visible.map((entry) => ({
         name: entry.selector_key,
         versionPolicy: entry.version_policy,
       }));
     });
 
+    const missingReference = failure("not_found", "The Suite reference is unavailable.");
+
+    const assertRunReceipt = Effect.fn("SuiteContext.assertRunReceipt")(function* (
+      context: ResolvedSuiteContext,
+      run: SuiteReferenceRun,
+    ) {
+      const [receipt] = yield* sql`
+        SELECT 1 FROM suite_v2_run_receipts
+        WHERE environment_id = ${context.environmentId} AND run_id = ${run.runId}
+          AND thread_id = ${run.threadId}
+      `.pipe(Effect.mapError(() => storageFailure));
+      if (receipt === undefined) return yield* Effect.fail(missingReference);
+    });
+
+    const runReads = (context: ResolvedSuiteContext, run: SuiteReferenceRun) =>
+      sql<{
+        ref_id: string;
+        version: string;
+        sha256: string;
+        resource_path: string;
+      }>`
+        SELECT ref_id, version, sha256, resource_path FROM suite_v2_reference_reads
+        WHERE environment_id = ${context.environmentId} AND suite_context_id = ${context.suiteContextId}
+          AND run_id = ${run.runId}
+      `.pipe(Effect.mapError(() => storageFailure));
+
+    const assertRunReferencesAuthorized = Effect.fn("SuiteContext.assertRunReferencesAuthorized")(
+      function* (
+        context: ResolvedSuiteContext,
+        memberKey: string,
+        actor: SuiteContextActor,
+        run: SuiteReferenceRun,
+      ) {
+        yield* assertRunReceipt(context, run);
+        const resolved = yield* resolveContextWork(context, actor);
+        const directory = new Map(
+          (yield* references(context.suiteContextId)).map((entry) => [entry.selector_key, entry]),
+        );
+        for (const receipt of yield* runReads(context, run)) {
+          const entry = directory.get(receipt.ref_id);
+          if (entry === undefined) return yield* Effect.fail(denied);
+          const allowed =
+            entry.relative_path === ""
+              ? (yield* publishedHead(context, entry.selector_key, actor, memberKey)) !== null
+              : (yield* resolveReadableTarget(resolved, context, entry, actor, memberKey)) !== null;
+          if (!allowed) return yield* Effect.fail(denied);
+        }
+      },
+    );
+
+    const delegatedReferences = (context: ResolvedSuiteContext, threadId: ThreadId) =>
+      sql<{ ref_id: string; version: string; sha256: string; resource_path: string }>`
+        SELECT ref_id, version, sha256, resource_path FROM suite_v2_delegated_refs
+        WHERE child_thread_id = ${threadId} AND suite_context_id = ${context.suiteContextId}
+      `.pipe(Effect.mapError(() => storageFailure));
+
+    const assertDelegatedReferencesAvailable = Effect.fn(
+      "SuiteContext.assertDelegatedReferencesAvailable",
+    )(function* (
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+      childThreadId: ThreadId,
+      memberKey: string,
+    ) {
+      yield* resolveContextWork(context, actor);
+      for (const reference of yield* delegatedReferences(context, childThreadId)) {
+        const head = yield* publishedHead(context, reference.ref_id, actor, memberKey);
+        if (head === null) return yield* Effect.fail(denied);
+        const bytes = yield* resources.read(reference.resource_path).pipe(Effect.option);
+        if (Option.isNone(bytes) || hash(bytes.value) !== reference.sha256) {
+          return yield* Effect.fail(denied);
+        }
+      }
+    });
+
+    const listRunReferences = Effect.fn("SuiteContext.listRunReferences")(function* (
+      context: ResolvedSuiteContext,
+      memberKey: string,
+      actor: SuiteContextActor,
+      run: SuiteReferenceRun,
+    ) {
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* assertRunReceipt(context, run);
+            const resolved = yield* resolveContextWork(context, actor);
+            const readVersions = new Map(
+              (yield* runReads(context, run)).map((receipt) => [receipt.ref_id, receipt.version]),
+            );
+            const delegatedVersions = new Map(
+              (yield* delegatedReferences(context, run.threadId)).map((row) => [
+                row.ref_id,
+                row.version,
+              ]),
+            );
+            const result = [];
+            for (const entry of yield* references(context.suiteContextId)) {
+              if (entry.relative_path === "") {
+                const head = yield* publishedHead(context, entry.selector_key, actor, memberKey);
+                if (head !== null)
+                  result.push({
+                    refId: entry.selector_key,
+                    versionPolicy: entry.version_policy,
+                    version:
+                      readVersions.get(entry.selector_key) ??
+                      delegatedVersions.get(entry.selector_key) ??
+                      String(head.version),
+                  });
+                continue;
+              }
+              const target = yield* resolveReadableTarget(
+                resolved,
+                context,
+                entry,
+                actor,
+                memberKey,
+              );
+              if (target === null) continue;
+              const version =
+                readVersions.get(entry.selector_key) ??
+                (entry.version_policy === "pinAtOpen" && entry.available === 1
+                  ? entry.sha256
+                  : null);
+              if (
+                version === null &&
+                (entry.version_policy !== "follow" ||
+                  (yield* readProjectReference(target.cwd, target.relativePath)) === null)
+              )
+                continue;
+              result.push({
+                refId: entry.selector_key,
+                versionPolicy: entry.version_policy,
+                version,
+              });
+            }
+            return result;
+          }),
+        )
+        .pipe(Effect.mapError((error) => ("code" in error ? error : storageFailure)));
+    });
+
     const readSeatReference = Effect.fn("SuiteContext.readSeatReference")(function* (
       context: ResolvedSuiteContext,
       memberKey: string,
       actor: SuiteContextActor,
-      name: string,
+      run: SuiteReferenceRun,
+      refId: string,
+      version?: string,
     ) {
-      const resolved = yield* resolveContextWork(context, actor);
-      const entry = (yield* references(context.suiteContextId)).find(
-        (item) => item.selector_key === name,
-      );
-      const missing = failure("not_found", "The Suite reference is unavailable.");
-      if (entry === undefined) return yield* Effect.fail(missing);
-      const bytes = yield* readGrantedReference(resolved, context, entry, actor, memberKey);
-      if (bytes === null) return yield* Effect.fail(missing);
-      const content = yield* Effect.try({
-        try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-        catch: () => missing,
-      });
-      return { name, sha256: hash(bytes), content };
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* assertRunReceipt(context, run);
+            const resolved = yield* resolveContextWork(context, actor);
+            const entry = (yield* references(context.suiteContextId)).find(
+              (item) => item.selector_key === refId,
+            );
+            if (entry === undefined) return yield* Effect.fail(missingReference);
+            const head =
+              entry.relative_path === ""
+                ? yield* publishedHead(context, refId, actor, memberKey)
+                : null;
+            const allowed =
+              entry.relative_path === ""
+                ? head !== null
+                : (yield* resolveReadableTarget(resolved, context, entry, actor, memberKey)) !==
+                  null;
+            if (!allowed) return yield* Effect.fail(missingReference);
+            const stored = (yield* runReads(context, run)).find(
+              (receipt) => receipt.ref_id === refId,
+            );
+            const delegated = (yield* delegatedReferences(context, run.threadId)).find(
+              (row) => row.ref_id === refId,
+            );
+            const chosen = stored ?? delegated;
+            const bytes =
+              chosen === undefined
+                ? yield* readGrantedReference(resolved, context, entry, actor, memberKey)
+                : yield* resources
+                    .read(chosen.resource_path)
+                    .pipe(Effect.orElseSucceed(() => null));
+            if (bytes === null) return yield* Effect.fail(missingReference);
+            const sha256 = hash(bytes);
+            const resolvedVersion =
+              chosen?.version ?? (head === null ? sha256 : String(head.version));
+            if (
+              (chosen?.sha256 ?? head?.sha256 ?? sha256) !== sha256 ||
+              (version !== undefined && version !== resolvedVersion)
+            )
+              return yield* Effect.fail(missingReference);
+
+            const content = yield* Effect.try({
+              try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+              catch: () => missingReference,
+            });
+            if (stored === undefined) {
+              const pin = yield* resources
+                .put({ kind: "suite-context-references", bytes })
+                .pipe(Effect.mapError(() => storageFailure));
+              const now = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+            INSERT INTO suite_v2_reference_reads
+              (environment_id, run_id, suite_context_id, ref_id, version, sha256, resource_path, read_at)
+            VALUES (${context.environmentId}, ${run.runId}, ${context.suiteContextId},
+              ${refId}, ${resolvedVersion}, ${sha256}, ${pin.relativePath}, ${now})
+          `;
+            }
+            return { refId, version: resolvedVersion, sha256, content };
+          }),
+        )
+        .pipe(Effect.mapError((error) => ("code" in error ? error : storageFailure)));
     });
 
     const assertRequiredReferencesAvailable = Effect.fn(
@@ -672,12 +1136,19 @@ export const layer = Layer.effect(
     return SuiteContextService.of({
       getProjectRegistry,
       setProjectRegistry,
+      canReview,
+      canPublish,
+      isDecisionOwner,
       open,
       read,
       authorizeOpenMember,
       listSeatReferences,
+      listRunReferences,
       readSeatReference,
       assertRequiredReferencesAvailable,
+      assertDelegatedReferencesAvailable,
+      canReadDecisionDocument,
+      assertRunReferencesAuthorized,
     });
   }),
 );

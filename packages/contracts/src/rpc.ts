@@ -81,6 +81,11 @@ import {
   LinxSuiteProjectRegistryRecord,
   LinxOpenSuiteContextResult,
   LinxOpenSuiteMemberInput,
+  LinxConfirmSuiteDecisionInput,
+  LinxSuiteDecisionConfirmation,
+  LinxPublishSuiteArtifactInput,
+  LinxSuiteArtifact,
+  LinxSuiteProjectIndex,
   LinxOpenSuiteMemberResult,
   LinxPublishSuiteV2Input,
   LinxSuiteV2Revision,
@@ -840,6 +845,9 @@ export const WS_METHODS = {
   linxSuitesSetProjectRegistry: "linx.suites.setProjectRegistry",
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
+  linxSuitesConfirmDecisionOwner: "linx.suites.confirmDecisionOwner",
+  linxSuitesGetProjectIndex: "linx.suites.getProjectIndex",
+  linxSuitesPublishArtifact: "linx.suites.publishArtifact",
   linxThreadsLaunch: "linx.threads.launch",
   linxThreadsGetBinding: "linx.threads.getBinding",
   linxWorkspaceImportAttachment: "linx.workspace.importAttachment",
@@ -2765,6 +2773,21 @@ export const LinxWsRpcGroup = RpcGroup.make(
   Rpc.make(WS_METHODS.linxSuitesOpenContext, {
     payload: LinxOpenSuiteContextInput,
     success: LinxOpenSuiteContextResult,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesConfirmDecisionOwner, {
+    payload: LinxConfirmSuiteDecisionInput,
+    success: LinxSuiteDecisionConfirmation,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesGetProjectIndex, {
+    payload: { projectId: ProjectId },
+    success: LinxSuiteProjectIndex,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesPublishArtifact, {
+    payload: LinxPublishSuiteArtifactInput,
+    success: LinxSuiteArtifact,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesOpenMember, {

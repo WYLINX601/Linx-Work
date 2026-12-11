@@ -333,9 +333,13 @@ export const layer = Layer.effect(
         member_key: string;
         actor: string;
         environment_id: string;
+        parent_thread_id: string | null;
       }>`
-      SELECT suite_context_id, member_key, actor, environment_id
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id
       FROM suite_frontstage_slots WHERE thread_id = ${threadId}
+      UNION ALL
+      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id
+      FROM suite_v2_delegations WHERE child_thread_id = ${threadId} AND state <> 'failed'
     `.pipe(Effect.mapError(() => storage));
       if (
         slot === undefined ||
@@ -360,6 +364,7 @@ export const layer = Layer.effect(
         binding.suiteSnapshotId !== context.suiteSnapshotId ||
         binding.suiteContextId !== context.suiteContextId ||
         binding.memberKey !== slot.member_key ||
+        binding.parentThreadId !== slot.parent_thread_id ||
         binding.projectId !== context.projectId
       ) {
         return yield* Effect.fail(missing);
@@ -373,7 +378,12 @@ export const layer = Layer.effect(
         suiteContextId: context.suiteContextId,
         suiteSnapshotId: context.suiteSnapshotId,
         memberKey: seat.memberKey,
-        entryKind: seat.roleType === "coordinator" ? "coordinator-root" : "direct-member-root",
+        entryKind:
+          slot.parent_thread_id !== null
+            ? "delegated-child"
+            : seat.roleType === "coordinator"
+              ? "coordinator-root"
+              : "direct-member-root",
       } satisfies NonNullable<LinxThreadBinding["suite"]>;
     });
     return SuiteMemberService.of({ open, getBinding });

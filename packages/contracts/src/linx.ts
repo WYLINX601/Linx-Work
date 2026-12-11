@@ -726,6 +726,57 @@ export const LinxSuiteProjectRegistry = Schema.Struct({
       ...suiteWorkFolder,
     }),
   ).check(uniqueBy((item) => item.taskId, "Task IDs must be unique.")),
+  collaboration: Schema.optionalKey(
+    Schema.Struct({
+      reviewers: Schema.Array(LinxExpertV2Identifier).check(
+        uniqueBy((actor: string) => actor, "Reviewer identities must be unique."),
+      ),
+      writers: Schema.Array(LinxExpertV2Identifier).check(
+        uniqueBy((actor: string) => actor, "Writer identities must be unique."),
+      ),
+      decisionOwners: Schema.Array(
+        Schema.Struct({
+          documentPath: LinxSuiteProjectRelativePath,
+          factScope: LinxExpertV2Identifier,
+          actor: LinxExpertV2Identifier,
+        }),
+      ).check(
+        uniqueBy(
+          ({ documentPath, factScope }) => JSON.stringify([documentPath, factScope]),
+          "Decision ownership must be unambiguous.",
+        ),
+      ),
+    }),
+  ),
+  referenceLinks: Schema.optionalKey(
+    Schema.Struct({
+      outbound: Schema.Array(
+        Schema.Struct({
+          alias: LinxSuiteProjectRelativePath,
+          targetProjectId: ProjectId,
+          targetPath: LinxSuiteProjectRelativePath,
+        }),
+      ).check(uniqueBy((item) => item.alias.toLowerCase(), "Reference aliases must be unique.")),
+      inbound: Schema.Array(
+        Schema.Struct({
+          sourceProjectId: ProjectId,
+          alias: LinxSuiteProjectRelativePath,
+          targetPath: LinxSuiteProjectRelativePath,
+          targetScope: LinxSuiteWorkScope,
+        }),
+      ).check(
+        uniqueBy(
+          (item) =>
+            JSON.stringify([
+              item.sourceProjectId,
+              item.alias.toLowerCase(),
+              item.targetPath.toLowerCase(),
+            ]),
+          "Inbound reference links must be unambiguous.",
+        ),
+      ),
+    }),
+  ),
   references: Schema.Array(
     Schema.Struct({
       relativePath: LinxSuiteProjectRelativePath,
@@ -782,6 +833,64 @@ export const LinxOpenSuiteContextResult = Schema.Struct({
   ),
 });
 export type LinxOpenSuiteContextResult = typeof LinxOpenSuiteContextResult.Type;
+
+export const LinxSuiteDecisionTarget = Schema.Struct({
+  documentPath: LinxSuiteProjectRelativePath,
+  factScope: LinxExpertV2Identifier,
+});
+export type LinxSuiteDecisionTarget = typeof LinxSuiteDecisionTarget.Type;
+
+export const LinxConfirmSuiteDecisionInput = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  draftId: LinxExpertV2Identifier,
+  target: LinxSuiteDecisionTarget,
+  clientRequestId: LinxExpertV2Identifier,
+});
+export type LinxConfirmSuiteDecisionInput = typeof LinxConfirmSuiteDecisionInput.Type;
+
+export const LinxSuiteDecisionConfirmation = Schema.Struct({
+  confirmationId: LinxExpertV2Identifier,
+});
+export type LinxSuiteDecisionConfirmation = typeof LinxSuiteDecisionConfirmation.Type;
+
+export const LinxPublishSuiteArtifactInput = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  draftId: LinxExpertV2Identifier,
+  refId: LinxExpertV2Identifier,
+  expectedContextRevision: LinxExpertV2Revision,
+  clientRequestId: LinxExpertV2Identifier,
+  gateReceiptIds: Schema.Array(LinxExpertV2Identifier),
+  readers: suiteReaders,
+  target: Schema.Union([
+    Schema.Struct({ kind: Schema.Literal("artifact") }),
+    Schema.Struct({
+      kind: Schema.Literal("decision"),
+      ...LinxSuiteDecisionTarget.fields,
+      confirmationId: LinxExpertV2Identifier,
+    }),
+  ]),
+});
+export type LinxPublishSuiteArtifactInput = typeof LinxPublishSuiteArtifactInput.Type;
+
+export const LinxSuiteArtifact = Schema.Struct({
+  refId: LinxExpertV2Identifier,
+  version: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+  sha256: Sha256Hex,
+  contextRevision: LinxExpertV2Revision,
+});
+export type LinxSuiteArtifact = typeof LinxSuiteArtifact.Type;
+
+export const LinxSuiteProjectIndex = Schema.Struct({
+  entries: Schema.Array(
+    Schema.Struct({
+      ...LinxSuiteArtifact.fields,
+      suiteContextId: LinxExpertV2Identifier,
+      title: LinxExpertV2Text,
+      kind: Schema.Literals(["artifact", "decision"]),
+    }),
+  ),
+});
+export type LinxSuiteProjectIndex = typeof LinxSuiteProjectIndex.Type;
 
 export const LinxOpenSuiteMemberInput = Schema.Struct({
   suiteContextId: LinxExpertV2Identifier,
@@ -895,6 +1004,20 @@ export const LinxSuiteDelegateInput = Schema.Struct({
   clientRequestId: TrimmedNonEmptyString,
   objective: TrimmedNonEmptyString,
   acceptance: Schema.String,
+  references: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        refId: LinxExpertV2Identifier,
+        version: Schema.String.check(Schema.isPattern(/^[1-9][0-9]*$/)),
+      }),
+    ).check(
+      Schema.isMaxLength(16),
+      uniqueBy(({ refId }) => refId, "Reference IDs must be unique."),
+    ),
+  ),
+  gateReceiptIds: Schema.optionalKey(
+    Schema.Array(LinxExpertV2Identifier).check(Schema.isMaxLength(32)),
+  ),
 });
 export type LinxSuiteDelegateInput = typeof LinxSuiteDelegateInput.Type;
 

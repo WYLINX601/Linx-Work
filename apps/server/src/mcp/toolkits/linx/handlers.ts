@@ -1,5 +1,9 @@
 // @effect-diagnostics globalJsonInEffect:off - structuredContent came from JSON.parse and cannot cycle.
-import { OrchestratorMcpFailure, type LinxSuiteDelegateInput } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  type LinxFailure,
+  type LinxSuiteDelegateInput,
+} from "@t3tools/contracts";
 import { Ajv } from "ajv";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -14,6 +18,10 @@ import {
   type LinxSkillIntegrityError,
 } from "../../../linx/persistence/Errors.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
+import { draftGateTarget, SuiteArtifactService } from "../../../linx/suite/SuiteArtifactService.ts";
+import { SuiteDraftStore } from "../../../linx/suite/SuiteDraftStore.ts";
+import { SuiteGateStore, type SuiteGateReviewer } from "../../../linx/suite/SuiteGateStore.ts";
+import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
 import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
 import { SuiteExecutionPolicy, suiteThreadRole } from "../../../linx/suite/SuiteExecutionPolicy.ts";
@@ -31,6 +39,7 @@ import {
   LinxExpertContextToolkit,
   LinxMcpToolkit,
   LinxSkillToolkit,
+  LinxSuiteArtifactToolkit,
   LinxSuiteToolkit,
 } from "./tools.ts";
 
@@ -87,6 +96,18 @@ const resolveContext = Effect.gen(function* () {
     return yield* invalid("The Linx expert snapshot no longer exists.");
   }
   return snapshot satisfies LinxExpertSnapshot;
+});
+
+const suiteReferenceCaller = Effect.gen(function* () {
+  const { thread } = yield* McpInvocationContext.McpInvocationContext;
+  const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+  if (
+    thread === undefined ||
+    suiteV2ThreadRole(thread.threadId) === undefined ||
+    Option.isNone(policy)
+  )
+    return yield* invalid("The Suite reference is unavailable.");
+  return { thread, policy: policy.value };
 });
 
 const boundSkills = Effect.fn("linx.boundSkills")(function* (snapshot: LinxExpertSnapshot) {
@@ -265,18 +286,11 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
   linx_reference_read: McpToolAccess.readsAsCaller(({ name, source }) =>
     Effect.gen(function* () {
       if (source === "suite") {
-        const { thread } = yield* McpInvocationContext.McpInvocationContext;
-        const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
-        if (
-          thread === undefined ||
-          suiteV2ThreadRole(thread.threadId) === undefined ||
-          Option.isNone(policy)
-        ) {
-          return yield* invalid("The Suite reference is unavailable.");
-        }
-        return yield* policy.value
+        const { thread, policy } = yield* suiteReferenceCaller;
+        const { sha256, content } = yield* policy
           .readReference(thread.threadId, thread.providerInstanceId, name)
           .pipe(Effect.mapError(() => invalid("The Suite reference is unavailable.")));
+        return { name, sha256, content };
       }
       const snapshot = yield* resolveContext;
       if (snapshot.schemaVersion !== 2)
@@ -293,6 +307,148 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
         ),
       );
       return { name, sha256: reference.sha256, content };
+    }),
+  ),
+  linx_list_context_refs: McpToolAccess.readsAsCaller(() =>
+    Effect.gen(function* () {
+      const { thread, policy } = yield* suiteReferenceCaller;
+      const refs = yield* policy
+        .listRunReferences(thread.threadId, thread.providerInstanceId)
+        .pipe(Effect.mapError(() => invalid("The Suite reference catalog is unavailable.")));
+      return { refs };
+    }),
+  ),
+  linx_read_context_ref: McpToolAccess.readsAsCaller(({ refId, version }) =>
+    Effect.gen(function* () {
+      const { thread, policy } = yield* suiteReferenceCaller;
+      return yield* policy
+        .readReference(thread.threadId, thread.providerInstanceId, refId, version)
+        .pipe(Effect.mapError(() => invalid("The Suite reference is unavailable.")));
+    }),
+  ),
+});
+
+const suiteArtifactFailure = (error: LinxFailure) =>
+  new OrchestratorMcpFailure({
+    code: error.code === "forbidden" ? "capability_denied" : "invalid_request",
+    message: error.message,
+  });
+
+const activeSuiteArtifactCaller = Effect.gen(function* () {
+  const { thread, policy } = yield* suiteReferenceCaller;
+  return yield* policy
+    .activeCaller(thread.threadId, thread.providerInstanceId)
+    .pipe(Effect.mapError(() => invalid("An active bound Suite run is required.")));
+});
+
+const suiteDraftStore = Effect.gen(function* () {
+  const drafts = yield* Effect.serviceOption(SuiteDraftStore);
+  if (Option.isNone(drafts)) return yield* invalid("Suite draft staging is unavailable.");
+  return drafts.value;
+});
+
+const suiteReviewCaller = Effect.gen(function* () {
+  const caller = yield* activeSuiteArtifactCaller;
+  const artifacts = yield* Effect.serviceOption(SuiteArtifactService);
+  if (Option.isNone(artifacts)) return yield* invalid("Suite review is unavailable.");
+  const reviewer = {
+    actor: caller.actor.actor,
+    memberKey: caller.memberKey,
+    expertId: caller.expertId,
+    threadId: caller.thread.id,
+    runId: caller.runId,
+  } satisfies SuiteGateReviewer;
+  const canReview = (reviewer: SuiteGateReviewer) =>
+    artifacts.value.canReview(caller.context, reviewer);
+  return {
+    caller,
+    reviewer,
+    canReview,
+    canReviewProject: yield* canReview(reviewer),
+  };
+});
+
+const suiteGateStore = Effect.gen(function* () {
+  const gates = yield* Effect.serviceOption(SuiteGateStore);
+  if (Option.isNone(gates)) return yield* invalid("Suite review is unavailable.");
+  return gates.value;
+});
+
+export const artifactLayer = McpToolAccess.toLayer(LinxSuiteArtifactToolkit, {
+  linx_stage_draft: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { context, actor, memberKey, thread, runId } = yield* activeSuiteArtifactCaller;
+      const drafts = yield* suiteDraftStore;
+      return yield* drafts
+        .stage({ context, actor, memberKey, threadId: thread.id, runId }, input)
+        .pipe(Effect.mapError(suiteArtifactFailure));
+    }),
+  ),
+  linx_read_draft: McpToolAccess.readsAsCaller(({ draftId }) =>
+    Effect.gen(function* () {
+      const { context, actor, memberKey, thread } = yield* activeSuiteArtifactCaller;
+      const drafts = yield* suiteDraftStore;
+      const draft = yield* drafts
+        .read(draftId, {
+          context,
+          actor,
+          access: { kind: "producer", threadId: thread.id },
+        })
+        .pipe(
+          Effect.catchIf(
+            (error) => error.code === "not_found",
+            () =>
+              Effect.gen(function* () {
+                const { canReviewProject } = yield* suiteReviewCaller;
+                return yield* drafts
+                  .read(draftId, {
+                    context,
+                    actor,
+                    access: { kind: "review", memberKey, canReviewProject },
+                  })
+                  .pipe(Effect.mapError(suiteArtifactFailure));
+              }),
+          ),
+          Effect.mapError((error) => ("_tag" in error ? error : suiteArtifactFailure(error))),
+        );
+      const { title, sha256, byteLength, content } = draft;
+      return { draftId, title, sha256, byteLength, content };
+    }),
+  ),
+  linx_issue_gate_receipt: McpToolAccess.actsAsCaller(({ draftIds, ...input }) =>
+    Effect.gen(function* () {
+      const { caller, reviewer, canReview, canReviewProject } = yield* suiteReviewCaller;
+      if (!canReviewProject) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: "Current project review authorization is required.",
+        });
+      }
+      const drafts = yield* suiteDraftStore;
+      const gates = yield* suiteGateStore;
+      const { context, actor, memberKey } = caller;
+      const targets = yield* Effect.forEach(draftIds, (draftId) =>
+        drafts
+          .read(draftId, {
+            context,
+            actor,
+            access: { kind: "review", memberKey, canReviewProject },
+          })
+          .pipe(Effect.map(draftGateTarget), Effect.mapError(suiteArtifactFailure)),
+      );
+      return yield* gates
+        .issue({ ...input, context, reviewer, targets, canReview, canReviewProject })
+        .pipe(Effect.mapError(suiteArtifactFailure));
+    }),
+  ),
+  linx_revoke_gate_receipt: McpToolAccess.actsAsCaller(({ receiptId }) =>
+    Effect.gen(function* () {
+      const { caller, reviewer, canReviewProject } = yield* suiteReviewCaller;
+      const gates = yield* suiteGateStore;
+      yield* gates
+        .revoke({ context: caller.context, reviewer, receiptId, canReviewProject })
+        .pipe(Effect.mapError(suiteArtifactFailure));
+      return { revoked: true as const };
     }),
   ),
 });
@@ -587,6 +743,31 @@ const suiteMembers = Effect.gen(function* () {
   if (scope.thread === undefined) {
     return yield* invalid("This tool requires a Linx thread.");
   }
+  if (suiteV2ThreadRole(scope.thread.threadId) === "coordinator-root") {
+    const { thread, policy } = yield* suiteReferenceCaller;
+    const caller = yield* policy
+      .activeCaller(thread.threadId, thread.providerInstanceId)
+      .pipe(Effect.mapError(() => invalid("The Suite seat is unavailable.")));
+    const { specialists } = caller.context.snapshot.configuration;
+    return {
+      members: caller.context.snapshot.resolvedSeats.flatMap((seat) => {
+        const member = specialists.find(
+          (entry) => entry.memberKey === seat.memberKey && entry.enabled,
+        );
+        return member === undefined
+          ? []
+          : [
+              {
+                memberKey: seat.memberKey,
+                title: member.title,
+                expertId: seat.expertId,
+                revision: seat.revision,
+                snapshotId: seat.snapshotId,
+              },
+            ];
+      }),
+    };
+  }
   const delegations = yield* SuiteDelegationService.SuiteDelegationService;
   const members = yield* delegations
     .members(scope.thread.threadId)
@@ -610,6 +791,14 @@ const suiteDelegate = Effect.fn("linx.suiteDelegate")(function* (input: LinxSuit
     !scope.capabilities.has("orchestration")
   ) {
     return yield* invalid("This tool requires an authorized Suite Lead thread.");
+  }
+  if (suiteV2ThreadRole(scope.thread.threadId) === "coordinator-root") {
+    const service = yield* Effect.serviceOption(SuiteV2DelegationService);
+    if (Option.isNone(service)) return yield* invalid("The Suite delegation is unavailable.");
+    return yield* service.value.delegate(scope, input).pipe(Effect.mapError(toMcpFailure));
+  }
+  if (input.references !== undefined || input.gateReceiptIds !== undefined) {
+    return yield* invalid("This Suite does not support authorized handoff references.");
   }
   const delegations = yield* SuiteDelegationService.SuiteDelegationService;
   const recovery = yield* SuiteDelegationRecovery;
@@ -682,4 +871,29 @@ const suiteDelegate = Effect.fn("linx.suiteDelegate")(function* (input: LinxSuit
 export const suiteLayer = McpToolAccess.toLayer(LinxSuiteToolkit, {
   linx_suite_members: McpToolAccess.readsAsCaller(() => suiteMembers),
   linx_suite_delegate: McpToolAccess.actsAsCaller((input) => suiteDelegate(input)),
+  linx_list_handoff_drafts: McpToolAccess.readsAsCaller(({ taskId }) =>
+    Effect.gen(function* () {
+      const { thread, policy } = yield* suiteReferenceCaller;
+      const caller = yield* policy
+        .activeCaller(thread.threadId, thread.providerInstanceId)
+        .pipe(Effect.mapError(() => invalid("The Suite seat is unavailable.")));
+      const service = yield* Effect.serviceOption(SuiteV2DelegationService);
+      if (Option.isNone(service)) return yield* invalid("The Suite delegation is unavailable.");
+      const drafts = yield* service.value
+        .listHandoffDrafts(caller, taskId)
+        .pipe(Effect.mapError(toMcpFailure));
+      return { drafts };
+    }),
+  ),
+  linx_record_handoff: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const { thread, policy } = yield* suiteReferenceCaller;
+      const caller = yield* policy
+        .activeCaller(thread.threadId, thread.providerInstanceId)
+        .pipe(Effect.mapError(() => invalid("The Suite seat is unavailable.")));
+      const service = yield* Effect.serviceOption(SuiteV2DelegationService);
+      if (Option.isNone(service)) return yield* invalid("The Suite delegation is unavailable.");
+      return yield* service.value.recordHandoff(caller, input).pipe(Effect.mapError(toMcpFailure));
+    }),
+  ),
 });
