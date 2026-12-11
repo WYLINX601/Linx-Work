@@ -130,6 +130,28 @@ export class SuiteV2Service extends Context.Service<
       | LinxRevisionConflictError
       | LinxSuitePolicyError
     >;
+    readonly archive: (
+      suiteId: string,
+      expectedRevision: number,
+      actor?: ExpertMutationActor,
+    ) => Effect.Effect<
+      LinxSuiteV2Revision,
+      | LinxDefinitionMissingError
+      | LinxRevisionConflictError
+      | LinxExpertWriteForbiddenError
+      | LinxSnapshotIntegrityError
+      | SqlError.SqlError
+    >;
+    readonly assertActiveSeat: (
+      suiteId: string,
+      seat: LinxSuiteV2Seat,
+    ) => Effect.Effect<
+      void,
+      | LinxDefinitionMissingError
+      | LinxDefinitionArchivedError
+      | LinxDependencyMissingError
+      | SqlError.SqlError
+    >;
     readonly getRevision: (
       suiteId: string,
       revision: number,
@@ -198,6 +220,58 @@ export const layer = Layer.effect(
       }
     });
 
+    const archive = Effect.fn("SuiteV2Service.archive")(function* (
+      suiteId: string,
+      expectedRevision: number,
+      actor?: ExpertMutationActor,
+    ) {
+      if (actor?.canManageExperts !== true) return yield* new LinxExpertWriteForbiddenError();
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [head] = yield* selectHead(suiteId);
+          if (head?.schema_version !== 2) {
+            return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
+          }
+          if (head.current_revision !== expectedRevision) {
+            return yield* new LinxRevisionConflictError({
+              entity: "suite",
+              expectedRevision,
+              actualRevision: head.current_revision,
+            });
+          }
+          const frozen = yield* getRevision(suiteId, expectedRevision);
+          if (frozen === null) {
+            return yield* new LinxSnapshotIntegrityError({
+              snapshotId: `${suiteId}@${expectedRevision}`,
+            });
+          }
+          const now = DateTime.formatIso(yield* DateTime.now);
+          yield* sql`UPDATE suite_definitions SET archived_at = ${now}, updated_at = ${now}
+          WHERE suite_id = ${suiteId} AND archived_at IS NULL`;
+          return frozen;
+        }),
+      );
+    });
+
+    const assertExpertActive = Effect.fn("SuiteV2Service.assertExpertActive")(function* (
+      seat: LinxSuiteV2Seat,
+    ) {
+      const [definition] = yield* sql<{ readonly archived_at: string | null }>`
+        SELECT archived_at FROM expert_definitions WHERE expert_id = ${seat.expertId}
+      `;
+      if (definition?.archived_at !== null) {
+        return yield* new LinxDependencyMissingError({
+          entity: "suite seat",
+          id: seat.memberKey,
+          category: "expert-missing-or-archived",
+        });
+      }
+    });
+    const assertActiveSeat = Effect.fn("SuiteV2Service.assertActiveSeat")(
+      (suiteId: string, seat: LinxSuiteV2Seat) =>
+        assertActive(suiteId).pipe(Effect.andThen(assertExpertActive(seat))),
+    );
+
     const resolveSeats = Effect.fn("SuiteV2Service.resolveSeats")(function* (
       configuration: LinxSuiteV2Configuration,
       activeOnly: boolean,
@@ -205,18 +279,7 @@ export const layer = Layer.effect(
       const seats = seatsFor(configuration).filter((seat) => !activeOnly || seat.enabled);
       return yield* Effect.forEach(seats, (seat) =>
         Effect.gen(function* () {
-          if (activeOnly) {
-            const [definition] = yield* sql<{ readonly archived_at: string | null }>`
-              SELECT archived_at FROM expert_definitions WHERE expert_id = ${seat.expertId}
-            `;
-            if (definition?.archived_at !== null) {
-              return yield* new LinxDependencyMissingError({
-                entity: "suite seat",
-                id: seat.memberKey,
-                category: "expert-missing-or-archived",
-              });
-            }
-          }
+          if (activeOnly) yield* assertExpertActive(seat);
           const snapshot = yield* snapshots.getByRevision(seat.expertId, seat.expertRevision);
           if (snapshot?.schemaVersion !== 2 || snapshot.configuration.roleType !== seat.roleType) {
             return yield* new LinxDependencyMissingError({
@@ -387,6 +450,13 @@ export const layer = Layer.effect(
       );
     });
 
-    return SuiteV2Service.of({ publish, getRevision, assertActive, resolveSeats });
+    return SuiteV2Service.of({
+      publish,
+      archive,
+      getRevision,
+      assertActive,
+      assertActiveSeat,
+      resolveSeats,
+    });
   }),
 );

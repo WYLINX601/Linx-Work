@@ -6,14 +6,16 @@ import {
   LinxSuiteProjectRelativePath,
   ModelSelection,
   ProjectId,
+  CommandId,
   type LinxFailure,
   type LinxOpenSuiteContextInput,
   type LinxOpenSuiteContextResult,
   type LinxSetSuiteProjectRegistryInput,
   type LinxSuiteProjectRegistryRecord,
+  type LinxSuiteContextState,
   type LinxSuiteDecisionTarget,
   type RunId,
-  type ThreadId,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -23,6 +25,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
+import {
+  isTerminalRunStatus,
+  ThreadManagementService,
+} from "../../orchestration-v2/ThreadManagementService.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import { WorkspaceFileSystem } from "../../workspace/WorkspaceFileSystem.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
@@ -151,6 +158,19 @@ export class SuiteContextService extends Context.Service<
       actor: SuiteContextActor | undefined,
     ) => Effect.Effect<LinxOpenSuiteContextResult, LinxFailure>;
     readonly read: (id: string) => Effect.Effect<ResolvedSuiteContext, LinxFailure>;
+    readonly authorizeHistory: (
+      id: string,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<ResolvedSuiteContext, LinxFailure>;
+    readonly close: (
+      id: string,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<LinxSuiteContextState, LinxFailure>;
+    readonly getState: (
+      id: string,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<LinxSuiteContextState, LinxFailure>;
+    readonly reconcileClosed: () => Effect.Effect<void, LinxFailure, ThreadManagementService>;
     readonly authorizeOpenMember: (
       id: string,
       actor: SuiteContextActor | undefined,
@@ -216,6 +236,7 @@ export const layer = Layer.effect(
     const sql = yield* LinxSqlClient;
     const suite = yield* SuiteV2Service;
     const projects = yield* ProjectStoreV2;
+    const projection = yield* Effect.serviceOption(ProjectionStoreV2);
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const workspace = yield* WorkspaceFileSystem;
@@ -403,12 +424,13 @@ export const layer = Layer.effect(
     FROM suite_context_references WHERE suite_context_id = ${id} ORDER BY selector_key
   `.pipe(Effect.mapError(() => storageFailure));
 
-    const read = Effect.fn("SuiteContext.read")(function* (id: string) {
+    const read = Effect.fn("SuiteContext.read")(function* (id: string, includeClosed = false) {
       const [row] =
         yield* sql<ContextRow>`SELECT * FROM suite_contexts WHERE suite_context_id = ${id}`.pipe(
           Effect.mapError(() => storageFailure),
         );
-      if (row === undefined || row.closed_at !== null) return yield* Effect.fail(unavailable);
+      if (row === undefined || (!includeClosed && row.closed_at !== null))
+        return yield* Effect.fail(unavailable);
       const [frozen] = yield* sql<{
         content_json: string;
         content_hash: string;
@@ -464,6 +486,138 @@ export const layer = Layer.effect(
       const context = yield* read(id);
       yield* resolveContextWork(context, actor);
       return context;
+    });
+
+    const authorizeHistory = Effect.fn("SuiteContext.authorizeHistory")(function* (
+      id: string,
+      actor: SuiteContextActor | undefined,
+    ) {
+      if (actor === undefined) return yield* Effect.fail(unavailable);
+      const context = yield* read(id, true);
+      yield* resolveContextWork(context, actor);
+      return context;
+    });
+
+    const contextWork = Effect.fn("SuiteContext.nativeWork")(function* (id: string) {
+      const native = yield* Effect.fromOption(projection, () => storageFailure);
+      const roots = yield* sql<{ thread_id: string }>`
+        SELECT thread_id FROM suite_frontstage_slots WHERE suite_context_id = ${id}
+      `.pipe(Effect.mapError(() => storageFailure));
+      const delegations = yield* sql<{ child_thread_id: string }>`
+        SELECT child_thread_id FROM suite_v2_delegations WHERE suite_context_id = ${id}
+          AND state IN ('pending', 'accepted')
+      `.pipe(Effect.mapError(() => storageFailure));
+      const threads = yield* Effect.forEach(
+        [
+          ...roots.map((root) => root.thread_id),
+          ...delegations.map((child) => child.child_thread_id),
+        ],
+        (value) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(value);
+            const shell = yield* native.getThreadShell(threadId);
+            if (shell === null || shell.deletedAt !== null) return { threadId, runs: [] };
+            const { runs } = yield* native.getThreadRecords(threadId, ["runs"]);
+            return { threadId, runs: runs.filter(({ status }) => !isTerminalRunStatus(status)) };
+          }).pipe(Effect.mapError(() => storageFailure)),
+        { concurrency: 4 },
+      );
+      return { roots, threads, pendingDelegations: delegations.length };
+    });
+
+    const getState = Effect.fn("SuiteContext.getState")(function* (
+      id: string,
+      actor: SuiteContextActor | undefined,
+    ) {
+      yield* authorizeHistory(id, actor);
+      const [row] = yield* sql<{ closed_at: string | null; drained_at: string | null }>`
+        SELECT closed_at, drained_at FROM suite_contexts WHERE suite_context_id = ${id}
+      `.pipe(Effect.mapError(() => storageFailure));
+      if (row === undefined) return yield* Effect.fail(unavailable);
+      if (row.closed_at === null || row.drained_at !== null) {
+        return {
+          suiteContextId: id,
+          status: row.closed_at === null ? "open" : "closed",
+          pendingRuns: 0,
+          pendingDelegations: 0,
+        } satisfies LinxSuiteContextState;
+      }
+      const { threads, pendingDelegations } = yield* contextWork(id);
+      return {
+        suiteContextId: id,
+        status: "draining",
+        pendingRuns: threads.reduce((total, thread) => total + thread.runs.length, 0),
+        pendingDelegations,
+      } satisfies LinxSuiteContextState;
+    });
+
+    const close = Effect.fn("SuiteContext.close")(function* (
+      id: string,
+      actor: SuiteContextActor | undefined,
+    ) {
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const context = yield* authorizeHistory(id, actor);
+            if (context.ownerActor !== actor?.actor) return yield* Effect.fail(unavailable);
+            const now = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`
+            UPDATE suite_contexts SET closed_at = ${now}, context_revision = context_revision + 1
+            WHERE suite_context_id = ${id} AND closed_at IS NULL
+          `;
+          }),
+        )
+        .pipe(Effect.mapError((error) => ("code" in error ? error : storageFailure)));
+      return yield* getState(id, actor);
+    });
+
+    const reconcileClosed = Effect.fn("SuiteContext.reconcileClosed")(function* () {
+      const native = yield* ThreadManagementService;
+      const closing = yield* sql<{ suite_context_id: string }>`
+        SELECT suite_context_id FROM suite_contexts WHERE closed_at IS NOT NULL AND drained_at IS NULL
+      `.pipe(Effect.mapError(() => storageFailure));
+      yield* Effect.forEach(
+        closing,
+        ({ suite_context_id: id }) =>
+          Effect.gen(function* () {
+            const { roots, threads, pendingDelegations } = yield* contextWork(id);
+            if (pendingDelegations === 0 && threads.every(({ runs }) => runs.length === 0)) {
+              const now = DateTime.formatIso(yield* DateTime.now);
+              yield* sql`
+              UPDATE suite_contexts SET drained_at = ${now}
+              WHERE suite_context_id = ${id} AND closed_at IS NOT NULL AND drained_at IS NULL
+            `;
+              return;
+            }
+            const context = yield* read(id, true);
+            if (pendingDelegations !== 0) {
+              for (const { thread_id } of roots) {
+                const threadId = ThreadId.make(thread_id);
+                yield* native
+                  .stopDelegatedTasks({
+                    threadId,
+                    commandId: CommandId.make(`suite:close:${id}:${threadId}:delegations`),
+                    reason: "Suite Context closed.",
+                  })
+                  .pipe(Effect.ignore);
+              }
+            }
+            for (const { threadId, runs } of threads) {
+              for (const run of runs) {
+                yield* native
+                  .interruptThread({
+                    projectId: context.projectId,
+                    threadId,
+                    runId: run.id,
+                    commandId: CommandId.make(`suite:close:${id}:${run.id}`),
+                    reason: "Suite Context closed.",
+                  })
+                  .pipe(Effect.ignore);
+              }
+            }
+          }).pipe(Effect.ignore({ log: true })),
+        { discard: true },
+      );
     });
 
     const canonicalLinkPath = Effect.fn("SuiteContext.canonicalLinkPath")(function* (
@@ -702,16 +856,10 @@ export const layer = Layer.effect(
             sourceGrant === undefined || target === null
               ? null
               : yield* readProjectReference(target.cwd, target.relativePath);
-          const pin =
-            bytes !== null && entry.versionPolicy === "pinAtOpen"
-              ? yield* resources
-                  .put({ kind: "suite-context-references", bytes })
-                  .pipe(Effect.mapError(() => storageFailure))
-              : null;
           return {
             entry,
             available: bytes !== null,
-            pin,
+            bytes: entry.versionPolicy === "pinAtOpen" ? bytes : null,
             linkSource: outgoing === undefined ? null : (linked?.binding ?? "null"),
           };
         }),
@@ -772,7 +920,13 @@ export const layer = Layer.effect(
         VALUES (${id}, ${actor.environmentId}, ${input.projectId}, ${actor.actor}, ${fixed.suiteSnapshotId},
           ${canonicalExpertV2Json(input.scope)}, ${scopeRoot}, ${cwd}, ${input.modelSelection === undefined ? null : canonicalExpertV2Json(input.modelSelection)}, ${now})
       `;
-            for (const { entry, available, pin, linkSource } of directory) {
+            for (const { entry, available, bytes, linkSource } of directory) {
+              const pin =
+                bytes === null
+                  ? null
+                  : yield* resources
+                      .put({ kind: "suite-context-references", bytes })
+                      .pipe(Effect.mapError(() => storageFailure));
               yield* sql`
           INSERT INTO suite_context_references (suite_context_id, selector_key, relative_path, version_policy, required_for_json, resource_path, sha256, available, link_source_json)
           VALUES (${id}, ${entry.key}, ${entry.relativePath}, ${entry.versionPolicy},
@@ -1142,6 +1296,10 @@ export const layer = Layer.effect(
       open,
       read,
       authorizeOpenMember,
+      authorizeHistory,
+      close,
+      getState,
+      reconcileClosed,
       listSeatReferences,
       listRunReferences,
       readSeatReference,

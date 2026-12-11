@@ -92,24 +92,13 @@ export const layer = Layer.effect(
         (candidate) => candidate.memberKey === input.memberKey,
       );
       if (seat === undefined || frozen === undefined) return yield* Effect.fail(missing);
-      const verifyActive = suites.assertActive(context.snapshot.suiteId).pipe(
-        Effect.andThen(suites.resolveSeats(config, true)),
-        Effect.mapError(() =>
-          failure("dependency_missing", "The Suite or an enabled Expert revision is unavailable."),
-        ),
-        Effect.flatMap((current) =>
-          current.some(
-            (entry) =>
-              entry.memberKey === frozen.memberKey &&
-              entry.snapshotId === frozen.snapshotId &&
-              entry.contentHash === frozen.contentHash &&
-              entry.assemblyHash === frozen.assemblyHash,
-          )
-            ? Effect.void
-            : Effect.fail(missing),
-        ),
-      );
-      yield* verifyActive;
+      const verifyActive = suites
+        .assertActiveSeat(context.snapshot.suiteId, seat)
+        .pipe(
+          Effect.mapError(() =>
+            failure("dependency_missing", "The Suite or this Expert is unavailable."),
+          ),
+        );
       const dedicatedWorktree =
         config.policy.sandbox === "workspace-write" &&
         config.policy.workspaceIsolation === "worktree";
@@ -143,6 +132,7 @@ export const layer = Layer.effect(
         existing === undefined ||
         (shell !== null && (shell.deletedAt !== null || shell.archivedAt !== null))
       ) {
+        yield* verifyActive;
         const expert = yield* experts
           .getById(frozen.snapshotId)
           .pipe(Effect.mapError(() => missing));
@@ -179,7 +169,6 @@ export const layer = Layer.effect(
             const liveContext = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
             if (liveContext.suiteSnapshotId !== context.suiteSnapshotId)
               return yield* Effect.fail(missing);
-            yield* verifyActive;
             const prior = (yield* select)[0];
             if (
               prior !== undefined &&
@@ -221,6 +210,7 @@ export const layer = Layer.effect(
               }
               return { slot: prior, reused: true };
             }
+            yield* verifyActive;
             if (selection === undefined) return yield* Effect.fail(storage);
             if (input.initialMessage !== undefined) {
               yield* contexts.assertRequiredReferencesAvailable(liveContext, seat.memberKey, actor);
@@ -373,7 +363,7 @@ export const layer = Layer.effect(
       ) {
         return yield* Effect.fail(missing);
       }
-      const context = yield* contexts.authorizeOpenMember(slot.suite_context_id, actor);
+      const context = yield* contexts.authorizeHistory(slot.suite_context_id, actor);
       const config = context.snapshot.configuration;
       const seat = [config.coordinator, ...config.specialists].find(
         (member) => member.memberKey === slot.member_key,

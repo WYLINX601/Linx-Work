@@ -46,6 +46,7 @@ import {
   type SuiteContextActor,
   type SuiteReferenceRead,
 } from "./SuiteContextService.ts";
+import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { SuiteGateStore, type SuiteGateReviewer } from "./SuiteGateStore.ts";
 import type { SuiteDraftCaller } from "./SuiteDraftStore.ts";
 import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktree.ts";
@@ -130,6 +131,9 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
     ) => PolicyEffect<ProviderAdapterV2RuntimePolicy>;
     readonly validateModel: (projectId: ProjectId, model: ModelSelection) => PolicyEffect<void>;
     readonly validateWorkspace: (threadId: ThreadId) => PolicyEffect<void>;
+    readonly validateOpenThread: (threadId: ThreadId) => PolicyEffect<void>;
+    readonly validateNewBinding: (threadId: ThreadId) => PolicyEffect<void>;
+    readonly validateStandaloneRestoration: (threadId: ThreadId) => PolicyEffect<void>;
     readonly canWriteWorktree: (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
@@ -204,6 +208,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const sql = yield* LinxSqlClient;
     const contexts = yield* SuiteContextService;
+    const suites = yield* Effect.serviceOption(SuiteV2Service);
     const bindings = yield* ThreadBindingRepository;
     const experts = yield* ExpertSnapshotService;
     const skills = yield* SkillPackageService;
@@ -730,6 +735,70 @@ export const layer = Layer.effect(
         );
     });
 
+    const authorizeOpenSlot = Effect.fn("linx.suiteV2.authorizeOpenSlot")(function* (
+      threadId: ThreadId,
+    ) {
+      const [slot] = yield* sql<
+        Pick<SlotRow, "suite_context_id" | "environment_id" | "actor" | "member_key">
+      >`
+        SELECT suite_context_id, environment_id, actor, member_key FROM suite_frontstage_slots
+        WHERE thread_id = ${threadId} AND released_at IS NULL
+        UNION ALL
+        SELECT suite_context_id, environment_id, actor, member_key FROM suite_v2_delegations
+        WHERE child_thread_id = ${threadId} AND state IN ('pending', 'accepted')
+      `.pipe(Effect.mapError(identityUnavailable));
+      if (slot === undefined || slot.environment_id !== (yield* environment.getEnvironmentId)) {
+        return yield* identityUnavailable();
+      }
+      const active = (yield* sessions.listActive().pipe(Effect.mapError(identityUnavailable))).find(
+        (session) => session.sessionId === slot.actor,
+      );
+      if (!(active?.permissions ?? active?.scopes)?.includes(AuthOrchestrationOperateScope)) {
+        return yield* identityUnavailable();
+      }
+      const context = yield* contexts
+        .authorizeOpenMember(slot.suite_context_id, {
+          environmentId: slot.environment_id,
+          actor: slot.actor,
+          canReadProjectFiles: false,
+        })
+        .pipe(Effect.mapError(identityUnavailable));
+      return { context, slot };
+    });
+    const validateOpenThread = (threadId: ThreadId) =>
+      authorizeOpenSlot(threadId).pipe(Effect.asVoid);
+
+    const validateNewBinding = Effect.fn("linx.suiteV2.validateNewBinding")(function* (
+      threadId: ThreadId,
+    ) {
+      const { context, slot } = yield* authorizeOpenSlot(threadId);
+      const { coordinator, specialists } = context.snapshot.configuration;
+      const seat = [coordinator, ...specialists].find(
+        (candidate) => candidate.enabled && candidate.memberKey === slot.member_key,
+      );
+      if (seat === undefined || Option.isNone(suites)) return yield* identityUnavailable();
+      yield* suites.value
+        .assertActiveSeat(context.snapshot.suiteId, seat)
+        .pipe(Effect.mapError(identityUnavailable));
+    });
+
+    const validateStandaloneRestoration = Effect.fn("linx.suiteV2.validateStandaloneRestoration")(
+      function* (threadId: ThreadId) {
+        const binding = yield* bindings
+          .getBinding(threadId)
+          .pipe(Effect.mapError(identityUnavailable));
+        if (binding === null || binding.snapshotId === null) return yield* identityUnavailable();
+        const expert = yield* experts
+          .getById(binding.snapshotId)
+          .pipe(Effect.mapError(identityUnavailable));
+        if (expert === null) return yield* identityUnavailable();
+        const [definition] = yield* sql<{ archived_at: string | null }>`
+          SELECT archived_at FROM expert_definitions WHERE expert_id = ${expert.expertId}
+        `.pipe(Effect.mapError(identityUnavailable));
+        if (definition?.archived_at !== null) return yield* identityUnavailable();
+      },
+    );
+
     const authorizeActor = Effect.fn("linx.suiteV2.authorizeActor")(function* (
       threadId: ThreadId,
       actor: Actor | undefined,
@@ -746,7 +815,7 @@ export const layer = Layer.effect(
         return yield* identityUnavailable();
       }
       yield* contexts
-        .authorizeOpenMember(slot.suite_context_id, { ...actor, canReadProjectFiles: false })
+        .authorizeHistory(slot.suite_context_id, { ...actor, canReadProjectFiles: false })
         .pipe(Effect.mapError(identityUnavailable));
     });
 
@@ -767,7 +836,7 @@ export const layer = Layer.effect(
           [...new Set(rows.map(({ suite_context_id }) => suite_context_id))],
           (id) =>
             contexts
-              .authorizeOpenMember(id, { ...actor, canReadProjectFiles: false })
+              .authorizeHistory(id, { ...actor, canReadProjectFiles: false })
               .pipe(Effect.isSuccess),
         ),
       );
@@ -873,6 +942,9 @@ export const layer = Layer.effect(
       validateModel,
       validateSelection,
       validateWorkspace,
+      validateOpenThread,
+      validateNewBinding,
+      validateStandaloneRestoration,
       canWriteWorktree,
       lockProvider,
       validateCaller,

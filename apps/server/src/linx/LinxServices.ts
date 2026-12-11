@@ -14,12 +14,16 @@ import { layer as suiteLaunchLayer } from "./suite/SuiteLaunchService.ts";
 import { layer as suiteArtifactLayer } from "./suite/SuiteArtifactService.ts";
 import { layer as suiteDraftLayer } from "./suite/SuiteDraftStore.ts";
 import { layer as suiteGateLayer } from "./suite/SuiteGateStore.ts";
-import { layer as suiteContextLayer } from "./suite/SuiteContextService.ts";
+import { SuiteContextService, layer as suiteContextLayer } from "./suite/SuiteContextService.ts";
 import { layer as suiteMemberLayer } from "./suite/SuiteMemberService.ts";
 import {
   SuiteProjectIndexRefresh,
   layer as suiteProjectIndexRefreshLayer,
 } from "./suite/SuiteProjectIndexRefresh.ts";
+import {
+  SuiteResourceRetention,
+  layer as suiteResourceRetentionLayer,
+} from "./suite/SuiteResourceRetention.ts";
 import { layer as launchLayer } from "./thread/LinxLaunchService.ts";
 
 const definitions = expertDefinitionLayer;
@@ -65,8 +69,36 @@ const suiteDelegation = Layer.effectDiscard(
   }),
 ).pipe(Layer.provideMerge(suiteV2DelegationLayer));
 
+const reconcileClosedContexts = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const contexts = yield* SuiteContextService;
+    yield* contexts
+      .reconcileClosed()
+      .pipe(
+        Effect.ignore({ log: true }),
+        Effect.repeat(Schedule.spaced("5 seconds")),
+        Effect.forkScoped,
+      );
+  }),
+).pipe(Layer.provide(layerSuiteContext));
+
+const sweepSuiteResources = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const retention = yield* SuiteResourceRetention;
+    yield* retention
+      .sweep()
+      .pipe(
+        Effect.ignore({ log: true }),
+        Effect.repeat(Schedule.spaced("1 hour")),
+        Effect.forkScoped,
+      );
+  }),
+).pipe(Layer.provide(suiteResourceRetentionLayer), Layer.provide(storageLayer));
+
 export const layerProduction = Layer.mergeAll(
   layer,
+  reconcileClosedContexts,
+  sweepSuiteResources,
   suiteDelegation.pipe(
     Layer.provide(layerFromApplicationReceipts),
     Layer.provideMerge(suiteCollaboration),

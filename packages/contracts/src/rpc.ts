@@ -73,6 +73,7 @@ import {
   LinxPublishExpertSkillsInput,
   LinxPublishExpertV2Input,
   LinxArchiveSuiteInput,
+  LinxArchiveSuiteV2Input,
   LinxDisableMcpConnectionInput,
   LinxImportSkillInput,
   LinxLaunchSuiteInput,
@@ -80,6 +81,8 @@ import {
   LinxSetSuiteProjectRegistryInput,
   LinxSuiteProjectRegistryRecord,
   LinxOpenSuiteContextResult,
+  LinxSuiteContextState,
+  LinxSuiteContextStateInput,
   LinxOpenSuiteMemberInput,
   LinxConfirmSuiteDecisionInput,
   LinxSuiteDecisionConfirmation,
@@ -840,10 +843,13 @@ export const WS_METHODS = {
   linxSuitesLaunch: "linx.suites.launch",
   linxSuitesGetBinding: "linx.suites.getBinding",
   linxSuitesPublishV2: "linx.suites.publishV2",
+  linxSuitesArchiveV2: "linx.suites.archiveV2",
   linxSuitesGetRevisionV2: "linx.suites.getRevisionV2",
   linxSuitesGetProjectRegistry: "linx.suites.getProjectRegistry",
   linxSuitesSetProjectRegistry: "linx.suites.setProjectRegistry",
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
+  linxSuitesCloseContext: "linx.suites.closeSuiteContext",
+  linxSuitesGetContextState: "linx.suites.getSuiteContextState",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
   linxSuitesConfirmDecisionOwner: "linx.suites.confirmDecisionOwner",
   linxSuitesGetProjectIndex: "linx.suites.getProjectIndex",
@@ -2752,6 +2758,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
     success: LinxSuiteV2Revision,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesArchiveV2, {
+    payload: LinxArchiveSuiteV2Input,
+    success: LinxSuiteV2Revision,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesGetRevisionV2, {
     payload: {
       suiteId: LinxSuiteV2Revision.fields.suiteId,
@@ -2773,6 +2784,16 @@ export const LinxWsRpcGroup = RpcGroup.make(
   Rpc.make(WS_METHODS.linxSuitesOpenContext, {
     payload: LinxOpenSuiteContextInput,
     success: LinxOpenSuiteContextResult,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesCloseContext, {
+    payload: LinxSuiteContextStateInput,
+    success: LinxSuiteContextState,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesGetContextState, {
+    payload: LinxSuiteContextStateInput,
+    success: LinxSuiteContextState,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesConfirmDecisionOwner, {

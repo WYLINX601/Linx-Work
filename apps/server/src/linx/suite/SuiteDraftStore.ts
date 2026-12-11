@@ -349,15 +349,15 @@ export const layer = Layer.effect(
           ? Buffer.from(source.text, "utf8")
           : yield* readWorktree(caller, context, source);
       if (bytes.length === 0) return yield* Effect.fail(invalid);
-      const blob = yield* resources
-        .put({ kind: "suite-drafts", bytes })
-        .pipe(Effect.mapError(() => storage));
       const draftId = `sdraft_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       return yield* sql
         .withTransaction(
           Effect.gen(function* () {
             yield* stageIdentity(caller);
+            const blob = yield* resources
+              .put({ kind: "suite-drafts", bytes })
+              .pipe(Effect.mapError(() => storage));
             yield* sql`
           INSERT INTO suite_drafts (
             draft_id, environment_id, suite_context_id, suite_snapshot_id, project_id,

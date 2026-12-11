@@ -11,13 +11,28 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as PlatformError from "effect/PlatformError";
 
-import { LinxResourcePathError } from "./Errors.ts";
+import { LinxResourcePathError, LinxStorageError } from "./Errors.ts";
 
 const isResourcePathError = Schema.is(LinxResourcePathError);
 const KIND_PATTERN = /^[a-z0-9-]+$/;
 const EXTENSION_PATTERN = /^[a-z0-9]{1,10}$/;
 const RELATIVE_PATH_PATTERN =
   /^([a-z0-9-]+)\/([0-9a-f]{2})\/([0-9a-f]{64})(?:\.([a-z0-9]{1,10}))?$/;
+
+const suiteResourceKinds = ["suite-context-references", "suite-drafts"] as const;
+
+const isCanonicalSuiteResource = (relativePath: string) => {
+  const match = RELATIVE_PATH_PATTERN.exec(relativePath);
+  return (
+    match !== null &&
+    suiteResourceKinds.some((kind) => kind === match[1]) &&
+    match[2] === match[3]?.slice(0, 2) &&
+    match[4] === undefined
+  );
+};
+
+const retentionFailure = (operation: "read" | "write") =>
+  new LinxStorageError({ operation, entity: "Suite resource retention", category: "filesystem" });
 
 type ResourceError = LinxResourcePathError | PlatformError.PlatformError;
 
@@ -34,6 +49,11 @@ export class LinxResourceStore extends Context.Service<
       expectedBytes?: number,
       maxBytes?: number,
     ) => Effect.Effect<Uint8Array, ResourceError>;
+    readonly listSuiteResources: () => Effect.Effect<ReadonlyArray<string>, LinxStorageError>;
+    readonly removeSuiteResource: (
+      relativePath: string,
+      markedAtMillis: number,
+    ) => Effect.Effect<void, LinxStorageError>;
   }
 >()("t3/linx/persistence/LinxResourceStore") {}
 
@@ -225,6 +245,77 @@ export const layer = (resourceDir: string) =>
         });
       });
 
-      return LinxResourceStore.of({ put, read });
+      const listSuiteResources = Effect.fn("LinxResourceStore.listSuiteResources")(() =>
+        Effect.tryPromise({
+          try: async () => {
+            const fs = NodeFS.promises;
+            const rootStat = await fs.lstat(root);
+            if (!rootStat.isDirectory()) return [];
+            const canonicalRoot = await fs.realpath(root);
+            if (canonicalRoot === NodePath.parse(canonicalRoot).root) return [];
+            const directory = async (absolute: string) => {
+              const actual = await fs.realpath(absolute).catch((cause: NodeJS.ErrnoException) => {
+                if (cause.code === "ENOENT" || cause.code === "ENOTDIR") return null;
+                throw cause;
+              });
+              if (actual !== absolute || !(await fs.lstat(absolute)).isDirectory()) return [];
+              return fs.readdir(absolute, { withFileTypes: true });
+            };
+            const paths: string[] = [];
+            for (const kind of suiteResourceKinds) {
+              const kindPath = NodePath.join(canonicalRoot, kind);
+              for (const shard of await directory(kindPath)) {
+                if (!shard.isDirectory() || !/^[a-f0-9]{2}$/.test(shard.name)) continue;
+                const shardPath = NodePath.join(kindPath, shard.name);
+                for (const file of await directory(shardPath)) {
+                  const relative = `${kind}/${shard.name}/${file.name}`;
+                  if (file.isFile() && isCanonicalSuiteResource(relative)) paths.push(relative);
+                }
+              }
+            }
+            return paths;
+          },
+          catch: () => retentionFailure("read"),
+        }),
+      );
+
+      const removeSuiteResource = Effect.fn("LinxResourceStore.removeSuiteResource")(
+        (relativePath: string, markedAtMillis: number) =>
+          Effect.try({
+            try: () => {
+              if (!isCanonicalSuiteResource(relativePath) || !Number.isFinite(markedAtMillis))
+                return;
+              const stat = (absolute: string) =>
+                NodeFS.lstatSync(absolute, { throwIfNoEntry: false });
+              const rootStat = stat(root);
+              if (rootStat?.isDirectory() !== true) return;
+              const canonicalRoot = NodeFS.realpathSync(root);
+              if (canonicalRoot === NodePath.parse(canonicalRoot).root) return;
+              const absolute = resolveInside(canonicalRoot, relativePath);
+              if (absolute === null) return;
+              const shard = NodePath.dirname(absolute);
+              const kind = NodePath.dirname(shard);
+              if (stat(kind)?.isDirectory() !== true || stat(shard)?.isDirectory() !== true) return;
+              const file = stat(absolute);
+              if (
+                file?.isFile() !== true ||
+                file.ctimeMs > markedAtMillis ||
+                NodeFS.realpathSync(NodePath.join(root, relativePath)) !== absolute
+              )
+                return;
+              const currentRoot = stat(root);
+              if (
+                currentRoot?.isDirectory() !== true ||
+                currentRoot.dev !== rootStat.dev ||
+                currentRoot.ino !== rootStat.ino
+              )
+                return;
+              NodeFS.unlinkSync(absolute);
+            },
+            catch: () => retentionFailure("write"),
+          }),
+      );
+
+      return LinxResourceStore.of({ put, read, listSuiteResources, removeSuiteResource });
     }),
   );

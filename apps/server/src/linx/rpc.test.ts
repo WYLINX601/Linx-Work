@@ -10,6 +10,7 @@ import {
   WS_METHODS,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -19,14 +20,18 @@ import * as RpcTest from "effect/rpc/RpcTest";
 
 import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
-import { layer as expertDefinitions } from "./expert/ExpertDefinitionService.ts";
-import { layer as expertSnapshots } from "./expert/ExpertSnapshotService.ts";
+import {
+  ExpertDefinitionService,
+  layer as expertDefinitions,
+} from "./expert/ExpertDefinitionService.ts";
+import { ExpertSnapshotService, layer as expertSnapshots } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
 import * as LinxResourceStore from "./persistence/LinxResourceStore.ts";
 import * as LinxSqlite from "./persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "./persistence/Migrations.ts";
 import * as LinxRpc from "./rpc.ts";
 import * as SkillPackageService from "./skill/SkillPackageService.ts";
+import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
@@ -254,4 +259,82 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       ),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([false, true])(
+  "keeps Suite context status observable and gates closure when execution is enabled (%s)",
+  (enabled) =>
+    Effect.gen(function* () {
+      const payload = { suiteContextId: "suite-context-fixture" };
+      const status = {
+        ...payload,
+        status: "draining",
+        pendingRuns: 1,
+        pendingDelegations: 2,
+      } as const;
+      const actor = {
+        environmentId: "rpc-test-environment",
+        actor: "rpc-test-session",
+        canManageExperts: false,
+        canReadProjectFiles: false,
+      };
+      let closes = 0;
+      const services = Layer.mergeAll(
+        Layer.mock(ExpertDefinitionService)({}),
+        Layer.mock(ExpertSnapshotService)({}),
+        Layer.mock(ThreadBindingRepository)({}),
+        Layer.mock(LinxResourceStore.LinxResourceStore)({}),
+        Layer.mock(SkillPackageService.SkillPackageService)({}),
+        Layer.mock(SuiteService)({}),
+        Layer.mock(SuiteLaunchService)({}),
+        Layer.mock(McpConnectionService)({}),
+        Layer.mock(LinxLaunchService)({}),
+        Layer.mock(WorkspaceAssetImport)({}),
+        Layer.mock(SuiteContextService)({
+          getState: (contextId, authority) =>
+            Effect.sync(() => {
+              assert.equal(contextId, payload.suiteContextId);
+              assert.deepEqual(authority, actor);
+              return status;
+            }),
+          close: (contextId, authority) =>
+            Effect.sync(() => {
+              assert.equal(contextId, payload.suiteContextId);
+              assert.deepEqual(authority, actor);
+              closes++;
+              return status;
+            }),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const reader = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+          Effect.provide(RpcAuthorization.layer([AuthOrchestrationReadScope])),
+        );
+        assert.deepEqual(yield* reader[WS_METHODS.linxSuitesGetContextState](payload), status);
+        const denied = yield* Effect.flip(reader[WS_METHODS.linxSuitesCloseContext](payload));
+        assert.propertyVal(denied, "_tag", "EnvironmentAuthorizationError");
+        assert.equal(closes, 0);
+
+        const operator = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+          Effect.provide(
+            RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
+          ),
+        );
+        if (enabled) {
+          assert.deepEqual(yield* operator[WS_METHODS.linxSuitesCloseContext](payload), status);
+        } else {
+          const disabled = yield* Effect.flip(operator[WS_METHODS.linxSuitesCloseContext](payload));
+          assert.propertyVal(disabled, "code", "unsupported");
+        }
+        assert.equal(closes, enabled ? 1 : 0);
+      }).pipe(
+        Effect.provideService(LinxRpc.ExpertRpcActor, actor),
+        Effect.provide(LinxRpc.layer.pipe(Layer.provide(services))),
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({ env: { LINX_ENABLE_SUITE_EXECUTION: String(enabled) } }),
+          ),
+        ),
+      );
+    }),
 );

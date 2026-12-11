@@ -679,6 +679,12 @@ export const LinxPublishSuiteV2Input = Schema.Struct({
 });
 export type LinxPublishSuiteV2Input = typeof LinxPublishSuiteV2Input.Type;
 
+export const LinxArchiveSuiteV2Input = Schema.Struct({
+  suiteId: LinxExpertV2Identifier,
+  expectedRevision: LinxExpertV2Revision,
+});
+export type LinxArchiveSuiteV2Input = typeof LinxArchiveSuiteV2Input.Type;
+
 export const LinxSuiteV2Revision = Schema.Struct({
   schemaVersion: Schema.Literal(2),
   suiteId: LinxExpertV2Identifier,
@@ -833,6 +839,19 @@ export const LinxOpenSuiteContextResult = Schema.Struct({
   ),
 });
 export type LinxOpenSuiteContextResult = typeof LinxOpenSuiteContextResult.Type;
+
+export const LinxSuiteContextStateInput = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+});
+export type LinxSuiteContextStateInput = typeof LinxSuiteContextStateInput.Type;
+
+export const LinxSuiteContextState = Schema.Struct({
+  ...LinxSuiteContextStateInput.fields,
+  status: Schema.Literals(["open", "draining", "closed"]),
+  pendingRuns: NonNegativeInt,
+  pendingDelegations: NonNegativeInt,
+});
+export type LinxSuiteContextState = typeof LinxSuiteContextState.Type;
 
 export const LinxSuiteDecisionTarget = Schema.Struct({
   documentPath: LinxSuiteProjectRelativePath,

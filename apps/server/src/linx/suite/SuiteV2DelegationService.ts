@@ -272,10 +272,9 @@ export const layer = Layer.effect(
             const [existing] = yield* select;
             if (existing !== undefined) return { existing };
             const live = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
-            yield* suites.assertActive(context.snapshot.suiteId).pipe(
-              Effect.andThen(suites.resolveSeats(configuration, true)),
-              Effect.mapError(() => blocked),
-            );
+            yield* suites
+              .assertActiveSeat(context.snapshot.suiteId, seat)
+              .pipe(Effect.mapError(() => blocked));
             yield* contexts.assertRequiredReferencesAvailable(live, seat.memberKey, actor);
             const allowed = yield* contexts.listSeatReferences(live, seat.memberKey, actor);
             const targetAllowed = new Set(allowed.map(({ name }) => name));

@@ -29,6 +29,7 @@ import { sniffAvatarImage } from "./persistence/IdentityIcon.ts";
 import { invalidJsonToken } from "./persistence/JsonValidation.ts";
 import { LinxResourceStore } from "./persistence/LinxResourceStore.ts";
 import { SkillPackageService } from "./skill/SkillPackageService.ts";
+import { suiteLaunchEnabled } from "./suite/SuiteExecutionPolicy.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
@@ -59,8 +60,10 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
     value.tag === WS_METHODS.linxExpertsPinReference ||
     value.tag === WS_METHODS.linxSuitesPublishV2 ||
+    value.tag === WS_METHODS.linxSuitesArchiveV2 ||
     value.tag === WS_METHODS.linxSuitesSetProjectRegistry ||
     value.tag === WS_METHODS.linxSuitesOpenContext ||
+    value.tag === WS_METHODS.linxSuitesCloseContext ||
     value.tag === WS_METHODS.linxSuitesOpenMember ||
     value.tag === WS_METHODS.linxSuitesConfirmDecisionOwner ||
     value.tag === WS_METHODS.linxSuitesPublishArtifact ||
@@ -281,6 +284,8 @@ export const layer = LinxWsRpcGroup.toLayer(
     const suiteMembers = yield* Effect.serviceOption(SuiteMemberService);
     const suiteArtifacts = yield* Effect.serviceOption(SuiteArtifactService);
     const suiteUnavailable = failure("incompatible", "The Suite v2 service is unavailable.");
+    const suiteDisabled = failure("unsupported", "Suite execution is disabled on this server.");
+    const suiteExecutionEnabled = yield* suiteLaunchEnabled;
     const suiteActor = Effect.map(ExpertRpcActor, (actor) =>
       actor === undefined
         ? undefined
@@ -444,6 +449,16 @@ export const layer = LinxWsRpcGroup.toLayer(
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
         return yield* mapped(suitesV2.value.publish(input, yield* ExpertRpcActor));
       }),
+      [WS_METHODS.linxSuitesArchiveV2]: Effect.fn("LinxRpc.archiveSuiteV2")(function* ({
+        suiteId,
+        expectedRevision,
+      }) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
+        return yield* mapped(
+          suitesV2.value.archive(suiteId, expectedRevision, yield* ExpertRpcActor),
+        );
+      }),
       [WS_METHODS.linxSuitesGetRevisionV2]: ({ suiteId, revision }) =>
         Option.isNone(suitesV2)
           ? Effect.fail(suiteUnavailable)
@@ -463,6 +478,19 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesOpenContext]: Effect.fn("LinxRpc.openSuiteContext")(function* (input) {
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.open(input, yield* suiteActor);
+      }),
+      [WS_METHODS.linxSuitesCloseContext]: Effect.fn("LinxRpc.closeSuiteContext")(function* ({
+        suiteContextId,
+      }) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteContexts.value.close(suiteContextId, yield* suiteActor);
+      }),
+      [WS_METHODS.linxSuitesGetContextState]: Effect.fn("LinxRpc.getSuiteContextState")(function* ({
+        suiteContextId,
+      }) {
+        if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteContexts.value.getState(suiteContextId, yield* suiteActor);
       }),
       [WS_METHODS.linxSuitesConfirmDecisionOwner]: Effect.fn("LinxRpc.confirmSuiteDecisionOwner")(
         function* (input) {

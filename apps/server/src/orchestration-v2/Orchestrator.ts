@@ -16599,6 +16599,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* suiteRefusal();
     }
     const suiteV2Role = suiteV2ThreadRole(threadId);
+    if (standaloneExpert && command.type === "thread.unarchive") {
+      if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+      yield* suiteV2Policy.value
+        .validateStandaloneRestoration(threadId)
+        .pipe(mapDispatchError(command));
+    }
     if (
       command.type === "delegated_task.request" &&
       (suiteV2Role !== undefined ||
@@ -16625,6 +16631,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (suiteV2Role !== undefined) {
+      if (
+        command.type === "runtime-request.respond" ||
+        command.type === "queue.resume" ||
+        command.type === "queued-run.edit" ||
+        command.type === "delegated_task.request"
+      ) {
+        if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+        yield* suiteV2Policy.value.validateOpenThread(threadId).pipe(mapDispatchError(command));
+      }
+      if (command.type === "thread.unarchive" && suiteV2Role === "delegated-child") {
+        return yield* suiteRefusal();
+      }
       if (command.type === "thread.create") {
         const authority = yield* SuiteV2LaunchAuthority;
         if (
@@ -16634,6 +16652,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) {
           return yield* suiteRefusal();
         }
+      }
+      if (command.type === "thread.create" || command.type === "thread.unarchive") {
+        if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+        yield* suiteV2Policy.value.validateNewBinding(threadId).pipe(mapDispatchError(command));
       }
       if (
         command.type === "provider.switch" ||
