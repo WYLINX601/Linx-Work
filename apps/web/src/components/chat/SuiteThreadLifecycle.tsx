@@ -93,6 +93,12 @@ export function SuiteRunAudit({
                 <dd>{result.sandbox === "read-only" ? gt("Read-only") : gt("Workspace write")}</dd>
               </>
             ) : null}
+            {result.providerInputEvidence !== undefined ? (
+              <>
+                <dt>{gt("Recorded model calls")}</dt>
+                <dd>{result.providerInputEvidence.invocations}</dd>
+              </>
+            ) : null}
             {result.continuationOfRunId !== null ? (
               <>
                 <dt>{gt("Continues run")}</dt>

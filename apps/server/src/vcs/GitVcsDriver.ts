@@ -178,6 +178,8 @@ export interface CreateWorktreeOptions {
   readonly worktreesDirectory?: string;
   /** Clone the checkout from the macOS worktree checkout cache. */
   readonly fastCheckout?: boolean;
+  /** Private server-side reservation for a Suite checkout awaiting thread registration. */
+  readonly recoveryFile?: string;
 }
 
 export interface GitCommitProgress {

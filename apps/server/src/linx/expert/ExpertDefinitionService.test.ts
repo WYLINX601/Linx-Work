@@ -135,6 +135,7 @@ it.effect(
         assert.deepEqual(first, retry);
         assert.deepEqual(yield* sql`SELECT revision FROM expert_revisions`, [{ revision: 1 }]);
         assert.equal(first.configuration.roleType, "specialist");
+        assert.equal((yield* definitions.list())[0]?.roleType, "specialist");
         assert.deepEqual(yield* definitions.getV2(first.expertId), first);
         const changed = {
           ...request,

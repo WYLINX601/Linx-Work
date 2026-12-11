@@ -80,7 +80,12 @@ import {
   PI_STANDALONE_EXPERT_VERSION,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_FILE_CHANGE_TOOLS,
+  PI_T3_SERVICE_TIER_COMMAND,
+  T3_PI_INPUT_EVIDENCE_ENV,
+  T3_PI_INPUT_EVIDENCE_STATUS,
+} from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 import { parseCliVersionResult } from "@t3tools/provider-core/server/snapshotProbe";
 import { runPiVersionCommand } from "./status.ts";
@@ -95,6 +100,9 @@ const PI_INHERIT_MODEL_SLUG = "default";
 const STREAM_FLUSH_MS = 50;
 const PI_REQUEST_TIMEOUT_MS = 15_000;
 const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
+const decodeInputEvidence = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ProviderAdapter.ProviderInputEvidence),
+);
 const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const PI_SESSION_TIMEOUT_MS = 60_000;
 const MAX_EXTENSION_STATUSES = 32;
@@ -374,6 +382,7 @@ interface ActivePiTurn {
   readonly itemOrdinals: Map<string, number>;
   nextItemOrdinal: number;
   messageOrdinal: number;
+  inputEvidenceOrdinal: number;
   readonly streamItems: Map<string, PiStreamItemState>;
   readonly toolArgs: Map<string, unknown>;
   readonly toolStartedAt: Map<string, DateTime.Utc>;
@@ -581,7 +590,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
+            environment: {
+              ...options.environment,
+              T3CODE_THREAD_ID: input.threadId,
+              [T3_PI_INPUT_EVIDENCE_ENV]: input.runtimePolicy.recordProviderInputEvidence
+                ? "1"
+                : "0",
+            },
             mcpSession,
             extensionPath,
             sessionPath,
@@ -2314,6 +2329,21 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         // A native wake may wait for a turn owner; status belongs to the live session immediately.
         if (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {
+          if (recordString(event, "statusKey") === T3_PI_INPUT_EVIDENCE_STATUS) {
+            const turn = threadState?.activeTurn;
+            if (turn?.turnInput.recordProviderInput === undefined) return;
+            const ordinal = ++turn.inputEvidenceOrdinal;
+            const json = recordString(event, "statusText");
+            if (json === undefined || json.length > 560_000) return;
+            const evidence = decodeInputEvidence(json);
+            if (Option.isNone(evidence)) return;
+            yield* turn.turnInput.recordProviderInput(
+              turn.providerTurn.id,
+              ordinal,
+              evidence.value,
+            );
+            return;
+          }
           yield* updateExtensionStatus(event);
           return;
         }
@@ -3563,6 +3593,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               itemOrdinals: new Map(),
               nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
               messageOrdinal: 0,
+              inputEvidenceOrdinal: 0,
               streamItems: new Map(),
               toolArgs: new Map(),
               toolStartedAt: new Map(),

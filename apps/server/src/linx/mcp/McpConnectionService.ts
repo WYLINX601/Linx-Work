@@ -447,6 +447,17 @@ export const layer = Layer.effect(
         });
       }
 
+      if (
+        input.authMode === "keep" &&
+        currentRevision?.auth_kind === "bearer" &&
+        currentRevision.endpoint !== endpoint
+      ) {
+        return yield* new LinxDependencyMissingError({
+          entity: "mcp connection",
+          id: currentRevision.connection_id,
+          category: "saved-bearer-required-for-endpoint",
+        });
+      }
       const auth = yield* authFor(input, currentRevision);
       const catalog = yield* client.listTools(endpoint, auth.token).pipe(
         Effect.mapError((error) => error),

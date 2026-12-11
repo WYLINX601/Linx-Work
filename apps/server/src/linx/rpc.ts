@@ -132,7 +132,12 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
     case "LinxDefinitionArchivedError":
       return failure("revision_conflict", "The item is archived and cannot be changed.");
     case "LinxDependencyMissingError":
-      return failure("dependency_missing", "A referenced Linx item is missing or does not match.");
+      return "category" in error && error.category === "saved-bearer-required-for-endpoint"
+        ? failure(
+            "dependency_missing",
+            "Use the saved endpoint or enter a bearer token for the new endpoint.",
+          )
+        : failure("dependency_missing", "A referenced Linx item is missing or does not match.");
     case "LinxLimitExceededError":
       return failure("limit_exceeded", "The skill package exceeds an import limit.");
     case "LinxMcpTransportError":
@@ -463,6 +468,8 @@ export const layer = LinxWsRpcGroup.toLayer(
           suitesV2.value.archive(suiteId, expectedRevision, yield* ExpertRpcActor),
         );
       }),
+      [WS_METHODS.linxSuitesListV2]: () =>
+        Option.isNone(suitesV2) ? Effect.fail(suiteUnavailable) : mapped(suitesV2.value.list()),
       [WS_METHODS.linxSuitesGetRevisionV2]: ({ suiteId, revision }) =>
         Option.isNone(suitesV2)
           ? Effect.fail(suiteUnavailable)

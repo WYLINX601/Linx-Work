@@ -105,6 +105,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesWorkspaceCatalog]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesPublishV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesGetRevisionV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxSuitesListV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesGetProjectRegistry]: AuthAccessWriteScope,
   [WS_METHODS.linxSuitesSetProjectRegistry]: AuthAccessWriteScope,
   [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthFilesystemReadScope,

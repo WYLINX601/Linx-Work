@@ -88,6 +88,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   connectionProbe: Schema.optionalKey(Schema.Boolean),
   linxSuiteExecution: Schema.optionalKey(Schema.Boolean),
   linxStudioV2: Schema.optionalKey(Schema.Boolean),
+  linxSuiteStudio: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */
   accessTokenRenewal: Schema.optionalKey(Schema.Boolean),
   attachmentUploads: Schema.optionalKey(Schema.Boolean),

@@ -7,13 +7,17 @@ import {
   ModelSelection,
   type OrchestrationV2AppThread,
   type ProjectId,
+  type ProviderTurnId,
   type RunId,
   resolveProjectProviderInstanceEnabled,
   ThreadId,
 } from "@t3tools/contracts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type {
+  ProviderAdapterV2RuntimePolicy,
+  ProviderInputEvidence,
+} from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -156,6 +160,13 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       threadId: ThreadId,
       runId: RunId,
       model: ModelSelection,
+    ) => PolicyEffect<void>;
+    readonly recordProviderInput: (
+      threadId: ThreadId,
+      runId: RunId,
+      providerTurnId: ProviderTurnId,
+      ordinal: number,
+      evidence: ProviderInputEvidence,
     ) => PolicyEffect<void>;
     readonly validateCaller: (
       threadId: ThreadId,
@@ -464,6 +475,46 @@ export const layer = Layer.effect(
       }
       yield* requireAllowedInstance(slot, model);
       yield* validateModel(thread.projectId, model);
+    });
+
+    const recordProviderInput = Effect.fn("linx.suiteV2.recordProviderInput")(function* (
+      threadId: ThreadId,
+      runId: RunId,
+      providerTurnId: ProviderTurnId,
+      ordinal: number,
+      evidence: ProviderInputEvidence,
+    ) {
+      const environmentId = yield* environment.getEnvironmentId;
+      const { nativeSessionId, cutoffEntryId, ancestorEntryIds, inputSha256 } = evidence;
+      if (
+        (ancestorEntryIds.at(-1) ?? null) !== cutoffEntryId ||
+        !Number.isSafeInteger(ordinal) ||
+        ordinal < 1
+      ) {
+        return yield* identityUnavailable();
+      }
+      const ancestry = yield* encodePrompt(ancestorEntryIds).pipe(
+        Effect.mapError(identityUnavailable),
+      );
+      const rows = yield* sql<{ conflicted: number }>`
+        INSERT INTO suite_provider_input_evidence
+          (environment_id, run_id, provider_turn_id, invocation_ordinal, native_session_id,
+           cutoff_entry_id, ancestor_entry_ids_json, input_sha256)
+        SELECT environment_id, run_id, ${providerTurnId}, ${ordinal}, ${nativeSessionId},
+          ${cutoffEntryId}, ${ancestry}, ${inputSha256}
+        FROM suite_v2_run_receipts
+        WHERE environment_id = ${environmentId} AND run_id = ${runId} AND thread_id = ${threadId}
+        ON CONFLICT (environment_id, run_id, provider_turn_id, invocation_ordinal)
+        DO UPDATE SET conflicted = CASE
+          WHEN native_session_id <> excluded.native_session_id
+            OR cutoff_entry_id IS NOT excluded.cutoff_entry_id
+            OR ancestor_entry_ids_json <> excluded.ancestor_entry_ids_json
+            OR input_sha256 <> excluded.input_sha256 THEN 1
+          ELSE conflicted
+        END
+        RETURNING conflicted
+      `.pipe(Effect.mapError(identityUnavailable));
+      if (rows[0]?.conflicted !== 0) return yield* identityUnavailable();
     });
 
     const lockProvider = Effect.fn("linx.suiteV2.lockProvider")(function* (
@@ -1154,6 +1205,7 @@ export const layer = Layer.effect(
         approvalPolicy: "never",
         sandboxPolicy: { type: "readOnly", networkAccess: false },
         standaloneExpertInstructions,
+        recordProviderInputEvidence: true,
       } satisfies ProviderAdapterV2RuntimePolicy;
     });
 
@@ -1170,6 +1222,7 @@ export const layer = Layer.effect(
       validateStandaloneRestoration,
       canWriteWorktree,
       lockProvider,
+      recordProviderInput,
       validateCaller,
       listReferences,
       activeCaller,

@@ -63,6 +63,7 @@ export async function loadMcpBridge(
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
     readonly inputSchema?: Record<string, unknown>;
+    readonly environment?: Record<string, string>;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -77,6 +78,20 @@ export async function loadMcpBridge(
   }> = [];
   const servers: Array<{ readonly name: string; readonly config: Record<string, unknown> }> = [];
   const catalog = [
+    ...(options.environment?.T3_PI_STANDALONE_EXPERT === "1"
+      ? [
+          {
+            name: "linx_expert_context",
+            description: "Inspect the active Expert",
+            annotations: { readOnlyHint: true },
+          },
+          {
+            name: "linx_skill_read",
+            description: "Read a frozen Skill",
+            annotations: { readOnlyHint: true },
+          },
+        ]
+      : []),
     {
       name: "orchestrator_capabilities",
       description: "Discover available providers and models.",
@@ -107,6 +122,7 @@ export async function loadMcpBridge(
         T3_MCP_BEARER_TOKEN: "fixture-token",
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
+        ...options.environment,
       },
     },
     AbortSignal,

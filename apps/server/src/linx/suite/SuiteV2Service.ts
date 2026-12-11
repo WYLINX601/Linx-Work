@@ -7,6 +7,7 @@ import {
   LinxSuiteProjectRelativePath,
   LinxSuiteV2Configuration,
   type LinxSuiteV2Revision,
+  type LinxSuiteV2Summary,
   type LinxSuiteV2Seat,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -152,6 +153,7 @@ export class SuiteV2Service extends Context.Service<
       | LinxDependencyMissingError
       | SqlError.SqlError
     >;
+    readonly list: () => Effect.Effect<ReadonlyArray<LinxSuiteV2Summary>, SqlError.SqlError>;
     readonly listActive: () => Effect.Effect<
       ReadonlyArray<LinxSuiteV2Revision>,
       LinxSnapshotIntegrityError | SqlError.SqlError
@@ -212,6 +214,24 @@ export const layer = Layer.effect(
         },
         catch: () => new LinxSnapshotIntegrityError({ snapshotId: `${suiteId}@${revision}` }),
       });
+    });
+
+    const list = Effect.fn("SuiteV2Service.list")(function* () {
+      const rows = yield* sql<{
+        readonly suite_id: string;
+        readonly name: string;
+        readonly current_revision: number;
+        readonly archived_at: string | null;
+      }>`
+        SELECT suite_id, name, current_revision, archived_at
+        FROM suite_definitions WHERE schema_version = 2 ORDER BY name, suite_id
+      `;
+      return rows.map(({ suite_id, name, current_revision, archived_at }) => ({
+        suiteId: suite_id,
+        name,
+        currentRevision: current_revision,
+        archived: archived_at !== null,
+      }));
     });
 
     const listActive = Effect.fn("SuiteV2Service.listActive")(function* () {
@@ -473,6 +493,7 @@ export const layer = Layer.effect(
       publish,
       archive,
       getRevision,
+      list,
       listActive,
       assertActive,
       assertActiveSeat,

@@ -94,6 +94,7 @@ import {
   LinxOpenSuiteMemberResult,
   LinxPublishSuiteV2Input,
   LinxSuiteV2Revision,
+  LinxSuiteV2Summary,
   LinxSaveSuiteInput,
   LinxSuiteBinding,
   LinxSuiteDetail,
@@ -849,6 +850,7 @@ export const WS_METHODS = {
   linxSuitesPublishV2: "linx.suites.publishV2",
   linxSuitesArchiveV2: "linx.suites.archiveV2",
   linxSuitesGetRevisionV2: "linx.suites.getRevisionV2",
+  linxSuitesListV2: "linx.suites.listV2",
   linxSuitesGetProjectRegistry: "linx.suites.getProjectRegistry",
   linxSuitesSetProjectRegistry: "linx.suites.setProjectRegistry",
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
@@ -2770,6 +2772,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
     success: LinxSuiteV2Revision,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesListV2, {
+    payload: {},
+    success: Schema.Array(LinxSuiteV2Summary),
+    error: LinxFailure,
+  }),
   Rpc.make(WS_METHODS.linxSuitesGetRevisionV2, {
     payload: {
       suiteId: LinxSuiteV2Revision.fields.suiteId,

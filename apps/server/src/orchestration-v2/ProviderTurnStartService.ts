@@ -2389,6 +2389,14 @@ export const layer: Layer.Layer<
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
+        ...(resolvedRuntimePolicy.recordProviderInputEvidence && Option.isSome(suiteV2Policy)
+          ? {
+              recordProviderInput: (turnId, ordinal, evidence) =>
+                suiteV2Policy.value
+                  .recordProviderInput(run.threadId, run.id, turnId, ordinal, evidence)
+                  .pipe(Effect.ignore({ log: true })),
+            }
+          : {}),
       });
     });
 

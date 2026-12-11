@@ -1,4 +1,11 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type LinxSuiteWorkspaceCatalog,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -13,6 +20,9 @@ import { LinxRolePicker } from "./LinxRolePicker";
 
 const fixture = vi.hoisted(() => ({
   canOperate: true,
+  workspaceCatalog: null as LinxSuiteWorkspaceCatalog | null,
+  openContext: vi.fn(),
+  openMember: vi.fn(),
   experts: [
     {
       expertId: "reviewer",
@@ -46,6 +56,27 @@ vi.mock(import("../../state/linx"), async (original) => ({
   linxExperts: ((input: unknown) => ({ kind: "experts", input })) as never,
   linxSuites: ((input: unknown) => ({ kind: "suites", input })) as never,
 }));
+vi.mock(import("../../state/linxSuite"), async (original) => {
+  const [actual, { Atom }] = await Promise.all([original(), import("effect/reactivity")]);
+  const permitted = Atom.make(true);
+  return {
+    ...actual,
+    openSuiteContext: { ...actual.openSuiteContext, permissionAtom: () => permitted },
+    openSuiteMember: { ...actual.openSuiteMember, permissionAtom: () => permitted },
+    suiteWorkspaceCatalog: ((input: unknown) => ({ kind: "workspaceCatalog", input })) as never,
+  };
+});
+vi.mock(import("../../state/use-atom-command"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useAtomCommand: ((command: { label: string }, options: unknown) => {
+      if (command.label === "web:linx:open-suite-context") return fixture.openContext;
+      if (command.label === "web:linx:open-suite-member") return fixture.openMember;
+      return actual.useAtomCommand(command as never, options as never);
+    }) as typeof actual.useAtomCommand,
+  };
+});
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: ((query: { kind?: string } | null) => ({
@@ -56,7 +87,9 @@ vi.mock(import("../../state/query"), async (original) => ({
           ? fixture.experts
           : query.kind === "suites"
             ? fixture.suites
-            : null,
+            : query.kind === "workspaceCatalog"
+              ? fixture.workspaceCatalog
+              : null,
     isPending: false,
     error: null,
   })) as never,
@@ -74,6 +107,9 @@ it("drills into Experts and Suites without exposing versions, ids, or hashes", a
   );
   try {
     await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+    await expect
+      .element(screen.getByRole("button", { name: "Suite teams" }))
+      .not.toBeInTheDocument();
     await screen.getByRole("button", { name: "Experts" }).click();
     await expect.element(screen.getByRole("button", { name: "Reviewer" })).toBeVisible();
     const popupText = document.body.textContent ?? "";
@@ -219,4 +255,201 @@ it("does not offer role selection to read-only sessions", async () => {
   await expect
     .element(screen.getByRole("button", { name: /choose an Expert or Suite/i }))
     .not.toBeInTheDocument();
+});
+
+const projectId = ProjectId.make("linx-project");
+const memberRef = { environmentId, threadId: ThreadId.make("direct-specialist") };
+const roster = [
+  { memberKey: "lead", title: "Research lead", roleType: "coordinator" },
+  { memberKey: "researcher", title: "Researcher", roleType: "specialist" },
+] as const;
+
+function setupSuiteSeats() {
+  fixture.canOperate = true;
+  fixture.workspaceCatalog = {
+    enabled: true,
+    suites: [{ suiteId: "v2-team", name: "Research team", revision: 3, seats: roster }],
+    contexts: [
+      {
+        suiteContextId: "existing-context",
+        suiteId: "v2-team",
+        name: "Existing research",
+        status: "open",
+        canClose: true,
+        seats: roster,
+        threads: [],
+      },
+    ],
+  };
+  fixture.openContext.mockReset().mockResolvedValue({
+    _tag: "Success",
+    value: { suiteContextId: "created-context" },
+  });
+  fixture.openMember.mockReset().mockResolvedValue({
+    _tag: "Success",
+    value: { threadId: memberRef.threadId, memberKey: "researcher", generation: 1, reused: false },
+  });
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId({ environmentId, projectId }, draftTarget);
+  return {
+    [Symbol.dispose]: () => {
+      store.clearDraftThread(draftTarget);
+      store.clearDraftThread(memberRef);
+    },
+  };
+}
+
+it("retries the same explicit Suite seat after an RPC or navigation failure without sending", async () => {
+  using _draft = setupSuiteSeats();
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draftTarget, "My unsent research brief");
+  const modelSelection = {
+    instanceId: ProviderInstanceId.make("select-pi"),
+    model: "explicit-research-model",
+    options: [{ id: "thinking", value: "high" }],
+  };
+  store.setModelSelection(draftTarget, modelSelection, { explicit: true });
+  fixture.openMember.mockResolvedValueOnce({
+    _tag: "Failure",
+    cause: Cause.fail(new Error("Seat response was lost.")),
+  });
+  await using screen = await render(
+    <LinxRolePicker
+      environmentId={environmentId}
+      draftTarget={draftTarget}
+      suiteProjectId={projectId}
+    />,
+  );
+  const router = screen.router!;
+  const navigate = vi
+    .spyOn(router, "navigate")
+    .mockRejectedValueOnce(new Error("navigation unavailable"));
+  const pickRole = screen.getByRole("button", { name: /choose an Expert or Suite/i });
+  await pickRole.click();
+  await screen.getByRole("button", { name: "Suite teams" }).click();
+  await screen.getByRole("button", { name: "Research team New workspace" }).click();
+  expect(fixture.openContext).not.toHaveBeenCalled();
+  expect(fixture.openMember).not.toHaveBeenCalled();
+  const specialist = screen.getByRole("button", { name: "Researcher Specialist" });
+  await specialist.click();
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Seat response was lost.");
+  expect(store.getComposerDraft(draftTarget)?.prompt).toBe("My unsent research brief");
+  expect(navigate).not.toHaveBeenCalled();
+  await specialist.click();
+  await expect
+    .element(screen.getByRole("alert"))
+    .toHaveTextContent("Could not open this Suite seat.");
+  expect(store.getComposerDraft(draftTarget)?.prompt).toBe("My unsent research brief");
+  expect(store.getComposerDraft(memberRef)).toBeNull();
+  expect(fixture.openMember).toHaveBeenNthCalledWith(2, {
+    environmentId,
+    input: { suiteContextId: "created-context", memberKey: "researcher", modelSelection },
+  });
+  await specialist.click();
+  await vi.waitFor(() => {
+    expect(fixture.openContext).toHaveBeenCalledTimes(3);
+    expect(fixture.openContext.mock.calls[2]).toEqual(fixture.openContext.mock.calls[0]);
+    expect(fixture.openMember.mock.calls[2]).toEqual(fixture.openMember.mock.calls[0]);
+    expect(fixture.openContext.mock.calls[1]).toEqual(fixture.openContext.mock.calls[0]);
+    expect(fixture.openMember.mock.calls[1]).toEqual(fixture.openMember.mock.calls[0]);
+    expect(navigate.mock.calls[1]?.[0]).toEqual({
+      to: "/$environmentId/$threadId",
+      params: memberRef,
+    });
+    expect(store.getComposerDraft(memberRef)?.prompt).toBe("My unsent research brief");
+    expect(store.getComposerDraft(draftTarget)).toBeNull();
+  });
+});
+
+it("reuses an existing workspace and preserves both drafts when the seat already has unsent text", async () => {
+  using _draft = setupSuiteSeats();
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draftTarget, "Original draft");
+  store.setPrompt(memberRef, "Seat draft");
+  await using screen = await render(
+    <LinxRolePicker
+      environmentId={environmentId}
+      draftTarget={draftTarget}
+      suiteProjectId={projectId}
+    />,
+  );
+  await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+  await screen.getByRole("button", { name: "Suite teams" }).click();
+  await screen.getByRole("button", { name: "Existing research Open workspace" }).click();
+  await screen.getByRole("button", { name: "Researcher Specialist" }).click();
+  await vi.waitFor(() => {
+    expect(screen.router?.state.location.pathname).toBe(`/${environmentId}/${memberRef.threadId}`);
+  });
+  expect(fixture.openContext).not.toHaveBeenCalled();
+  expect(fixture.openMember).toHaveBeenCalledExactlyOnceWith({
+    environmentId,
+    input: { suiteContextId: "existing-context", memberKey: "researcher" },
+  });
+  expect(store.getComposerDraft(draftTarget)?.prompt).toBe("Original draft");
+  expect(store.getComposerDraft(memberRef)?.prompt).toBe("Seat draft");
+});
+
+it("preserves the draft model when a Suite seat is reused", async () => {
+  using _draft = setupSuiteSeats();
+  const store = useComposerDraftStore.getState();
+  store.setPrompt(draftTarget, "Draft with an explicit model");
+  const selection = { instanceId: ProviderInstanceId.make("select-pi"), model: "draft-model" };
+  store.setModelSelection(draftTarget, selection, { explicit: true });
+  fixture.openMember.mockResolvedValueOnce({
+    _tag: "Success",
+    value: { threadId: memberRef.threadId, memberKey: "researcher", generation: 1, reused: true },
+  });
+  await using screen = await render(
+    <LinxRolePicker
+      environmentId={environmentId}
+      draftTarget={draftTarget}
+      suiteProjectId={projectId}
+    />,
+  );
+  await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+  await screen.getByRole("button", { name: "Suite teams" }).click();
+  await screen.getByRole("button", { name: "Existing research Open workspace" }).click();
+  await screen.getByRole("button", { name: "Researcher Specialist" }).click();
+  await vi.waitFor(() =>
+    expect(screen.router?.state.location.pathname).toBe(`/${environmentId}/${memberRef.threadId}`),
+  );
+  expect(store.getComposerDraft(draftTarget)?.prompt).toBe("Draft with an explicit model");
+  expect(
+    store.getComposerDraft(draftTarget)?.modelSelectionByProvider[selection.instanceId],
+  ).toEqual(selection);
+  expect(store.getComposerDraft(memberRef)).toBeNull();
+});
+
+it("keeps linked draft context in place before opening any Suite seat", async () => {
+  using _draft = setupSuiteSeats();
+  const store = useComposerDraftStore.getState();
+  store.setTerminalContexts(draftTarget, [
+    {
+      id: "terminal-context-1",
+      threadId: ThreadId.make("origin"),
+      terminalId: "terminal",
+      terminalLabel: "Terminal",
+      lineStart: 1,
+      lineEnd: 1,
+      text: "local-only selected output",
+      createdAt: "2026-11-26T00:00:00.000Z",
+    },
+  ]);
+  await using screen = await render(
+    <LinxRolePicker
+      environmentId={environmentId}
+      draftTarget={draftTarget}
+      suiteProjectId={projectId}
+    />,
+  );
+  await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+  await screen.getByRole("button", { name: "Suite teams" }).click();
+  await screen.getByRole("button", { name: "Research team New workspace" }).click();
+  await screen.getByRole("button", { name: "Researcher Specialist" }).click();
+  await expect
+    .element(screen.getByRole("alert"))
+    .toHaveTextContent("Remove attachments and linked context before opening a Suite seat.");
+  expect(store.getComposerDraft(draftTarget)?.terminalContexts).toHaveLength(1);
+  expect(fixture.openContext).not.toHaveBeenCalled();
+  expect(fixture.openMember).not.toHaveBeenCalled();
 });

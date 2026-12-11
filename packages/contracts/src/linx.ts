@@ -288,6 +288,7 @@ export const LinxExpertDefinitionSummary = Schema.Struct({
   expertId: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   currentRevision: NonNegativeInt,
+  roleType: Schema.optionalKey(LinxExpertConfiguration.fields.roleType),
   snapshotId: TrimmedNonEmptyString,
   contentHash: Sha256Hex,
   archived: Schema.Boolean,
@@ -687,6 +688,14 @@ export const LinxArchiveSuiteV2Input = Schema.Struct({
   expectedRevision: LinxExpertV2Revision,
 });
 export type LinxArchiveSuiteV2Input = typeof LinxArchiveSuiteV2Input.Type;
+
+export const LinxSuiteV2Summary = Schema.Struct({
+  suiteId: LinxExpertV2Identifier,
+  name: LinxExpertV2Identifier,
+  currentRevision: LinxExpertV2Revision,
+  archived: Schema.Boolean,
+});
+export type LinxSuiteV2Summary = typeof LinxSuiteV2Summary.Type;
 
 export const LinxSuiteV2Revision = Schema.Struct({
   schemaVersion: Schema.Literal(2),
@@ -1172,6 +1181,12 @@ export const LinxRunAudit = Schema.Struct({
       version: Schema.String,
       sha256: Schema.String,
       verification: Schema.Literals(["verified", "unavailable"]),
+    }),
+  ),
+  providerInputEvidence: Schema.optionalKey(
+    Schema.Struct({
+      invocations: NonNegativeInt,
+      turns: NonNegativeInt,
     }),
   ),
   gaps: Schema.Array(Schema.String),

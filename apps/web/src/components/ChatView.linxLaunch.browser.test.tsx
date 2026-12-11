@@ -13,6 +13,8 @@ import {
   type LinxAuditRunInput,
   type LinxLaunchSuiteInput,
   type LinxLaunchThreadInput,
+  type LinxOpenSuiteContextInput,
+  type LinxOpenSuiteMemberInput,
   type LinxThreadBinding,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -36,6 +38,7 @@ import {
   ENVIRONMENT_ID,
   PROJECT_ID,
   answerRpc,
+  dispatchedCommands,
   installFakeEnvironment,
   threadWithHistory,
   type FakeDriver,
@@ -313,6 +316,111 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
 
   await page.getByRole("button", { name: "Clear selection" }).first().click();
   await expect.element(attach).toBeEnabled();
+});
+
+it("opens the chosen Suite specialist from a capability-enabled draft without sending its text", async () => {
+  await page.viewport(1280, 800);
+  const specialist = threadWithHistory("direct-suite-researcher", 0);
+  using _environment = installFakeEnvironment([specialist], { linxSuiteExecution: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-linx-v2-suite-seat");
+  const store = useComposerDraftStore.getState();
+  const memberRef = scopeThreadRef(ENVIRONMENT_ID, specialist.id);
+  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId);
+  using _draft = {
+    [Symbol.dispose]: () => {
+      store.clearDraftThread(draftId);
+      store.clearDraftThread(memberRef);
+    },
+  };
+  const suiteContextId = "research-context";
+  using _catalog = answerRpc(WS_METHODS.linxSuitesWorkspaceCatalog, () =>
+    Effect.succeed({
+      enabled: true,
+      suites: [
+        {
+          suiteId: "research-team",
+          revision: 3,
+          name: "Artifact research team",
+          seats: [
+            { memberKey: "lead", title: "Team lead", roleType: "coordinator" },
+            { memberKey: "researcher", title: "Artifact researcher", roleType: "specialist" },
+          ],
+        },
+      ],
+      contexts: [],
+    }),
+  );
+  const openContext = vi.fn((_input: LinxOpenSuiteContextInput) =>
+    Effect.succeed({
+      suiteContextId,
+      suiteSnapshotId: "research-snapshot",
+      contextRevision: 1,
+      references: [],
+    }),
+  );
+  const openMember = vi.fn((_input: LinxOpenSuiteMemberInput) =>
+    Effect.succeed({
+      threadId: specialist.id,
+      memberKey: "researcher",
+      generation: 1,
+      reused: false,
+    }),
+  );
+  using _openContext = answerRpc(WS_METHODS.linxSuitesOpenContext, openContext);
+  using _openMember = answerRpc(WS_METHODS.linxSuitesOpenMember, openMember);
+  using _binding = answerRpc(WS_METHODS.linxThreadsGetBinding, () =>
+    Effect.succeed({
+      threadId: specialist.id,
+      snapshotId: "frozen-researcher",
+      expertId: "researcher",
+      revision: 1,
+      projectId: PROJECT_ID,
+      contentHash: "a".repeat(64),
+      suite: {
+        name: "Artifact research team",
+        revision: 3,
+        role: "member",
+        suiteContextId,
+        entryKind: "direct-member-root",
+        lockedProviderInstanceId: null,
+      },
+      createdAt: "2026-11-26T00:00:00.000Z",
+    }),
+  );
+  using _context = answerRpc(WS_METHODS.linxSuitesGetContextState, () =>
+    Effect.succeed({ suiteContextId, status: "open", pendingRuns: 0, pendingDelegations: 0 }),
+  );
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const text = "Keep this research prompt unsent";
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await cdp().send("Input.insertText", { text });
+  await page.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+  await page.getByRole("button", { name: "Suite teams" }).click();
+  await page.getByRole("button", { name: "Artifact research team New workspace" }).click();
+  expect(openMember).not.toHaveBeenCalled();
+  await page.getByRole("button", { name: "Artifact researcher Specialist" }).click();
+  await vi.waitFor(() => {
+    expect(router.state.location.pathname).toBe(`/${ENVIRONMENT_ID}/${specialist.id}`);
+  });
+  await expect.element(editor).toHaveTextContent(text);
+  expect(openContext).toHaveBeenCalledExactlyOnceWith({
+    suiteId: "research-team",
+    revision: 3,
+    projectId: PROJECT_ID,
+    scope: { kind: "project" },
+    clientRequestId: expect.any(String),
+  });
+  expect(openMember).toHaveBeenCalledExactlyOnceWith({ suiteContextId, memberKey: "researcher" });
+  expect(dispatchedCommands().filter(({ type }) => type === "message.dispatch")).toEqual([]);
+  expect(store.getComposerDraft(memberRef)?.prompt).toBe(text);
+  expect(store.getComposerDraft(draftId)).toBeNull();
 });
 
 it("loads the selected historical Suite Run through the read RPC", async () => {

@@ -220,6 +220,8 @@ it.effect(
           (suite_id, name, current_revision, created_at, updated_at)
         VALUES ('legacy-suite', 'Legacy', 2, 'created', 'updated')
       `;
+        assert.deepEqual(yield* service.list(), []);
+
         yield* sql`
         INSERT INTO suite_revisions
           (suite_id, revision, lead_expert_id, lead_expert_revision, members_json, policy_json, created_at)
@@ -236,6 +238,17 @@ it.effect(
         );
         assert.equal(revision.suiteId, "legacy-suite");
         assert.equal(revision.revision, 3);
+        const currentSummary = {
+          suiteId: revision.suiteId,
+          name: configuration.name,
+          currentRevision: 3,
+          archived: false,
+        };
+        assert.deepEqual(yield* service.list(), [currentSummary]);
+        yield* service.assertActive("legacy-suite");
+        yield* service.archive(revision.suiteId, 3, authority);
+        assert.deepEqual(yield* service.list(), [{ ...currentSummary, archived: true }]);
+        assert.deepEqual(yield* service.listActive(), []);
         assert.deepEqual(
           yield* sql`
         SELECT lead_expert_id FROM suite_revisions WHERE suite_id = 'legacy-suite' AND revision = 2
@@ -243,7 +256,10 @@ it.effect(
           [{ lead_expert_id: "legacy-lead" }],
         );
         assert.isNull(yield* service.getRevision("legacy-suite", 2));
-        yield* service.assertActive("legacy-suite");
+        assert.equal(
+          (yield* Effect.flip(service.assertActive("legacy-suite")))._tag,
+          "LinxDefinitionArchivedError",
+        );
       }),
     ),
 );

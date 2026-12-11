@@ -159,10 +159,36 @@ export const layer = Layer.effect(
           ? { references: [], withheld: false }
           : yield* contexts.auditRunReferences(context, memberKey, actor, { threadId, runId });
       const snapshot = Option.getOrNull(frozen);
-      const integrityFailure = identityConflict || snapshot?.schemaVersion !== 2;
+      const nativeTurnIds = new Set<string>(nativeTurns.map(({ id }) => id));
+      const evidence =
+        suite === null || identityConflict || references.withheld
+          ? []
+          : yield* sql<{
+              provider_turn_id: string;
+              invocations: number;
+              last_ordinal: number;
+              conflicted: number;
+            }>`
+            SELECT provider_turn_id, COUNT(*) AS invocations, MAX(invocation_ordinal) AS last_ordinal,
+              MAX(conflicted) AS conflicted
+            FROM suite_provider_input_evidence
+            WHERE environment_id = ${actor.environmentId} AND run_id = ${runId}
+            GROUP BY provider_turn_id
+          `.pipe(Effect.mapError(() => unavailable));
+      const matchedEvidence = evidence.filter(({ provider_turn_id }) =>
+        nativeTurnIds.has(provider_turn_id),
+      );
+      const inputConflict = matchedEvidence.some(({ conflicted }) => conflicted === 1);
+      const integrityFailure = identityConflict || inputConflict || snapshot?.schemaVersion !== 2;
       const gaps = [
         ...(!identityConflict && receipt === undefined ? ["run_receipt_missing"] : []),
-        ...(integrityFailure ? ["frozen_identity_unverified"] : []),
+        ...(identityConflict || snapshot?.schemaVersion !== 2
+          ? ["frozen_identity_unverified"]
+          : []),
+        ...(inputConflict ? ["provider_input_receipt_conflict"] : []),
+        ...(matchedEvidence.some((row) => row.invocations !== row.last_ordinal)
+          ? ["provider_input_receipts_gap"]
+          : []),
         ...(turns.length === 0 || turns.length !== nativeTurns.length
           ? ["actual_provider_turn_unverified"]
           : []),
@@ -197,6 +223,14 @@ export const layer = Layer.effect(
                 .filter((item) => item.runId === runId)
                 .map(({ type, status }) => ({ type, status })),
         references: integrityFailure ? [] : references.references,
+        ...(!integrityFailure && matchedEvidence.length > 0
+          ? {
+              providerInputEvidence: {
+                invocations: matchedEvidence.reduce((total, row) => total + row.invocations, 0),
+                turns: matchedEvidence.length,
+              },
+            }
+          : {}),
         gaps,
       } satisfies LinxRunAudit;
     });

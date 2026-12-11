@@ -1,9 +1,16 @@
+import { useAtomValue } from "@effect/atom-react";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type LinxExpertSummary,
   type LinxSuiteSummary,
+  type LinxSuiteWorkspaceCatalog,
+  type ProjectId,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { useRouter } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
@@ -15,21 +22,42 @@ import {
   UsersRoundIcon,
   XIcon,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 
-import { type ComposerThreadTarget, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  composerDraftHasUserContent,
+  composerTargetKey,
+  type ComposerThreadTarget,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
+import { m } from "../../i18n/messages";
+import { useContextualThreadLocation } from "../../lib/contextualThreadLocation";
 import { cn } from "../../lib/utils";
 import { linxExperts, linxSuites } from "../../state/linx";
+import { openSuiteContext, openSuiteMember, suiteWorkspaceCatalog } from "../../state/linxSuite";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
 import { readIdentityTitle } from "../linx/linxIdentityName";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerControl } from "./ComposerControl";
 import { composerFloatingLayerProps } from "./composerEventScope";
+import { pendingDraftWork } from "./pendingDraftWork";
+import { countPreparingComposerImages } from "./preparingComposerImages";
 
-type RoleView = "root" | "experts" | "suites";
+type RoleView = "root" | "experts" | "suites" | "teams" | "seats";
+type SuiteWorkspaceChoice =
+  | { readonly kind: "new"; readonly workspace: LinxSuiteWorkspaceCatalog["suites"][number] }
+  | {
+      readonly kind: "existing";
+      readonly workspace: LinxSuiteWorkspaceCatalog["contexts"][number];
+    };
+
+function hasPendingDraftAttachments(key: string): boolean {
+  return pendingDraftWork.has(key) || countPreparingComposerImages(key) > 0;
+}
 
 /**
  * The composer's single Expert/Suite entry point. Engine identifiers, revisions, and snapshot
@@ -38,16 +66,33 @@ type RoleView = "root" | "experts" | "suites";
 export function LinxRolePicker({
   environmentId,
   draftTarget,
+  suiteProjectId,
 }: {
   readonly environmentId: EnvironmentId;
   readonly draftTarget: ComposerThreadTarget;
+  readonly suiteProjectId?: ProjectId | undefined;
 }) {
   const gt = useGT();
   const router = useRouter();
+  const threadLocation = useContextualThreadLocation();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<RoleView>("root");
   const [query, setQuery] = useState("");
+  const [workspaceChoice, setWorkspaceChoice] = useState<SuiteWorkspaceChoice | null>(null);
+  const [seatOpening, setSeatOpening] = useState(false);
+  const [seatOpenError, setSeatOpenError] = useState<string | null>(null);
+  const opening = useRef(false);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canOpenContext = useAtomValue(openSuiteContext.permissionAtom(environmentId));
+  const canOpenMember = useAtomValue(openSuiteMember.permissionAtom(environmentId));
+  const runOpenContext = useAtomCommand(openSuiteContext, { reportFailure: false });
+  const runOpenMember = useAtomCommand(openSuiteMember, { reportFailure: false });
+  const canPickSuiteSeat = suiteProjectId !== undefined && canOpenContext && canOpenMember;
+  const workspaceCatalog = useEnvironmentQuery(
+    canPickSuiteSeat && suiteProjectId !== undefined && (view === "teams" || view === "seats")
+      ? suiteWorkspaceCatalog({ environmentId, input: { projectId: suiteProjectId } })
+      : null,
+  );
   const expertChoice = useComposerDraftStore(
     (store) => store.getComposerDraft(draftTarget)?.linxLaunch,
   );
@@ -77,6 +122,8 @@ export function LinxRolePicker({
     setOpen(false);
     setView("root");
     setQuery("");
+    setWorkspaceChoice(null);
+    setSeatOpenError(null);
   };
 
   const selectExpert = (expert: LinxExpertSummary) => {
@@ -113,6 +160,142 @@ export function LinxRolePicker({
     store.setLinxSuiteLaunch(draftTarget, null);
   };
 
+  const chooseWorkspace = (choice: SuiteWorkspaceChoice) => {
+    setWorkspaceChoice(choice);
+    setSeatOpenError(null);
+    setView("seats");
+  };
+
+  const openSeat = async (memberKey: string) => {
+    if (opening.current || suiteProjectId === undefined || workspaceChoice === null) return;
+    const store = useComposerDraftStore.getState();
+    const source = store.getComposerDraft(draftTarget);
+    const draftKey = composerTargetKey(draftTarget);
+    if (hasPendingDraftAttachments(draftKey)) {
+      setSeatOpenError(gt("Wait for attachments to finish preparing before opening a Suite seat."));
+      return;
+    }
+    if (source && composerDraftHasUserContent({ ...source, prompt: "" })) {
+      setSeatOpenError(gt("Remove attachments and linked context before opening a Suite seat."));
+      return;
+    }
+    const explicitModel =
+      source?.modelSelectionExplicit && source.activeProvider !== null
+        ? source.modelSelectionByProvider[source.activeProvider]
+        : undefined;
+    const sourceThread = store.getDraftThread(draftTarget);
+    const sourceProjectKey = sourceThread?.logicalProjectKey;
+    const sourceHref = router.state.location.href;
+    const openError = gt("Could not open this Suite seat.");
+    opening.current = true;
+    setSeatOpening(true);
+    setSeatOpenError(null);
+    try {
+      let suiteContextId: string;
+      if (workspaceChoice.kind === "existing") {
+        suiteContextId = workspaceChoice.workspace.suiteContextId;
+      } else {
+        const { suiteId, revision } = workspaceChoice.workspace;
+        // The same draft and Suite revision resume the same Context after a lost response.
+        const clientRequestId = `composer:${JSON.stringify([
+          draftKey,
+          suiteProjectId,
+          suiteId,
+          revision,
+        ])}`;
+        const context = await runOpenContext({
+          environmentId,
+          input: {
+            suiteId,
+            revision,
+            projectId: suiteProjectId,
+            scope: { kind: "project" },
+            clientRequestId,
+          },
+        });
+        if (context._tag === "Failure") {
+          setSeatOpenError(errorDisplayMessage(squashAtomCommandFailure(context), m) ?? openError);
+          return;
+        }
+        suiteContextId = context.value.suiteContextId;
+      }
+      // This claims an empty seat. The unsent draft never enters the launch RPC.
+      const member = await runOpenMember({
+        environmentId,
+        input: {
+          suiteContextId,
+          memberKey,
+          ...(explicitModel === undefined ? {} : { modelSelection: explicitModel }),
+        },
+      });
+      if (member._tag === "Failure") {
+        setSeatOpenError(errorDisplayMessage(squashAtomCommandFailure(member), m) ?? openError);
+        return;
+      }
+      if (member.value.memberKey !== memberKey) {
+        setSeatOpenError(openError);
+        return;
+      }
+      const currentDraftThread = useComposerDraftStore.getState().getDraftThread(draftTarget);
+      if (
+        router.state.location.href !== sourceHref ||
+        (sourceThread !== null &&
+          (currentDraftThread?.environmentId !== environmentId ||
+            currentDraftThread.projectId !== suiteProjectId))
+      ) {
+        return;
+      }
+      const threadRef = scopeThreadRef(environmentId, member.value.threadId);
+      const route = threadLocation({ kind: "server", threadRef }, sourceProjectKey);
+      const targetPathname = router.buildLocation(route).pathname;
+      await router.navigate(route);
+      if (router.state.location.pathname !== targetPathname) {
+        setSeatOpenError(openError);
+        return;
+      }
+      const latestStore = useComposerDraftStore.getState();
+      const latestSource = latestStore.getComposerDraft(draftTarget);
+      const latestExplicitModel =
+        latestSource?.modelSelectionExplicit && latestSource.activeProvider !== null
+          ? latestSource.modelSelectionByProvider[latestSource.activeProvider]
+          : undefined;
+      // An existing seat can ignore the proposed model. Preserve the draft when
+      // its selection was not applied or changed while the request was in flight.
+      const keepSourceModel =
+        latestExplicitModel !== undefined &&
+        (member.value.reused ||
+          explicitModel === undefined ||
+          !modelSelectionsEqual(latestExplicitModel, explicitModel));
+      if (
+        !keepSourceModel &&
+        !hasPendingDraftAttachments(draftKey) &&
+        !hasPendingDraftAttachments(composerTargetKey(threadRef)) &&
+        (!latestSource || !composerDraftHasUserContent({ ...latestSource, prompt: "" })) &&
+        !composerDraftHasUserContent(latestStore.getComposerDraft(threadRef))
+      ) {
+        if (latestSource?.prompt) latestStore.setPrompt(threadRef, latestSource.prompt);
+        latestStore.clearDraftThread(draftTarget);
+      }
+      close();
+    } catch {
+      setSeatOpenError(openError);
+    } finally {
+      opening.current = false;
+      setSeatOpening(false);
+    }
+  };
+
+  const stepBack = () => {
+    setQuery("");
+    setSeatOpenError(null);
+    if (view === "seats") {
+      setWorkspaceChoice(null);
+      setView("teams");
+    } else {
+      setView("root");
+    }
+  };
+
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const expertLabel = (expert: LinxExpertSummary) =>
     readIdentityTitle(expert.title, expert.expertId) ?? gt("Untitled Expert");
@@ -124,9 +307,23 @@ export function LinxRolePicker({
       !suite.archived &&
       (!normalizedQuery || suite.name.toLocaleLowerCase().includes(normalizedQuery)),
   );
+  const workspaces: SuiteWorkspaceChoice[] = [
+    ...(workspaceCatalog.data?.contexts ?? [])
+      .filter((workspace) => workspace.status === "open" && workspace.seats.length > 0)
+      .map((workspace) => ({ kind: "existing" as const, workspace })),
+    ...(workspaceCatalog.data?.suites ?? []).map((workspace) => ({
+      kind: "new" as const,
+      workspace,
+    })),
+  ];
+  const workspaceOptions = workspaces.filter(
+    ({ workspace }) =>
+      !normalizedQuery || workspace.name.toLocaleLowerCase().includes(normalizedQuery),
+  );
   const showSearch =
     (view === "experts" && (experts.data?.length ?? 0) > 6) ||
-    (view === "suites" && (suites.data?.length ?? 0) > 6);
+    (view === "suites" && (suites.data?.length ?? 0) > 6) ||
+    (view === "teams" && workspaces.length > 6);
 
   const trigger =
     selectedName !== null ? (
@@ -190,11 +387,9 @@ export function LinxRolePicker({
     <Popover
       open={open}
       onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) {
-          setView("root");
-          setQuery("");
-        }
+        if (opening.current) return;
+        if (next) setOpen(true);
+        else close();
       }}
     >
       {trigger}
@@ -205,7 +400,7 @@ export function LinxRolePicker({
         className="w-60"
         {...composerFloatingLayerProps}
         onKeyDown={(event) => {
-          if (view === "root") return;
+          if (view === "root" || opening.current) return;
           const editing =
             event.target instanceof HTMLElement &&
             (event.target.tagName === "INPUT" ||
@@ -214,8 +409,7 @@ export function LinxRolePicker({
           if (event.key === "Escape" || (event.key === "ArrowLeft" && !editing)) {
             event.preventDefault();
             event.stopPropagation();
-            setView("root");
-            setQuery("");
+            stepBack();
           }
         }}
       >
@@ -237,6 +431,13 @@ export function LinxRolePicker({
                 setQuery("");
               }}
             />
+            {canPickSuiteSeat ? (
+              <RoleEntry
+                icon={<UsersRoundIcon className="size-4" strokeWidth={1.75} />}
+                label={gt("Suite teams")}
+                onClick={() => setView("teams")}
+              />
+            ) : null}
             {selectedName !== null ? (
               <button
                 type="button"
@@ -257,15 +458,19 @@ export function LinxRolePicker({
                 type="button"
                 aria-label={gt("Back")}
                 className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                onClick={() => {
-                  setView("root");
-                  setQuery("");
-                }}
+                disabled={seatOpening}
+                onClick={stepBack}
               >
                 <ArrowLeftIcon className="size-3.5" />
               </button>
               <span className="text-xs font-medium text-foreground">
-                {view === "experts" ? gt("Experts") : gt("Suites")}
+                {view === "experts"
+                  ? gt("Experts")
+                  : view === "suites"
+                    ? gt("Suites")
+                    : view === "seats"
+                      ? workspaceChoice?.workspace.name
+                      : gt("Suite teams")}
               </span>
             </div>
             {showSearch ? (
@@ -329,6 +534,69 @@ export function LinxRolePicker({
                       }
                       label={expertLabel(expert)}
                       onClick={() => selectExpert(expert)}
+                    />
+                  ))
+                )
+              ) : view === "seats" ? (
+                <>
+                  {workspaceChoice?.workspace.seats.map((seat) => (
+                    <RoleRow
+                      key={seat.memberKey}
+                      selected={false}
+                      disabled={seatOpening}
+                      avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+                      label={seat.title}
+                      detail={
+                        seat.roleType === "coordinator" ? gt("Coordinator") : gt("Specialist")
+                      }
+                      onClick={() => void openSeat(seat.memberKey)}
+                    />
+                  ))}
+                  {seatOpening ? (
+                    <p className="px-2 py-2 text-xs text-muted-foreground" role="status">
+                      {gt("Opening Suite seat…")}
+                    </p>
+                  ) : null}
+                  {seatOpenError ? (
+                    <p className="p-2 text-xs text-destructive" role="alert">
+                      {seatOpenError}
+                    </p>
+                  ) : null}
+                </>
+              ) : view === "teams" ? (
+                workspaceCatalog.error ? (
+                  <RoleHint>{gt("Suites could not be loaded.")}</RoleHint>
+                ) : workspaceCatalog.isPending ? (
+                  <RoleHint>{gt("Loading Suites…")}</RoleHint>
+                ) : workspaceOptions.length === 0 ? (
+                  normalizedQuery.length > 0 ? (
+                    <RoleHint>{gt("No matching suites.")}</RoleHint>
+                  ) : (
+                    <RoleEmpty
+                      message={gt("No Suites yet")}
+                      actionLabel={gt("Create in AI Studio")}
+                      onAction={() => {
+                        close();
+                        void router.navigate({
+                          to: "/studio/suites",
+                          search: { environment: environmentId },
+                        });
+                      }}
+                    />
+                  )
+                ) : (
+                  workspaceOptions.map((choice) => (
+                    <RoleRow
+                      key={
+                        choice.kind === "new"
+                          ? choice.workspace.suiteId
+                          : choice.workspace.suiteContextId
+                      }
+                      selected={false}
+                      avatar={<UsersRoundIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+                      label={choice.workspace.name}
+                      detail={choice.kind === "new" ? gt("New workspace") : gt("Open workspace")}
+                      onClick={() => chooseWorkspace(choice)}
                     />
                   ))
                 )
@@ -418,17 +686,20 @@ function RoleRow({
   label,
   detail,
   selected,
+  disabled = false,
   onClick,
 }: {
   readonly avatar: ReactNode;
   readonly label: string;
   readonly detail?: string;
   readonly selected: boolean;
+  readonly disabled?: boolean;
   readonly onClick: () => void;
 }) {
   return (
     <button
       type="button"
+      disabled={disabled}
       onClick={onClick}
       className={cn(
         "flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent",

@@ -252,11 +252,23 @@ export const layer = Layer.effect(
             return;
           }
           if (outbox.state === "failed") return yield* Effect.fail(identityLost);
+          // Root acceptance precedes preparation for a writable seat. Replaying
+          // that exact native launch finishes the checkout without creating a new root.
+          const worktreePreparationPending =
+            dedicatedWorktree &&
+            launchReceipt?.commandType === "thread.create" &&
+            launchReceipt.threadId === threadId &&
+            launchReceipt.status === "accepted" &&
+            native?.projectId === context.projectId &&
+            native.archivedAt === null &&
+            native.deletedAt === null &&
+            native.latestRunId === null &&
+            native.worktreePath === null &&
+            binding.runId === null;
           if (
             canSubmit &&
-            launchReceipt === undefined &&
-            native === null &&
-            outbox.state === "pending"
+            outbox.state === "pending" &&
+            ((launchReceipt === undefined && native === null) || worktreePreparationPending)
           ) {
             yield* suites
               .assertActiveSeat(context.snapshot.suiteId, seat)

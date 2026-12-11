@@ -9,6 +9,8 @@ export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const T3_PI_STANDALONE_EXPERT_ENV = "T3_PI_STANDALONE_EXPERT";
+export const T3_PI_INPUT_EVIDENCE_ENV = "T3_PI_INPUT_EVIDENCE";
+export const T3_PI_INPUT_EVIDENCE_STATUS = "t3:provider-input-evidence";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
@@ -26,6 +28,8 @@ const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const STANDALONE_EXPERT_ENV = ${JSON.stringify(T3_PI_STANDALONE_EXPERT_ENV)};
+const INPUT_EVIDENCE_ENV = ${JSON.stringify(T3_PI_INPUT_EVIDENCE_ENV)};
+const INPUT_EVIDENCE_STATUS = ${JSON.stringify(T3_PI_INPUT_EVIDENCE_STATUS)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -256,6 +260,9 @@ function createMcpClient(endpoint: string, token: string) {
 
 export default async function t3McpExtension(pi: ExtensionAPI) {
   const standaloneExpert = env(STANDALONE_EXPERT_ENV) === "1";
+  const recordInputEvidence = standaloneExpert && env(INPUT_EVIDENCE_ENV) === "1";
+  // Idle cache warming would resend retained context without a T3 Run or a fresh authorization check.
+  if (standaloneExpert) pi.on("cache_warming_decision", () => ({ action: "stop" }));
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
@@ -339,6 +346,21 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     ) {
       replacement.service_tier = serviceTier;
       changed = true;
+    }
+    if (recordInputEvidence) {
+      const branch = ctx.sessionManager.getBranch();
+      if (branch.length <= 4096) {
+        const evidence = {
+          nativeSessionId: ctx.sessionManager.getSessionId(),
+          cutoffEntryId: ctx.sessionManager.getLeafId(),
+          ancestorEntryIds: branch.map(({ id }) => id),
+          inputSha256: NodeCrypto.createHash("sha256")
+            .update("linx-pi-provider-input/1\\0")
+            .update(JSON.stringify(changed ? replacement : payload))
+            .digest("hex"),
+        };
+        ctx.ui.setStatus(INPUT_EVIDENCE_STATUS, JSON.stringify(evidence));
+      }
     }
     if (changed) return replacement;
   });

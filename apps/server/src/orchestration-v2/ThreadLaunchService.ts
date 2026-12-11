@@ -577,6 +577,7 @@ const make = Effect.gen(function* () {
     const reused = input.reusedWorktree;
     const restrictedSuite = suiteV2ThreadRole(threadId) !== undefined;
     const restrictedExpert = isStandaloneExpertThread(threadId) || restrictedSuite;
+    let suiteWorktreeRecoveryFile: string | undefined;
     if (restrictedSuite && input.workspaceStrategy.type === "worktree") {
       const refused = mapError(input, "provision-worktree", threadId);
       if (
@@ -620,6 +621,14 @@ const make = Effect.gen(function* () {
       ) {
         return yield* refused("The managed Suite worktree directory is unavailable or unsafe.");
       }
+      const stateDir = yield* fs.value
+        .realPath(config.value.stateDir)
+        .pipe(Effect.mapError(refused));
+      suiteWorktreeRecoveryFile = path.value.join(
+        stateDir,
+        "linx-suite-worktree-reservations",
+        `${input.workspaceStrategy.branch.replace("/", "-")}.json`,
+      );
     }
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
@@ -903,6 +912,9 @@ const make = Effect.gen(function* () {
                         submodules: "none",
                         fastCheckout: false,
                         worktreesDirectory: "",
+                        ...(suiteWorktreeRecoveryFile === undefined
+                          ? {}
+                          : { recoveryFile: suiteWorktreeRecoveryFile }),
                       }
                     : { progress },
                 )
@@ -951,8 +963,12 @@ const make = Effect.gen(function* () {
                 );
         worktreePath = worktree.path;
         branch = worktree.refName;
-        createdWorktreePath = worktreePath;
-        createdBranch = branch;
+        // Git's claim point already records a fresh Suite checkout. Recovery returns
+        // the existing checkout without a new claim, so failure cannot remove it.
+        if (!restrictedSuite) {
+          createdWorktreePath = worktreePath;
+          createdBranch = branch;
+        }
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,
@@ -1236,7 +1252,7 @@ const make = Effect.gen(function* () {
           if (
             tracked &&
             createdWorktreePath &&
-            (!workspaceRecorded ||
+            ((!workspaceRecorded && !restrictedSuite) ||
               (cancelled && !runReleased && (!restrictedSuite || runId !== null)))
           ) {
             if (branchRename !== null) yield* Fiber.interrupt(branchRename);

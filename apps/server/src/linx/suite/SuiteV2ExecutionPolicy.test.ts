@@ -4,6 +4,7 @@ import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  ProviderTurnId,
   RunId,
   ThreadId,
   type OrchestrationV2AppThread,
@@ -22,6 +23,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { layer as sqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import Migration015 from "../persistence/Migrations/015_SuiteFrontstageSlots.ts";
+import Migration026 from "../persistence/Migrations/026_SuiteProviderInputEvidence.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { SuiteContextService } from "./SuiteContextService.ts";
@@ -114,6 +116,49 @@ it.effect(
       assert.strictEqual(
         yield* policy.resolve(makeThread(ThreadId.make("ordinary")), model, base),
         base,
+      );
+    }).pipe(Effect.provide(services)),
+);
+
+it.effect(
+  "records only authorized run receipts and preserves irreversible evidence conflicts",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* LinxSqlClient;
+      const policy = yield* SuiteV2ExecutionPolicy;
+      const threadId = ThreadId.make("suite-thread");
+      const runId = RunId.make("suite-run");
+      const turnId = ProviderTurnId.make("suite-provider-turn");
+      yield* sql`
+      CREATE TABLE suite_v2_run_receipts (
+        environment_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+        PRIMARY KEY (environment_id, run_id)
+      )
+    `;
+      yield* Effect.provideService(Migration026, SqlClient.SqlClient, sql);
+      const evidence = {
+        nativeSessionId: "provider-session",
+        cutoffEntryId: "leaf",
+        ancestorEntryIds: ["previous", "leaf"],
+        inputSha256: "a".repeat(64),
+      };
+      yield* Effect.flip(policy.recordProviderInput(threadId, runId, turnId, 1, evidence));
+      yield* sql`INSERT INTO suite_v2_run_receipts VALUES (${environmentId}, ${runId}, ${threadId})`;
+      yield* Effect.flip(
+        policy.recordProviderInput(ThreadId.make("other-thread"), runId, turnId, 1, evidence),
+      );
+      yield* policy.recordProviderInput(threadId, runId, turnId, 1, evidence);
+      yield* policy.recordProviderInput(threadId, runId, turnId, 1, evidence);
+      yield* Effect.flip(
+        policy.recordProviderInput(threadId, runId, turnId, 1, {
+          ...evidence,
+          inputSha256: "b".repeat(64),
+        }),
+      );
+      yield* Effect.flip(policy.recordProviderInput(threadId, runId, turnId, 1, evidence));
+      assert.deepEqual(
+        yield* sql`SELECT input_sha256, conflicted FROM suite_provider_input_evidence`,
+        [{ input_sha256: evidence.inputSha256, conflicted: 1 }],
       );
     }).pipe(Effect.provide(services)),
 );

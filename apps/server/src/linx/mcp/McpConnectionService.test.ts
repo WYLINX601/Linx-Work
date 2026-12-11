@@ -42,10 +42,13 @@ const startServer = (
           endpoint: string;
           close: () => Promise<void>;
           calls: () => number;
+          receivedRequests: () => number;
         }>();
         {
           let calls = 0;
+          let receivedRequests = 0;
           const server = NodeHttp.createServer((request, response) => {
+            receivedRequests += 1;
             if (
               options.acceptedTokens !== undefined &&
               !options.acceptedTokens.includes(
@@ -121,6 +124,7 @@ const startServer = (
                 return closed.promise;
               },
               calls: () => calls,
+              receivedRequests: () => receivedRequests,
             });
           });
         }
@@ -303,6 +307,16 @@ it.live("tests with the saved bearer only for the enabled connection's canonical
             "LinxDependencyMissingError",
           );
         }
+        const moved = yield* Effect.flip(
+          connections.save({
+            ...input,
+            name: "Saved bearer",
+            endpoint: other.endpoint,
+            expectedRevision: saved.currentRevision,
+          }),
+        );
+        assert.equal(moved._tag, "LinxDependencyMissingError");
+        assert.equal(other.receivedRequests(), 0);
         yield* connections.disable(saved.connectionId, saved.currentRevision);
         assert.equal(
           (yield* Effect.flip(connections.test(input)))._tag,

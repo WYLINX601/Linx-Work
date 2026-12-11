@@ -10,14 +10,18 @@ import {
   type ScopedProjectRef,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { linxSuiteContextState, suiteContextCloseReceipt } from "./linx";
 
 const workspaceRevision = Atom.make(0);
 
-const suiteWorkspaceCatalog = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+export function refreshSuiteWorkspaceCatalogs(registry: AtomRegistry.AtomRegistry): void {
+  registry.set(workspaceRevision, registry.get(workspaceRevision) + 1);
+}
+
+export const suiteWorkspaceCatalog = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:suite-workspaces",
   tag: WS_METHODS.linxSuitesWorkspaceCatalog,
   refreshTrigger: () => workspaceRevision,
@@ -46,15 +50,13 @@ export const suiteWorkspaceCatalogs = Atom.family((projectRefsJson: string) => {
 export const openSuiteContext = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "web:linx:open-suite-context",
   tag: WS_METHODS.linxSuitesOpenContext,
-  onSuccess: (_target, registry) =>
-    Effect.sync(() => registry.set(workspaceRevision, registry.get(workspaceRevision) + 1)),
+  onSuccess: (_target, registry) => Effect.sync(() => refreshSuiteWorkspaceCatalogs(registry)),
 });
 
 export const openSuiteMember = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "web:linx:open-suite-member",
   tag: WS_METHODS.linxSuitesOpenMember,
-  onSuccess: (_target, registry) =>
-    Effect.sync(() => registry.set(workspaceRevision, registry.get(workspaceRevision) + 1)),
+  onSuccess: (_target, registry) => Effect.sync(() => refreshSuiteWorkspaceCatalogs(registry)),
 });
 
 export const previewSuiteContextClose = createEnvironmentCommand(connectionAtomRuntime, {
@@ -70,6 +72,6 @@ export const closeSuiteContext = createEnvironmentRpcCommand(connectionAtomRunti
     Effect.sync(() => {
       registry.set(suiteContextCloseReceipt(environmentId, input.suiteContextId), state);
       registry.refresh(linxSuiteContextState({ environmentId, input }));
-      registry.set(workspaceRevision, registry.get(workspaceRevision) + 1);
+      refreshSuiteWorkspaceCatalogs(registry);
     }),
 });

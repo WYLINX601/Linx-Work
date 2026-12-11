@@ -12,6 +12,7 @@ import {
   ThreadId,
   WS_METHODS,
   type LinxRunAudit,
+  type LinxSuiteV2Summary,
   type LinxSuiteWorkspaceCatalog,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
@@ -40,6 +41,7 @@ import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
+import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
 import { LinxRunAuditService } from "./thread/LinxRunAuditService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
@@ -359,6 +361,10 @@ it.effect.each([false, true])(
           },
         ],
       } satisfies LinxSuiteWorkspaceCatalog;
+      const studioSuites = [
+        { suiteId: open.suiteId, name: "Fixture", currentRevision: 1, archived: false },
+        { suiteId: "archived-suite", name: "Archived", currentRevision: 2, archived: true },
+      ] satisfies ReadonlyArray<LinxSuiteV2Summary>;
       let catalogReads = 0;
       let openings = 0;
       let memberOpenings = 0;
@@ -371,6 +377,7 @@ it.effect.each([false, true])(
         Layer.mock(LinxResourceStore.LinxResourceStore)({}),
         Layer.mock(SkillPackageService.SkillPackageService)({}),
         Layer.mock(SuiteService)({}),
+        Layer.mock(SuiteV2Service)({ list: () => Effect.succeed(studioSuites) }),
         Layer.mock(SuiteLaunchService)({}),
         Layer.mock(McpConnectionService)({}),
         Layer.mock(LinxLaunchService)({}),
@@ -446,6 +453,12 @@ it.effect.each([false, true])(
           enabled ? catalog : { enabled: false, suites: [], contexts: [] },
         );
         assert.equal(catalogReads, enabled ? 1 : 0);
+        const studioDenied = yield* Effect.flip(reader[WS_METHODS.linxSuitesListV2]({}));
+        assert.propertyVal(studioDenied, "_tag", "EnvironmentAuthorizationError");
+        const studio = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+          Effect.provide(RpcAuthorization.layer([AuthProvidersManageScope])),
+        );
+        assert.deepEqual(yield* studio[WS_METHODS.linxSuitesListV2]({}), studioSuites);
         const openDenied = yield* Effect.flip(reader[WS_METHODS.linxSuitesOpenContext](open));
         assert.propertyVal(openDenied, "_tag", "EnvironmentAuthorizationError");
         const openMemberDenied = yield* Effect.flip(

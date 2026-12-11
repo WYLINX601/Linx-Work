@@ -70,7 +70,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
       <StudioViewHeader
         title={gt("MCP connections")}
         description={gt(
-          "Only loopback or public HTTPS Streamable HTTP endpoints are accepted. Bearer tokens are stored in the macOS Keychain and never shown again.",
+          "Only loopback or public HTTPS Streamable HTTP endpoints are accepted. Bearer tokens are stored in the server’s system credential store and never shown again.",
         )}
         actions={
           <Button
@@ -460,7 +460,7 @@ function StudioMcpEditor({
           <StudioSectionCard
             title={gt("Authentication")}
             description={gt(
-              "Bearer tokens are stored in the macOS Keychain and never shown again.",
+              "Bearer tokens are stored in the server’s system credential store and never shown again.",
             )}
           >
             <div className="flex flex-wrap items-center gap-2">

@@ -7,6 +7,7 @@ import {
   type LinxSuiteMemberInput,
   type LinxSuiteSummary,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -23,6 +24,7 @@ import {
   saveSuite,
 } from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
@@ -42,8 +44,54 @@ import {
   StudioSectionCard,
   StudioViewHeader,
 } from "./StudioShellChrome";
+import { StudioSuiteV2Page } from "./StudioSuiteV2Page";
 
 export function StudioSuitesPage({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const capabilities = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
+    .capabilities;
+  const [edition, setEdition] = useState<"v2" | "legacy" | null>(null);
+  const suiteExecutionEnabled = capabilities?.linxSuiteExecution === true;
+  if (capabilities?.linxSuiteStudio !== true || !canManage) {
+    return <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />;
+  }
+
+  const showV2 = (edition ?? (suiteExecutionEnabled ? "v2" : "legacy")) === "v2";
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex gap-1 border-b border-border px-5 py-2">
+        <Button
+          variant={showV2 ? "secondary" : "ghost"}
+          size="sm"
+          aria-pressed={showV2}
+          onClick={() => setEdition("v2")}
+        >
+          {gt("Team suites")}
+        </Button>
+        <Button
+          variant={showV2 ? "ghost" : "secondary"}
+          size="sm"
+          aria-pressed={!showV2}
+          onClick={() => setEdition("legacy")}
+        >
+          {gt("Legacy suites")}
+        </Button>
+      </div>
+      {showV2 ? (
+        <StudioSuiteV2Page
+          key={environmentId}
+          environmentId={environmentId}
+          canWrite={suiteExecutionEnabled}
+        />
+      ) : (
+        <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />
+      )}
+    </div>
+  );
+}
+
+function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
   const mf = useMessages();
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);

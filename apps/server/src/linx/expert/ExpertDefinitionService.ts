@@ -839,10 +839,16 @@ export const layer = Layer.effect(
 
     const list = Effect.fn("ExpertDefinitionService.list")(function* () {
       const rows = yield* sql<
-        DefinitionRow & { readonly snapshot_id: string; readonly content_hash: string }
+        DefinitionRow & {
+          readonly snapshot_id: string;
+          readonly content_hash: string;
+          readonly role_type: string | null;
+        }
       >`
         SELECT d.expert_id, d.current_revision, CAST(d.title AS BLOB) AS title_utf8, d.archived_at, d.created_at, d.updated_at,
-               d.icon_json, r.snapshot_id, s.content_hash
+               d.icon_json, r.snapshot_id, s.content_hash,
+               CASE WHEN s.schema_version = 2 AND json_valid(s.content_json)
+                    THEN json_extract(s.content_json, '$[0].roleType') END AS role_type
         FROM expert_definitions AS d
         INNER JOIN expert_revisions AS r
           ON r.expert_id = d.expert_id AND r.revision = d.current_revision
@@ -853,6 +859,9 @@ export const layer = Layer.effect(
         expertId: row.expert_id,
         title: definitionTitle(row),
         currentRevision: row.current_revision,
+        ...(row.role_type === "coordinator" || row.role_type === "specialist"
+          ? { roleType: row.role_type }
+          : {}),
         snapshotId: row.snapshot_id,
         contentHash: row.content_hash,
         archived: row.archived_at !== null,

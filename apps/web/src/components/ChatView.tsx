@@ -4001,8 +4001,15 @@ export default function ChatView(props: ChatViewProps) {
                                 rolePicker={
                                   isLocalDraftThread ? (
                                     <LinxRolePicker
+                                      key={`${composerDraftTargetKey}:${environmentId}:${activeProjectRef?.projectId ?? ""}:${serverConfig?.environment.capabilities.linxSuiteExecution === true}`}
                                       environmentId={environmentId}
                                       draftTarget={composerDraftTarget}
+                                      suiteProjectId={
+                                        serverConfig?.environment.capabilities
+                                          .linxSuiteExecution === true && !activeProjectIsScratch
+                                          ? activeProjectRef?.projectId
+                                          : undefined
+                                      }
                                     />
                                   ) : null
                                 }
