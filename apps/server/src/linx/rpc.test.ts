@@ -7,7 +7,10 @@ import {
   LinxImportSkillInput,
   LinxSkillPackageDetail,
   LinxWsRpcGroup,
+  RunId,
+  ThreadId,
   WS_METHODS,
+  type LinxRunAudit,
 } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -35,6 +38,7 @@ import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
+import { LinxRunAuditService } from "./thread/LinxRunAuditService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
 
 const decodeImport = Schema.decodeUnknownSync(LinxImportSkillInput);
@@ -262,7 +266,7 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
 );
 
 it.effect.each([false, true])(
-  "keeps Suite context status observable and gates closure when execution is enabled (%s)",
+  "keeps Suite context and run history observable and guards mutations with execution enabled (%s)",
   (enabled) =>
     Effect.gen(function* () {
       const payload = { suiteContextId: "suite-context-fixture" };
@@ -278,7 +282,31 @@ it.effect.each([false, true])(
         canManageExperts: false,
         canReadProjectFiles: false,
       };
+      const run = {
+        threadId: ThreadId.make("fixture-thread"),
+        runId: RunId.make("fixture-run"),
+      };
+      const audit = {
+        ...run,
+        runStatus: "completed",
+        conclusion: "partial",
+        snapshotId: "fixture-snapshot",
+        assemblyHash: null,
+        suiteContextId: payload.suiteContextId,
+        suiteSnapshotId: null,
+        memberKey: null,
+        sandbox: "read-only",
+        providerVersion: null,
+        modelSelection: null,
+        continuationOfRunId: null,
+        turns: [],
+        items: [],
+        references: [],
+        gaps: ["provider_invocation_inputs"],
+      } satisfies LinxRunAudit;
+      const replay = { status: "not_available", audit } as const;
       let closes = 0;
+      let replayAttempts = 0;
       const services = Layer.mergeAll(
         Layer.mock(ExpertDefinitionService)({}),
         Layer.mock(ExpertSnapshotService)({}),
@@ -290,6 +318,21 @@ it.effect.each([false, true])(
         Layer.mock(McpConnectionService)({}),
         Layer.mock(LinxLaunchService)({}),
         Layer.mock(WorkspaceAssetImport)({}),
+        Layer.mock(LinxRunAuditService)({
+          audit: (input, authority) =>
+            Effect.sync(() => {
+              assert.deepEqual(input, run);
+              assert.deepEqual(authority, actor);
+              return audit;
+            }),
+          replay: (input, authority) =>
+            Effect.sync(() => {
+              assert.deepEqual(input, run);
+              assert.deepEqual(authority, actor);
+              replayAttempts++;
+              return replay;
+            }),
+        }),
         Layer.mock(SuiteContextService)({
           getState: (contextId, authority) =>
             Effect.sync(() => {
@@ -314,6 +357,10 @@ it.effect.each([false, true])(
         const denied = yield* Effect.flip(reader[WS_METHODS.linxSuitesCloseContext](payload));
         assert.propertyVal(denied, "_tag", "EnvironmentAuthorizationError");
         assert.equal(closes, 0);
+        assert.deepEqual(yield* reader[WS_METHODS.linxThreadsAuditRun](run), audit);
+        const replayDenied = yield* Effect.flip(reader[WS_METHODS.linxThreadsReplayRun](run));
+        assert.propertyVal(replayDenied, "_tag", "EnvironmentAuthorizationError");
+        assert.equal(replayAttempts, 0);
 
         const operator = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
           Effect.provide(
@@ -322,11 +369,15 @@ it.effect.each([false, true])(
         );
         if (enabled) {
           assert.deepEqual(yield* operator[WS_METHODS.linxSuitesCloseContext](payload), status);
+          assert.deepEqual(yield* operator[WS_METHODS.linxThreadsReplayRun](run), replay);
         } else {
           const disabled = yield* Effect.flip(operator[WS_METHODS.linxSuitesCloseContext](payload));
           assert.propertyVal(disabled, "code", "unsupported");
+          const replayDisabled = yield* Effect.flip(operator[WS_METHODS.linxThreadsReplayRun](run));
+          assert.propertyVal(replayDisabled, "code", "unsupported");
         }
         assert.equal(closes, enabled ? 1 : 0);
+        assert.equal(replayAttempts, enabled ? 1 : 0);
       }).pipe(
         Effect.provideService(LinxRpc.ExpertRpcActor, actor),
         Effect.provide(LinxRpc.layer.pipe(Layer.provide(services))),

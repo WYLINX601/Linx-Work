@@ -316,6 +316,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.linxSuitesPublishArtifact]: "linx",
   [WS_METHODS.linxThreadsLaunch]: "linx",
   [WS_METHODS.linxThreadsGetBinding]: "linx",
+  [WS_METHODS.linxThreadsAuditRun]: "linx",
+  [WS_METHODS.linxThreadsReplayRun]: "linx",
   [WS_METHODS.linxWorkspaceImportAttachment]: "workspace",
 } as const satisfies Readonly<Record<WsRpcMethod, string>>;
 

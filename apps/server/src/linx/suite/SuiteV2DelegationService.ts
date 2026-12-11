@@ -10,6 +10,7 @@ import {
   type LinxSuiteDelegateInput,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -20,6 +21,7 @@ import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
 import { OrchestratorMcpService } from "../../mcp/OrchestratorMcpService.ts";
 import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
+import { isTerminalRunStatus } from "../../orchestration-v2/ThreadManagementService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
@@ -36,6 +38,7 @@ import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
 interface Reservation {
   readonly environment_id: string;
   readonly suite_context_id: string;
+  readonly actor: string;
   readonly member_key: string;
   readonly command_id: string;
   readonly request_hash: string;
@@ -44,6 +47,11 @@ interface Reservation {
   readonly child_thread_id: string;
   readonly task_id: string;
   readonly state: "pending" | "accepted" | "released" | "failed";
+  readonly native_submission_started: 0 | 1 | null;
+  readonly recovery_diagnostic: string | null;
+  readonly created_at: string;
+  readonly instance_id: string;
+  readonly model_json: string;
   readonly handoff_evidence_json: string | null;
   readonly handoff: "accepted" | "returned" | "needs-deliverable" | null;
 }
@@ -54,6 +62,20 @@ const storage = failure("launch_failed", "The Suite delegation could not be save
 const blocked = failure("dependency_missing", "A required Suite dependency is unavailable.");
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
 const decodePreferred = Schema.decodeUnknownOption(ModelSelection);
+const decodeFrozenModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+const unverifiable = failure(
+  "launch_failed",
+  "The native delegation result requires manual reconciliation.",
+);
+const unavailableModel = failure(
+  "launch_failed",
+  "The frozen native delegation model could not be verified.",
+);
+const recoveryWindowMs = 5 * 60_000;
+const neverSubmitted = (row: Reservation) =>
+  row.state === "pending" && row.native_submission_started === 0;
+const maySubmit = (row: Reservation) => neverSubmitted(row) && row.recovery_diagnostic === null;
+
 const digest = (value: unknown) =>
   NodeCrypto.createHash("sha256").update(canonicalExpertV2Json(value)).digest("hex");
 
@@ -123,9 +145,213 @@ export const layer = Layer.effect(
           task.threadId !== row.parent_thread_id ||
           task.runId !== row.parent_run_id ||
           task.childThreadId !== row.child_thread_id)
-      )
-        return yield* Effect.fail(storage);
-      return task;
+      ) {
+        return yield* Effect.fail(unverifiable);
+      }
+      return task === undefined ? undefined : { parent, task };
+    });
+
+    const markDiagnostic = (row: Reservation, reason: string) => {
+      const storeUnavailable = reason === "native_store_unavailable";
+      return sql`UPDATE suite_v2_delegations SET recovery_diagnostic = ${reason},
+          native_submission_started = CASE
+            WHEN ${storeUnavailable ? 1 : 0} = 0 THEN 1 ELSE native_submission_started END
+          WHERE command_id = ${row.command_id} AND state IN ('pending', 'accepted')
+            AND recovery_diagnostic IS NOT ${reason}
+            AND (${storeUnavailable ? 1 : 0} = 0 OR recovery_diagnostic IS NULL)`.pipe(
+        Effect.mapError(() => storage),
+      );
+    };
+
+    const failReservation = (row: Reservation, reason: string, neverSubmittedOnly: boolean) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const updated =
+              yield* sql`UPDATE suite_v2_delegations SET state = 'failed', recovery_diagnostic = ${reason}
+            WHERE command_id = ${row.command_id} AND state = 'pending'
+              AND (${neverSubmittedOnly ? 1 : 0} = 0 OR native_submission_started = 0)
+            RETURNING command_id`;
+            if (updated.length > 0) yield* bindings.markFailed(row.command_id, reason);
+          }),
+        )
+        .pipe(Effect.mapError(() => storage));
+
+    const reconcileReservation = Effect.fn("SuiteV2Delegation.reconcileReservation")(function* (
+      row: Reservation,
+    ) {
+      const commandId = CommandId.make(row.command_id);
+      const parentId = ThreadId.make(row.parent_thread_id);
+      const childId = ThreadId.make(row.child_thread_id);
+      const frozen = decodeFrozenModel(row.model_json);
+      if (
+        IdAllocator.derive.delegatedTaskThread({ commandId }) !== childId ||
+        IdAllocator.derive.delegatedTaskNode({ commandId }) !== row.task_id ||
+        Option.isNone(frozen) ||
+        frozen.value.instanceId !== row.instance_id
+      ) {
+        yield* markDiagnostic(row, "native_identity_conflict");
+        return;
+      }
+      const receipt = Option.getOrUndefined(
+        yield* receipts.getByCommandId(commandId).pipe(Effect.mapError(() => storage)),
+      );
+      if (
+        receipt !== undefined &&
+        (receipt.threadId !== parentId || receipt.commandType !== "delegated_task.request")
+      ) {
+        yield* markDiagnostic(row, "native_identity_conflict");
+        return;
+      }
+      const missingEvidence = Effect.fnUntraced(function* (reason: string) {
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        const since =
+          receipt === undefined
+            ? Date.parse(row.created_at)
+            : DateTime.toEpochMillis(receipt.acceptedAt);
+        yield* markDiagnostic(
+          row,
+          !Number.isFinite(since) || now - since >= recoveryWindowMs
+            ? "native_identity_unverified"
+            : reason,
+        );
+      });
+      const observed = yield* nativeTask(row).pipe(
+        Effect.catchIf(
+          (error) => error === unverifiable,
+          () => markDiagnostic(row, "native_identity_conflict").pipe(Effect.as(null)),
+        ),
+      );
+      if (observed === null) return;
+      const child = yield* projections.findThread(childId).pipe(Effect.mapError(() => storage));
+      if (observed === undefined) {
+        if (child !== null) {
+          yield* missingEvidence("native_parent_task_missing");
+          return;
+        }
+        if (receipt?.status === "rejected") {
+          if (row.state === "pending") {
+            yield* failReservation(row, "native_delegation_rejected", false);
+          } else {
+            yield* markDiagnostic(row, "native_identity_conflict");
+          }
+          return;
+        }
+        if (receipt === undefined && neverSubmitted(row)) {
+          const parentRunId = RunId.make(row.parent_run_id);
+          const parentRun = yield* projections
+            .getRun(parentId, parentRunId)
+            .pipe(Effect.mapError(() => storage));
+          const parentStopping = yield* projections
+            .hasRunInterruptRequest(parentId, parentRunId)
+            .pipe(Effect.mapError(() => storage));
+          const [context] = yield* sql<{ closed_at: string | null }>`
+            SELECT closed_at FROM suite_contexts WHERE suite_context_id = ${row.suite_context_id}
+            AND environment_id = ${row.environment_id}
+          `.pipe(Effect.mapError(() => storage));
+          if (
+            parentStopping ||
+            context?.closed_at != null ||
+            (parentRun !== undefined && isTerminalRunStatus(parentRun.status))
+          ) {
+            yield* failReservation(row, "parent_stopped_before_submission", true);
+          } else if (row.recovery_diagnostic === "native_store_unavailable") {
+            yield* sql`UPDATE suite_v2_delegations SET recovery_diagnostic = NULL
+              WHERE command_id = ${row.command_id} AND state = 'pending'
+                AND native_submission_started = 0 AND recovery_diagnostic = 'native_store_unavailable'`.pipe(
+              Effect.mapError(() => storage),
+            );
+          }
+          return;
+        }
+        yield* missingEvidence("native_task_projection_pending");
+        return;
+      }
+
+      const { parent, task } = observed;
+      const binding = yield* bindings.getBinding(childId).pipe(Effect.mapError(() => storage));
+      const parentBinding = yield* bindings
+        .getBinding(parentId)
+        .pipe(Effect.mapError(() => storage));
+      if (
+        receipt?.status === "rejected" ||
+        binding === null ||
+        parentBinding === null ||
+        binding.parentThreadId !== parentId ||
+        binding.memberKey !== row.member_key ||
+        binding.projectId !== parent.projectId ||
+        parentBinding.projectId !== parent.projectId ||
+        binding.suiteContextId !== row.suite_context_id ||
+        parentBinding.suiteContextId !== row.suite_context_id ||
+        binding.suiteSnapshotId === null ||
+        binding.suiteSnapshotId !== parentBinding.suiteSnapshotId ||
+        task.providerInstanceId !== frozen.value.instanceId ||
+        task.modelSelection == null ||
+        !modelSelectionsEqual(task.modelSelection, frozen.value)
+      ) {
+        yield* markDiagnostic(row, "native_identity_conflict");
+        return;
+      }
+      const cancelled = task.status === "cancelled" || task.status === "interrupted";
+      const released =
+        terminal.has(task.status) && (!cancelled || task.completionDelivery?.state === "disposed");
+      let childRunId = binding.runId;
+      if (child === null) {
+        if (!released || childRunId === null) {
+          yield* missingEvidence("native_child_projection_pending");
+          return;
+        }
+      } else {
+        if (
+          child.projectId !== parent.projectId ||
+          child.lineage.parentThreadId !== parentId ||
+          child.lineage.relationshipToParent !== "subagent" ||
+          child.lineage.rootThreadId !== parentId ||
+          child.forkedFrom?.type !== "node" ||
+          child.forkedFrom.nodeId !== task.id ||
+          child.providerInstanceId !== frozen.value.instanceId ||
+          !modelSelectionsEqual(child.modelSelection, frozen.value)
+        ) {
+          yield* markDiagnostic(row, "native_identity_conflict");
+          return;
+        }
+        const originalMessage = IdAllocator.derive.delegatedTaskMessage({ commandId });
+        const { runs } = yield* projections
+          .getThreadRecords(childId, ["runs"])
+          .pipe(Effect.mapError(() => storage));
+        const initialRuns = runs.filter((run) => run.userMessageId === originalMessage);
+        const initial = initialRuns[0];
+        if (initial === undefined) {
+          yield* missingEvidence("native_initial_run_projection_pending");
+          return;
+        }
+        if (
+          initialRuns.length !== 1 ||
+          initial.threadId !== childId ||
+          initial.providerInstanceId !== frozen.value.instanceId ||
+          !modelSelectionsEqual(initial.modelSelection, frozen.value) ||
+          (childRunId !== null && childRunId !== initial.id)
+        ) {
+          yield* markDiagnostic(row, "native_identity_conflict");
+          return;
+        }
+        childRunId = initial.id;
+      }
+
+      const verifiedRunId = childRunId;
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const updated = yield* sql`UPDATE suite_v2_delegations
+            SET state = ${released ? "released" : "accepted"}, recovery_diagnostic = NULL
+            WHERE command_id = ${row.command_id} AND state IN ('pending', 'accepted')
+            RETURNING command_id`;
+            if (updated.length > 0 && (row.state === "pending" || binding.runId === null)) {
+              yield* bindings.markSent(row.command_id, verifiedRunId);
+            }
+          }),
+        )
+        .pipe(Effect.mapError(() => storage));
     });
 
     const reconcile = Effect.fn("SuiteV2Delegation.reconcile")(function* (suiteContextId?: string) {
@@ -134,58 +360,10 @@ export const layer = Layer.effect(
         AND (${suiteContextId ?? null} IS NULL OR suite_context_id = ${suiteContextId ?? null})
     `.pipe(Effect.mapError(() => storage));
       for (const row of pending) {
-        const task = yield* nativeTask(row);
-        if (task === undefined) {
-          const receipt = yield* receipts
-            .getByCommandId(CommandId.make(row.command_id))
-            .pipe(Effect.mapError(() => storage));
-          const parentDone =
-            Option.isNone(receipt) && row.state === "pending"
-              ? yield* projections
-                  .getRun(ThreadId.make(row.parent_thread_id), RunId.make(row.parent_run_id))
-                  .pipe(
-                    Effect.map((run) => run !== undefined && terminal.has(run.status)),
-                    Effect.orElseSucceed(() => false),
-                  )
-              : false;
-          const rejected = Option.isSome(receipt) && receipt.value.status === "rejected";
-          const stillAbsent =
-            parentDone &&
-            (yield* nativeTask(row)) === undefined &&
-            Option.isNone(
-              yield* receipts
-                .getByCommandId(CommandId.make(row.command_id))
-                .pipe(Effect.mapError(() => storage)),
-            );
-          if (rejected || stillAbsent) {
-            yield* sql
-              .withTransaction(
-                Effect.gen(function* () {
-                  yield* sql`UPDATE suite_v2_delegations SET state = 'failed'
-                WHERE command_id = ${row.command_id} AND state = 'pending'`;
-                  yield* bindings.markFailed(row.command_id, "native_delegation_not_accepted");
-                }),
-              )
-              .pipe(Effect.mapError(() => storage));
-          }
-          continue;
-        }
-        const cancelled = task.status === "cancelled" || task.status === "interrupted";
-        const released =
-          terminal.has(task.status) &&
-          (!cancelled || task.completionDelivery?.state === "disposed");
-        yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              const updated =
-                yield* sql`UPDATE suite_v2_delegations SET state = ${released ? "released" : "accepted"}
-            WHERE command_id = ${row.command_id} AND state IN ('pending', 'accepted') RETURNING command_id`;
-              if (updated.length > 0 && row.state === "pending") {
-                yield* bindings.markSent(row.command_id);
-              }
-            }),
-          )
-          .pipe(Effect.mapError(() => storage));
+        // Keep other reservations recoverable if one native read fails.
+        yield* reconcileReservation(row).pipe(
+          Effect.catch(() => markDiagnostic(row, "native_store_unavailable")),
+        );
       }
     });
 
@@ -237,40 +415,72 @@ export const layer = Layer.effect(
           );
         }
         let current = existing;
-        for (let attempt = 0; current.state === "pending" && attempt < 20; attempt++) {
+        for (
+          let attempt = 0;
+          current.state === "pending" &&
+          current.recovery_diagnostic !== "native_identity_conflict" &&
+          current.recovery_diagnostic !== "native_identity_unverified" &&
+          attempt < 20;
+          attempt++
+        ) {
           yield* Effect.sleep("100 millis");
           const refreshed = (yield* select.pipe(Effect.mapError(() => storage)))[0];
           if (refreshed === undefined) return yield* Effect.fail(storage);
           current = refreshed;
         }
-        if (current.state !== "accepted" && current.state !== "released") {
-          return yield* Effect.fail(
-            failure("launch_failed", "The Suite delegation has no accepted native task."),
-          );
+        if (
+          current.state === "pending" ||
+          (current.state === "accepted" && current.recovery_diagnostic !== null)
+        ) {
+          return yield* Effect.fail(unverifiable);
+        }
+        if (current.state === "failed") {
+          return yield* Effect.fail(storage);
         }
         return { memberKey: existing.member_key, taskId: existing.task_id };
       });
       yield* reconcile(context.suiteContextId);
       const [prior] = yield* select.pipe(Effect.mapError(() => storage));
-      if (prior !== undefined) return yield* replay(prior);
+      if (prior !== undefined && (!maySubmit(prior) || prior.request_hash !== requestHash)) {
+        return yield* replay(prior);
+      }
       const parentRunId = yield* orchestrator
         .resolveSuiteV2ParentRun(scope)
         .pipe(Effect.mapError(() => missing));
-      if (parentRunId !== caller.runId) return yield* Effect.fail(missing);
+      if (
+        parentRunId !== caller.runId ||
+        (prior !== undefined && prior.parent_run_id !== parentRunId)
+      ) {
+        return yield* Effect.fail(missing);
+      }
       const expert = yield* experts.getById(frozen.snapshotId).pipe(Effect.mapError(() => blocked));
       if (expert?.schemaVersion !== 2) return yield* Effect.fail(blocked);
       const preferred = decodePreferred(expert.configuration.preferredModel);
       const model =
-        seat.modelSelection ??
-        context.modelSelection ??
-        Option.getOrElse(preferred, () => caller.thread.modelSelection);
+        prior === undefined
+          ? (seat.modelSelection ??
+            context.modelSelection ??
+            Option.getOrElse(preferred, () => caller.thread.modelSelection))
+          : Option.getOrUndefined(decodeFrozenModel(prior.model_json));
+      if (model === undefined || (prior !== undefined && prior.instance_id !== model.instanceId)) {
+        return yield* Effect.fail(unavailableModel);
+      }
       yield* policy.validateModel(context.projectId, model).pipe(Effect.mapError(() => blocked));
       const references = input.references ?? [];
       const claimed = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             const [existing] = yield* select;
-            if (existing !== undefined) return { existing };
+            if (
+              existing !== undefined &&
+              (!maySubmit(existing) ||
+                existing.request_hash !== requestHash ||
+                existing.parent_run_id !== parentRunId ||
+                existing.actor !== actor.actor ||
+                existing.suite_context_id !== context.suiteContextId ||
+                existing.model_json !== canonicalExpertV2Json(model))
+            )
+              return { existing };
             const live = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
             yield* suites
               .assertActiveSeat(context.snapshot.suiteId, seat)
@@ -326,6 +536,7 @@ export const layer = Layer.effect(
                 canReview: (reviewer) => artifacts.canReview(live, reviewer),
               });
             }
+            if (existing !== undefined) return { existing: null };
             const [quota] = yield* sql<{ count: number }>`
         SELECT COUNT(*) AS count FROM suite_v2_delegations WHERE suite_context_id = ${context.suiteContextId}
           AND state IN ('pending', 'accepted')
@@ -354,11 +565,11 @@ export const layer = Layer.effect(
             const now = DateTime.formatIso(yield* DateTime.now);
             yield* sql`INSERT INTO suite_v2_delegations
         (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id, client_request_id,
-         request_hash, command_id, child_thread_id, task_id, instance_id, model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files, state, created_at)
+         request_hash, command_id, child_thread_id, task_id, instance_id, model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files, state, created_at, native_submission_started)
         VALUES (${context.environmentId}, ${context.suiteContextId}, ${actor.actor}, ${seat.memberKey}, ${caller.thread.id},
           ${parentRunId}, ${input.clientRequestId}, ${requestHash}, ${commandId}, ${childThreadId}, ${taskId},
           ${model.instanceId}, ${canonicalExpertV2Json(model)}, ${canonicalExpertV2Json(targets)},
-          ${canonicalExpertV2Json(input.gateReceiptIds ?? [])}, ${actor.canReadProjectFiles ? 1 : 0}, 'pending', ${now})`;
+          ${canonicalExpertV2Json(input.gateReceiptIds ?? [])}, ${actor.canReadProjectFiles ? 1 : 0}, 'pending', ${now}, 0)`;
             for (const pin of pins) {
               yield* sql`INSERT INTO suite_v2_delegated_refs
                 (child_thread_id, suite_context_id, ref_id, version, sha256, resource_path)
@@ -370,7 +581,17 @@ export const layer = Layer.effect(
         .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
       if (claimed.existing !== null) return yield* replay(claimed.existing);
 
-      const result = yield* orchestrator
+      // Zero is durable proof that the request never crossed this boundary.
+      const submitted = yield* sql`UPDATE suite_v2_delegations SET native_submission_started = 1
+        WHERE command_id = ${commandId} AND state = 'pending' AND native_submission_started = 0
+          AND recovery_diagnostic IS NULL
+        RETURNING command_id`.pipe(Effect.mapError(() => storage));
+      if (submitted.length === 0) {
+        const [current] = yield* select.pipe(Effect.mapError(() => storage));
+        if (current !== undefined) return yield* replay(current);
+        return yield* Effect.fail(storage);
+      }
+      yield* orchestrator
         .delegateTaskWithCommand(
           scope,
           {
@@ -411,25 +632,11 @@ export const layer = Layer.effect(
               ? suiteWorktreeStrategy(childThreadId)
               : { type: "root" },
           }),
-          Effect.result,
+          Effect.ignore,
         );
       yield* reconcile(context.suiteContextId);
       const [recorded] = yield* select.pipe(Effect.mapError(() => storage));
-      if (recorded?.state === "accepted" || recorded?.state === "released") {
-        return yield* replay(recorded);
-      }
-      if (result._tag === "Failure") {
-        yield* sql
-          .withTransaction(
-            Effect.gen(function* () {
-              const changed = yield* sql`UPDATE suite_v2_delegations SET state = 'failed'
-            WHERE command_id = ${commandId} AND state = 'pending' RETURNING command_id`;
-              if (changed.length > 0)
-                yield* bindings.markFailed(commandId, "native_delegation_not_accepted");
-            }),
-          )
-          .pipe(Effect.mapError(() => storage));
-      }
+      if (recorded !== undefined) return yield* replay(recorded);
       return yield* Effect.fail(storage);
     });
 
@@ -445,7 +652,8 @@ export const layer = Layer.effect(
         WHERE suite_context_id = ${context.suiteContextId} AND parent_thread_id = ${caller.thread.id}
           AND task_id = ${taskId}`.pipe(Effect.mapError(() => storage));
       if (row === undefined) return yield* Effect.fail(missing);
-      const task = yield* nativeTask(row);
+      const observed = yield* nativeTask(row);
+      const task = observed?.task;
       if (task?.status !== "completed" || task.completionDelivery?.state !== "delivered") {
         return yield* Effect.fail(missing);
       }

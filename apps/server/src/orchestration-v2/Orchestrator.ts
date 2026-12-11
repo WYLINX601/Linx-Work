@@ -16634,6 +16634,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         command.type === "runtime-request.respond" ||
         command.type === "queue.resume" ||
+        command.type === "queued-run.start" ||
         command.type === "queued-run.edit" ||
         command.type === "delegated_task.request"
       ) {
@@ -16653,14 +16654,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return yield* suiteRefusal();
         }
       }
-      if (command.type === "thread.create" || command.type === "thread.unarchive") {
+      if (command.type === "thread.create") {
         if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
         yield* suiteV2Policy.value.validateNewBinding(threadId).pipe(mapDispatchError(command));
       }
       if (
         command.type === "provider.switch" ||
         (suiteV2Role === "delegated-child" &&
-          (command.type === "message.dispatch" || command.type === "thread.model-selection.set")) ||
+          ((command.type === "message.dispatch" &&
+            (command.restartContinuationOfRunId === undefined ||
+              !isNativeMaintenanceCommand(command))) ||
+            command.type === "thread.model-selection.set")) ||
         command.type === "thread.guest-share.open" ||
         command.type === "thread.fork" ||
         command.type === "thread.merge_back" ||
@@ -16727,6 +16731,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )
         return yield* suiteRefusal();
     }
+    const firstMessageId = threadId + ":first";
+    const suiteFirstMessage =
+      suiteV2Role !== undefined &&
+      command.type === "message.dispatch" &&
+      (command.commandId === firstMessageId || command.messageId === firstMessageId);
+    if (suiteFirstMessage) {
+      const authority = yield* SuiteV2LaunchAuthority;
+      if (
+        command.commandId !== firstMessageId ||
+        command.messageId !== firstMessageId ||
+        authority?.threadId !== threadId ||
+        authority.commandId !== command.commandId
+      ) {
+        return yield* suiteRefusal();
+      }
+    }
+
     const existingReceipt = yield* commandReceipts.getByCommandId(command.commandId).pipe(
       Effect.mapError(
         (cause) =>
@@ -16742,6 +16763,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* replayCommandReceipt(command, existingReceipt.value);
     }
 
+    if (suiteFirstMessage) {
+      const shell = yield* projectionStore.getThreadShell(threadId).pipe(mapDispatchError(command));
+      if (shell?.latestRunId !== null) return yield* suiteRefusal();
+    }
+    if (suiteV2Role !== undefined && suiteV2Role !== "delegated-child") {
+      if (command.type === "thread.archive") {
+        if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+        const ready = yield* suiteV2Policy.value
+          .reserveArchive(threadId, command.commandId)
+          .pipe(mapDispatchError(command));
+        if (!ready) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: "This Suite seat is draining. Archive completes after its native work settles.",
+          });
+        }
+      }
+      if (command.type === "thread.unarchive") {
+        if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+        yield* suiteV2Policy.value
+          .reserveRestore(threadId, command.commandId)
+          .pipe(mapDispatchError(command));
+      }
+    }
     // Recheck under the lock; the user may have raised modes since sender preflight.
     const limit = yield* DispatchModeLimit;
     if (limit !== undefined) {

@@ -1,6 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - deterministic Suite entry command and thread IDs.
 import * as NodeCrypto from "node:crypto";
 import {
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
   CommandId,
   MessageId,
   ModelSelection,
@@ -9,12 +13,19 @@ import {
   type LinxOpenSuiteMemberInput,
   type LinxOpenSuiteMemberResult,
   type LinxThreadBinding,
+  type LinxSuiteV2Seat,
 } from "@t3tools/contracts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { SessionStore } from "../../auth/SessionStore.ts";
+import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
@@ -25,7 +36,11 @@ import { assertStandaloneExpertProvider } from "../thread/StandaloneExpertPolicy
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
-import { SuiteContextService, type SuiteContextActor } from "./SuiteContextService.ts";
+import {
+  SuiteContextService,
+  type ResolvedSuiteContext,
+  type SuiteContextActor,
+} from "./SuiteContextService.ts";
 import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteV2LaunchAuthority } from "./SuiteV2LaunchAuthority.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
@@ -37,7 +52,21 @@ interface FrontstageSlot {
   readonly launch_model_json: string;
   readonly initial_message_key: string | null;
   readonly initial_message_text: string | null;
+  readonly closing_command_id: string | null;
+  readonly restoring_command_id: string | null;
 }
+
+interface RecoverySlot extends FrontstageSlot {
+  readonly suite_context_id: string;
+  readonly environment_id: string;
+  readonly member_key: string;
+  readonly actor: string;
+  readonly can_read_project_files: 0 | 1;
+  readonly context_closed_at: string | null;
+  readonly released_at: string | null;
+}
+
+const recoveryWindowMs = 5 * 60 * 1_000;
 
 const digest = (value: unknown) =>
   NodeCrypto.createHash("sha256").update(canonicalExpertV2Json(value)).digest("hex");
@@ -46,6 +75,9 @@ const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelect
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 const storage = failure("launch_failed", "The Suite seat could not be opened.");
 const missing = failure("not_found", "This Suite seat is unavailable.");
+const unsettled = failure("launch_failed", "Awaiting native Suite launch evidence.");
+const identityLost = failure("launch_failed", "The Suite launch identity could not be verified.");
+const unavailableSlot = failure("launch_failed", "The Suite seat is closing or restoring.");
 
 export class SuiteMemberService extends Context.Service<
   SuiteMemberService,
@@ -54,6 +86,7 @@ export class SuiteMemberService extends Context.Service<
       input: LinxOpenSuiteMemberInput,
       actor: SuiteContextActor | undefined,
     ) => Effect.Effect<LinxOpenSuiteMemberResult, LinxFailure>;
+    readonly reconcile: () => Effect.Effect<void, LinxFailure>;
     readonly getBinding: (
       threadId: ThreadId,
       actor: SuiteContextActor | undefined,
@@ -75,9 +108,330 @@ export const layer = Layer.effect(
     const modelResolver = yield* ThreadLauncher;
     const instances = yield* ProviderInstanceRegistry;
     const executionPolicy = yield* SuiteV2ExecutionPolicy;
+    const receipts = yield* CommandReceiptStoreV2;
+    const sessions = yield* SessionStore;
+    const environment = yield* ServerEnvironmentIdentity;
+    const deliveries = yield* KeyedLock.make<ThreadId>();
 
     const readShell = (id: string) =>
       projects.getThreadShell(ThreadId.make(id)).pipe(Effect.mapError(() => storage));
+    const assertSlotOpen = Effect.fn("SuiteMember.assertSlotOpen")(function* (
+      threadId: ThreadId,
+      context: ResolvedSuiteContext,
+      actor: SuiteContextActor,
+    ) {
+      yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
+      const [slot] = yield* sql<{ thread_id: string }>`
+        SELECT slot.thread_id FROM suite_frontstage_slots AS slot
+        JOIN suite_contexts AS context ON context.suite_context_id = slot.suite_context_id
+        WHERE slot.thread_id = ${threadId} AND slot.suite_context_id = ${context.suiteContextId}
+          AND slot.environment_id = ${actor.environmentId} AND slot.actor = ${actor.actor}
+          AND context.closed_at IS NULL AND slot.released_at IS NULL
+          AND slot.closing_command_id IS NULL AND slot.restoring_command_id IS NULL
+      `.pipe(Effect.mapError(() => storage));
+      if (slot === undefined) return yield* Effect.fail(unavailableSlot);
+    });
+
+    const recordFailure = Effect.fn("SuiteMember.recordOutboxFailure")(function* (
+      slot: FrontstageSlot,
+      reason: string,
+      wait: boolean,
+    ) {
+      const now = yield* Clock.currentTimeMillis;
+      const updatedAt = DateTime.formatIso(DateTime.makeUnsafe(now));
+      // The acceptance grace period belongs to the observed gap, not the age of a 0-Run thread.
+      yield* sql`
+        UPDATE linx_outbox
+        SET next_attempt_at = CASE
+              WHEN ${wait ? 1 : 0} AND (last_error IS NOT ${reason} OR next_attempt_at IS NULL)
+                THEN ${now + recoveryWindowMs}
+              ELSE next_attempt_at
+            END,
+            state = CASE
+              WHEN ${wait ? 0 : 1} OR (last_error = ${reason} AND next_attempt_at <= ${now})
+                THEN 'failed'
+              ELSE state
+            END,
+            last_error = ${reason}, updated_at = ${updatedAt}
+        WHERE idempotency_key = ${slot.thread_id} AND kind = 'suite-member' AND state IN ('pending', 'sent')
+          AND EXISTS (
+            SELECT 1 FROM suite_frontstage_slots AS slot
+            JOIN thread_expert_bindings AS binding ON binding.t3_thread_id = slot.thread_id
+            WHERE slot.thread_id = ${slot.thread_id} AND slot.released_at IS NULL
+              AND slot.closing_command_id IS NULL AND slot.restoring_command_id IS NULL
+              AND binding.t3_run_id IS NULL
+          )
+      `.pipe(Effect.mapError(() => storage));
+      const outbox = yield* bindings.getOutbox(slot.thread_id).pipe(Effect.mapError(() => storage));
+      return yield* Effect.fail(outbox?.state === "failed" ? identityLost : unsettled);
+    });
+
+    const readReceipt = (commandId: CommandId) =>
+      receipts.getByCommandId(commandId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.mapError(() => storage),
+      );
+
+    const recordAccepted = Effect.fn("SuiteMember.recordAccepted")(function* (
+      threadId: ThreadId,
+      runId: string | null,
+    ) {
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const binding = yield* bindings.getBinding(threadId);
+            const outbox = yield* bindings.getOutbox(threadId);
+            if (
+              binding === null ||
+              outbox === null ||
+              outbox.state === "failed" ||
+              (runId !== null && binding.runId !== null && binding.runId !== runId)
+            )
+              return yield* Effect.fail(identityLost);
+            if (outbox.state === "sent" && (runId === null || binding.runId === runId)) return;
+            yield* bindings.markSent(threadId, runId);
+          }),
+        )
+        .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
+    });
+
+    const deliverSlot = Effect.fn("SuiteMember.deliverSlot")(function* (
+      slot: FrontstageSlot,
+      context: ResolvedSuiteContext,
+      seat: LinxSuiteV2Seat,
+      actor: SuiteContextActor,
+      initialText: string | null,
+      canSubmit = true,
+    ) {
+      const threadId = ThreadId.make(slot.thread_id);
+      const commandId = CommandId.make(threadId);
+      yield* deliveries.withLock(
+        threadId,
+        Effect.gen(function* () {
+          if (canSubmit) yield* assertSlotOpen(threadId, context, actor);
+          const model = decodeModel(slot.launch_model_json);
+          const outbox = yield* bindings.getOutbox(threadId).pipe(Effect.mapError(() => storage));
+          const binding = yield* bindings.getBinding(threadId).pipe(Effect.mapError(() => storage));
+          const frozenSeat = context.snapshot.resolvedSeats.find(
+            ({ memberKey }) => memberKey === seat.memberKey,
+          );
+          if (
+            Option.isNone(model) ||
+            outbox?.kind !== "suite-member" ||
+            outbox.commandId !== commandId ||
+            outbox.threadId !== threadId ||
+            outbox.projectId !== context.projectId ||
+            outbox.launchModelJson !== slot.launch_model_json ||
+            binding?.projectId !== context.projectId ||
+            binding.threadId !== threadId ||
+            binding.suiteContextId !== context.suiteContextId ||
+            binding.suiteSnapshotId !== context.suiteSnapshotId ||
+            binding.parentThreadId !== null ||
+            binding.memberKey !== seat.memberKey ||
+            frozenSeat === undefined ||
+            binding.snapshotId !== frozenSeat.snapshotId
+          )
+            return yield* Effect.fail(identityLost);
+
+          const dedicatedWorktree =
+            context.snapshot.configuration.policy.sandbox === "workspace-write";
+          let launchReceipt = yield* readReceipt(commandId);
+          let native = yield* readShell(threadId);
+          if (
+            outbox.state === "sent" &&
+            initialText === null &&
+            native?.projectId === context.projectId &&
+            native.archivedAt === null &&
+            native.deletedAt === null
+          ) {
+            if (canSubmit && dedicatedWorktree)
+              yield* executionPolicy
+                .validateWorkspace(threadId)
+                .pipe(Effect.mapError(() => identityLost));
+            return;
+          }
+          if (outbox.state === "failed") return yield* Effect.fail(identityLost);
+          if (
+            canSubmit &&
+            launchReceipt === undefined &&
+            native === null &&
+            outbox.state === "pending"
+          ) {
+            yield* suites
+              .assertActiveSeat(context.snapshot.suiteId, seat)
+              .pipe(Effect.mapError(() => missing));
+            yield* assertSlotOpen(threadId, context, actor);
+            yield* launches
+              .launch({
+                threadId,
+                commandId,
+                projectId: context.projectId,
+                title: seat.title,
+                titleRenamed: true,
+                modelSelection: model.value,
+                runtimeMode: "approval-required",
+                interactionMode: seat.interactionMode ?? "default",
+                workspaceStrategy: dedicatedWorktree
+                  ? suiteWorktreeStrategy(threadId)
+                  : { type: "root" },
+                createdBy: "user",
+                creationSource: "web",
+              })
+              .pipe(
+                Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId }),
+                Effect.ignore,
+              );
+            launchReceipt = yield* readReceipt(commandId);
+            native = yield* readShell(threadId);
+          }
+          if (launchReceipt === undefined) {
+            if (canSubmit) return yield* recordFailure(slot, "native_launch_receipt_missing", true);
+            return;
+          }
+          if (
+            launchReceipt.commandType !== "thread.create" ||
+            launchReceipt.threadId !== threadId ||
+            launchReceipt.status !== "accepted"
+          )
+            return yield* recordFailure(slot, "native_launch_receipt_conflict", false);
+          if (native === null)
+            return yield* recordFailure(slot, "native_launch_projection_missing", true);
+          if (
+            native.projectId !== context.projectId ||
+            (canSubmit && native.archivedAt !== null) ||
+            native.deletedAt !== null
+          ) {
+            return yield* recordFailure(slot, "native_launch_projection_conflict", false);
+          }
+          if (canSubmit && dedicatedWorktree) {
+            if (native.worktreePath === null) {
+              return yield* recordFailure(slot, "native_launch_worktree_missing", true);
+            }
+            yield* executionPolicy
+              .validateWorkspace(threadId)
+              .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
+          }
+          if (initialText === null) return yield* recordAccepted(threadId, null);
+
+          const initialCommandId = CommandId.make(`${threadId}:first`);
+          const messageId = MessageId.make(initialCommandId);
+          let firstReceipt = yield* readReceipt(initialCommandId);
+          if (firstReceipt === undefined) {
+            if (!canSubmit) return;
+            if (binding.runId !== null || native.latestRunId !== null) {
+              return yield* recordFailure(slot, "native_initial_run_conflict", false);
+            }
+            yield* assertSlotOpen(threadId, context, actor);
+            yield* contexts.assertRequiredReferencesAvailable(context, seat.memberKey, actor);
+            yield* threads
+              .dispatch({
+                type: "message.dispatch",
+                threadId,
+                commandId: initialCommandId,
+                messageId,
+                text: initialText,
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+                dispatchMode: { type: "start_immediately" },
+              })
+              .pipe(
+                Effect.provideService(SuiteV2LaunchAuthority, {
+                  threadId,
+                  commandId: initialCommandId,
+                }),
+                Effect.ignore,
+              );
+            firstReceipt = yield* readReceipt(initialCommandId);
+          }
+          if (firstReceipt === undefined)
+            return yield* recordFailure(slot, "native_initial_receipt_missing", true);
+          if (
+            firstReceipt.threadId !== threadId ||
+            firstReceipt.commandType !== "message.dispatch" ||
+            firstReceipt.status !== "accepted"
+          )
+            return yield* recordFailure(slot, "native_initial_receipt_conflict", false);
+          const { runs } = yield* projects
+            .getThreadRecords(threadId, ["runs"])
+            .pipe(Effect.mapError(() => storage));
+          const matching = runs.filter(({ userMessageId }) => userMessageId === messageId);
+          if (matching.length > 1 || (matching[0] !== undefined && matching[0].ordinal !== 1)) {
+            return yield* recordFailure(slot, "native_initial_run_conflict", false);
+          }
+          if (matching[0] === undefined)
+            return yield* recordFailure(slot, "native_initial_projection_missing", true);
+          const messages = yield* projects
+            .getMessagesById(threadId, [messageId])
+            .pipe(Effect.mapError(() => storage));
+          const initial = messages.get(messageId);
+          if (initial === undefined)
+            return yield* recordFailure(slot, "native_initial_projection_missing", true);
+          if (
+            initial.threadId !== threadId ||
+            initial.runId !== matching[0].id ||
+            initial.text !== initialText ||
+            initial.role !== "user"
+          ) {
+            return yield* recordFailure(slot, "native_initial_message_conflict", false);
+          }
+          yield* recordAccepted(threadId, matching[0].id);
+        }),
+      );
+    });
+
+    const reconcile = Effect.fn("SuiteMember.reconcile")(function* () {
+      const environmentId = yield* environment.getEnvironmentId;
+      const pending = yield* sql<RecoverySlot>`
+        SELECT slot.*, context.closed_at AS context_closed_at FROM suite_frontstage_slots AS slot
+        JOIN suite_contexts AS context ON context.suite_context_id = slot.suite_context_id
+        JOIN thread_expert_bindings AS binding ON binding.t3_thread_id = slot.thread_id
+        JOIN linx_outbox AS outbox ON outbox.idempotency_key = slot.thread_id
+        WHERE slot.environment_id = ${environmentId} AND outbox.kind = 'suite-member'
+          AND binding.t3_run_id IS NULL AND (
+            outbox.state = 'pending' OR (
+              outbox.state = 'sent' AND slot.initial_message_key IS NOT NULL
+            )
+          )
+      `.pipe(Effect.mapError(() => storage));
+      if (pending.length === 0) return;
+      const activeSessions = yield* sessions.listActive().pipe(Effect.mapError(() => storage));
+      const active = new Map(
+        activeSessions.map((session) => [session.sessionId, session] as const),
+      );
+      yield* Effect.forEach(
+        pending,
+        (slot) =>
+          Effect.gen(function* () {
+            const session = active.get(AuthSessionId.make(slot.actor));
+            const permissions = session?.permissions ?? session?.scopes;
+            if (!permissions?.includes(AuthOrchestrationOperateScope)) return;
+            const actor = {
+              environmentId,
+              actor: slot.actor,
+              canReadProjectFiles:
+                slot.can_read_project_files === 1 && permissions.includes(AuthFilesystemReadScope),
+              canWriteProjectFiles: permissions.includes(AuthFilesystemWriteScope),
+            };
+            const context = yield* contexts.authorizeHistory(slot.suite_context_id, actor);
+            const canSubmit =
+              slot.context_closed_at === null &&
+              slot.released_at === null &&
+              slot.closing_command_id === null &&
+              slot.restoring_command_id === null &&
+              (context.snapshot.configuration.policy.sandbox !== "workspace-write" ||
+                actor.canWriteProjectFiles);
+            const { coordinator, specialists } = context.snapshot.configuration;
+            const seat = [coordinator, ...specialists].find(
+              ({ enabled, memberKey }) => enabled && memberKey === slot.member_key,
+            );
+            if (seat !== undefined)
+              yield* deliverSlot(slot, context, seat, actor, slot.initial_message_text, canSubmit);
+          }).pipe(Effect.ignore),
+        { concurrency: 2, discard: true },
+      );
+    });
+
     const open = Effect.fn("SuiteMember.open")(function* (
       input: LinxOpenSuiteMemberInput,
       actor: SuiteContextActor | undefined,
@@ -120,12 +474,16 @@ export const layer = Layer.effect(
       }
 
       const select = sql<FrontstageSlot>`
-      SELECT generation, thread_id, launch_model_json, initial_message_key, initial_message_text
+      SELECT generation, thread_id, launch_model_json, initial_message_key, initial_message_text,
+             closing_command_id, restoring_command_id
       FROM suite_frontstage_slots
       WHERE environment_id = ${actor.environmentId} AND suite_context_id = ${input.suiteContextId}
         AND actor = ${actor.actor} AND member_key = ${input.memberKey} AND released_at IS NULL
     `;
       const existing = (yield* select.pipe(Effect.mapError(() => storage)))[0];
+      if (existing?.closing_command_id != null || existing?.restoring_command_id != null) {
+        return yield* Effect.fail(unavailableSlot);
+      }
       const shell = existing === undefined ? null : yield* readShell(existing.thread_id);
       let selection: ModelSelection | undefined;
       if (
@@ -170,6 +528,9 @@ export const layer = Layer.effect(
             if (liveContext.suiteSnapshotId !== context.suiteSnapshotId)
               return yield* Effect.fail(missing);
             const prior = (yield* select)[0];
+            if (prior?.closing_command_id != null || prior?.restoring_command_id != null) {
+              return yield* Effect.fail(unavailableSlot);
+            }
             if (
               prior !== undefined &&
               (prior.thread_id !== existing?.thread_id ||
@@ -261,6 +622,8 @@ export const layer = Layer.effect(
                 launch_model_json: launchModel,
                 initial_message_key: messageKey,
                 initial_message_text: messageText,
+                closing_command_id: null,
+                restoring_command_id: null,
               },
               reused: false,
             };
@@ -270,73 +633,11 @@ export const layer = Layer.effect(
 
       const { slot, reused } = claim;
       const threadId = ThreadId.make(slot.thread_id);
-      const commandId = CommandId.make(slot.thread_id);
-      const model = decodeModel(slot.launch_model_json);
-      if (Option.isNone(model)) return yield* Effect.fail(storage);
-      const outbox = yield* bindings.getOutbox(slot.thread_id).pipe(Effect.mapError(() => storage));
-      if (outbox === null) return yield* Effect.fail(storage);
       const initialText =
         input.initialMessage?.clientRequestId === slot.initial_message_key
           ? slot.initial_message_text
           : null;
-      let native = yield* readShell(slot.thread_id);
-      if (outbox.state !== "sent") {
-        if (native === null || (dedicatedWorktree && native.worktreePath === null)) {
-          // Keep the launch payload identical for a 0-Run open and a racing first-message open.
-          yield* launches
-            .launch({
-              threadId,
-              commandId,
-              projectId: context.projectId,
-              title: seat.title,
-              titleRenamed: true,
-              modelSelection: model.value,
-              runtimeMode: "approval-required",
-              interactionMode: seat.interactionMode ?? "default",
-              workspaceStrategy: dedicatedWorktree
-                ? suiteWorktreeStrategy(threadId)
-                : { type: "root" },
-              createdBy: "user",
-              creationSource: "web",
-            })
-            .pipe(
-              Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId }),
-              Effect.mapError(() => storage),
-            );
-          native = yield* readShell(slot.thread_id);
-        }
-      }
-      if (native === null) return yield* Effect.fail(storage);
-      if (dedicatedWorktree) {
-        yield* executionPolicy
-          .validateWorkspace(threadId)
-          .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
-      }
-      if (outbox.state !== "sent") {
-        yield* bindings
-          .markSent(slot.thread_id, native.latestRunId)
-          .pipe(Effect.mapError(() => storage));
-      }
-      if (initialText !== null) {
-        const current = yield* readShell(slot.thread_id);
-        if (current === null) return yield* Effect.fail(storage);
-        if (current.latestRunId === null) {
-          yield* contexts.assertRequiredReferencesAvailable(context, seat.memberKey, actor);
-          yield* threads
-            .dispatch({
-              type: "message.dispatch",
-              threadId,
-              commandId: CommandId.make(slot.thread_id + ":first"),
-              messageId: MessageId.make(slot.thread_id + ":first"),
-              text: initialText,
-              attachments: [],
-              createdBy: "user",
-              creationSource: "web",
-              dispatchMode: { type: "start_immediately" },
-            })
-            .pipe(Effect.mapError(() => storage));
-        }
-      }
+      yield* deliverSlot(slot, context, seat, actor, initialText);
       return { threadId, memberKey: seat.memberKey, generation: slot.generation, reused };
     });
     const getBinding = Effect.fn("SuiteMember.getBinding")(function* (
@@ -401,6 +702,6 @@ export const layer = Layer.effect(
               : "direct-member-root",
       } satisfies NonNullable<LinxThreadBinding["suite"]>;
     });
-    return SuiteMemberService.of({ open, getBinding });
+    return SuiteMemberService.of({ open, reconcile, getBinding });
   }),
 );

@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 import {
   NonNegativeInt,
   ProjectId,
+  RunId,
   ThreadId,
   TrimmedNonEmptyString,
   TrimmedString,
@@ -1094,6 +1095,52 @@ export const LinxThreadBinding = Schema.Struct({
   createdAt: TrimmedNonEmptyString,
 });
 export type LinxThreadBinding = typeof LinxThreadBinding.Type;
+
+export const LinxAuditRunInput = Schema.Struct({
+  threadId: ThreadId,
+  runId: RunId,
+});
+export type LinxAuditRunInput = typeof LinxAuditRunInput.Type;
+
+export const LinxRunAudit = Schema.Struct({
+  ...LinxAuditRunInput.fields,
+  runStatus: Schema.String,
+  conclusion: Schema.Literals(["reconstructible", "partial", "integrity_failure"]),
+  snapshotId: Schema.String,
+  assemblyHash: Schema.NullOr(Schema.String),
+  suiteContextId: Schema.NullOr(Schema.String),
+  suiteSnapshotId: Schema.NullOr(Schema.String),
+  memberKey: Schema.NullOr(Schema.String),
+  sandbox: Schema.NullOr(Schema.Literals(["read-only", "workspace-write"])),
+  providerVersion: Schema.NullOr(Schema.String),
+  modelSelection: Schema.NullOr(ModelSelection),
+  continuationOfRunId: Schema.NullOr(RunId),
+  turns: Schema.Array(
+    Schema.Struct({
+      turnId: Schema.String,
+      instanceId: Schema.String,
+      model: Schema.String,
+      status: Schema.String,
+    }),
+  ),
+  items: Schema.Array(Schema.Struct({ type: Schema.String, status: Schema.String })),
+  references: Schema.Array(
+    Schema.Struct({
+      refId: Schema.String,
+      version: Schema.String,
+      sha256: Schema.String,
+      verification: Schema.Literals(["verified", "unavailable"]),
+    }),
+  ),
+  gaps: Schema.Array(Schema.String),
+});
+export type LinxRunAudit = typeof LinxRunAudit.Type;
+
+export const LinxReplayRunResult = Schema.Struct({
+  status: Schema.Literal("not_available"),
+  audit: LinxRunAudit,
+});
+export type LinxReplayRunResult = typeof LinxReplayRunResult.Type;
 
 export const LinxFailureCode = Schema.Literals([
   "invalid_request",

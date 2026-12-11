@@ -13,6 +13,7 @@ import {
   type LinxSetSuiteProjectRegistryInput,
   type LinxSuiteProjectRegistryRecord,
   type LinxSuiteContextState,
+  type LinxRunAudit,
   type LinxSuiteDecisionTarget,
   type RunId,
   ThreadId,
@@ -210,6 +211,12 @@ export class SuiteContextService extends Context.Service<
       documentPath: string,
       memberKey?: string,
     ) => Effect.Effect<boolean, LinxFailure>;
+    readonly auditRunReferences: (
+      context: ResolvedSuiteContext,
+      memberKey: string,
+      actor: SuiteContextActor,
+      run: SuiteReferenceRun,
+    ) => Effect.Effect<{ references: LinxRunAudit["references"]; withheld: boolean }, LinxFailure>;
     readonly assertRunReferencesAuthorized: (
       context: ResolvedSuiteContext,
       memberKey: string,
@@ -970,6 +977,7 @@ export const layer = Layer.effect(
       refId: string,
       actor: SuiteContextActor,
       memberKey?: string,
+      version?: number,
     ) {
       const [row] = yield* sql<{
         version: number;
@@ -983,6 +991,7 @@ export const layer = Layer.effect(
         FROM suite_artifact_versions AS version
         LEFT JOIN suite_decision_confirmations AS owner ON owner.confirmation_id = version.confirmation_id
         WHERE version.suite_context_id = ${context.suiteContextId} AND version.ref_id = ${refId}
+        ${version === undefined ? sql`` : sql`AND version.version = ${version}`}
         ORDER BY version.version DESC LIMIT 1
       `.pipe(Effect.mapError(() => storageFailure));
       if (!actor.canReadProjectFiles || row === undefined) return null;
@@ -1074,6 +1083,66 @@ export const layer = Layer.effect(
         WHERE environment_id = ${context.environmentId} AND suite_context_id = ${context.suiteContextId}
           AND run_id = ${run.runId}
       `.pipe(Effect.mapError(() => storageFailure));
+
+    const auditRunReferences = Effect.fn("SuiteContext.auditRunReferences")(function* (
+      context: ResolvedSuiteContext,
+      memberKey: string,
+      actor: SuiteContextActor,
+      run: SuiteReferenceRun,
+    ) {
+      const resolved = yield* resolveContextWork(context, actor);
+      const directory = new Map(
+        (yield* references(context.suiteContextId)).map((entry) => [entry.selector_key, entry]),
+      );
+      const result: Array<LinxRunAudit["references"][number]> = [];
+      let withheld = false;
+      for (const receipt of yield* runReads(context, run)) {
+        const entry = directory.get(receipt.ref_id);
+        if (!actor.canReadProjectFiles || entry === undefined) {
+          withheld = true;
+          continue;
+        }
+        let matches = true;
+        if (entry.relative_path === "") {
+          const numericVersion = Number(receipt.version);
+          if (!Number.isSafeInteger(numericVersion) || numericVersion < 1) {
+            withheld = true;
+            continue;
+          }
+          const current = yield* publishedHead(context, entry.selector_key, actor, memberKey);
+          const historical = yield* publishedHead(
+            context,
+            entry.selector_key,
+            actor,
+            memberKey,
+            numericVersion,
+          );
+          if (current === null || historical === null) {
+            withheld = true;
+            continue;
+          }
+          matches =
+            historical.sha256 === receipt.sha256 &&
+            historical.resource_path === receipt.resource_path;
+        } else if (
+          (yield* resolveReadableTarget(resolved, context, entry, actor, memberKey)) === null
+        ) {
+          withheld = true;
+          continue;
+        }
+        const bytes = yield* resources.read(receipt.resource_path).pipe(Effect.option);
+        result.push({
+          refId: receipt.ref_id,
+          version: receipt.version,
+          sha256: receipt.sha256,
+          verification:
+            matches && Option.exists(bytes, (content) => hash(content) === receipt.sha256)
+              ? "verified"
+              : "unavailable",
+        });
+      }
+      return { references: result, withheld };
+    });
 
     const assertRunReferencesAuthorized = Effect.fn("SuiteContext.assertRunReferencesAuthorized")(
       function* (
@@ -1307,6 +1376,7 @@ export const layer = Layer.effect(
       assertDelegatedReferencesAvailable,
       canReadDecisionDocument,
       assertRunReferencesAuthorized,
+      auditRunReferences,
     });
   }),
 );

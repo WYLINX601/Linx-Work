@@ -38,6 +38,7 @@ import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
 import { suiteV2ThreadRole } from "./suite/SuiteV2ExecutionPolicy.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
+import { LinxRunAuditService } from "./thread/LinxRunAuditService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
 
 /** Set by the authenticated server connection, never by an RPC payload. */
@@ -67,6 +68,7 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxSuitesOpenMember ||
     value.tag === WS_METHODS.linxSuitesConfirmDecisionOwner ||
     value.tag === WS_METHODS.linxSuitesPublishArtifact ||
+    value.tag === WS_METHODS.linxThreadsReplayRun ||
     value.tag === WS_METHODS.linxSuitesLaunch);
 
 export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
@@ -286,6 +288,8 @@ export const layer = LinxWsRpcGroup.toLayer(
     const suiteUnavailable = failure("incompatible", "The Suite v2 service is unavailable.");
     const suiteDisabled = failure("unsupported", "Suite execution is disabled on this server.");
     const suiteExecutionEnabled = yield* suiteLaunchEnabled;
+    const runAudits = yield* Effect.serviceOption(LinxRunAuditService);
+    const auditUnavailable = failure("incompatible", "The Linx run audit service is unavailable.");
     const suiteActor = Effect.map(ExpertRpcActor, (actor) =>
       actor === undefined
         ? undefined
@@ -527,6 +531,15 @@ export const layer = LinxWsRpcGroup.toLayer(
         mapped(connections.disable(connectionId, expectedRevision)),
       [WS_METHODS.linxThreadsLaunch]: Effect.fn("LinxRpc.launchExpert")(function* (input) {
         return yield* launches.launch(input, yield* ExpertRpcActor);
+      }),
+      [WS_METHODS.linxThreadsAuditRun]: Effect.fn("LinxRpc.auditRun")(function* (input) {
+        if (Option.isNone(runAudits)) return yield* Effect.fail(auditUnavailable);
+        return yield* runAudits.value.audit(input, yield* suiteActor);
+      }),
+      [WS_METHODS.linxThreadsReplayRun]: Effect.fn("LinxRpc.replayRun")(function* (input) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (Option.isNone(runAudits)) return yield* Effect.fail(auditUnavailable);
+        return yield* runAudits.value.replay(input, yield* suiteActor);
       }),
       [WS_METHODS.linxThreadsGetBinding]: Effect.fn("LinxRpc.getBinding")(function* ({ threadId }) {
         const binding = yield* bindings

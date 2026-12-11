@@ -1,0 +1,215 @@
+import {
+  ModelSelection,
+  type LinxAuditRunInput,
+  type LinxFailure,
+  type LinxReplayRunResult,
+  type LinxRunAudit,
+} from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
+import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import { SuiteContextService, type SuiteContextActor } from "../suite/SuiteContextService.ts";
+import { SuiteMemberService } from "../suite/SuiteMemberService.ts";
+import { suiteV2ThreadRole } from "../suite/SuiteV2ExecutionPolicy.ts";
+import { isStandaloneExpertThread } from "./StandaloneExpertPolicy.ts";
+import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
+
+const unavailable: LinxFailure = {
+  code: "not_found",
+  message: "This historical run is unavailable.",
+};
+const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+
+export class LinxRunAuditService extends Context.Service<
+  LinxRunAuditService,
+  {
+    readonly audit: (
+      input: LinxAuditRunInput,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<LinxRunAudit, LinxFailure>;
+    readonly replay: (
+      input: LinxAuditRunInput,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<LinxReplayRunResult, LinxFailure>;
+  }
+>()("t3/linx/thread/LinxRunAuditService") {}
+
+export const layer = Layer.effect(
+  LinxRunAuditService,
+  Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    const environment = yield* ServerEnvironmentIdentity;
+    const native = yield* ProjectionStoreV2;
+    const members = yield* SuiteMemberService;
+    const bindings = yield* ThreadBindingRepository;
+    const experts = yield* ExpertSnapshotService;
+    const contexts = yield* SuiteContextService;
+
+    const audit = Effect.fn("LinxRunAudit.audit")(function* (
+      { threadId, runId }: LinxAuditRunInput,
+      actor: SuiteContextActor | undefined,
+    ) {
+      if (actor === undefined || actor.environmentId !== (yield* environment.getEnvironmentId)) {
+        return yield* Effect.fail(unavailable);
+      }
+      const suite =
+        suiteV2ThreadRole(threadId) !== undefined
+          ? yield* members.getBinding(threadId, actor)
+          : null;
+      if (
+        suite === null &&
+        (!isStandaloneExpertThread(threadId) ||
+          actor.canManageSuiteProjectAccess !== true ||
+          !actor.canReadProjectFiles)
+      ) {
+        return yield* Effect.fail(unavailable);
+      }
+      const binding = yield* bindings.getBinding(threadId).pipe(Effect.mapError(() => unavailable));
+      if (binding === null) return yield* Effect.fail(unavailable);
+      const [thread, run] = yield* Effect.all([
+        native.getThreadShell(threadId),
+        native.getRun(threadId, runId),
+      ]).pipe(Effect.mapError(() => unavailable));
+      if (
+        thread === null ||
+        thread.deletedAt !== null ||
+        thread.projectId !== binding.projectId ||
+        run == null ||
+        run.threadId !== threadId
+      ) {
+        return yield* Effect.fail(unavailable);
+      }
+
+      const frozen = yield* experts.getById(binding.snapshotId).pipe(Effect.option);
+      const contextId = suite?.suiteContextId;
+      const memberKey = suite?.memberKey;
+      if (suite !== null && (contextId === undefined || memberKey === undefined)) {
+        return yield* Effect.fail(unavailable);
+      }
+      const context =
+        contextId === undefined ? null : yield* contexts.authorizeHistory(contextId, actor);
+      const [receipt] =
+        suite === null
+          ? yield* sql<{
+              thread_id: string;
+              model_selection_json: string;
+              provider_version: null;
+              continuation_of_run_id: string | null;
+            }>`
+            SELECT assembly.t3_thread_id AS thread_id, identity.model_selection_json,
+              NULL AS provider_version, assembly.continuation_of_run_id
+            FROM expert_run_identities AS identity
+            JOIN run_skill_assemblies AS assembly ON assembly.t3_run_id = identity.run_id
+            WHERE identity.environment_id = ${actor.environmentId} AND identity.run_id = ${runId}
+          `.pipe(Effect.mapError(() => unavailable))
+          : yield* sql<{
+              thread_id: string;
+              model_selection_json: string;
+              provider_version: string;
+              continuation_of_run_id: string | null;
+            }>`
+            SELECT thread_id, model_selection_json, provider_version, continuation_of_run_id
+            FROM suite_v2_run_receipts WHERE environment_id = ${actor.environmentId} AND run_id = ${runId}
+          `.pipe(Effect.mapError(() => unavailable));
+      const continuationOfRunId = run.restartContinuationOfRunId ?? null;
+      const modelSelection =
+        receipt === undefined ? null : Option.getOrNull(decodeModel(receipt.model_selection_json));
+      const identityConflict =
+        receipt !== undefined &&
+        (receipt.thread_id !== threadId ||
+          modelSelection === null ||
+          !modelSelectionsEqual(modelSelection, run.modelSelection) ||
+          (receipt.continuation_of_run_id !== null &&
+            receipt.continuation_of_run_id !== continuationOfRunId));
+      const [{ attempts, turnItems, providerThreads }, message] = yield* Effect.all([
+        native.getThreadRecords(threadId, ["attempts", "turnItems", "providerThreads"], {
+          runIds: [runId],
+          turnItemRunIds: [runId],
+        }),
+        native.getRunMessage(threadId, runId),
+      ]).pipe(Effect.mapError(() => unavailable));
+      const attemptIds = attempts
+        .filter((attempt) => attempt.runId === runId)
+        .map((attempt) => attempt.id);
+      const nativeTurns =
+        attemptIds.length === 0
+          ? []
+          : (yield* native
+              .getThreadRecords(threadId, ["providerTurns"], { providerTurnAttemptIds: attemptIds })
+              .pipe(Effect.mapError(() => unavailable))).providerTurns;
+      const instances = new Map(
+        providerThreads.map((provider) => [provider.id, provider.providerInstanceId]),
+      );
+      const turns = nativeTurns.flatMap((turn) => {
+        const instanceId = instances.get(turn.providerThreadId);
+        return instanceId === undefined || turn.model === undefined
+          ? []
+          : [{ turnId: turn.id, instanceId, model: turn.model, status: turn.status }];
+      });
+      const references =
+        context === null || memberKey === undefined || identityConflict
+          ? { references: [], withheld: false }
+          : yield* contexts.auditRunReferences(context, memberKey, actor, { threadId, runId });
+      const snapshot = Option.getOrNull(frozen);
+      const integrityFailure = identityConflict || snapshot?.schemaVersion !== 2;
+      const gaps = [
+        ...(!identityConflict && receipt === undefined ? ["run_receipt_missing"] : []),
+        ...(integrityFailure ? ["frozen_identity_unverified"] : []),
+        ...(turns.length === 0 || turns.length !== nativeTurns.length
+          ? ["actual_provider_turn_unverified"]
+          : []),
+        ...(receipt?.provider_version == null ? ["provider_version_unavailable"] : []),
+        ...(message === undefined ? ["native_message_missing"] : []),
+        ...(references.withheld ||
+        references.references.some((ref) => ref.verification === "unavailable")
+          ? ["reference_evidence_unavailable"]
+          : []),
+        "ordered_provider_input_unavailable",
+      ];
+      return {
+        threadId,
+        runId,
+        runStatus: run.status,
+        conclusion: integrityFailure ? "integrity_failure" : "partial",
+        snapshotId: binding.snapshotId,
+        assemblyHash: snapshot?.schemaVersion === 2 ? snapshot.assemblyHash : null,
+        suiteContextId: context?.suiteContextId ?? null,
+        suiteSnapshotId: context?.suiteSnapshotId ?? null,
+        memberKey: suite?.memberKey ?? null,
+        sandbox:
+          context?.snapshot.configuration.policy.sandbox ?? (suite === null ? "read-only" : null),
+        providerVersion: identityConflict ? null : (receipt?.provider_version ?? null),
+        modelSelection: identityConflict ? null : modelSelection,
+        continuationOfRunId,
+        turns: integrityFailure ? [] : turns,
+        items:
+          integrityFailure || references.withheld
+            ? []
+            : turnItems
+                .filter((item) => item.runId === runId)
+                .map(({ type, status }) => ({ type, status })),
+        references: integrityFailure ? [] : references.references,
+        gaps,
+      } satisfies LinxRunAudit;
+    });
+
+    const replay = Effect.fn("LinxRunAudit.replay")(function* (
+      input: LinxAuditRunInput,
+      actor: SuiteContextActor | undefined,
+    ) {
+      return {
+        status: "not_available",
+        audit: yield* audit(input, actor),
+      } satisfies LinxReplayRunResult;
+    });
+    return LinxRunAuditService.of({ audit, replay });
+  }),
+);

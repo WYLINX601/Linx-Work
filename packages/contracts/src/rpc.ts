@@ -74,6 +74,7 @@ import {
   LinxPublishExpertV2Input,
   LinxArchiveSuiteInput,
   LinxArchiveSuiteV2Input,
+  LinxAuditRunInput,
   LinxDisableMcpConnectionInput,
   LinxImportSkillInput,
   LinxLaunchSuiteInput,
@@ -101,6 +102,8 @@ import {
   LinxMcpConnectionDetail,
   LinxMcpConnectionSummary,
   LinxPreviewSkillInput,
+  LinxReplayRunResult,
+  LinxRunAudit,
   LinxSaveMcpConnectionInput,
   LinxTestMcpConnectionInput,
   LinxTestMcpConnectionResult,
@@ -856,6 +859,8 @@ export const WS_METHODS = {
   linxSuitesPublishArtifact: "linx.suites.publishArtifact",
   linxThreadsLaunch: "linx.threads.launch",
   linxThreadsGetBinding: "linx.threads.getBinding",
+  linxThreadsAuditRun: "linx.threads.auditRun",
+  linxThreadsReplayRun: "linx.threads.replayRun",
   linxWorkspaceImportAttachment: "linx.workspace.importAttachment",
 } as const;
 
@@ -2826,6 +2831,16 @@ export const LinxWsRpcGroup = RpcGroup.make(
     success: Schema.NullOr(LinxThreadBinding),
     error: LinxFailure,
   }),
+  Rpc.make(WS_METHODS.linxThreadsAuditRun, {
+    payload: LinxAuditRunInput,
+    success: LinxRunAudit,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxThreadsReplayRun, {
+    payload: LinxAuditRunInput,
+    success: LinxReplayRunResult,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxWorkspaceImportAttachment, {
     payload: LinxWorkspaceImportAttachmentInput,
     success: LinxWorkspaceImportAttachmentResult,

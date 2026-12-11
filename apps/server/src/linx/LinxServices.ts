@@ -15,7 +15,8 @@ import { layer as suiteArtifactLayer } from "./suite/SuiteArtifactService.ts";
 import { layer as suiteDraftLayer } from "./suite/SuiteDraftStore.ts";
 import { layer as suiteGateLayer } from "./suite/SuiteGateStore.ts";
 import { SuiteContextService, layer as suiteContextLayer } from "./suite/SuiteContextService.ts";
-import { layer as suiteMemberLayer } from "./suite/SuiteMemberService.ts";
+import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
+import { SuiteMemberService, layer as suiteMemberLayer } from "./suite/SuiteMemberService.ts";
 import {
   SuiteProjectIndexRefresh,
   layer as suiteProjectIndexRefreshLayer,
@@ -24,6 +25,7 @@ import {
   SuiteResourceRetention,
   layer as suiteResourceRetentionLayer,
 } from "./suite/SuiteResourceRetention.ts";
+import { layer as auditLayer } from "./thread/LinxRunAuditService.ts";
 import { layer as launchLayer } from "./thread/LinxLaunchService.ts";
 
 const definitions = expertDefinitionLayer;
@@ -82,6 +84,25 @@ const reconcileClosedContexts = Layer.effectDiscard(
   }),
 ).pipe(Layer.provide(layerSuiteContext));
 
+const reconcileFrontstage = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const policy = yield* SuiteV2ExecutionPolicy;
+    const members = yield* SuiteMemberService;
+    yield* policy.reconcileTransitions().pipe(
+      Effect.ignore({ log: true }),
+      Effect.andThen(() => members.reconcile().pipe(Effect.ignore({ log: true }))),
+      Effect.repeat(Schedule.spaced("5 seconds")),
+      Effect.forkScoped,
+    );
+  }),
+).pipe(
+  Layer.provideMerge(suiteMemberLayer),
+  Layer.provide(layerFromApplicationReceipts),
+  Layer.provide(t3ThreadLauncherLayer),
+  Layer.provideMerge(layerSuiteContext),
+  Layer.provide(storageLayer),
+);
+
 const sweepSuiteResources = Layer.effectDiscard(
   Effect.gen(function* () {
     const retention = yield* SuiteResourceRetention;
@@ -105,9 +126,5 @@ export const layerProduction = Layer.mergeAll(
     Layer.provide(layerSuiteContext),
     Layer.provide(storageLayer),
   ),
-  suiteMemberLayer.pipe(
-    Layer.provide(t3ThreadLauncherLayer),
-    Layer.provideMerge(layerSuiteContext),
-    Layer.provide(storageLayer),
-  ),
+  auditLayer.pipe(Layer.provideMerge(reconcileFrontstage), Layer.provide(storageLayer)),
 );

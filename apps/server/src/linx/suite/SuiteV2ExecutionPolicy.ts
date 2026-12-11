@@ -16,6 +16,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -25,6 +26,11 @@ import * as Schema from "effect/Schema";
 import { ServerConfig } from "../../config.ts";
 import { SessionStore } from "../../auth/SessionStore.ts";
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
+import {
+  isTerminalRunStatus,
+  ThreadManagementService,
+} from "../../orchestration-v2/ThreadManagementService.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
@@ -133,6 +139,13 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
     readonly validateWorkspace: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateOpenThread: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateNewBinding: (threadId: ThreadId) => PolicyEffect<void>;
+    readonly reserveArchive: (threadId: ThreadId, commandId: CommandId) => PolicyEffect<boolean>;
+    readonly reserveRestore: (threadId: ThreadId, commandId: CommandId) => PolicyEffect<void>;
+    readonly reconcileTransitions: () => Effect.Effect<
+      void,
+      SuiteV2ExecutionRefused,
+      ThreadManagementService | CommandReceiptStoreV2
+    >;
     readonly validateStandaloneRestoration: (threadId: ThreadId) => PolicyEffect<void>;
     readonly canWriteWorktree: (
       threadId: ThreadId,
@@ -242,6 +255,10 @@ export const layer = Layer.effect(
           ? (yield* sql<ChildRow>`
             SELECT * FROM suite_v2_delegations WHERE child_thread_id = ${thread.id}
               AND state IN ('pending', 'accepted')
+              AND COALESCE(recovery_diagnostic, '') NOT IN ('native_identity_conflict', 'native_identity_unverified')
+              AND EXISTS (SELECT 1 FROM suite_frontstage_slots AS root
+                WHERE root.thread_id = suite_v2_delegations.parent_thread_id
+                  AND root.released_at IS NULL AND root.closing_command_id IS NULL)
           `.pipe(Effect.mapError(identityUnavailable)))[0]
           : undefined;
       let slot: SlotRow | undefined;
@@ -286,6 +303,9 @@ export const layer = Layer.effect(
         [slot] = yield* sql<SlotRow>`
           SELECT suite_context_id, environment_id, actor, member_key, can_read_project_files, instance_id
           FROM suite_frontstage_slots WHERE thread_id = ${thread.id} AND released_at IS NULL
+            AND closing_command_id IS NULL AND restoring_command_id IS NULL
+            AND NOT EXISTS (SELECT 1 FROM linx_outbox
+              WHERE t3_thread_id = ${thread.id} AND kind = 'suite-member' AND state = 'failed')
         `.pipe(Effect.mapError(identityUnavailable));
       }
       if (slot === undefined || slot.environment_id !== (yield* environment.getEnvironmentId)) {
@@ -461,9 +481,23 @@ export const layer = Layer.effect(
         catch: modelUnavailable,
       });
       const environmentId = yield* environment.getEnvironmentId;
+      const { runs } = yield* projections
+        .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
+        .pipe(Effect.mapError(identityUnavailable));
+      const native = runs.find((run) => run.id === runId);
+      if (native === undefined) return yield* identityUnavailable();
+      const continuation = native.restartContinuationOfRunId ?? null;
       yield* sql
         .withTransaction(
           Effect.gen(function* () {
+            yield* validateOpenThread(threadId);
+            if (continuation !== null) {
+              const [source] = yield* sql<{ thread_id: string }>`
+                SELECT thread_id FROM suite_v2_run_receipts
+                WHERE environment_id = ${environmentId} AND run_id = ${continuation}
+              `;
+              if (source?.thread_id !== threadId) return yield* identityUnavailable();
+            }
             // The conditional update gives exactly one initial native instance ownership.
             if (suiteV2ThreadRole(threadId) !== "delegated-child") {
               const locked = yield* sql<{ readonly instance_id: string }>`
@@ -475,22 +509,24 @@ export const layer = Layer.effect(
               if (locked[0]?.instance_id !== model.instanceId) return yield* identityUnavailable();
             }
             yield* sql`
-        INSERT INTO suite_v2_run_receipts (environment_id, run_id, thread_id, model_selection_json, provider_version)
-        VALUES (${environmentId}, ${runId}, ${threadId}, ${modelJson}, ${version})
+        INSERT INTO suite_v2_run_receipts (environment_id, run_id, thread_id, model_selection_json, provider_version, continuation_of_run_id)
+        VALUES (${environmentId}, ${runId}, ${threadId}, ${modelJson}, ${version}, ${continuation})
         ON CONFLICT (environment_id, run_id) DO NOTHING
       `;
             const [receipt] = yield* sql<{
               thread_id: string;
               model_selection_json: string;
               provider_version: string;
+              continuation_of_run_id: string | null;
             }>`
-        SELECT thread_id, model_selection_json, provider_version FROM suite_v2_run_receipts
+        SELECT thread_id, model_selection_json, provider_version, continuation_of_run_id FROM suite_v2_run_receipts
         WHERE environment_id = ${environmentId} AND run_id = ${runId}
       `;
             if (
               receipt?.thread_id !== threadId ||
               receipt.model_selection_json !== modelJson ||
-              receipt.provider_version !== version
+              receipt.provider_version !== version ||
+              receipt.continuation_of_run_id !== continuation
             )
               return yield* identityUnavailable();
           }),
@@ -743,9 +779,15 @@ export const layer = Layer.effect(
       >`
         SELECT suite_context_id, environment_id, actor, member_key FROM suite_frontstage_slots
         WHERE thread_id = ${threadId} AND released_at IS NULL
+          AND closing_command_id IS NULL AND restoring_command_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM linx_outbox
+            WHERE t3_thread_id = ${threadId} AND kind = 'suite-member' AND state = 'failed')
         UNION ALL
-        SELECT suite_context_id, environment_id, actor, member_key FROM suite_v2_delegations
+        SELECT suite_context_id, environment_id, actor, member_key FROM suite_v2_delegations AS child
         WHERE child_thread_id = ${threadId} AND state IN ('pending', 'accepted')
+          AND EXISTS (SELECT 1 FROM suite_frontstage_slots AS root
+            WHERE root.thread_id = child.parent_thread_id
+              AND root.released_at IS NULL AND root.closing_command_id IS NULL)
       `.pipe(Effect.mapError(identityUnavailable));
       if (slot === undefined || slot.environment_id !== (yield* environment.getEnvironmentId)) {
         return yield* identityUnavailable();
@@ -780,6 +822,184 @@ export const layer = Layer.effect(
       yield* suites.value
         .assertActiveSeat(context.snapshot.suiteId, seat)
         .pipe(Effect.mapError(identityUnavailable));
+    });
+
+    const archiveWork = Effect.fn("linx.suiteV2.archiveWork")(function* (threadId: ThreadId) {
+      const { runs, subagents } = yield* projections.getThreadRecords(threadId, [
+        "runs",
+        "subagents",
+      ]);
+      const [pending] = yield* sql<{ total: number }>`
+        SELECT COUNT(*) AS total FROM suite_v2_delegations
+        WHERE parent_thread_id = ${threadId} AND state IN ('pending', 'accepted')
+      `;
+      const activeRuns = runs.filter((run) => !isTerminalRunStatus(run.status));
+      const activeTasks =
+        (pending?.total ?? 0) > 0 || subagents.some((task) => task.status === "running");
+      return { activeRuns, activeTasks };
+    }, Effect.mapError(identityUnavailable));
+
+    const reserveArchive = Effect.fn("linx.suiteV2.reserveArchive")(function* (
+      threadId: ThreadId,
+      commandId: CommandId,
+    ) {
+      const [record] = yield* sql<{ closing_command_id: string }>`
+        UPDATE suite_frontstage_slots SET closing_command_id = COALESCE(closing_command_id, ${commandId})
+        WHERE thread_id = ${threadId} AND released_at IS NULL AND restoring_command_id IS NULL
+        RETURNING closing_command_id
+      `.pipe(Effect.mapError(identityUnavailable));
+      if (record?.closing_command_id !== commandId) return yield* identityUnavailable();
+      const { activeRuns, activeTasks } = yield* archiveWork(threadId);
+      return activeRuns.length === 0 && !activeTasks;
+    });
+
+    const reserveRestore = Effect.fn("linx.suiteV2.reserveRestore")(function* (
+      threadId: ThreadId,
+      commandId: CommandId,
+    ) {
+      const shell = yield* getThread(threadId);
+      if (shell.archivedAt === null || shell.deletedAt !== null || Option.isNone(suites)) {
+        return yield* identityUnavailable();
+      }
+      const service = suites.value;
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const [slot] = yield* sql<
+              Pick<SlotRow, "suite_context_id" | "actor" | "environment_id" | "member_key"> & {
+                released_at: string | null;
+                restoring_command_id: string | null;
+              }
+            >`
+          SELECT suite_context_id, actor, environment_id, member_key, released_at, restoring_command_id
+          FROM suite_frontstage_slots WHERE thread_id = ${threadId}
+        `;
+            if (
+              slot === undefined ||
+              slot.environment_id !== (yield* environment.getEnvironmentId)
+            ) {
+              return yield* identityUnavailable();
+            }
+            const active = (yield* sessions.listActive()).find(
+              (session) => session.sessionId === slot.actor,
+            );
+            if (!(active?.permissions ?? active?.scopes)?.includes(AuthOrchestrationOperateScope)) {
+              return yield* identityUnavailable();
+            }
+            const context = yield* contexts.authorizeOpenMember(slot.suite_context_id, {
+              environmentId: slot.environment_id,
+              actor: slot.actor,
+              canReadProjectFiles: false,
+            });
+            const { coordinator, specialists } = context.snapshot.configuration;
+            const seat = [coordinator, ...specialists].find(
+              (candidate) => candidate.enabled && candidate.memberKey === slot.member_key,
+            );
+            if (seat === undefined) return yield* identityUnavailable();
+            yield* service.assertActiveSeat(context.snapshot.suiteId, seat);
+            if (slot.restoring_command_id === commandId) return;
+            const [busy] = yield* sql`
+          SELECT 1 FROM suite_frontstage_slots
+          WHERE suite_context_id = ${slot.suite_context_id} AND environment_id = ${slot.environment_id}
+            AND actor = ${slot.actor} AND member_key = ${slot.member_key}
+            AND thread_id <> ${threadId} AND released_at IS NULL
+        `;
+            if (busy !== undefined || slot.restoring_command_id !== null)
+              return yield* identityUnavailable();
+            yield* sql`
+          UPDATE suite_frontstage_slots
+          SET generation = (
+            SELECT MAX(generation) + 1 FROM suite_frontstage_slots
+            WHERE suite_context_id = ${slot.suite_context_id} AND environment_id = ${slot.environment_id}
+              AND actor = ${slot.actor} AND member_key = ${slot.member_key}
+          ), released_at = NULL, closing_command_id = NULL, restoring_command_id = ${commandId}
+          WHERE thread_id = ${threadId}
+        `;
+          }),
+        )
+        .pipe(Effect.mapError(identityUnavailable));
+    });
+
+    const reconcileTransitions = Effect.fn("linx.suiteV2.reconcileTransitions")(function* () {
+      const native = yield* ThreadManagementService;
+      const receipts = yield* CommandReceiptStoreV2;
+      const rows = yield* sql<{
+        thread_id: string;
+        closing_command_id: string | null;
+        restoring_command_id: string | null;
+      }>`
+        SELECT thread_id, closing_command_id, restoring_command_id FROM suite_frontstage_slots
+        WHERE released_at IS NULL AND (closing_command_id IS NOT NULL OR restoring_command_id IS NOT NULL)
+      `.pipe(Effect.mapError(identityUnavailable));
+      const now = DateTime.formatIso(yield* DateTime.now);
+      yield* Effect.forEach(
+        rows,
+        (row) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(row.thread_id);
+            const thread = yield* getThread(threadId);
+            if (row.closing_command_id !== null) {
+              const commandId = CommandId.make(row.closing_command_id);
+              if (thread.archivedAt !== null || thread.deletedAt !== null) {
+                yield* sql`
+              UPDATE suite_frontstage_slots SET released_at = ${now}, closing_command_id = NULL
+              WHERE thread_id = ${threadId} AND closing_command_id = ${commandId}
+            `;
+                return;
+              }
+              const { activeRuns, activeTasks } = yield* archiveWork(threadId);
+              if (activeTasks)
+                yield* native
+                  .stopDelegatedTasks({
+                    threadId,
+                    commandId: CommandId.make(commandId + ":tasks"),
+                    reason: "Suite seat archived.",
+                  })
+                  .pipe(Effect.ignore);
+              for (const run of activeRuns) {
+                yield* native
+                  .interruptThread({
+                    projectId: thread.projectId,
+                    threadId,
+                    runId: run.id,
+                    commandId: CommandId.make(commandId + ":run:" + run.id),
+                    reason: "Suite seat archived.",
+                  })
+                  .pipe(Effect.ignore);
+              }
+              if (activeRuns.length === 0 && !activeTasks) {
+                yield* native
+                  .dispatch({ type: "thread.archive", commandId, threadId })
+                  .pipe(Effect.ignore);
+              }
+              return;
+            }
+            if (row.restoring_command_id === null) return;
+            const commandId = CommandId.make(row.restoring_command_id);
+            const receipt = Option.getOrUndefined(yield* receipts.getByCommandId(commandId));
+            if (
+              receipt !== undefined &&
+              (receipt.threadId !== threadId || receipt.commandType !== "thread.unarchive")
+            )
+              return;
+            if (receipt === undefined && thread.archivedAt !== null && thread.deletedAt === null) {
+              yield* native
+                .dispatch({ type: "thread.unarchive", commandId, threadId })
+                .pipe(Effect.ignore);
+              return;
+            }
+            const restored = receipt?.status === "accepted" && thread.archivedAt === null;
+            const rejected = receipt?.status === "rejected" && thread.archivedAt !== null;
+            if (restored || rejected || thread.deletedAt !== null) {
+              yield* sql`
+            UPDATE suite_frontstage_slots SET restoring_command_id = NULL,
+              released_at = ${restored ? null : now}
+            WHERE thread_id = ${threadId} AND restoring_command_id = ${commandId}
+          `;
+            }
+          }).pipe(Effect.ignore({ log: true })),
+        { discard: true },
+      );
     });
 
     const validateStandaloneRestoration = Effect.fn("linx.suiteV2.validateStandaloneRestoration")(
@@ -944,6 +1164,9 @@ export const layer = Layer.effect(
       validateWorkspace,
       validateOpenThread,
       validateNewBinding,
+      reserveArchive,
+      reserveRestore,
+      reconcileTransitions,
       validateStandaloneRestoration,
       canWriteWorktree,
       lockProvider,

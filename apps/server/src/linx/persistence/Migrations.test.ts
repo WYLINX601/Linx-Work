@@ -77,7 +77,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 24);
+    assert.equal(rows[0]?.count, 25);
   }).pipe(Effect.provide(layer));
 });
 
