@@ -1,4 +1,9 @@
-import { AuthProvidersManageScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthProvidersManageScope,
+  type EnvironmentId,
+  type LinxSkillCategory,
+} from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -6,13 +11,16 @@ import { PackageIcon, SearchIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { m } from "../../i18n/messages";
-import { archiveSkill, importSkill, linxSkillPackages } from "../../state/linx";
+import { archiveSkill, importSkill, linxSkillCatalog, linxSkillPackages } from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
+import { Checkbox } from "../ui/checkbox";
 import { Spinner } from "../ui/spinner";
 import { StudioPermissionNotice, StudioSectionCard, StudioViewHeader } from "./StudioShellChrome";
 
@@ -20,10 +28,28 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
   const gt = useGT();
   const mf = useMessages();
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  const skills = useEnvironmentQuery(linxSkillPackages({ environmentId, input: {} }));
-
+  const v2Enabled =
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
+      .linxStudioV2 === true;
+  const [category, setCategory] = useState<LinxSkillCategory | null>(null);
+  const [includeArchived, setIncludeArchived] = useState(false);
   const [skillPath, setSkillPath] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
+  const skills = useEnvironmentQuery(
+    v2Enabled ? null : linxSkillPackages({ environmentId, input: {} }),
+  );
+  const catalog = useEnvironmentQuery(
+    v2Enabled
+      ? linxSkillCatalog({
+          environmentId,
+          input: {
+            query: searchQuery.trim().slice(0, 256),
+            ...(category === null ? {} : { category }),
+            includeArchived,
+          },
+        })
+      : null,
+  );
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -37,10 +63,28 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
 
   const packages = skills.data ?? [];
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
-  const visiblePackages = packages.filter((pkg) => {
-    if (!normalizedQuery) return true;
-    return pkg.name.toLocaleLowerCase().includes(normalizedQuery);
-  });
+  const categories = {
+    meta: gt("Meta"),
+    foundation: gt("Foundation"),
+    professional: gt("Professional"),
+    execution: gt("Execution"),
+  };
+  const visiblePackages = v2Enabled
+    ? (catalog.data ?? []).map(({ ref, name, archived, category, description, source }) => ({
+        packageId: ref.packageId,
+        currentRevision: ref.revision,
+        contentHash: ref.contentHash,
+        name,
+        archived,
+        category,
+        description,
+        source,
+      }))
+    : packages
+        .filter((pkg) => !normalizedQuery || pkg.name.toLocaleLowerCase().includes(normalizedQuery))
+        .map((pkg) => ({ ...pkg, category: undefined, description: undefined, source: undefined }));
+  const refresh = v2Enabled ? catalog.refresh : skills.refresh;
+  const listError = v2Enabled ? catalog.error : skills.error;
 
   const importPackage = async () => {
     if (!canManage || pending !== null) return;
@@ -59,16 +103,16 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
       return;
     }
     setSkillPath("");
-    skills.refresh();
+    refresh();
   };
 
-  const archivePackage = async (packageId: string, expectedRevision: number) => {
+  const archivePackage = async (packageId: string, expectedRevision: number, v2: boolean) => {
     if (!canManage || pending !== null) return;
     setPending(`archive:${packageId}`);
     setError(null);
     const result = await runArchiveSkill({
       environmentId,
-      input: { packageId, expectedRevision },
+      input: { packageId, expectedRevision, ...(v2 ? { schemaVersion: 2 } : {}) },
     });
     setPending(null);
     const failure = errorText(result);
@@ -76,7 +120,7 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
       setError(failure);
       return;
     }
-    skills.refresh();
+    refresh();
   };
 
   return (
@@ -130,7 +174,7 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
               "Archiving hides a skill package from new expert revisions while existing frozen snapshots stay intact.",
             )}
             headerRight={
-              packages.length > 0 ? (
+              v2Enabled || packages.length > 0 ? (
                 <div className="flex h-8 w-52 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
                   <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <input
@@ -155,13 +199,39 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
               ) : null
             }
           >
-            {skills.isPending ? (
+            {v2Enabled ? (
+              <div className="mb-3 flex flex-wrap items-center gap-3">
+                <Select<LinxSkillCategory | null> value={category} onValueChange={setCategory}>
+                  <SelectTrigger size="sm" aria-label={gt("Skill category")}>
+                    <SelectValue>
+                      {category === null ? gt("All categories") : categories[category]}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={null}>{gt("All categories")}</SelectItem>
+                    <SelectItem value="meta">{categories.meta}</SelectItem>
+                    <SelectItem value="foundation">{categories.foundation}</SelectItem>
+                    <SelectItem value="professional">{categories.professional}</SelectItem>
+                    <SelectItem value="execution">{categories.execution}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <label className="flex items-center gap-2 text-xs">
+                  <Checkbox checked={includeArchived} onCheckedChange={setIncludeArchived} />
+                  {gt("Show archived skills")}
+                </label>
+              </div>
+            ) : null}
+            {listError ? (
+              <p className="py-4 text-sm text-destructive" role="alert">
+                {listError}
+              </p>
+            ) : (v2Enabled ? catalog.isPending : skills.isPending) ? (
               <div className="flex items-center justify-center py-8">
                 <Spinner />
               </div>
             ) : visiblePackages.length === 0 ? (
               <p className="py-4 text-sm text-muted-foreground">
-                {normalizedQuery
+                {normalizedQuery || (v2Enabled && category !== null)
                   ? gt("No matching skill packages.")
                   : gt("No skill packages imported yet.")}
               </p>
@@ -178,6 +248,18 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-medium">{installed.name}</div>
+                        {installed.description ? (
+                          <p className="truncate text-xs text-muted-foreground">
+                            {installed.description}
+                          </p>
+                        ) : null}
+                        {installed.source !== undefined ? (
+                          <p className="text-xs text-muted-foreground">
+                            {installed.source === "directory"
+                              ? gt("Local directory")
+                              : gt("Unknown source")}
+                          </p>
+                        ) : null}
                         <div className="truncate font-mono text-xs text-muted-foreground">
                           <T>
                             v<Var>{installed.currentRevision}</Var> ·{" "}
@@ -187,6 +269,11 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
+                      {installed.category !== undefined ? (
+                        <Badge size="sm" variant="secondary">
+                          {categories[installed.category]}
+                        </Badge>
+                      ) : null}
                       {installed.archived ? (
                         <Badge size="sm" variant="secondary">
                           {gt("Archived")}
@@ -197,7 +284,11 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
                           variant="ghost"
                           disabled={!canManage || pending !== null}
                           onClick={() =>
-                            void archivePackage(installed.packageId, installed.currentRevision)
+                            void archivePackage(
+                              installed.packageId,
+                              installed.currentRevision,
+                              installed.category !== undefined,
+                            )
                           }
                         >
                           {gt("Archive")}

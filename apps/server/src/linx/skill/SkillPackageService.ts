@@ -1017,13 +1017,13 @@ export const layer = Layer.effect(
     });
 
     const search = Effect.fn("SkillPackageService.search")(function* (input: LinxSkillSearchInput) {
-      const rows = yield* sql<SkillRow>`
+      const rows = yield* sql<SkillRow & { readonly archived_at: string | null }>`
         SELECT r.package_id, r.revision, r.content_hash, r.manifest_json, r.schema_version,
-               r.dependencies_json, r.file_count, r.total_bytes, r.source, r.created_at
+               r.dependencies_json, r.file_count, r.total_bytes, r.source, r.created_at, p.archived_at
         FROM skill_packages AS p
         INNER JOIN skill_package_revisions AS r
           ON r.package_id = p.package_id AND r.revision = p.current_revision
-        WHERE p.archived_at IS NULL
+        WHERE (${input.includeArchived === true ? 1 : 0} = 1 OR p.archived_at IS NULL)
         ORDER BY p.name, p.package_id
       `;
       const query = searchableText(input.query?.trim() ?? "");
@@ -1043,7 +1043,7 @@ export const layer = Layer.effect(
         )
           continue;
         yield* verifyManifest(row, manifest, true);
-        matches.push(catalogEntry(row, manifest, false));
+        matches.push(catalogEntry(row, manifest, row.archived_at !== null));
       }
       return matches;
     });

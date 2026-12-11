@@ -29,7 +29,7 @@ import { sniffAvatarImage } from "./persistence/IdentityIcon.ts";
 import { invalidJsonToken } from "./persistence/JsonValidation.ts";
 import { LinxResourceStore } from "./persistence/LinxResourceStore.ts";
 import { SkillPackageService } from "./skill/SkillPackageService.ts";
-import { suiteLaunchEnabled } from "./suite/SuiteExecutionPolicy.ts";
+import { suiteLaunchEnabled } from "./suite/SuiteFeature.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
@@ -479,7 +479,15 @@ export const layer = LinxWsRpcGroup.toLayer(
           return yield* suiteContexts.value.setProjectRegistry(input, yield* suiteActor);
         },
       ),
+      [WS_METHODS.linxSuitesWorkspaceCatalog]: Effect.fn("LinxRpc.workspaceCatalog")(function* ({
+        projectId,
+      }) {
+        if (!suiteExecutionEnabled) return { enabled: false, suites: [], contexts: [] };
+        if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteContexts.value.workspaceCatalog(projectId, yield* suiteActor);
+      }),
       [WS_METHODS.linxSuitesOpenContext]: Effect.fn("LinxRpc.openSuiteContext")(function* (input) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.open(input, yield* suiteActor);
       }),
@@ -492,9 +500,14 @@ export const layer = LinxWsRpcGroup.toLayer(
       }),
       [WS_METHODS.linxSuitesGetContextState]: Effect.fn("LinxRpc.getSuiteContextState")(function* ({
         suiteContextId,
+        includePending,
       }) {
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
-        return yield* suiteContexts.value.getState(suiteContextId, yield* suiteActor);
+        return yield* suiteContexts.value.getState(
+          suiteContextId,
+          yield* suiteActor,
+          includePending,
+        );
       }),
       [WS_METHODS.linxSuitesConfirmDecisionOwner]: Effect.fn("LinxRpc.confirmSuiteDecisionOwner")(
         function* (input) {
@@ -515,6 +528,7 @@ export const layer = LinxWsRpcGroup.toLayer(
         },
       ),
       [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteMembers.value.open(input, yield* suiteActor);
       }),

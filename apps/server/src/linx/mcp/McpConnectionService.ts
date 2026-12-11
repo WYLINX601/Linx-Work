@@ -215,7 +215,7 @@ export class McpConnectionService extends Context.Service<
       input: LinxTestMcpConnectionInput,
     ) => Effect.Effect<
       { readonly endpoint: string; readonly tools: ReadonlyArray<LinxMcpTool> },
-      LinxMcpTransportError | LinxDependencyMissingError | LinxSecretStoreError
+      LinxMcpTransportError | LinxDependencyMissingError | LinxSecretStoreError | SqlError.SqlError
     >;
     readonly save: (
       input: LinxSaveMcpConnectionInput,
@@ -377,7 +377,35 @@ export const layer = Layer.effect(
           category: "bearer-token-required",
         });
       }
-      const tools = yield* client.listTools(endpoint, input.bearerToken);
+      let token = input.bearerToken;
+      if (authMode === "keep") {
+        const unavailable = () =>
+          new LinxDependencyMissingError({
+            entity: "mcp connection",
+            id: input.connectionId ?? "test",
+            category: "saved-bearer-required-for-endpoint",
+          });
+        if (input.connectionId === undefined || token !== undefined) {
+          return yield* unavailable();
+        }
+        const [saved] = yield* sql<{ readonly secret_ref: string }>`
+          SELECT revision.secret_ref
+          FROM mcp_connections AS connection
+          JOIN mcp_connection_revisions AS revision
+            ON revision.connection_id = connection.connection_id
+            AND revision.revision = connection.current_revision
+          WHERE connection.connection_id = ${input.connectionId}
+            AND connection.disabled_at IS NULL
+            AND revision.endpoint = ${endpoint}
+            AND revision.auth_kind = 'bearer'
+            AND revision.secret_ref IS NOT NULL
+        `;
+        if (saved === undefined) return yield* unavailable();
+        const kept = yield* secrets.resolve(saved.secret_ref).pipe(Effect.mapError(unavailable));
+        if (kept === null) return yield* unavailable();
+        token = kept;
+      }
+      const tools = yield* client.listTools(endpoint, token);
       return { endpoint, tools: toContractTools(tools) };
     });
 

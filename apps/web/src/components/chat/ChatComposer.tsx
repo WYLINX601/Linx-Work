@@ -92,7 +92,7 @@ import {
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
 import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
-import { threadHasStarted } from "../../lib/chatThreadActions";
+import { draftModelSelectionApplies, threadHasStarted } from "../../lib/chatThreadActions";
 import {
   dataTransferHasComposerMention,
   makeComposerMentionDragHandlers,
@@ -433,6 +433,9 @@ export interface ChatComposerProps {
   defaultRuntimeMode?: RuntimeMode;
 
   lockedProvider: ProviderDriverKind | null;
+  suiteModelLock?:
+    | { readonly instanceId: ProviderInstanceId; readonly modelLocked: boolean }
+    | undefined;
   providerStatuses: ServerProvider[];
   providerCatalogKnown: boolean;
   activeProjectDefaultModelSelection: ModelSelection | null | undefined;
@@ -536,13 +539,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     canOperateThread,
     attachmentUploadsCapabilityKnown,
     supportsAttachmentUploads,
-    attachmentsBlockedReason,
+    attachmentsBlockedReason: parentAttachmentBlockReason,
     supportsQuestionAttachments,
     maxFileAttachmentBytes,
     routeKind,
     routeThreadRef,
     draftId,
-    multipleModelSelections,
+    multipleModelSelections: requestedMultipleModels,
     supportsMultipleModels,
     onMultipleModelSelectionsChange: setMultipleModelSelections,
     activeThreadId,
@@ -568,6 +571,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     respondingRequestIds,
     runtimeMode,
     lockedProvider,
+    suiteModelLock,
     providerStatuses,
     providerCatalogKnown,
     activeProjectDefaultModelSelection,
@@ -661,6 +665,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isEditingQueuedMessage = editingQueuedAttachments !== null;
   const applyThreadModelPick = useApplyThreadModelPick();
   const composerDraft = useComposerThreadDraft(composerDraftTarget);
+  const startingLinxThread =
+    routeKind === "draft" &&
+    (composerDraft.linxLaunch?.environmentId === environmentId ||
+      composerDraft.linxSuiteLaunch?.environmentId === environmentId);
+  const modelLocked = suiteModelLock?.modelLocked === true;
+  const multipleModelSelections =
+    startingLinxThread || suiteModelLock !== undefined ? null : requestedMultipleModels;
+  const attachmentsBlockedReason = startingLinxThread
+    ? gt("Attachments are unavailable when starting with an Expert or Suite.")
+    : parentAttachmentBlockReason;
   const composerDraftTargetKeyRef = useRef("");
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed draft target key to a ref read by async handlers
   useLayoutEffect(() => {
@@ -968,6 +982,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     supportsAttachmentUploads,
   ]);
 
+  const threadStarted = threadHasStarted(activeThread);
   const {
     providerInstanceEntries,
     selectedProviderEntry,
@@ -980,14 +995,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedModel,
     composerProviderState,
   } = useComposerProviderModel({
-    providerStatuses,
+    providerStatuses: suiteModelLock
+      ? providerStatuses.filter((provider) => provider.instanceId === suiteModelLock.instanceId)
+      : providerStatuses,
     settings,
     activeProjectId,
     threadRef: composerDraftTarget,
     threadModelSelection: activeThreadModelSelection,
     projectModelSelection: activeProjectDefaultModelSelection,
+    modelLocked,
     promptInjectionState: getComposerPromptInjectionState(prompt),
-    threadStarted: threadHasStarted(activeThread),
+    threadStarted,
     candidateInstanceIds: [
       activeThread?.runtime?.providerInstanceId,
       activeThreadModelSelection?.instanceId,
@@ -1032,10 +1050,34 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? undefined
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
-  const providerSendBlockReason = getAntigravitySendBlockReason(
-    selectedProviderEntry?.snapshot,
-    selectedModel,
-    m,
+  const suiteModel = suiteModelLock
+    ? ((!modelLocked && draftModelSelectionApplies(composerDraft, threadStarted)
+        ? composerDraft.modelSelectionByProvider[suiteModelLock.instanceId]?.model
+        : undefined) ?? activeThreadModelSelection?.model)
+    : undefined;
+  const suiteOffersModel = (model: string) =>
+    selectedProviderModels.some(
+      (entry) =>
+        entry.slug !== "default" && (entry.slug === model || entry.aliases?.includes(model)),
+    );
+  const suiteProviderUnavailable =
+    suiteModelLock !== undefined &&
+    providerCatalogKnown &&
+    (noProviderAvailable ||
+      selectedProviderEntry?.snapshot.installed === false ||
+      selectedProviderEntry?.snapshot.auth.status === "unauthenticated");
+  const suiteModelUnavailable =
+    suiteModel !== undefined && providerCatalogKnown && !suiteOffersModel(suiteModel);
+  const providerSendBlockReason = suiteProviderUnavailable
+    ? gt("The provider instance for this Suite is unavailable.")
+    : suiteModelUnavailable
+      ? gt("The selected Suite model is unavailable. Choose an available model from this provider.")
+      : getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel, m);
+  const getSuiteModelDisabledReason = useStableCallback(
+    (instanceId: ProviderInstanceId, model: string) =>
+      suiteModelLock && (suiteProviderUnavailable || !suiteOffersModel(model))
+        ? gt("This model is unavailable for the Suite.")
+        : getModelDisabledReason(instanceId, model),
   );
   const sendDisabledReason =
     externalSendDisabledReason ??
@@ -1062,12 +1104,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const selectedPromptEffort = composerProviderState.promptEffort;
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
-  const selectedModelSelection: ModelSelection = createModelSelection(
-    selectedInstanceId,
-    selectedModel,
-    selectedModelOptionsForDispatch,
-  );
-  const selectedModelForPicker = selectedModel;
+  const selectedModelSelection: ModelSelection =
+    modelLocked && activeThreadModelSelection
+      ? activeThreadModelSelection
+      : createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch);
+  const selectedModelForPicker = suiteModelUnavailable
+    ? (suiteModel ?? selectedModel)
+    : selectedModel;
   const modelOptionsByInstance = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>();
   for (const entry of providerInstanceEntries) {
     modelOptionsByInstance.set(
@@ -1092,7 +1135,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return collapseExpandedComposerCursor(value, value.length, isLiteralPendingAnswer);
   });
   const {
-    trigger: composerTrigger,
+    trigger: detectedComposerTrigger,
     setTrigger: setComposerTrigger,
     followCaret: followComposerCaret,
     resolveTrigger: resolveComposerTrigger,
@@ -1101,6 +1144,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   } = useComposerTriggerState(() =>
     isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
   );
+  const composerTrigger =
+    startingLinxThread && detectedComposerTrigger?.kind === "path" ? null : detectedComposerTrigger;
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
@@ -1243,6 +1288,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     threadPullRequests,
     sideChatAvailable: props.sideChatAvailable === true,
     sideChatDisabledReason: props.sideChatDisabledReason ?? null,
+    modelPickerAvailable: !modelLocked,
     freshSessionAvailable: props.onFreshSession !== undefined,
     compactSlashCommandAvailable,
     selectedProvider,
@@ -2084,11 +2130,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     trigger: ComposerTrigger | null;
   } => {
     const snapshot = readComposerSnapshot();
+    const trigger = detectComposerTrigger(snapshot.value, snapshot.expandedCursor);
     return {
       snapshot,
-      trigger: isLiteralPendingAnswer
-        ? null
-        : resolveComposerTrigger(detectComposerTrigger(snapshot.value, snapshot.expandedCursor)),
+      trigger:
+        isLiteralPendingAnswer || (startingLinxThread && trigger?.kind === "path")
+          ? null
+          : resolveComposerTrigger(trigger),
     };
   };
 
@@ -2119,6 +2167,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     if (item.type === "slash-command") {
       if (item.command === "model") {
+        if (modelLocked) return;
         const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
           expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
           focusEditorAfterReplace: false,
@@ -2404,7 +2453,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       });
       return false;
     }
-    if (submissionBlocked || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+    if (
+      !canOperateThread ||
+      submissionBlocked ||
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    ) {
       event?.preventDefault();
       return false;
     }
@@ -2751,7 +2804,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onOpenProviderSetup={onOpenProviderSetup}
       providerCatalogPending={providerCatalogPending}
       isSendBusy={isSendBusy}
-      multipleModelsEnabled={routeKind === "draft" && supportsMultipleModels}
+      multipleModelsEnabled={routeKind === "draft" && supportsMultipleModels && !startingLinxThread}
       multipleModelSelections={multipleModelSelections}
       onMultipleModelSelectionsChange={handleMultipleModelSelectionsChangeStable}
       selectedModelSelection={selectedModelSelection}
@@ -2765,9 +2818,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       modelOptionsByInstance={modelOptionsByInstance}
       terminalOpen={terminalOpen}
       modelPickerOpen={isComposerModelPickerOpen}
+      modelPickerDisabled={modelLocked}
       onModelPickerOpenChange={setIsComposerModelPickerOpen}
       modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
-      getModelDisabledReason={getModelDisabledReason}
+      getModelDisabledReason={suiteModelLock ? getSuiteModelDisabledReason : getModelDisabledReason}
     />
   );
   // An open question owns the space above the composer. Only a machine problem,
@@ -3115,8 +3169,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Capture drops before the editor; mention handlers own native propagation and moves.
   const composerMentionDragHandlers = makeComposerMentionDragHandlers({
     insertMentionAtEnd: (text) =>
-      insertComposerTextAtEndStable(text, { ensureLeadingBoundary: true }),
+      !startingLinxThread && insertComposerTextAtEndStable(text, { ensureLeadingBoundary: true }),
     insertPullRequestAtEnd: (pullRequest) => {
+      if (startingLinxThread) return false;
       const comment = buildPullRequestReferenceContext(pullRequest);
       const inserted = insertComposerTextAtEndStable(
         `${formatInlineContextReference(reviewCommentContextReference(comment))} `,
@@ -3132,7 +3187,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       toastManager.add({
         type: "error",
         title: gt("Unable to add to chat"),
-        description: gt("The composer is busy; try again once it is ready."),
+        description:
+          attachmentsBlockedReason ?? gt("The composer is busy; try again once it is ready."),
       });
     },
   });
@@ -3198,6 +3254,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   useThreadContextDrop(composerFormRef, environmentId, attachmentTargetKey, (refs, isActive) => {
+    if (startingLinxThread) return;
     const records = refs.flatMap((ref) => {
       // The agent reads a linked machine's thread itself, like the `@` picker's; any other
       // machine's comes in as its transcript.
@@ -3323,6 +3380,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, []);
 
   const openModelPicker = () => {
+    if (modelLocked) return;
     if (composerControlsHidden) {
       if (composerBlurFrameRef.current !== null) {
         window.cancelAnimationFrame(composerBlurFrameRef.current);
@@ -3384,7 +3442,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       openModelPicker: openModelPickerStable,
       stepReasoningEffort: (direction) => {
-        if (noProviderAvailable || pendingUserInputs.length > 0 || isEditingQueuedMessage) {
+        if (
+          modelLocked ||
+          noProviderAvailable ||
+          pendingUserInputs.length > 0 ||
+          isEditingQueuedMessage
+        ) {
           return;
         }
         const change = getComposerReasoningStep({
@@ -3593,6 +3656,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       projectSelectionRequired,
       speechInput.freezesEditor,
       applyPromptReplacementStable,
+      modelLocked,
       isComposerModelPickerOpen,
       openModelPickerStable,
       readComposerSnapshotStable,

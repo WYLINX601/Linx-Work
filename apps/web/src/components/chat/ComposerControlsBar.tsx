@@ -84,6 +84,7 @@ export function ComposerControlsBar(props: {
   modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>;
   terminalOpen: boolean;
   modelPickerOpen: boolean;
+  modelPickerDisabled: boolean;
   onModelPickerOpenChange: (open: boolean) => void;
   modelPickerIconClassName: string | undefined;
   getModelDisabledReason: ChatComposerProps["getModelDisabledReason"];
@@ -128,6 +129,7 @@ export function ComposerControlsBar(props: {
     modelOptionsByInstance,
     terminalOpen,
     modelPickerOpen,
+    modelPickerDisabled,
     onModelPickerOpenChange,
     modelPickerIconClassName,
     getModelDisabledReason,
@@ -192,7 +194,7 @@ export function ComposerControlsBar(props: {
       isComposerOwned
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
-      disabled={providerCatalogPending || isSendBusy}
+      disabled={providerCatalogPending || isSendBusy || modelPickerDisabled}
       multipleModelsEnabled={multipleModelsEnabled}
       multipleModelSelections={multipleModelSelections}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
@@ -234,7 +236,7 @@ export function ComposerControlsBar(props: {
         />
       }
       terminalOpen={terminalOpen}
-      open={modelPickerOpen}
+      open={modelPickerOpen && !modelPickerDisabled}
       instanceIndicatorBackground={
         composerControlsCollapsed
           ? "color-mix(in srgb, var(--chat-composer-glass-surface) var(--glass-opacity), transparent)"

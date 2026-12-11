@@ -310,6 +310,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.linxSuitesOpenContext]: "linx",
   [WS_METHODS.linxSuitesCloseContext]: "linx",
   [WS_METHODS.linxSuitesGetContextState]: "linx",
+  [WS_METHODS.linxSuitesWorkspaceCatalog]: "linx",
   [WS_METHODS.linxSuitesOpenMember]: "linx",
   [WS_METHODS.linxSuitesConfirmDecisionOwner]: "linx",
   [WS_METHODS.linxSuitesGetProjectIndex]: "linx",

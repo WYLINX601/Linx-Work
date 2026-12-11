@@ -7,7 +7,6 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -35,11 +34,6 @@ export function suiteThreadRole(threadId: ThreadId): "lead" | "member" | undefin
   if (threadId.startsWith(suiteChildPrefix)) return "member";
   return undefined;
 }
-
-export const suiteLaunchEnabled = Config.Boolean("LINX_ENABLE_SUITE_EXECUTION").pipe(
-  Config.withDefault(false),
-  Effect.orDie,
-);
 
 export class SuiteExecutionRefused extends Schema.TaggedError<SuiteExecutionRefused>()(
   "SuiteExecutionRefused",

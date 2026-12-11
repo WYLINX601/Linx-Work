@@ -20,6 +20,7 @@ import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
+import { suiteLaunchEnabled } from "../linx/suite/SuiteFeature.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
@@ -208,6 +209,7 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopTelemetryControlFd !== undefined;
 
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
+  const linxSuiteExecution = yield* suiteLaunchEnabled;
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
     label,
@@ -222,6 +224,8 @@ export const make = Effect.gen(function* () {
     capabilities: {
       repositoryIdentity: true,
       connectionProbe: true,
+      linxSuiteExecution,
+      linxStudioV2: true,
       attachmentUploads: true,
       accessTokenRenewal: true,
       questionAttachments: true,

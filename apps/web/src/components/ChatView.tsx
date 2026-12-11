@@ -269,7 +269,7 @@ import { collectInlineContextIds } from "../lib/composerContextReferences";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useEnvironmentQuery, useEnvironmentQueryRefresh } from "../state/query";
-import { linxThreadBinding } from "../state/linx";
+import { linxSuiteContextState, linxThreadBinding, suiteContextCloseReceipt } from "../state/linx";
 import { revisionedQuery } from "../state/revisionedQuery";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
@@ -302,6 +302,7 @@ import {
   useThreadCheckpointSummaries,
 } from "../state/entities";
 import { useEnvironmentShellHasSnapshot } from "../state/shell";
+import { SuiteThreadLifecycle } from "./chat/SuiteThreadLifecycle";
 import { ChatComposer, type ChatComposerHandle } from "./chat/ChatComposer";
 import { DraftHeroHeadline } from "./chat/DraftHeroHeadline";
 import { ExpandedImageDialogHost, openExpandedImagePreview } from "./chat/ExpandedImageDialog";
@@ -906,7 +907,6 @@ export default function ChatView(props: ChatViewProps) {
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";
-  const supportsProviderSwitchingViaHandoff = threadSupportsProviderHandoff(serverProjection);
   const activeLatestRun = isServerThread ? serverLatestRun : (activeThread?.latestRun ?? null);
   const activeActivityRun = isServerThread ? serverActivityRun : (activeThread?.latestRun ?? null);
   const activeRuntime = isServerThread ? serverRuntime : (activeThread?.runtime ?? null);
@@ -1091,6 +1091,33 @@ export default function ChatView(props: ChatViewProps) {
       : null,
   );
   const linxBinding = linxBindingQuery.data ?? null;
+  const suiteEntryKind = linxBinding?.suite?.entryKind;
+  const suiteContextId = linxBinding?.suite?.suiteContextId;
+  const suiteThread = activeThreadId?.startsWith("linx:suite:v2:") || suiteEntryKind !== undefined;
+  const modelLocked = suiteEntryKind === "delegated-child";
+  const suiteProviderInstance = modelLocked
+    ? (activeProviderThread?.providerInstanceId ?? activeThread?.modelSelection.instanceId)
+    : linxBinding?.suite?.lockedProviderInstanceId;
+  const suiteModelLock =
+    suiteProviderInstance == null ? undefined : { instanceId: suiteProviderInstance, modelLocked };
+  const supportsProviderSwitchingViaHandoff =
+    !suiteThread && threadSupportsProviderHandoff(serverProjection);
+  const suiteContextQuery = useEnvironmentQuery(
+    suiteContextId === undefined
+      ? null
+      : linxSuiteContextState({ environmentId, input: { suiteContextId } }),
+  );
+  const closeReceipt = useAtomValue(suiteContextCloseReceipt(environmentId, suiteContextId ?? ""));
+  const polledContext = suiteContextQuery.data;
+  const suiteContext =
+    polledContext?.status === "closed" || closeReceipt === null
+      ? polledContext
+      : polledContext?.status === "draining" && closeReceipt.status === "draining"
+        ? polledContext
+        : closeReceipt;
+  const suiteReadOnly =
+    suiteThread && (suiteContextQuery.error !== null || suiteContext?.status !== "open");
+
   const linxSpeaker: LinxTimelineSpeaker | null =
     linxBinding === null
       ? null
@@ -2081,6 +2108,7 @@ export default function ChatView(props: ChatViewProps) {
   };
   const insertArtifactTemplateStable = useStableCallback(insertArtifactTemplate);
   const sendAppMessage = async (text: string) => {
+    if (suiteReadOnly) throw new Error(gt("This Suite workspace is read-only."));
     if (!isServerThread || activeThreadId === null) {
       throw new Error(gt("Messages from apps need a started thread."));
     }
@@ -2710,11 +2738,13 @@ export default function ChatView(props: ChatViewProps) {
       entry.enabled &&
       entry.isAvailable,
   );
-  const pendingHandoff = resolvePendingHandoff(
-    serverProjection,
-    pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
-    providerStatuses,
-  );
+  const pendingHandoff = !suiteThread
+    ? resolvePendingHandoff(
+        serverProjection,
+        pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
+        providerStatuses,
+      )
+    : null;
   const compactThreadUnavailable =
     !canOperateThread ||
     !activeThread ||
@@ -3177,7 +3207,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThread,
     resumableRunId,
     hasHeldQueuedRuns,
-    canResume,
+    canResume: canResume && !suiteReadOnly,
     isSendBusy,
     isRevertingCheckpoint,
     threadDetailLoading,
@@ -3283,7 +3313,7 @@ export default function ChatView(props: ChatViewProps) {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => {
-    void onSend(undefined, "auto", "foreground", { annotation, image });
+    if (!suiteReadOnly) void onSend(undefined, "auto", "foreground", { annotation, image });
   };
   const sendPreviewAnnotationStable = useStableCallback(sendPreviewAnnotation);
   const onComposerResumeStable = useStableCallback(onResume);
@@ -3754,7 +3784,7 @@ export default function ChatView(props: ChatViewProps) {
                   heldApprovalRequestIds={heldApprovalRequestIds}
                   respondingRequestIds={respondingRequestIds}
                   onRespondToApproval={onRespondToApprovalStable}
-                  canOperateThread={canOperateThread}
+                  canOperateThread={canOperateThread && !suiteReadOnly}
                   threadDetailRef={routeThreadDetailRef}
                   entriesInput={timelineEntriesInput}
                   draftEntries={isServerThread ? null : draftTimelineEntries}
@@ -3824,16 +3854,16 @@ export default function ChatView(props: ChatViewProps) {
                   announceTurnStatus={!isProviderSubagent}
                   onOpenToolDiff={parentPanel?.openToolDiff ?? onOpenToolDiffStable}
                   // A fork would promote the side chat.
-                  {...(embedded ? {} : { onForkFromRun: onForkFromRunStable })}
+                  {...(embedded || suiteReadOnly ? {} : { onForkFromRun: onForkFromRunStable })}
                   onOpenThread={onOpenRelatedThreadStable}
                   parentThreadLink={parentThreadLink}
                   workflowOpening={workflowOpening}
-                  supportsConversationRollback={supportsConversationRollback}
+                  supportsConversationRollback={supportsConversationRollback && !suiteReadOnly}
                   threadStartCheckpointAvailable={threadStartCheckpointAvailable}
                   availableRevertTurnCounts={availableRevertTurnCounts}
                   onRevertToTurnCount={onRevertTimelineTurnStable}
                   onUseArtifactTemplate={insertArtifactTemplateStable}
-                  onSendAppMessage={sendAppMessageStable}
+                  {...(suiteReadOnly ? {} : { onSendAppMessage: sendAppMessageStable })}
                   isRevertingCheckpoint={isRevertingCheckpoint}
                   onImageExpand={onExpandTimelineImageStable}
                   onFileOpen={openAttachmentSurfaceStable}
@@ -3919,7 +3949,10 @@ export default function ChatView(props: ChatViewProps) {
                         : undefined
                     }
                   >
-                    <ChildThreadApprovals threadRef={activeThreadRef} />
+                    {suiteContextId !== undefined ? (
+                      <SuiteThreadLifecycle state={suiteContext} />
+                    ) : null}
+                    {suiteReadOnly ? null : <ChildThreadApprovals threadRef={activeThreadRef} />}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host
@@ -3953,8 +3986,9 @@ export default function ChatView(props: ChatViewProps) {
                             ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
-                                canOperateThread={canOperateThread}
+                                canOperateThread={canOperateThread && !suiteReadOnly}
                                 reportedModelSelection={reportedModelSelection}
+                                suiteModelLock={suiteModelLock}
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={
                                   serverConfig?.environment.capabilities
@@ -4006,22 +4040,27 @@ export default function ChatView(props: ChatViewProps) {
                                   queuedRunEdit.isSaving ||
                                   isResuming
                                 }
-                                canResume={canResume}
+                                canResume={canResume && !suiteReadOnly}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
-                                  !canOperateThread
-                                    ? gt("This connection cannot change threads.")
-                                    : isEnvironmentChanging
-                                      ? gt("Preparing machine")
-                                      : isRevertingCheckpoint
-                                        ? gt("Rewinding conversation")
-                                        : feedbackUploading
-                                          ? gt("Sending feedback")
-                                          : threadDetailLoading
-                                            ? gt("Messages loading")
-                                            : worktreeSetupBlocksSend
-                                              ? gt("Preparing worktree")
-                                              : projectCloneSendBlockReason
+                                  suiteReadOnly
+                                    ? (suiteContextQuery.error ??
+                                      (suiteContext === null
+                                        ? gt("Checking Suite workspace status.")
+                                        : gt("This Suite workspace is read-only.")))
+                                    : !canOperateThread
+                                      ? gt("This connection cannot change threads.")
+                                      : isEnvironmentChanging
+                                        ? gt("Preparing machine")
+                                        : isRevertingCheckpoint
+                                          ? gt("Rewinding conversation")
+                                          : feedbackUploading
+                                            ? gt("Sending feedback")
+                                            : threadDetailLoading
+                                              ? gt("Messages loading")
+                                              : worktreeSetupBlocksSend
+                                                ? gt("Preparing worktree")
+                                                : projectCloneSendBlockReason
                                 }
                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                 bannerItems={
@@ -4249,6 +4288,11 @@ export default function ChatView(props: ChatViewProps) {
                   isServerThread={isServerThread}
                   {...(draftId ? { draftId } : {})}
                   composerDraftTarget={composerDraftTarget}
+                  suiteAuditRunIds={
+                    suiteContextId === undefined
+                      ? undefined
+                      : serverProjection?.runs.map((run) => run.id)
+                  }
                   activeProjectName={activeProject?.title}
                   activeProjectScripts={activeProject ? activeProjectScripts : undefined}
                   preferredScriptId={

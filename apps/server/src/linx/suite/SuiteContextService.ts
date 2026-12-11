@@ -14,6 +14,8 @@ import {
   type LinxSuiteProjectRegistryRecord,
   type LinxSuiteContextState,
   type LinxRunAudit,
+  type LinxSuiteWorkspaceCatalog,
+  type LinxSuiteV2Configuration,
   type LinxSuiteDecisionTarget,
   type RunId,
   ThreadId,
@@ -133,6 +135,10 @@ export interface SuiteReferenceRead {
 export class SuiteContextService extends Context.Service<
   SuiteContextService,
   {
+    readonly workspaceCatalog: (
+      projectId: ProjectId,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<LinxSuiteWorkspaceCatalog, LinxFailure>;
     readonly getProjectRegistry: (
       projectId: ProjectId,
       actor: SuiteContextActor | undefined,
@@ -170,6 +176,7 @@ export class SuiteContextService extends Context.Service<
     readonly getState: (
       id: string,
       actor: SuiteContextActor | undefined,
+      includePending?: boolean,
     ) => Effect.Effect<LinxSuiteContextState, LinxFailure>;
     readonly reconcileClosed: () => Effect.Effect<void, LinxFailure, ThreadManagementService>;
     readonly authorizeOpenMember: (
@@ -535,13 +542,17 @@ export const layer = Layer.effect(
     const getState = Effect.fn("SuiteContext.getState")(function* (
       id: string,
       actor: SuiteContextActor | undefined,
+      includePending?: boolean,
     ) {
-      yield* authorizeHistory(id, actor);
+      const context = yield* authorizeHistory(id, actor);
+      if (includePending === true && context.ownerActor !== actor?.actor) {
+        return yield* Effect.fail(unavailable);
+      }
       const [row] = yield* sql<{ closed_at: string | null; drained_at: string | null }>`
         SELECT closed_at, drained_at FROM suite_contexts WHERE suite_context_id = ${id}
       `.pipe(Effect.mapError(() => storageFailure));
       if (row === undefined) return yield* Effect.fail(unavailable);
-      if (row.closed_at === null || row.drained_at !== null) {
+      if ((row.closed_at === null && includePending !== true) || row.drained_at !== null) {
         return {
           suiteContextId: id,
           status: row.closed_at === null ? "open" : "closed",
@@ -552,7 +563,7 @@ export const layer = Layer.effect(
       const { threads, pendingDelegations } = yield* contextWork(id);
       return {
         suiteContextId: id,
-        status: "draining",
+        status: row.closed_at === null ? "open" : "draining",
         pendingRuns: threads.reduce((total, thread) => total + thread.runs.length, 0),
         pendingDelegations,
       } satisfies LinxSuiteContextState;
@@ -625,6 +636,134 @@ export const layer = Layer.effect(
           }).pipe(Effect.ignore({ log: true })),
         { discard: true },
       );
+    });
+
+    const workspaceSeats = Effect.fn("SuiteContext.workspaceSeats")(function* (
+      suiteId: string,
+      configuration: LinxSuiteV2Configuration,
+    ) {
+      const available = yield* Effect.filter(
+        [configuration.coordinator, ...configuration.specialists],
+        (seat) =>
+          seat.enabled
+            ? suite.assertActiveSeat(suiteId, seat).pipe(Effect.isSuccess)
+            : Effect.succeed(false),
+      );
+      return available.map(({ memberKey, title, roleType }) => ({ memberKey, title, roleType }));
+    });
+
+    const workspaceCatalog = Effect.fn("SuiteContext.workspaceCatalog")(function* (
+      projectId: ProjectId,
+      actor: SuiteContextActor | undefined,
+    ) {
+      if (actor === undefined) return yield* Effect.fail(unavailable);
+      yield* resolveWork(projectId, { kind: "project" }, actor);
+      const native = yield* Effect.fromOption(projection, () => storageFailure);
+      const mayOpenWorkspace = (configuration: LinxSuiteV2Configuration) =>
+        configuration.policy.sandbox !== "workspace-write" || actor.canWriteProjectFiles;
+      const revisions = yield* suite.listActive().pipe(Effect.mapError(() => storageFailure));
+      const suites = yield* Effect.forEach(
+        revisions.filter(({ configuration }) => mayOpenWorkspace(configuration)),
+        (revision) =>
+          Effect.gen(function* () {
+            const seats = yield* workspaceSeats(revision.suiteId, revision.configuration);
+            const totalEnabled =
+              revision.configuration.specialists.filter((seat) => seat.enabled).length + 1;
+            return {
+              suiteId: revision.suiteId,
+              revision: revision.revision,
+              name: revision.configuration.name,
+              seats: seats.length === totalEnabled ? seats : [],
+            };
+          }),
+      );
+      const rows = yield* sql<{
+        suite_context_id: string;
+        closed_at: string | null;
+        drained_at: string | null;
+      }>`
+        SELECT suite_context_id, closed_at, drained_at FROM suite_contexts AS context
+        WHERE environment_id = ${actor.environmentId} AND project_id = ${projectId}
+          AND (owner_actor = ${actor.actor} OR EXISTS (
+            SELECT 1 FROM suite_frontstage_slots AS slot
+            WHERE slot.suite_context_id = context.suite_context_id AND slot.actor = ${actor.actor}
+          ))
+        ORDER BY created_at DESC, suite_context_id
+      `.pipe(Effect.mapError(() => storageFailure));
+      const contexts = yield* Effect.forEach(rows, (row) =>
+        Effect.gen(function* () {
+          const context = yield* authorizeHistory(row.suite_context_id, actor).pipe(Effect.option);
+          if (Option.isNone(context)) return null;
+          const { suiteId, configuration } = context.value.snapshot;
+          const seats =
+            row.closed_at === null && mayOpenWorkspace(configuration)
+              ? yield* workspaceSeats(suiteId, configuration)
+              : [];
+          const members = yield* sql<{
+            thread_id: string;
+            member_key: string;
+            delegated: number;
+            active: number;
+          }>`
+            SELECT thread_id, member_key, 0 AS delegated,
+              (released_at IS NULL AND closing_command_id IS NULL) AS active
+            FROM suite_frontstage_slots
+            WHERE suite_context_id = ${row.suite_context_id} AND actor = ${actor.actor}
+            UNION ALL
+            SELECT child_thread_id AS thread_id, member_key, 1 AS delegated, 0 AS active
+            FROM suite_v2_delegations
+            WHERE suite_context_id = ${row.suite_context_id} AND actor = ${actor.actor} AND state <> 'failed'
+          `.pipe(Effect.mapError(() => storageFailure));
+          const threads = yield* Effect.forEach(
+            members,
+            (member) =>
+              Effect.gen(function* () {
+                const shell = yield* native
+                  .getThreadShell(ThreadId.make(member.thread_id))
+                  .pipe(Effect.mapError(() => storageFailure));
+                if (shell === null || shell.deletedAt !== null || shell.projectId !== projectId)
+                  return null;
+                return {
+                  threadId: shell.id,
+                  title: shell.title,
+                  memberKey: member.member_key,
+                  active:
+                    member.active === 1 && row.closed_at === null && shell.archivedAt === null,
+                  entryKind:
+                    member.delegated === 1
+                      ? ("delegated-child" as const)
+                      : member.member_key === configuration.coordinator.memberKey
+                        ? ("coordinator-root" as const)
+                        : ("direct-member-root" as const),
+                  createdAt: DateTime.toEpochMillis(shell.createdAt),
+                };
+              }),
+            { concurrency: 6 },
+          );
+          const visible = threads
+            .filter((item) => item !== null)
+            .sort((a, b) => a.createdAt - b.createdAt);
+          return {
+            suiteContextId: row.suite_context_id,
+            suiteId,
+            name: visible[0]?.title ?? configuration.name,
+            canClose: context.value.ownerActor === actor.actor,
+            status:
+              row.closed_at === null
+                ? ("open" as const)
+                : row.drained_at === null
+                  ? ("draining" as const)
+                  : ("closed" as const),
+            seats,
+            threads: visible.map(({ createdAt: _createdAt, ...thread }) => thread),
+          };
+        }),
+      );
+      return {
+        enabled: true,
+        suites: suites.filter(({ seats }) => seats.length > 0),
+        contexts: contexts.filter((item) => item !== null),
+      } satisfies LinxSuiteWorkspaceCatalog;
     });
 
     const canonicalLinkPath = Effect.fn("SuiteContext.canonicalLinkPath")(function* (
@@ -1121,9 +1260,7 @@ export const layer = Layer.effect(
             withheld = true;
             continue;
           }
-          matches =
-            historical.sha256 === receipt.sha256 &&
-            historical.resource_path === receipt.resource_path;
+          matches = historical.sha256 === receipt.sha256;
         } else if (
           (yield* resolveReadableTarget(resolved, context, entry, actor, memberKey)) === null
         ) {
@@ -1357,6 +1494,7 @@ export const layer = Layer.effect(
     });
 
     return SuiteContextService.of({
+      workspaceCatalog,
       getProjectRegistry,
       setProjectRegistry,
       canReview,

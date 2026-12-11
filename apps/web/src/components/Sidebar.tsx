@@ -1,4 +1,10 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { suiteWorkspaceCatalogs } from "../state/linxSuite";
+import {
+  SuiteWorkspaceCreateMenu,
+  SuiteWorkspaceSidebarGroup,
+} from "./suite/SuiteWorkspaceSidebarGroup";
+import { mergeSuiteWorkspaceRows, suiteWorkspaceThreadKeys } from "./suite/suiteWorkspaceRows";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { m } from "../i18n/messages";
 import { attachSidebarTree } from "../lib/sidebarTree";
@@ -1255,6 +1261,26 @@ export default function Sidebar({
   const scopedProjectGroups = revealWidensScope ? [] : chosenProjectGroups;
   const scopedProjectRefs = scopedProjectGroups.flatMap((project) => project.memberProjectRefs);
   const scopedProjectKeys = revealWidensScope ? null : chosenScopeProjectKeys;
+  const suiteCatalogs = useAtomValue(
+    suiteWorkspaceCatalogs(
+      JSON.stringify(
+        (scopedProjectKeys === null ? scopeGroups : scopedProjectGroups)
+          .flatMap((group) => group.memberProjectRefs)
+          .filter(
+            ({ environmentId }) =>
+              serverConfigs.get(environmentId)?.environment.capabilities.linxSuiteExecution ===
+              true,
+          ),
+      ),
+    ),
+  );
+  const suiteWorkspaces = suiteCatalogs.flatMap(({ environmentId, projectId, catalog }) =>
+    catalog.contexts.map((context) => ({ environmentId, projectId, context })),
+  );
+  const suiteThreadKeys = suiteWorkspaceThreadKeys(suiteWorkspaces);
+  const closedSuiteWorkspaces = suiteWorkspaces.filter(
+    ({ context }) => context.status === "closed",
+  );
   const threadSearch = useThreadSearch(
     scopedProjectKeys === null
       ? connectedEnvironmentIds
@@ -1440,6 +1466,12 @@ export default function Sidebar({
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
   });
+  const ordinaryWorkingCount = workingThreads.filter(
+    (thread) => !suiteThreadKeys.has(threadShellKey(thread)),
+  ).length;
+  const ordinarySnoozedCount = snoozedThreads.filter(
+    (thread) => !suiteThreadKeys.has(threadShellKey(thread)),
+  ).length;
 
   // Ranked across environments as the palette ranks them, so one
   // environment's list does not sit above another's better matches; rows
@@ -2052,6 +2084,7 @@ export default function Sidebar({
       });
     // Boring mode keeps a pinned open project or one the user filtered to, so it can start a thread.
     if (
+      suiteWorkspaces.length === 0 &&
       !hasProjectFolders &&
       pinnedThreads.length +
         activeThreads.length +
@@ -3472,6 +3505,16 @@ export default function Sidebar({
                 activeSearchResultIndex={activeSearchResultIndex}
                 onClearSearch={clearThreadSearch}
               />
+              {scopedProjectRefs.length === 1 &&
+                suiteCatalogs.map(({ environmentId, projectId, catalog }) => (
+                  <SuiteWorkspaceCreateMenu
+                    key={`${environmentId}:${projectId}`}
+                    environmentId={environmentId}
+                    projectId={projectId}
+                    suites={catalog.suites}
+                    onNavigate={navigateToThread}
+                  />
+                ))}
             </div>
           </SidebarGroup>
         }
@@ -3562,6 +3605,7 @@ export default function Sidebar({
           ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
           {!isSearchingThreads &&
+          suiteWorkspaces.length === 0 &&
           !hasProjectFolders &&
           visibleDraftSessionCount === 0 &&
           pinnedThreads.length +
@@ -3810,10 +3854,34 @@ export default function Sidebar({
                       ];
                       for (const item of sidebarListItems) {
                         if (item.kind === "thread") {
+                          if (suiteThreadKeys.has(item.key)) continue;
+                          if (suiteWorkspaces.length > 0 && item.section === "active") continue;
                           // Folders draw active rows in their own place below.
                           if (projectFolders !== null && item.section === "active") continue;
                           items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
                           continue;
+                        }
+                        if (suiteWorkspaces.length > 0 && item.marker === "active-placeholder") {
+                          for (const row of mergeSuiteWorkspaceRows(
+                            projectFolders === null ? activeThreads : [],
+                            suiteWorkspaces,
+                            threadByKey,
+                          )) {
+                            items.push(
+                              row.kind === "thread" ? (
+                                renderThreadRow(row.thread, "active")
+                              ) : (
+                                <SuiteWorkspaceSidebarGroup
+                                  key={`suite:${row.workspace.environmentId}:${row.workspace.context.suiteContextId}`}
+                                  workspace={row.workspace}
+                                  activeThreadKey={routeThreadKey}
+                                  threadByKey={threadByKey}
+                                  onNavigate={navigateToThread}
+                                />
+                              ),
+                            );
+                          }
+                          if (projectFolders === null) continue;
                         }
                         if (projectFolders !== null && item.marker === "active-placeholder") {
                           for (const folder of projectFolders) {
@@ -3829,6 +3897,7 @@ export default function Sidebar({
                               />,
                             );
                             for (const thread of folder.threads) {
+                              if (suiteThreadKeys.has(threadShellKey(thread))) continue;
                               items.push(
                                 renderThreadRow(
                                   thread,
@@ -3882,13 +3951,14 @@ export default function Sidebar({
                             );
                             break;
                           case "working-header":
+                            if (ordinaryWorkingCount === 0) break;
                             items.push(
                               <SidebarSectionHeader
                                 key="working-shelf-header"
                                 marker="working-header"
                                 className="mt-auto"
                                 label={gt("Working", { $context: "sidebar section" })}
-                                count={workingThreads.length}
+                                count={ordinaryWorkingCount}
                                 toggle={{
                                   expanded: workingShelfExpanded,
                                   onToggle: toggleWorkingShelf,
@@ -3897,13 +3967,14 @@ export default function Sidebar({
                             );
                             break;
                           case "snoozed-header":
+                            if (ordinarySnoozedCount === 0) break;
                             items.push(
                               <SidebarSectionHeader
                                 key="snoozed-shelf-header"
                                 marker="snoozed-header"
-                                className={cn(workingThreads.length === 0 && "mt-auto")}
+                                className={cn(ordinaryWorkingCount === 0 && "mt-auto")}
                                 label={gt("Snoozed", { $context: "sidebar section" })}
-                                count={snoozedThreads.length}
+                                count={ordinarySnoozedCount}
                                 toggle={{
                                   expanded: snoozedShelfExpanded,
                                   onToggle: toggleSnoozedShelf,
@@ -3917,10 +3988,18 @@ export default function Sidebar({
                                 key="settled-shelf-header"
                                 marker="settled-header"
                                 className={cn(
-                                  workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
+                                  ordinaryWorkingCount + ordinarySnoozedCount === 0 && "mt-auto",
                                 )}
                                 label={gt("Settled", { $context: "sidebar section" })}
-                                count={settledCount}
+                                count={
+                                  Math.max(
+                                    0,
+                                    settledCount -
+                                      [...suiteThreadKeys].filter((key) =>
+                                        settledThreadKeys.has(key),
+                                      ).length,
+                                  ) + closedSuiteWorkspaces.length
+                                }
                                 dragging={from !== null}
                                 isDropTarget={dragTargetSection === "settled"}
                                 toggle={{
@@ -3929,6 +4008,27 @@ export default function Sidebar({
                                 }}
                               />,
                             );
+                            for (const workspace of closedSuiteWorkspaces) {
+                              if (
+                                settledShelfExpanded ||
+                                workspace.context.threads.some(
+                                  (thread) =>
+                                    scopedThreadKey(
+                                      scopeThreadRef(workspace.environmentId, thread.threadId),
+                                    ) === routeThreadKey,
+                                )
+                              ) {
+                                items.push(
+                                  <SuiteWorkspaceSidebarGroup
+                                    key={`suite:${workspace.environmentId}:${workspace.context.suiteContextId}`}
+                                    workspace={workspace}
+                                    activeThreadKey={routeThreadKey}
+                                    threadByKey={threadByKey}
+                                    onNavigate={navigateToThread}
+                                  />,
+                                );
+                              }
+                            }
                             break;
                           case "settled-placeholder":
                             items.push(

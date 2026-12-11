@@ -8,6 +8,7 @@ import {
   CommandId,
   MessageId,
   ModelSelection,
+  ProviderInstanceId,
   ThreadId,
   type LinxFailure,
   type LinxOpenSuiteMemberInput,
@@ -650,11 +651,12 @@ export const layer = Layer.effect(
         actor: string;
         environment_id: string;
         parent_thread_id: string | null;
+        instance_id: string | null;
       }>`
-      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, instance_id
       FROM suite_frontstage_slots WHERE thread_id = ${threadId}
       UNION ALL
-      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id
+      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id, NULL AS instance_id
       FROM suite_v2_delegations WHERE child_thread_id = ${threadId} AND state <> 'failed'
     `.pipe(Effect.mapError(() => storage));
       if (
@@ -694,6 +696,12 @@ export const layer = Layer.effect(
         suiteContextId: context.suiteContextId,
         suiteSnapshotId: context.suiteSnapshotId,
         memberKey: seat.memberKey,
+        ...(slot.parent_thread_id === null
+          ? {
+              lockedProviderInstanceId:
+                slot.instance_id === null ? null : ProviderInstanceId.make(slot.instance_id),
+            }
+          : {}),
         entryKind:
           slot.parent_thread_id !== null
             ? "delegated-child"

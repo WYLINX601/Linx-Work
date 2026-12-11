@@ -615,7 +615,7 @@ function StudioSuiteEditor({
                         workspaceIsolation: "worktree",
                       }));
                     } else if (value === "read-only") {
-                      setPolicy((current) => ({ ...current, sandbox: value }));
+                      setPolicy((current) => ({ ...current, sandbox: value, approval: "never" }));
                     }
                   }}
                 >
@@ -659,11 +659,15 @@ function StudioSuiteEditor({
               <div className="space-y-1.5">
                 <span className="block text-xs text-muted-foreground">{approvalLabel}</span>
                 <Select
-                  disabled={readOnly}
+                  disabled={readOnly || !workspaceWrite}
                   value={policy.approval}
                   onValueChange={(value) => {
                     if (value === "never" || value === "on-request") {
-                      setPolicy((current) => ({ ...current, approval: value }));
+                      setPolicy((current) =>
+                        current.sandbox === "workspace-write"
+                          ? { ...current, approval: value }
+                          : current,
+                      );
                     }
                   }}
                 >

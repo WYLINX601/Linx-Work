@@ -84,6 +84,7 @@ import {
   LinxOpenSuiteContextResult,
   LinxSuiteContextState,
   LinxSuiteContextStateInput,
+  LinxSuiteWorkspaceCatalog,
   LinxOpenSuiteMemberInput,
   LinxConfirmSuiteDecisionInput,
   LinxSuiteDecisionConfirmation,
@@ -853,6 +854,7 @@ export const WS_METHODS = {
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
   linxSuitesCloseContext: "linx.suites.closeSuiteContext",
   linxSuitesGetContextState: "linx.suites.getSuiteContextState",
+  linxSuitesWorkspaceCatalog: "linx.suites.workspaceCatalog",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
   linxSuitesConfirmDecisionOwner: "linx.suites.confirmDecisionOwner",
   linxSuitesGetProjectIndex: "linx.suites.getProjectIndex",
@@ -2797,8 +2799,16 @@ export const LinxWsRpcGroup = RpcGroup.make(
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesGetContextState, {
-    payload: LinxSuiteContextStateInput,
+    payload: LinxSuiteContextStateInput.mapFields((fields) => ({
+      ...fields,
+      includePending: Schema.optionalKey(Schema.Boolean),
+    })),
     success: LinxSuiteContextState,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesWorkspaceCatalog, {
+    payload: { projectId: ProjectId },
+    success: LinxSuiteWorkspaceCatalog,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesConfirmDecisionOwner, {

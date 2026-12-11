@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - suite launch ids use node:crypto.
+import { suiteLaunchEnabled } from "./SuiteFeature.ts";
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
@@ -18,11 +19,7 @@ import {
 } from "@t3tools/contracts";
 
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
-import {
-  assertSuiteProvider,
-  suiteLaunchEnabled,
-  suiteLeadIdPrefix,
-} from "./SuiteExecutionPolicy.ts";
+import { assertSuiteProvider, suiteLeadIdPrefix } from "./SuiteExecutionPolicy.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";

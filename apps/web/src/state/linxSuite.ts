@@ -1,0 +1,75 @@
+import {
+  createEnvironmentCommand,
+  createEnvironmentRpcCommand,
+  createEnvironmentRpcQueryAtomFamily,
+} from "@t3tools/client-runtime/state/runtime";
+import { request } from "@t3tools/client-runtime/rpc";
+import {
+  WS_METHODS,
+  type LinxSuiteContextStateInput,
+  type ScopedProjectRef,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { AsyncResult, Atom } from "effect/reactivity";
+
+import { connectionAtomRuntime } from "../connection/runtime";
+import { linxSuiteContextState, suiteContextCloseReceipt } from "./linx";
+
+const workspaceRevision = Atom.make(0);
+
+const suiteWorkspaceCatalog = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:suite-workspaces",
+  tag: WS_METHODS.linxSuitesWorkspaceCatalog,
+  refreshTrigger: () => workspaceRevision,
+  staleTimeMs: 0,
+  // Context draining and delegated seats can finish without a foreground thread update.
+  refreshIntervalMs: 10_000,
+});
+
+/** One stable subscription per visible project, including Home's multi-environment scope. */
+export const suiteWorkspaceCatalogs = Atom.family((projectRefsJson: string) => {
+  const refs = JSON.parse(projectRefsJson) as readonly ScopedProjectRef[];
+  return Atom.make((get) =>
+    refs.flatMap((ref) => {
+      const result = get(
+        suiteWorkspaceCatalog({
+          environmentId: ref.environmentId,
+          input: { projectId: ref.projectId },
+        }),
+      );
+      const catalog = AsyncResult.getOrElse(result, () => null);
+      return catalog?.enabled ? [{ ...ref, catalog }] : [];
+    }),
+  );
+});
+
+export const openSuiteContext = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:open-suite-context",
+  tag: WS_METHODS.linxSuitesOpenContext,
+  onSuccess: (_target, registry) =>
+    Effect.sync(() => registry.set(workspaceRevision, registry.get(workspaceRevision) + 1)),
+});
+
+export const openSuiteMember = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:open-suite-member",
+  tag: WS_METHODS.linxSuitesOpenMember,
+  onSuccess: (_target, registry) =>
+    Effect.sync(() => registry.set(workspaceRevision, registry.get(workspaceRevision) + 1)),
+});
+
+export const previewSuiteContextClose = createEnvironmentCommand(connectionAtomRuntime, {
+  label: "web:linx:preview-suite-context-close",
+  execute: (input: LinxSuiteContextStateInput) =>
+    request(WS_METHODS.linxSuitesGetContextState, { ...input, includePending: true }),
+});
+
+export const closeSuiteContext = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:close-suite-context",
+  tag: WS_METHODS.linxSuitesCloseContext,
+  onSuccess: ({ environmentId, input }, registry, state) =>
+    Effect.sync(() => {
+      registry.set(suiteContextCloseReceipt(environmentId, input.suiteContextId), state);
+      registry.refresh(linxSuiteContextState({ environmentId, input }));
+      registry.set(workspaceRevision, registry.get(workspaceRevision) + 1);
+    }),
+});

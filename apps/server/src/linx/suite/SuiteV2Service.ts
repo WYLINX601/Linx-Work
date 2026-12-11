@@ -152,6 +152,10 @@ export class SuiteV2Service extends Context.Service<
       | LinxDependencyMissingError
       | SqlError.SqlError
     >;
+    readonly listActive: () => Effect.Effect<
+      ReadonlyArray<LinxSuiteV2Revision>,
+      LinxSnapshotIntegrityError | SqlError.SqlError
+    >;
     readonly getRevision: (
       suiteId: string,
       revision: number,
@@ -208,6 +212,21 @@ export const layer = Layer.effect(
         },
         catch: () => new LinxSnapshotIntegrityError({ snapshotId: `${suiteId}@${revision}` }),
       });
+    });
+
+    const listActive = Effect.fn("SuiteV2Service.listActive")(function* () {
+      const rows = yield* sql<{ suite_id: string; current_revision: number }>`
+        SELECT suite_id, current_revision FROM suite_definitions
+        WHERE schema_version = 2 AND archived_at IS NULL ORDER BY name, suite_id
+      `;
+      return yield* Effect.forEach(rows, ({ suite_id, current_revision }) =>
+        getRevision(suite_id, current_revision).pipe(
+          Effect.filterOrFail(
+            (revision) => revision !== null,
+            () => new LinxSnapshotIntegrityError({ snapshotId: `${suite_id}@${current_revision}` }),
+          ),
+        ),
+      );
     });
 
     const assertActive = Effect.fn("SuiteV2Service.assertActive")(function* (suiteId: string) {
@@ -454,6 +473,7 @@ export const layer = Layer.effect(
       publish,
       archive,
       getRevision,
+      listActive,
       assertActive,
       assertActiveSeat,
       resolveSeats,

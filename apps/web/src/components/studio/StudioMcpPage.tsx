@@ -3,6 +3,7 @@ import {
   type EnvironmentId,
   type LinxMcpConnectionSummary,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -18,6 +19,7 @@ import {
   testConnection,
 } from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
@@ -249,6 +251,9 @@ function StudioMcpEditor({
 }) {
   const gt = useGT();
   const mf = useMessages();
+  const canTestKeptToken =
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
+      .linxStudioV2 === true;
   const [name, setName] = useState(initial?.name ?? "");
   const [endpoint, setEndpoint] = useState(initial?.endpoint ?? "");
   const [authMode, setAuthMode] = useState<"none" | "bearer" | "keep">(
@@ -288,13 +293,18 @@ function StudioMcpEditor({
       setError(mf(m("Enter the bearer token.")));
       return;
     }
+    if (authMode === "keep" && !canTestKeptToken) {
+      setError(gt("This server requires an entered bearer token to test the connection."));
+      return;
+    }
     setPending("test");
     setError(null);
     const result = await runTest({
       environmentId,
       input: {
         endpoint: trimmedEndpoint,
-        authMode: authMode === "bearer" ? "bearer" : "none",
+        authMode,
+        ...(authMode === "keep" && initial !== null ? { connectionId: initial.connectionId } : {}),
         ...(authMode === "bearer" ? { bearerToken: bearerToken.trim() } : {}),
       },
     });

@@ -130,7 +130,10 @@ export function LinxRolePicker({
 
   const trigger =
     selectedName !== null ? (
-      <span className="inline-flex h-7 max-w-40 items-center gap-1 rounded-full border border-border/70 bg-accent/60 ps-1.5 pe-1">
+      <span
+        data-chat-role-picker
+        className="inline-flex h-7 max-w-40 items-center gap-1 rounded-full border border-border/70 bg-accent/60 ps-1.5 pe-1"
+      >
         <PopoverTrigger
           render={
             <button
@@ -171,7 +174,7 @@ export function LinxRolePicker({
                 <ComposerControl
                   size="xs"
                   aria-label={gt("Choose an Expert or Suite")}
-                  data-linx-role-picker
+                  data-chat-role-picker
                 />
               }
             />

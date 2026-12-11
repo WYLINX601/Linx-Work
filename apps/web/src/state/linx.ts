@@ -16,7 +16,7 @@ import {
   createEnvironmentCommand,
   createEnvironmentRpcQueryAtomFamily,
 } from "@t3tools/client-runtime/state/runtime";
-import { WS_METHODS } from "@t3tools/contracts";
+import { WS_METHODS, type EnvironmentId, type LinxSuiteContextState } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../connection/runtime";
@@ -43,6 +43,30 @@ export const linxThreadBinding = createEnvironmentRpcQueryAtomFamily(connectionA
   refreshTrigger: refreshOnIdentityChange,
   tag: WS_METHODS.linxThreadsGetBinding,
   staleTimeMs: 0,
+  refreshIntervalMs: 5000,
+  isFinal: (binding) => binding?.suite?.lockedProviderInstanceId !== null,
+});
+
+const contextCloseReceipts = Atom.family((_key: string) =>
+  Atom.make<LinxSuiteContextState | null>(null),
+);
+
+export function suiteContextCloseReceipt(environmentId: EnvironmentId, suiteContextId: string) {
+  return contextCloseReceipts(JSON.stringify([environmentId, suiteContextId]));
+}
+
+export const linxSuiteContextState = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:suite-context-state",
+  tag: WS_METHODS.linxSuitesGetContextState,
+  refreshIntervalMs: 5000,
+  isFinal: (value) => value.status === "closed",
+  staleTimeMs: 0,
+});
+
+export const linxRunAudit = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:run-audit",
+  tag: WS_METHODS.linxThreadsAuditRun,
+  staleTimeMs: 0,
 });
 
 export const linxExpertDefinitions = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
@@ -62,6 +86,12 @@ export const linxExpertDefinition = createEnvironmentRpcQueryAtomFamily(connecti
 export const linxSkillPackages = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:skill-packages",
   tag: WS_METHODS.linxSkillsList,
+  staleTimeMs: 0,
+});
+
+export const linxSkillCatalog = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:skill-catalog",
+  tag: WS_METHODS.linxSkillsSearch,
   staleTimeMs: 0,
 });
 

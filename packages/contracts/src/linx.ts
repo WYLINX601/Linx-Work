@@ -431,6 +431,7 @@ export const LinxSkillSearchInput = Schema.Struct({
   query: Schema.optionalKey(TrimmedString.check(Schema.isMaxLength(256))),
   category: Schema.optionalKey(LinxSkillCategory),
   source: Schema.optionalKey(LinxSkillSource),
+  includeArchived: Schema.optionalKey(Schema.Boolean),
 });
 export type LinxSkillSearchInput = typeof LinxSkillSearchInput.Type;
 
@@ -495,8 +496,9 @@ export const LinxMcpConnectionDetail = Schema.Struct({
 export type LinxMcpConnectionDetail = typeof LinxMcpConnectionDetail.Type;
 
 export const LinxTestMcpConnectionInput = Schema.Struct({
+  connectionId: Schema.optionalKey(TrimmedNonEmptyString),
   endpoint: TrimmedNonEmptyString,
-  authMode: Schema.optionalKey(Schema.Literals(["none", "bearer"])),
+  authMode: Schema.optionalKey(LinxMcpAuthMode),
   bearerToken: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type LinxTestMcpConnectionInput = typeof LinxTestMcpConnectionInput.Type;
@@ -854,6 +856,45 @@ export const LinxSuiteContextState = Schema.Struct({
 });
 export type LinxSuiteContextState = typeof LinxSuiteContextState.Type;
 
+export const LinxSuiteWorkspaceSeat = Schema.Struct({
+  memberKey: LinxExpertV2Identifier,
+  title: Schema.String,
+  roleType: Schema.Literals(["coordinator", "specialist"]),
+});
+export type LinxSuiteWorkspaceSeat = typeof LinxSuiteWorkspaceSeat.Type;
+
+export const LinxSuiteWorkspaceCatalog = Schema.Struct({
+  enabled: Schema.Boolean,
+  suites: Schema.Array(
+    Schema.Struct({
+      suiteId: LinxExpertV2Identifier,
+      revision: LinxExpertV2Revision,
+      name: Schema.String,
+      seats: Schema.Array(LinxSuiteWorkspaceSeat),
+    }),
+  ),
+  contexts: Schema.Array(
+    Schema.Struct({
+      suiteContextId: LinxExpertV2Identifier,
+      suiteId: LinxExpertV2Identifier,
+      name: Schema.String,
+      status: LinxSuiteContextState.fields.status,
+      canClose: Schema.Boolean,
+      seats: Schema.Array(LinxSuiteWorkspaceSeat),
+      threads: Schema.Array(
+        Schema.Struct({
+          threadId: ThreadId,
+          title: Schema.String,
+          memberKey: LinxExpertV2Identifier,
+          active: Schema.Boolean,
+          entryKind: Schema.Literals(["coordinator-root", "direct-member-root", "delegated-child"]),
+        }),
+      ),
+    }),
+  ),
+});
+export type LinxSuiteWorkspaceCatalog = typeof LinxSuiteWorkspaceCatalog.Type;
+
 export const LinxSuiteDecisionTarget = Schema.Struct({
   documentPath: LinxSuiteProjectRelativePath,
   factScope: LinxExpertV2Identifier,
@@ -1087,6 +1128,7 @@ export const LinxThreadBinding = Schema.Struct({
       suiteContextId: Schema.optionalKey(LinxExpertV2Identifier),
       suiteSnapshotId: Schema.optionalKey(LinxExpertV2Identifier),
       memberKey: Schema.optionalKey(LinxExpertV2Identifier),
+      lockedProviderInstanceId: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
       entryKind: Schema.optionalKey(
         Schema.Literals(["coordinator-root", "direct-member-root", "delegated-child"]),
       ),

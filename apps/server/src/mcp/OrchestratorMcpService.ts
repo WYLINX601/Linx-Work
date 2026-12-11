@@ -1,3 +1,4 @@
+import { suiteLaunchEnabled } from "../linx/suite/SuiteFeature.ts";
 import {
   CommandId,
   type RunId,
@@ -153,11 +154,7 @@ import {
   suiteV2TaskOutcome,
 } from "../linx/suite/SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
-import {
-  SuiteDelegationAuthority,
-  suiteLaunchEnabled,
-  suiteThreadRole,
-} from "../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteDelegationAuthority, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
 
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;

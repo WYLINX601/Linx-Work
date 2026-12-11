@@ -1,11 +1,19 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  scopeProjectRef,
+  scopeThreadRef,
+  scopedThreadKey,
+} from "@t3tools/client-runtime/environment";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderInstanceId,
+  RunId,
   ThreadId,
   WS_METHODS,
+  type LinxAuditRunInput,
   type LinxLaunchSuiteInput,
   type LinxLaunchThreadInput,
+  type LinxThreadBinding,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
@@ -15,15 +23,21 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import { SuiteRunAudit } from "~/components/chat/SuiteThreadLifecycle";
+import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import "~/index.css";
 import { getRouter } from "~/router";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { linxSuiteContextState, linxThreadBinding } from "~/state/linx";
 import {
+  CODEX_PROVIDER,
   ENVIRONMENT_ID,
   PROJECT_ID,
   answerRpc,
   installFakeEnvironment,
+  threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { render } from "../../test/render";
@@ -37,6 +51,96 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
 
+it.each(["coordinator-root", "delegated-child"] as const)(
+  "enforces the Suite model lock for %s",
+  async (entryKind) => {
+    await page.viewport(1280, 800);
+    const thread = threadWithHistory(`suite-${entryKind}`, 1);
+    const secondaryInstanceId = ProviderInstanceId.make("codex-secondary");
+    using _environment = installFakeEnvironment([thread], {
+      providers: [
+        CODEX_PROVIDER,
+        {
+          ...CODEX_PROVIDER,
+          instanceId: secondaryInstanceId,
+          models: [{ slug: "secondary-model", name: "Secondary model", isCustom: false }],
+        },
+      ],
+      settings: {
+        projectSettingsOverrides: {
+          [PROJECT_ID]: { providerInstances: { [secondaryInstanceId]: { enabled: true } } },
+        },
+      },
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const suiteContextId = `suite-context-${entryKind}`;
+    const binding: LinxThreadBinding = {
+      threadId: thread.id,
+      snapshotId: "frozen-expert",
+      expertId: "reviewer",
+      revision: 1,
+      projectId: PROJECT_ID,
+      contentHash: "a".repeat(64),
+      suite: {
+        name: "Review team",
+        revision: 1,
+        role: "lead",
+        suiteContextId,
+        entryKind,
+        ...(entryKind === "coordinator-root"
+          ? { lockedProviderInstanceId: ProviderInstanceId.make("codex") }
+          : {}),
+      },
+      createdAt: "2026-11-26T00:00:00.000Z",
+    };
+    using _binding = answerRpc(WS_METHODS.linxThreadsGetBinding, () => Effect.succeed(binding));
+    using _context = answerRpc(WS_METHODS.linxSuitesGetContextState, () =>
+      Effect.succeed({ suiteContextId, status: "open", pendingRuns: 0, pendingDelegations: 0 }),
+    );
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    const bindingAtom = linxThreadBinding({
+      environmentId: ENVIRONMENT_ID,
+      input: { threadId: thread.id },
+    });
+    await vi.waitFor(() => expect(appAtomRegistry.get(bindingAtom)._tag).toBe("Success"));
+    const contextAtom = linxSuiteContextState({
+      environmentId: ENVIRONMENT_ID,
+      input: { suiteContextId },
+    });
+    await vi.waitFor(() => expect(appAtomRegistry.get(contextAtom)._tag).toBe("Success"));
+    const composer = screen.getByTestId("composer-editor");
+    await expect.element(composer).toBeVisible();
+    await composer.click();
+    const picker = [
+      ...screen.container.querySelectorAll<HTMLButtonElement>("[data-chat-provider-model-picker]"),
+    ].find((trigger) => !trigger.closest("[inert]") && trigger.checkVisibility());
+    expect(picker).toBeDefined();
+
+    if (entryKind === "delegated-child") {
+      expect(picker?.disabled).toBe(true);
+      return;
+    }
+
+    expect(picker?.disabled).toBe(false);
+    picker!.click();
+    await vi.waitFor(() => {
+      const modelOptions = document.querySelector("[data-model-picker-content]");
+      expect(modelOptions?.textContent).toContain("GPT-5.5");
+      expect(modelOptions?.querySelector("[data-model-picker-provider=codex]")).not.toBeNull();
+      expect(
+        modelOptions?.querySelector("[data-model-picker-provider=codex-secondary]"),
+      ).toBeNull();
+    });
+  },
+);
+
 it("keeps the Expert launch request on retry and returns to native launch when deselected", async () => {
   await page.viewport(1280, 800);
   using _environment = installFakeEnvironment([]);
@@ -46,9 +150,12 @@ it("keeps the Expert launch request on retry and returns to native launch when d
   });
   const draftId = DraftId.make("draft-linx-launch");
   const store = useComposerDraftStore.getState();
-  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
-    threadId: ThreadId.make("reserved-linx-draft"),
-  });
+  const threadId = ThreadId.make("reserved-linx-draft");
+  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, { threadId });
+  const fanout = draftFanoutSelectionsAtom(
+    scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId)),
+  );
+  using _fanout = { [Symbol.dispose]: () => appAtomRegistry.set(fanout, null) };
   using _draft = { [Symbol.dispose]: () => store.clearDraftThread(draftId) };
   using _experts = answerRpc(WS_METHODS.linxExpertsList, () =>
     Effect.succeed([
@@ -88,10 +195,20 @@ it("keeps the Expert launch request on retry and returns to native launch when d
     modelButton.getBoundingClientRect().left,
   );
 
+  appAtomRegistry.set(fanout, [
+    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" },
+  ]);
   await picker.click();
   await page.getByRole("button", { name: "Experts" }).click();
   await page.getByRole("button", { name: "Reviewer" }).click();
   await vi.waitFor(() => expect(picker.element().textContent).toContain("Reviewer"));
+  expect(picker.element().closest("[data-chat-role-picker]")).not.toBeNull();
+  await userEvent.click(editor);
+  const threadMention = "@thread";
+  await cdp().send("Input.insertText", { text: threadMention });
+  await expect.element(page.getByRole("listbox")).not.toBeInTheDocument();
+  await userEvent.keyboard("{Backspace}".repeat(threadMention.length));
   // The slot stays so the footer does not jump; only the action is disabled.
   await expect.element(attach).toBeVisible();
   await expect.element(attach).toBeDisabled();
@@ -119,6 +236,8 @@ it("keeps the Expert launch request on retry and returns to native launch when d
 
   await page.getByRole("button", { name: "Clear selection" }).first().click();
   await expect.element(attach).toBeEnabled();
+  expect(appAtomRegistry.get(fanout)).toHaveLength(2);
+  appAtomRegistry.set(fanout, null);
   await userEvent.click(editor);
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(nativeLaunch).toHaveBeenCalledOnce());
@@ -194,4 +313,55 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
 
   await page.getByRole("button", { name: "Clear selection" }).first().click();
   await expect.element(attach).toBeEnabled();
+});
+
+it("loads the selected historical Suite Run through the read RPC", async () => {
+  using _environment = installFakeEnvironment([]);
+  const threadId = ThreadId.make("historical-suite-thread");
+  const earlier = RunId.make("earlier-run");
+  const latest = RunId.make("latest-run");
+  const audit = vi.fn((input: LinxAuditRunInput) =>
+    Effect.succeed({
+      ...input,
+      runStatus: "succeeded",
+      conclusion: "partial" as const,
+      snapshotId: "frozen-expert",
+      assemblyHash: "a".repeat(64),
+      suiteContextId: "historical-context",
+      suiteSnapshotId: "frozen-suite",
+      memberKey: "researcher",
+      sandbox: "read-only" as const,
+      providerVersion: "1.5.2",
+      modelSelection: null,
+      continuationOfRunId: null,
+      turns: [
+        {
+          turnId: "provider-turn",
+          instanceId: "fixture-pi",
+          model: input.runId === earlier ? "earlier-model" : "latest-model",
+          status: "completed",
+        },
+      ],
+      items: [],
+      references: [],
+      gaps: ["reference_evidence_unavailable", "ordered_provider_input_unavailable"],
+    }),
+  );
+  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, audit);
+  await using screen = await render(
+    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[earlier, latest]} />,
+  );
+  await expect.element(screen.getByText("latest-model · fixture-pi")).toBeVisible();
+  await expect.element(screen.getByText("frozen-suite")).toBeVisible();
+  await expect
+    .element(screen.getByText("Some reference evidence is unavailable with the current access."))
+    .toBeVisible();
+  const runPicker = screen.getByRole("combobox", { name: "Run" }).element() as HTMLSelectElement;
+  runPicker.value = earlier;
+  runPicker.dispatchEvent(new Event("change", { bubbles: true }));
+  await expect.element(screen.getByText("earlier-model · fixture-pi")).toBeVisible();
+  expect(audit.mock.calls.map(([input]) => input)).toEqual([
+    { threadId, runId: latest },
+    { threadId, runId: earlier },
+  ]);
 });

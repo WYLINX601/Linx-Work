@@ -426,97 +426,108 @@ it.effect("resolves the frozen diamond and locates integrity and archive failure
   );
 });
 
-it.effect("discovers current skills and resolves archived history only by exact ref", () => {
-  const directory = makeTempDir("linx-skill-");
-  const review = NodePath.join(directory, "reviewer");
-  const guide = NodePath.join(directory, "guide");
-  const legacy = NodePath.join(directory, "legacy");
-  writeV2Package(
-    review,
-    { category: "professional" },
-    {
-      "SKILL.md": "---\nname: reviewer\ndescription: Review a résumé.\n---\n",
-    },
-  );
-  writeV2Package(guide, { category: "foundation" });
-  writePackage(legacy, {
-    manifest: { name: " ", version: " " },
-    files: { "SKILL.md": "# Reviewer\n" },
-  });
-  return withService(directory, () =>
-    Effect.gen(function* () {
-      const skills = yield* SkillPackageService;
-      const sql = yield* LinxSqlClient;
-      const professional = yield* skills.importDirectory(review);
-      const foundation = yield* skills.importDirectory(guide);
-      const old = yield* skills.importDirectory(legacy);
-      const ref = professional.importedRef;
-      assert.isDefined(ref);
-      assert.isDefined(old.importedRef);
-      const rawSource = "https://user:secret@source.invalid/private/file";
-      yield* sql`UPDATE skill_package_revisions SET source = ${rawSource} WHERE package_id = ${old.packageId}`;
+it.effect(
+  "keeps default skill search active-only and opens archived revisions by exact ref",
+  () => {
+    const directory = makeTempDir("linx-skill-");
+    const review = NodePath.join(directory, "reviewer");
+    const guide = NodePath.join(directory, "guide");
+    const legacy = NodePath.join(directory, "legacy");
+    writeV2Package(
+      review,
+      { category: "professional" },
+      {
+        "SKILL.md": "---\nname: reviewer\ndescription: Review a résumé.\n---\n",
+      },
+    );
+    writeV2Package(guide, { category: "foundation" });
+    writePackage(legacy, {
+      manifest: { name: " ", version: " " },
+      files: { "SKILL.md": "# Reviewer\n" },
+    });
+    return withService(directory, () =>
+      Effect.gen(function* () {
+        const skills = yield* SkillPackageService;
+        const sql = yield* LinxSqlClient;
+        const professional = yield* skills.importDirectory(review);
+        const foundation = yield* skills.importDirectory(guide);
+        const old = yield* skills.importDirectory(legacy);
+        const ref = professional.importedRef;
+        assert.isDefined(ref);
+        assert.isDefined(old.importedRef);
+        const rawSource = "https://user:secret@source.invalid/private/file";
+        yield* sql`UPDATE skill_package_revisions SET source = ${rawSource} WHERE package_id = ${old.packageId}`;
 
-      const matches = yield* skills.search({
-        query: "RE\u0301SUME\u0301",
-        category: "professional",
-        source: "directory",
-      });
-      assert.deepEqual(
-        matches.map((entry) => entry.ref),
-        [ref],
-      );
-      assert.deepEqual(
-        (yield* skills.search({ query: "GUIDE" })).map((entry) => entry.ref),
-        [foundation.importedRef],
-      );
-      assert.deepEqual(yield* skills.search({ query: "guide", category: "professional" }), []);
-      const unknown = yield* skills.search({ source: "unknown" });
-      assert.deepEqual(
-        unknown.map((entry) => entry.ref),
-        [old.importedRef],
-      );
-      assert.notInclude(JSON.stringify(unknown), rawSource);
-      const historicalLegacy = yield* skills.getByRef(old.importedRef);
-      assert.equal(historicalLegacy?.source, "unknown");
-      assert.isNotNull(historicalLegacy);
-      const wire = encodeCatalogEntry(historicalLegacy);
-      assert.equal(wire.name, " ");
-      assert.equal(wire.version, " ");
-      assert.notInclude(JSON.stringify(historicalLegacy), "secret");
+        const matches = yield* skills.search({
+          query: "RE\u0301SUME\u0301",
+          category: "professional",
+          source: "directory",
+        });
+        assert.deepEqual(
+          matches.map((entry) => entry.ref),
+          [ref],
+        );
+        assert.deepEqual(
+          (yield* skills.search({ query: "GUIDE" })).map((entry) => entry.ref),
+          [foundation.importedRef],
+        );
+        assert.deepEqual(yield* skills.search({ query: "guide", category: "professional" }), []);
+        const unknown = yield* skills.search({ source: "unknown" });
+        assert.deepEqual(
+          unknown.map((entry) => entry.ref),
+          [old.importedRef],
+        );
+        assert.notInclude(JSON.stringify(unknown), rawSource);
+        const historicalLegacy = yield* skills.getByRef(old.importedRef);
+        assert.equal(historicalLegacy?.source, "unknown");
+        assert.isNotNull(historicalLegacy);
+        const wire = encodeCatalogEntry(historicalLegacy);
+        assert.equal(wire.name, " ");
+        assert.equal(wire.version, " ");
+        assert.notInclude(JSON.stringify(historicalLegacy), "secret");
 
-      NodeFS.appendFileSync(NodePath.join(review, "SKILL.md"), "Second Revision.\n");
-      const newer = yield* skills.importDirectory(review);
-      assert.isDefined(newer.importedRef);
-      assert.deepEqual(
-        (yield* skills.search({ category: "professional" })).map((entry) => entry.ref),
-        [newer.importedRef],
-      );
+        NodeFS.appendFileSync(NodePath.join(review, "SKILL.md"), "Second Revision.\n");
+        const newer = yield* skills.importDirectory(review);
+        assert.isDefined(newer.importedRef);
+        assert.deepEqual(
+          (yield* skills.search({ category: "professional" })).map((entry) => entry.ref),
+          [newer.importedRef],
+        );
 
-      const [guideEntry] = yield* sql<{ readonly resourcePath: string }>`
+        const [guideEntry] = yield* sql<{ readonly resourcePath: string }>`
         SELECT json_extract(manifest_json, '$.files[0].resourcePath') AS resourcePath
         FROM skill_package_revisions WHERE package_id = ${foundation.packageId}
       `;
-      assert.isDefined(guideEntry);
-      NodeFS.unlinkSync(NodePath.join(directory, "resources", guideEntry.resourcePath));
-      assert.deepEqual(
-        (yield* skills.search({ category: "professional" })).map((entry) => entry.ref),
-        [newer.importedRef],
-      );
-      assert.isDefined(foundation.importedRef);
-      assert.equal(
-        (yield* Effect.flip(skills.getByRef(foundation.importedRef)))._tag,
-        "LinxSkillIntegrityError",
-      );
+        assert.isDefined(guideEntry);
+        NodeFS.unlinkSync(NodePath.join(directory, "resources", guideEntry.resourcePath));
+        assert.deepEqual(
+          (yield* skills.search({ category: "professional" })).map((entry) => entry.ref),
+          [newer.importedRef],
+        );
+        assert.isDefined(foundation.importedRef);
+        assert.equal(
+          (yield* Effect.flip(skills.getByRef(foundation.importedRef)))._tag,
+          "LinxSkillIntegrityError",
+        );
 
-      yield* skills.archive(professional.packageId, newer.currentRevision, 2);
-      assert.deepEqual(yield* skills.search({ category: "professional" }), []);
-      assert.deepEqual((yield* skills.getByRef(ref))?.ref, ref);
-      assert.isTrue((yield* skills.getByRef(ref))?.archived);
-      assert.isNull(yield* skills.getByRef({ ...ref, contentHash: "0".repeat(64) }));
-      assert.isNull(yield* skills.getByRef({ ...ref, revision: 99 }));
-    }),
-  );
-});
+        yield* skills.archive(professional.packageId, newer.currentRevision, 2);
+        assert.deepEqual(yield* skills.search({ category: "professional" }), []);
+        const withArchived = yield* skills.search({
+          category: "professional",
+          includeArchived: true,
+        });
+        assert.deepEqual(
+          withArchived.map(({ ref, archived }) => ({ ref, archived })),
+          [{ ref: newer.importedRef, archived: true }],
+        );
+        assert.deepEqual((yield* skills.getByRef(ref))?.ref, ref);
+        assert.isTrue((yield* skills.getByRef(ref))?.archived);
+        assert.isNull(yield* skills.getByRef({ ...ref, contentHash: "0".repeat(64) }));
+        assert.isNull(yield* skills.getByRef({ ...ref, revision: 99 }));
+      }),
+    );
+  },
+);
 
 it.effect("retains the v1 digest and validates v2 dependencies by historical exact ref", () => {
   const directory = makeTempDir("linx-skill-");
