@@ -5,7 +5,7 @@ import {
   expertCodexArgs,
   isolationFailure,
   prepareExpertCodex,
-  supportedExpertCodexVersions,
+  supportsCodexExpert,
 } from "../../provider/CodexExpertRuntime.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -2383,7 +2383,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
-            if (expert && (!version || !supportedExpertCodexVersions.has(version))) {
+            if (
+              expert &&
+              !supportsCodexExpert(
+                yield* HostProcess.Platform,
+                yield* HostProcess.Architecture,
+                version,
+              )
+            ) {
               return yield* isolationFailure();
             }
             const advisory =

@@ -77,7 +77,7 @@ import {
 import {
   buildPiRpcLaunch,
   materializePiT3McpExtension,
-  PI_STANDALONE_EXPERT_VERSION,
+  supportsPiExpert,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import {
@@ -580,7 +580,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             if (
               Option.isNone(version) ||
               version.value.code !== 0 ||
-              parseCliVersionResult(version.value) !== PI_STANDALONE_EXPERT_VERSION
+              !supportsPiExpert(
+                yield* HostProcess.Platform,
+                yield* HostProcess.Architecture,
+                parseCliVersionResult(version.value),
+                input.runtimePolicy.isolatedReplayInputSha256 !== undefined,
+              )
             ) {
               return yield* protocolError(
                 "This Pi runtime cannot enforce standalone Expert isolation.",

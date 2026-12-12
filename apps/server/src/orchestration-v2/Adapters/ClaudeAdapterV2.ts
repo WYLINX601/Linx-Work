@@ -6296,6 +6296,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           create: boolean,
         ) {
           for (const source of [
+            "/etc/claude-code",
             "/Library/Application Support/ClaudeCode/managed-settings.json",
             "/Library/Application Support/ClaudeCode/managed-settings.d",
             "/Library/Managed Preferences/com.anthropic.claudecode.plist",
@@ -13846,7 +13847,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 if (
                   !executable ||
                   !path.isAbsolute(executable) ||
-                  !(yield* verifyClaudeExpertBinary(executable))
+                  !(yield* verifyClaudeExpertBinary(
+                    executable,
+                    hostPlatform,
+                    yield* HostProcess.Architecture,
+                  ))
                 )
                   return yield* incompatible();
               }),

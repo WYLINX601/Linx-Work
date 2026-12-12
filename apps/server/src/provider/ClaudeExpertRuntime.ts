@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - Stream the installed CLI without buffering the executable in memory.
+import { claudeExpertBuild } from "./ExpertHost.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as Effect from "effect/Effect";
@@ -88,15 +89,14 @@ export function controlledClaudeOptions(
   };
 }
 
-// Only the native macOS arm64 2.1.335 executable exercised with the SDK and private MCP.
-export const verifyClaudeExpertBinary = (file: string) =>
+export const verifyClaudeExpertBinary = (file: string, platform: string, arch: string) =>
   Effect.tryPromise({
     try: async () => {
+      const build = claudeExpertBuild(platform, arch);
+      if (!build) return false;
       const digest = NodeCrypto.createHash("sha256");
       for await (const chunk of NodeFS.createReadStream(file)) digest.update(chunk);
-      return (
-        digest.digest("hex") === "b76fab0438c7eecafb5461d11bec1fa038268f393795bed932f3b124bb12d27c"
-      );
+      return digest.digest("hex") === build.sha256;
     },
     catch: () => "binary_unavailable" as const,
   }).pipe(Effect.orElseSucceed(() => false));

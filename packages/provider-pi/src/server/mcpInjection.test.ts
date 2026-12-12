@@ -239,3 +239,13 @@ describe("materializePiT3McpExtension", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
+
+it("admits only the isolated Pi CLI verified on each host", async () => {
+  const { supportsPiExpert } = await import("./mcpInjection.ts");
+  expect(supportsPiExpert("linux", "x64", "1.10.0")).toBe(true);
+  expect(supportsPiExpert("linux", "x64", "1.10.0", true)).toBe(false);
+  expect(supportsPiExpert("darwin", "arm64", "1.5.2")).toBe(true);
+  expect(supportsPiExpert("linux", "arm64", "1.10.0")).toBe(false);
+  expect(supportsPiExpert("linux", "x64", "1.5.2")).toBe(false);
+  expect(supportsPiExpert("win32", "x64", "1.10.0")).toBe(false);
+});
