@@ -9,6 +9,8 @@ import {
   type LinxSuiteV2Revision,
   type LinxSuiteV2Summary,
   type LinxSuiteV2Seat,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -30,6 +32,7 @@ import {
   LinxSnapshotIntegrityError,
 } from "../persistence/Errors.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import { allowsExpertDriver } from "../thread/ExpertEngine.ts";
 import { LinxSuitePolicyError } from "./SuiteService.ts";
 
 interface SuiteHead {
@@ -58,6 +61,10 @@ export interface LinxSuiteV2ResolvedSeat {
   readonly contentHash: string;
   readonly assemblyHash: string;
 }
+
+type LookupInstance = (
+  instanceId: ProviderInstanceId,
+) => Effect.Effect<{ readonly driverKind: ProviderDriverKind } | undefined>;
 
 type SeatResolutionError =
   | Effect.Error<ReturnType<ExpertSnapshotService["Service"]["getByRevision"]>>
@@ -121,6 +128,7 @@ export class SuiteV2Service extends Context.Service<
     readonly publish: (
       input: LinxPublishSuiteV2Input,
       actor?: ExpertMutationActor,
+      getInstance?: LookupInstance,
     ) => Effect.Effect<
       LinxSuiteV2Revision,
       | SeatResolutionError
@@ -342,6 +350,7 @@ export const layer = Layer.effect(
     const publish = Effect.fn("SuiteV2Service.publish")(function* (
       request: LinxPublishSuiteV2Input,
       authority?: ExpertMutationActor,
+      getInstance?: LookupInstance,
     ) {
       if (!authority?.canManageExperts || !authority.environmentId || !authority.actor) {
         return yield* new LinxExpertWriteForbiddenError();
@@ -419,6 +428,20 @@ export const layer = Layer.effect(
           const historicalByKey = new Map(historicalSeats.map((seat) => [seat.member_key, seat]));
           const seats = seatsFor(configuration);
           for (const seat of seats) {
+            if (seat.modelSelection !== undefined) {
+              const instance = getInstance
+                ? yield* getInstance(seat.modelSelection.instanceId)
+                : undefined;
+              const coordinator = seat.roleType === "coordinator";
+              const entry = coordinator ? "coordinator-root" : "direct-member-root";
+              if (!instance || !allowsExpertDriver(entry, instance.driverKind)) {
+                return yield* new LinxSuitePolicyError({
+                  message: coordinator
+                    ? `Coordinator seat ${seat.memberKey} requires a registered Pi Agent instance.`
+                    : `Specialist seat ${seat.memberKey} requires a registered Pi Agent, managed Codex or Claude Code instance.`,
+                });
+              }
+            }
             const historical = historicalByKey.get(seat.memberKey);
             if (
               historical &&

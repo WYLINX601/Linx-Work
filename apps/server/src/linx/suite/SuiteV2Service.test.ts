@@ -1,6 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import type { LinxSuiteV2Configuration } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type LinxSuiteV2Configuration,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -109,6 +113,65 @@ const withServices = <A, E>(
       ),
     ),
   );
+
+it.effect("validates explicit seats by registered driver without requiring the engine online", () =>
+  withServices(() =>
+    Effect.gen(function* () {
+      const service = yield* SuiteV2Service;
+      const drivers = new Map([
+        ["slot-a", "pi"],
+        ["slot-b", "codex"],
+        ["slot-c", "claudeAgent"],
+        ["slot-d", "other"],
+      ]);
+      const getInstance = (instanceId: ProviderInstanceId) => {
+        const driver = drivers.get(instanceId);
+        return Effect.succeed(
+          driver === undefined ? undefined : { driverKind: ProviderDriverKind.make(driver) },
+        );
+      };
+      const selection = (id: string) => ({ instanceId: ProviderInstanceId.make(id), model: "pi" });
+      const input = (lead: string, member: string) => ({
+        clientRequestId: `publish-${lead}-${member}`,
+        configuration: {
+          ...configuration,
+          coordinator: { ...coordinator, modelSelection: selection(lead) },
+          specialists: [{ ...specialist, modelSelection: selection(member) }],
+        },
+      });
+      for (const lead of ["slot-b", "slot-c", "slot-d", "missing"]) {
+        const error = yield* Effect.flip(
+          service.publish(input(lead, "slot-b"), authority, getInstance),
+        );
+        assert.equal(error._tag, "LinxSuitePolicyError");
+        assert.match(error.message, /lead/);
+      }
+      for (const member of ["missing", "slot-d"]) {
+        const error = yield* Effect.flip(
+          service.publish(input("slot-a", member), authority, getInstance),
+        );
+        assert.equal(error._tag, "LinxSuitePolicyError");
+        assert.match(error.message, /product/);
+      }
+      const valid = input("slot-a", "slot-b");
+      assert.equal(
+        (yield* Effect.flip(service.publish(valid, authority)))._tag,
+        "LinxSuitePolicyError",
+      );
+      assert.deepEqual(yield* service.list(), []);
+      for (const member of ["slot-a", "slot-b", "slot-c"]) {
+        yield* service.publish(input("slot-a", member), authority, getInstance);
+      }
+      drivers.set("slot-a", "codex");
+      assert.equal((yield* service.publish(valid, authority, getInstance)).revision, 1);
+      const changed = { ...valid, clientRequestId: "new-request" };
+      assert.equal(
+        (yield* Effect.flip(service.publish(changed, authority, getInstance)))._tag,
+        "LinxSuitePolicyError",
+      );
+    }),
+  ),
+);
 
 it.effect(
   "deduplicates publications within authority, preserves revision history, and rejects stale updates",

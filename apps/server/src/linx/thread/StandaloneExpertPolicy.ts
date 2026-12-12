@@ -1,3 +1,4 @@
+import { allowsExpertDriver, type ExpertEntry } from "./ExpertEngine.ts";
 import { type ModelSelection, type OrchestrationV2AppThread, ThreadId } from "@t3tools/contracts";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import { PI_STANDALONE_EXPERT_VERSION } from "@t3tools/provider-pi/server";
@@ -33,14 +34,40 @@ export const standaloneSkillEnvironment = {
 } as const;
 
 export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStandaloneProvider")(
-  function* (providers: ProviderInstanceRegistry["Service"], model: ModelSelection) {
+  function* (
+    providers: ProviderInstanceRegistry["Service"],
+    model: ModelSelection,
+    entry: ExpertEntry = "standalone",
+  ) {
     const instance = yield* providers.getInstance(model.instanceId);
-    if (!instance?.enabled || (instance.driverKind !== "pi" && instance.driverKind !== "codex")) {
+    if (!instance?.enabled || !allowsExpertDriver(entry, instance.driverKind)) {
       return yield* new StandaloneExpertRefused({
-        message: "Standalone Expert isolation requires an enabled Pi or managed Codex provider.",
+        message:
+          entry === "coordinator-root"
+            ? "A Suite coordinator requires an enabled Pi Agent instance."
+            : "The selected Expert engine is unavailable for this role.",
       });
     }
-    const { version } = yield* instance.snapshot.getSnapshot;
+    if (instance.driverKind === "claudeAgent")
+      return yield* new StandaloneExpertRefused({
+        message: "incompatible: Claude Code Expert isolation has not been verified.",
+      });
+    const provider = yield* instance.snapshot.getSnapshot;
+    if (
+      !provider.enabled ||
+      !provider.installed ||
+      provider.auth.status !== "authenticated" ||
+      provider.modelsRetained ||
+      provider.status === "error" ||
+      provider.status === "disabled" ||
+      provider.availability === "unavailable" ||
+      provider.driver !== instance.driverKind ||
+      provider.instanceId !== model.instanceId
+    )
+      return yield* new StandaloneExpertRefused({
+        message: "Expert engine requires a live authenticated instance and current model catalog.",
+      });
+    const { version } = provider;
     const platform = yield* HostProcess.Platform;
     const architecture = yield* HostProcess.Architecture;
     if (instance.driverKind === "codex") {
@@ -51,7 +78,7 @@ export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStand
         version &&
         supportedExpertCodexVersions.has(version)
       )
-        return;
+        return { instance, provider };
       return yield* new StandaloneExpertRefused({
         message: "This Codex instance cannot provide a verified private Expert profile.",
       });
@@ -65,6 +92,7 @@ export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStand
         message: `Standalone Expert isolation requires Pi ${PI_STANDALONE_EXPERT_VERSION} on macOS arm64. Detected Pi ${version ?? "unknown"} on ${platform}/${architecture}.`,
       });
     }
+    return { instance, provider };
   },
 );
 

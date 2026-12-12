@@ -17,6 +17,7 @@ import * as Schema from "effect/Schema";
 import { RpcSerialization } from "effect/rpc";
 
 import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import {
   ExpertDefinitionService,
   type ExpertMutationActor,
@@ -286,6 +287,7 @@ export const layer = LinxWsRpcGroup.toLayer(
     const skills = yield* SkillPackageService;
     const suites = yield* SuiteService;
     const suitesV2 = yield* Effect.serviceOption(SuiteV2Service);
+    const providers = yield* Effect.serviceOption(ProviderInstanceRegistry);
     const suiteContexts = yield* Effect.serviceOption(SuiteContextService);
     const suiteMembers = yield* Effect.serviceOption(SuiteMemberService);
     const suiteArtifacts = yield* Effect.serviceOption(SuiteArtifactService);
@@ -470,7 +472,15 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesPublishV2]: Effect.fn("LinxRpc.publishSuiteV2")(function* (input) {
         if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
-        return yield* mapped(suitesV2.value.publish(input, yield* ExpertRpcActor));
+        return yield* suitesV2.value
+          .publish(input, yield* ExpertRpcActor, Option.getOrUndefined(providers)?.getInstance)
+          .pipe(
+            Effect.mapError((error) =>
+              error._tag === "LinxSuitePolicyError"
+                ? failure("invalid_request", error.message)
+                : mapError(error),
+            ),
+          );
       }),
       [WS_METHODS.linxSuitesArchiveV2]: Effect.fn("LinxRpc.archiveSuiteV2")(function* ({
         suiteId,

@@ -16612,6 +16612,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (!replayRootCommands.has(command.type)) return yield* suiteRefusal();
     }
     const suiteV2Role = suiteV2ThreadRole(threadId);
+    if (
+      (standaloneExpert || suiteV2Role !== undefined) &&
+      (command.type === "runtime-request.respond" ||
+        command.type === "queue.resume" ||
+        command.type === "queued-run.start" ||
+        command.type === "queued-run.edit" ||
+        command.type === "delegated_task.request" ||
+        (standaloneExpert &&
+          (command.type === "message.dispatch" ||
+            command.type === "thread.model-selection.set" ||
+            command.type === "thread.unarchive")))
+    ) {
+      if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
+      if (suiteV2Role === "delegated-child" && command.type === "queued-run.edit")
+        return yield* suiteRefusal();
+      const requested =
+        command.type === "queued-run.edit" ||
+        command.type === "message.dispatch" ||
+        command.type === "thread.model-selection.set"
+          ? command.modelSelection
+          : undefined;
+      const selection = requested ?? (yield* findThread(threadId))?.modelSelection;
+      if (!selection) return yield* suiteRefusal();
+      yield* suiteV2Policy.value
+        .validateSelection(threadId, selection)
+        .pipe(mapDispatchError(command));
+    }
     if (standaloneExpert && command.type === "thread.unarchive") {
       if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
       yield* suiteV2Policy.value

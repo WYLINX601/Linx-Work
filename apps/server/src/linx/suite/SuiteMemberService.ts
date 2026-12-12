@@ -33,10 +33,8 @@ import { ThreadManagementService } from "../../orchestration-v2/ThreadManagement
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
-import { assertStandaloneExpertProvider } from "../thread/StandaloneExpertPolicy.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
-import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
 import {
   SuiteContextService,
   type ResolvedSuiteContext,
@@ -107,7 +105,6 @@ export const layer = Layer.effect(
     const launches = yield* ThreadLaunchService;
     const threads = yield* ThreadManagementService;
     const modelResolver = yield* ThreadLauncher;
-    const instances = yield* ProviderInstanceRegistry;
     const executionPolicy = yield* SuiteV2ExecutionPolicy;
     const receipts = yield* CommandReceiptStoreV2;
     const sessions = yield* SessionStore;
@@ -274,6 +271,13 @@ export const layer = Layer.effect(
               .assertActiveSeat(context.snapshot.suiteId, seat)
               .pipe(Effect.mapError(() => missing));
             yield* assertSlotOpen(threadId, context, actor);
+            yield* executionPolicy
+              .validateModel(
+                context.projectId,
+                model.value,
+                seat.roleType === "coordinator" ? "coordinator-root" : "direct-member-root",
+              )
+              .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
             yield* launches
               .launch({
                 threadId,
@@ -517,6 +521,7 @@ export const layer = Layer.effect(
           (preferred === null
             ? null
             : yield* decodePreferredModel(preferred).pipe(Effect.mapError(() => missing)));
+        const requested = input.modelSelection ?? defaultModel;
         const resolverInput = {
           clientRequestId: input.initialMessage?.clientRequestId ?? "suite-member",
           snapshotId: frozen.snapshotId,
@@ -526,12 +531,16 @@ export const layer = Layer.effect(
           interactionMode: seat.interactionMode ?? "default",
           workspaceStrategy: { type: "root" },
           initialMessage: { text: input.initialMessage?.text ?? "" },
-          ...(input.modelSelection === undefined ? {} : { modelSelection: input.modelSelection }),
+          ...(requested === null ? {} : { modelSelection: requested }),
         } as const;
         selection = yield* modelResolver.resolveExpertModel(resolverInput, defaultModel);
-        yield* assertStandaloneExpertProvider(instances, selection).pipe(
-          Effect.mapError((error) => failure("incompatible", error.message)),
-        );
+        yield* executionPolicy
+          .validateModel(
+            context.projectId,
+            selection,
+            seat.roleType === "coordinator" ? "coordinator-root" : "direct-member-root",
+          )
+          .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
       }
 
       const claim = yield* sql

@@ -1,3 +1,5 @@
+import { isStandaloneExpertThread } from "../thread/StandaloneExpertPolicy.ts";
+import type { ExpertEntry } from "../thread/ExpertEngine.ts";
 import {
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
@@ -104,6 +106,7 @@ interface SlotRow {
   readonly member_key: string;
   readonly can_read_project_files: 0 | 1;
   readonly instance_id: string | null;
+  readonly driver_kind: string | null;
 }
 
 interface ChildRow extends SlotRow {
@@ -144,7 +147,11 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       model: ModelSelection,
       base: ProviderAdapterV2RuntimePolicy,
     ) => PolicyEffect<ProviderAdapterV2RuntimePolicy>;
-    readonly validateModel: (projectId: ProjectId, model: ModelSelection) => PolicyEffect<void>;
+    readonly validateModel: (
+      projectId: ProjectId,
+      model: ModelSelection,
+      entry: ExpertEntry,
+    ) => PolicyEffect<string>;
     readonly validateWorkspace: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateOpenThread: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateNewBinding: (threadId: ThreadId) => PolicyEffect<void>;
@@ -266,6 +273,7 @@ export const layer = Layer.effect(
         actor: string;
         member_key: string;
         instance_id: string;
+        driver_kind: string;
         model_json: string;
         input_sha256: string;
         user_text_sha256: string;
@@ -278,7 +286,7 @@ export const layer = Layer.effect(
         source_run_id: string;
         provider_version: string;
       }>`
-        SELECT replay.*, e.native_session_id, e.cutoff_entry_id, e.ancestor_entry_ids_json, e.single_branch_sha256, json_extract(replay.model_json, '$.instanceId') AS instance_id
+        SELECT replay.*, receipt.driver_kind, e.native_session_id, e.cutoff_entry_id, e.ancestor_entry_ids_json, e.single_branch_sha256, json_extract(replay.model_json, '$.instanceId') AS instance_id
         FROM suite_isolated_replays AS replay
         JOIN suite_v2_run_receipts AS receipt ON receipt.environment_id = replay.environment_id
           AND receipt.run_id = replay.source_run_id AND receipt.thread_id = replay.source_thread_id
@@ -311,7 +319,7 @@ export const layer = Layer.effect(
               AND COALESCE(recovery_diagnostic, '') NOT IN ('native_identity_conflict', 'native_identity_unverified')
               AND EXISTS (SELECT 1 FROM suite_frontstage_slots AS root
                 WHERE root.thread_id = suite_v2_delegations.parent_thread_id
-                  AND root.released_at IS NULL AND root.closing_command_id IS NULL)
+                  AND root.driver_kind = 'pi' AND root.released_at IS NULL AND root.closing_command_id IS NULL)
           `.pipe(Effect.mapError(identityUnavailable)))[0]
           : undefined;
       let slot: SlotRow | undefined;
@@ -339,6 +347,10 @@ export const layer = Layer.effect(
           .pipe(Effect.mapError(identityUnavailable))).subagents.find(({ id }) => id === taskId);
         if (
           task?.origin !== "app_owned" ||
+          task.driver !== child.driver_kind ||
+          task.providerInstanceId !== child.instance_id ||
+          task.modelSelection == null ||
+          !childModelMatches(child, task.modelSelection) ||
           task.childThreadId !== thread.id ||
           task.runId !== child.parent_run_id ||
           task.status !== "running"
@@ -358,7 +370,7 @@ export const layer = Layer.effect(
           slot = { ...replay, can_read_project_files: 0 };
         } else
           [slot] = yield* sql<SlotRow>`
-          SELECT generation, suite_context_id, environment_id, actor, member_key, can_read_project_files, instance_id
+          SELECT generation, suite_context_id, environment_id, actor, member_key, can_read_project_files, instance_id, driver_kind
           FROM suite_frontstage_slots WHERE thread_id = ${thread.id} AND released_at IS NULL
             AND closing_command_id IS NULL AND restoring_command_id IS NULL
             AND NOT EXISTS (SELECT 1 FROM linx_outbox
@@ -458,6 +470,7 @@ export const layer = Layer.effect(
     const validateModel = Effect.fn("linx.suiteV2.validateModel")(function* (
       projectId: ProjectId,
       model: ModelSelection,
+      entry: ExpertEntry,
     ) {
       const project = yield* projects.get(projectId).pipe(Effect.mapError(modelUnavailable));
       const current = yield* settings.getSettings.pipe(Effect.mapError(modelUnavailable));
@@ -469,20 +482,11 @@ export const layer = Layer.effect(
       )
         return yield* modelUnavailable();
 
-      yield* assertStandaloneExpertProvider(providers, model).pipe(
-        Effect.mapError((cause) => new SuiteV2ExecutionRefused({ message: cause.message })),
-      );
-      const instance = yield* providers.getInstance(model.instanceId);
-      if (instance === undefined) return yield* modelUnavailable();
-      const provider = yield* instance.snapshot.getSnapshot;
-      if (
-        !provider.enabled ||
-        !provider.installed ||
-        provider.auth.status === "unauthenticated" ||
-        provider.availability === "unavailable"
-      )
-        return yield* modelUnavailable();
-
+      const { instance, provider } = yield* assertStandaloneExpertProvider(
+        providers,
+        model,
+        entry,
+      ).pipe(Effect.mapError((cause) => new SuiteV2ExecutionRefused({ message: cause.message })));
       const selected = provider.models.find(
         (entry) =>
           entry.slug !== "default" &&
@@ -506,6 +510,28 @@ export const layer = Layer.effect(
           message: "The selected Suite model options are unavailable.",
         });
       }
+      return instance.driverKind;
+    });
+
+    const validateBoundModel = Effect.fn("linx.suiteV2.validateBoundModel")(function* (
+      thread: OrchestrationV2AppThread,
+      slot: SlotRow,
+      model: ModelSelection,
+    ) {
+      const entry = isSuiteIsolatedReplay(thread.id)
+        ? "isolated-replay"
+        : suiteV2ThreadRole(thread.id);
+      if (!entry) return yield* identityUnavailable();
+      const driver = yield* validateModel(thread.projectId, model, entry);
+      if (
+        slot.instance_id !== null &&
+        (slot.instance_id !== model.instanceId || slot.driver_kind !== driver)
+      )
+        return yield* new SuiteV2ExecutionRefused({
+          message:
+            "Frozen Suite driver cannot be verified. Archive this thread and open a new seat.",
+        });
+      return driver;
     });
 
     const requireAllowedInstance = (slot: SlotRow, model: ModelSelection) =>
@@ -517,10 +543,62 @@ export const layer = Layer.effect(
           )
         : Effect.void;
 
+    const standaloneEngine = Effect.fn("linx.expert.standaloneEngine")(function* (
+      threadId: ThreadId,
+      model: ModelSelection,
+      lock: boolean,
+    ) {
+      const thread = yield* getThread(threadId);
+      const binding = yield* bindings
+        .getBinding(threadId)
+        .pipe(Effect.mapError(identityUnavailable));
+      if (
+        !binding ||
+        binding.projectId !== thread.projectId ||
+        binding.parentThreadId !== null ||
+        binding.suiteSnapshotId !== null ||
+        binding.memberKey !== null ||
+        binding.suiteContextId !== null ||
+        thread.lineage.parentThreadId !== null ||
+        thread.lineage.rootThreadId !== threadId ||
+        thread.forkedFrom !== null ||
+        thread.lineage.relationshipToParent !== null
+      )
+        return yield* identityUnavailable();
+      const driver = yield* validateModel(thread.projectId, model, "standalone");
+      if (thread.activeProviderThreadId !== null) {
+        const { providerThreads } = yield* projections
+          .getThreadRecords(threadId, ["providerThreads"])
+          .pipe(Effect.mapError(identityUnavailable));
+        const active = providerThreads.find((t) => t.id === thread.activeProviderThreadId);
+        if (!active || active.driver !== driver || active.providerInstanceId !== model.instanceId)
+          return yield* modelUnavailable();
+      }
+      if (lock)
+        yield* sql`INSERT INTO standalone_expert_engines (thread_id, instance_id, driver_kind)
+        VALUES (${threadId}, ${model.instanceId}, ${driver}) ON CONFLICT (thread_id) DO NOTHING`.pipe(
+          Effect.mapError(identityUnavailable),
+        );
+      const [prior] = yield* sql<{
+        instance_id: string;
+        driver_kind: string;
+      }>`SELECT instance_id, driver_kind FROM standalone_expert_engines WHERE thread_id = ${threadId}`.pipe(
+        Effect.mapError(identityUnavailable),
+      );
+      if (
+        (lock && !prior) ||
+        (prior && (prior.instance_id !== model.instanceId || prior.driver_kind !== driver))
+      )
+        return yield* modelUnavailable();
+      return driver;
+    });
+
     const validateSelection = Effect.fn("linx.suiteV2.validateSelection")(function* (
       threadId: ThreadId,
       model: ModelSelection,
     ) {
+      if (isStandaloneExpertThread(threadId))
+        return yield* standaloneEngine(threadId, model, false);
       const thread = yield* getThread(threadId);
       const { slot, child } = yield* readIdentity(thread);
       if (child !== undefined && !childModelMatches(child, model)) {
@@ -533,7 +611,7 @@ export const layer = Layer.effect(
           return yield* identityUnavailable();
       }
       yield* requireAllowedInstance(slot, model);
-      yield* validateModel(thread.projectId, model);
+      return yield* validateBoundModel(thread, slot, model);
     });
 
     const recordProviderInput = Effect.fn("linx.suiteV2.recordProviderInput")(function* (
@@ -593,9 +671,13 @@ export const layer = Layer.effect(
       runId: RunId,
       model: ModelSelection,
     ) {
-      yield* validateSelection(threadId, model);
+      if (isStandaloneExpertThread(threadId)) {
+        yield* standaloneEngine(threadId, model, true);
+        return;
+      }
+      const driver = yield* validateSelection(threadId, model);
       const instance = yield* providers.getInstance(model.instanceId);
-      if (instance === undefined) return yield* modelUnavailable();
+      if (instance?.driverKind !== driver) return yield* modelUnavailable();
       const { version } = yield* instance.snapshot.getSnapshot;
       if (version === null) return yield* modelUnavailable();
       const modelJson = yield* Effect.try({
@@ -635,29 +717,31 @@ export const layer = Layer.effect(
               if (claimed.length !== 1) return yield* identityUnavailable();
             } else if (suiteV2ThreadRole(threadId) !== "delegated-child") {
               const locked = yield* sql<{ readonly instance_id: string }>`
-                UPDATE suite_frontstage_slots SET instance_id = ${model.instanceId}
+                UPDATE suite_frontstage_slots SET instance_id = ${model.instanceId}, driver_kind = ${driver}
                 WHERE thread_id = ${threadId} AND released_at IS NULL
-                  AND (instance_id IS NULL OR instance_id = ${model.instanceId})
+                  AND (instance_id IS NULL OR (instance_id = ${model.instanceId} AND driver_kind = ${driver}))
                 RETURNING instance_id
               `;
               if (locked[0]?.instance_id !== model.instanceId) return yield* identityUnavailable();
             }
             yield* sql`
-        INSERT INTO suite_v2_run_receipts (environment_id, run_id, thread_id, model_selection_json, provider_version, continuation_of_run_id)
-        VALUES (${environmentId}, ${runId}, ${threadId}, ${modelJson}, ${version}, ${continuation})
+        INSERT INTO suite_v2_run_receipts (environment_id, run_id, thread_id, model_selection_json, provider_version, driver_kind, continuation_of_run_id)
+        VALUES (${environmentId}, ${runId}, ${threadId}, ${modelJson}, ${version}, ${driver}, ${continuation})
         ON CONFLICT (environment_id, run_id) DO NOTHING
       `;
             const [receipt] = yield* sql<{
               thread_id: string;
               model_selection_json: string;
               provider_version: string;
+              driver_kind: string;
               continuation_of_run_id: string | null;
             }>`
-        SELECT thread_id, model_selection_json, provider_version, continuation_of_run_id FROM suite_v2_run_receipts
+        SELECT thread_id, model_selection_json, provider_version, driver_kind, continuation_of_run_id FROM suite_v2_run_receipts
         WHERE environment_id = ${environmentId} AND run_id = ${runId}
       `;
             if (
               receipt?.thread_id !== threadId ||
+              receipt.driver_kind !== driver ||
               receipt.model_selection_json !== modelJson ||
               receipt.provider_version !== version ||
               receipt.continuation_of_run_id !== continuation
@@ -832,11 +916,32 @@ export const layer = Layer.effect(
         return yield* identityUnavailable();
       }
       const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
-      yield* validateModel(thread.projectId, thread.modelSelection);
+      yield* validateBoundModel(thread, identity.slot, thread.modelSelection);
       return { ...identity, thread, verifiedWorktree };
     });
-    const validateCaller = (threadId: ThreadId, instanceId: ModelSelection["instanceId"]) =>
-      verifyCaller(threadId, instanceId).pipe(Effect.asVoid);
+    const validateCaller = Effect.fn("linx.expert.validateCaller")(function* (
+      threadId: ThreadId,
+      instanceId: ModelSelection["instanceId"],
+    ) {
+      if (isStandaloneExpertThread(threadId)) {
+        const thread = yield* getThread(threadId);
+        if (
+          thread.providerInstanceId !== instanceId ||
+          thread.modelSelection.instanceId !== instanceId ||
+          thread.archivedAt !== null ||
+          thread.deletedAt !== null
+        )
+          return yield* identityUnavailable();
+        const driver = yield* standaloneEngine(threadId, thread.modelSelection, false);
+        const [lock] =
+          yield* sql`SELECT 1 FROM standalone_expert_engines WHERE thread_id = ${threadId} AND driver_kind = ${driver} AND instance_id = ${instanceId}`.pipe(
+            Effect.mapError(identityUnavailable),
+          );
+        if (!lock) return yield* identityUnavailable();
+        return;
+      }
+      yield* verifyCaller(threadId, instanceId);
+    });
     const canWriteWorktree = (threadId: ThreadId, instanceId: ModelSelection["instanceId"]) =>
       verifyCaller(threadId, instanceId).pipe(
         Effect.map(({ verifiedWorktree }) => verifiedWorktree !== undefined),
@@ -924,7 +1029,7 @@ export const layer = Layer.effect(
         WHERE child_thread_id = ${threadId} AND state IN ('pending', 'accepted')
           AND EXISTS (SELECT 1 FROM suite_frontstage_slots AS root
             WHERE root.thread_id = child.parent_thread_id
-              AND root.released_at IS NULL AND root.closing_command_id IS NULL)
+              AND root.driver_kind = 'pi' AND root.released_at IS NULL AND root.closing_command_id IS NULL)
       `.pipe(Effect.mapError(identityUnavailable));
       if (slot === undefined || slot.environment_id !== (yield* environment.getEnvironmentId)) {
         return yield* identityUnavailable();
@@ -1003,13 +1108,13 @@ export const layer = Layer.effect(
         .withTransaction(
           Effect.gen(function* () {
             const [slot] = yield* sql<
-              Pick<SlotRow, "suite_context_id" | "actor" | "environment_id" | "member_key"> & {
+              SlotRow & {
                 released_at: string | null;
                 closing_command_id: string | null;
                 restoring_command_id: string | null;
               }
             >`
-          SELECT suite_context_id, actor, environment_id, member_key, released_at, closing_command_id, restoring_command_id
+          SELECT suite_context_id, actor, environment_id, member_key, instance_id, driver_kind, can_read_project_files, released_at, closing_command_id, restoring_command_id
           FROM suite_frontstage_slots WHERE thread_id = ${threadId}
         `;
             if (
@@ -1035,8 +1140,9 @@ export const layer = Layer.effect(
             );
             if (seat === undefined) return yield* identityUnavailable();
             yield* service.assertActiveSeat(context.snapshot.suiteId, seat);
-            if (slot.restoring_command_id === commandId) return;
             const shell = yield* getThread(threadId);
+            yield* validateBoundModel(shell, slot, shell.modelSelection);
+            if (slot.restoring_command_id === commandId) return;
             if (shell.archivedAt === null || shell.deletedAt !== null)
               return yield* identityUnavailable();
             const [busy] = yield* sql`
@@ -1227,7 +1333,7 @@ export const layer = Layer.effect(
       }
       const { instructions } = context.snapshot.configuration;
       yield* requireAllowedInstance(slot, model);
-      yield* validateModel(thread.projectId, model);
+      yield* validateBoundModel(thread, slot, model);
       const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
       yield* ensureRequiredReferences(identity);
       yield* ensureHandoffApproval(identity);
@@ -1340,7 +1446,9 @@ export const layer = Layer.effect(
     return SuiteV2ExecutionPolicy.of({
       resolve,
       validateModel,
-      validateSelection,
+      validateSelection: Effect.fn("SuiteV2ExecutionPolicy.validateSelection")((id, model) =>
+        validateSelection(id, model).pipe(Effect.asVoid),
+      ),
       validateWorkspace,
       validateOpenThread,
       validateNewBinding,

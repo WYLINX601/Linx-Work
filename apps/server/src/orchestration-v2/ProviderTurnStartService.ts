@@ -1,3 +1,4 @@
+import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -964,7 +965,10 @@ export const layer: Layer.Layer<
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
-      if (suiteV2ThreadRole(projection.thread.id) !== undefined) {
+      if (
+        isStandaloneExpertThread(projection.thread.id) ||
+        suiteV2ThreadRole(projection.thread.id) !== undefined
+      ) {
         const lock = Option.isNone(suiteV2Policy)
           ? undefined
           : yield* suiteV2Policy.value

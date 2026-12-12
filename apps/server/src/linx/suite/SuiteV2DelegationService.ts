@@ -4,6 +4,7 @@ import {
   CommandId,
   ModelSelection,
   NodeId,
+  ProviderDriverKind,
   RunId,
   ThreadId,
   type LinxFailure,
@@ -51,6 +52,7 @@ interface Reservation {
   readonly recovery_diagnostic: string | null;
   readonly created_at: string;
   readonly instance_id: string;
+  readonly driver_kind: string | null;
   readonly model_json: string;
   readonly handoff_evidence_json: string | null;
   readonly handoff: "accepted" | "returned" | "needs-deliverable" | null;
@@ -61,7 +63,6 @@ const missing = failure("not_found", "The Suite delegation is unavailable.");
 const storage = failure("launch_failed", "The Suite delegation could not be saved or verified.");
 const blocked = failure("dependency_missing", "A required Suite dependency is unavailable.");
 const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
-const decodePreferred = Schema.decodeUnknownOption(ModelSelection);
 const decodeFrozenModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const unverifiable = failure(
   "launch_failed",
@@ -245,9 +246,13 @@ export const layer = Layer.effect(
           const parentStopping = yield* projections
             .hasRunInterruptRequest(parentId, parentRunId)
             .pipe(Effect.mapError(() => storage));
-          const [context] = yield* sql<{ closed_at: string | null }>`
-            SELECT closed_at FROM suite_contexts WHERE suite_context_id = ${row.suite_context_id}
-            AND environment_id = ${row.environment_id}
+          const [context] = yield* sql<{ closed_at: string | null; driver_kind: string | null }>`
+            SELECT c.closed_at, s.driver_kind FROM suite_contexts c
+            LEFT JOIN suite_frontstage_slots s ON s.suite_context_id = c.suite_context_id
+              AND s.environment_id = c.environment_id AND s.actor = ${row.actor}
+              AND s.thread_id = ${parentId} AND s.released_at IS NULL
+            WHERE c.suite_context_id = ${row.suite_context_id}
+              AND c.environment_id = ${row.environment_id}
           `.pipe(Effect.mapError(() => storage));
           if (
             parentStopping ||
@@ -255,6 +260,10 @@ export const layer = Layer.effect(
             (parentRun !== undefined && isTerminalRunStatus(parentRun.status))
           ) {
             yield* failReservation(row, "parent_stopped_before_submission", true);
+          } else if (context?.driver_kind !== "pi") {
+            yield* failReservation(row, "coordinator_driver_unverified", true);
+          } else if (row.driver_kind === null) {
+            yield* failReservation(row, "target_driver_unverified", true);
           } else if (row.recovery_diagnostic === "native_store_unavailable") {
             yield* sql`UPDATE suite_v2_delegations SET recovery_diagnostic = NULL
               WHERE command_id = ${row.command_id} AND state = 'pending'
@@ -285,6 +294,7 @@ export const layer = Layer.effect(
         parentBinding.suiteContextId !== row.suite_context_id ||
         binding.suiteSnapshotId === null ||
         binding.suiteSnapshotId !== parentBinding.suiteSnapshotId ||
+        (row.driver_kind !== null && task.driver !== row.driver_kind) ||
         task.providerInstanceId !== frozen.value.instanceId ||
         task.modelSelection == null ||
         !modelSelectionsEqual(task.modelSelection, frozen.value)
@@ -372,12 +382,20 @@ export const layer = Layer.effect(
       input: LinxSuiteDelegateInput,
     ) {
       const orchestrator = yield* OrchestratorMcpService;
-      if (scope.thread === undefined || scope.client !== undefined)
+      if (
+        scope.thread === undefined ||
+        scope.thread.subagent === true ||
+        scope.client !== undefined
+      )
         return yield* Effect.fail(missing);
       const caller = yield* policy
         .activeCaller(scope.thread.threadId, scope.thread.providerInstanceId)
         .pipe(Effect.mapError(() => missing));
-      if (caller.role !== "coordinator-root" || caller.frontstageGeneration === undefined)
+      if (
+        caller.role !== "coordinator-root" ||
+        caller.frontstageGeneration === undefined ||
+        caller.context.environmentId !== scope.environmentId
+      )
         return yield* Effect.fail(missing);
       const generation = caller.frontstageGeneration;
       const { context, actor } = caller;
@@ -457,17 +475,19 @@ export const layer = Layer.effect(
       }
       const expert = yield* experts.getById(frozen.snapshotId).pipe(Effect.mapError(() => blocked));
       if (expert?.schemaVersion !== 2) return yield* Effect.fail(blocked);
-      const preferred = decodePreferred(expert.configuration.preferredModel);
       const model =
         prior === undefined
-          ? (seat.modelSelection ??
-            context.modelSelection ??
-            Option.getOrElse(preferred, () => caller.thread.modelSelection))
+          ? (seat.modelSelection ?? context.modelSelection)
           : Option.getOrUndefined(decodeFrozenModel(prior.model_json));
-      if (model === undefined || (prior !== undefined && prior.instance_id !== model.instanceId)) {
+      if (model == null || (prior !== undefined && prior.instance_id !== model.instanceId)) {
         return yield* Effect.fail(unavailableModel);
       }
-      yield* policy.validateModel(context.projectId, model).pipe(Effect.mapError(() => blocked));
+      const validateTarget = policy.validateModel(context.projectId, model, "delegated-child");
+      const driver = yield* validateTarget.pipe(Effect.mapError(() => blocked));
+      if (prior !== undefined && prior.driver_kind !== driver) {
+        yield* failReservation(prior, "target_driver_changed", true);
+        return yield* Effect.fail(unavailableModel);
+      }
       const references = input.references ?? [];
       const claimed = yield* sql
         .withTransaction(
@@ -480,6 +500,7 @@ export const layer = Layer.effect(
                 existing.parent_run_id !== parentRunId ||
                 existing.actor !== actor.actor ||
                 existing.suite_context_id !== context.suiteContextId ||
+                existing.driver_kind !== driver ||
                 existing.model_json !== canonicalExpertV2Json(model))
             )
               return { existing };
@@ -490,6 +511,7 @@ export const layer = Layer.effect(
               WHERE thread_id = ${caller.thread.id} AND suite_context_id = ${context.suiteContextId}
                 AND environment_id = ${context.environmentId} AND actor = ${actor.actor}
                 AND member_key = ${caller.memberKey} AND generation = ${generation} AND released_at IS NULL
+                AND instance_id = ${caller.thread.providerInstanceId} AND driver_kind = 'pi'
                 AND closing_command_id IS NULL AND restoring_command_id IS NULL
             `;
             if (parentSlot === undefined) return yield* Effect.fail(missing);
@@ -577,10 +599,10 @@ export const layer = Layer.effect(
             const now = DateTime.formatIso(yield* DateTime.now);
             yield* sql`INSERT INTO suite_v2_delegations
         (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id, client_request_id,
-         request_hash, command_id, child_thread_id, task_id, instance_id, model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files, state, created_at, native_submission_started)
+         request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files, state, created_at, native_submission_started)
         VALUES (${context.environmentId}, ${context.suiteContextId}, ${actor.actor}, ${seat.memberKey}, ${caller.thread.id},
           ${parentRunId}, ${input.clientRequestId}, ${requestHash}, ${commandId}, ${childThreadId}, ${taskId},
-          ${model.instanceId}, ${canonicalExpertV2Json(model)}, ${canonicalExpertV2Json(targets)},
+          ${model.instanceId}, ${driver}, ${canonicalExpertV2Json(model)}, ${canonicalExpertV2Json(targets)},
           ${canonicalExpertV2Json(input.gateReceiptIds ?? [])}, ${actor.canReadProjectFiles ? 1 : 0}, 'pending', ${now}, 0)`;
             for (const pin of pins) {
               yield* sql`INSERT INTO suite_v2_delegated_refs
@@ -593,10 +615,25 @@ export const layer = Layer.effect(
         .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
       if (claimed.existing !== null) return yield* replay(claimed.existing);
 
+      // Recheck both ends after the quota transaction and before crossing the native boundary.
+      const stillAuthorized = yield* Effect.all([
+        orchestrator.resolveSuiteV2ParentRun(scope).pipe(Effect.map((run) => run === parentRunId)),
+        validateTarget.pipe(Effect.map((current) => current === driver)),
+      ]).pipe(
+        Effect.map(([parent, target]) => parent && target),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!stillAuthorized) {
+        const [reserved] = yield* select.pipe(Effect.mapError(() => storage));
+        if (reserved !== undefined)
+          yield* failReservation(reserved, "dispatch_authorization_lost", true);
+        return yield* Effect.fail(blocked);
+      }
+
       // Zero is durable proof that the request never crossed this boundary.
       const submitted = yield* sql`UPDATE suite_v2_delegations SET native_submission_started = 1
         WHERE command_id = ${commandId} AND state = 'pending' AND native_submission_started = 0
-          AND recovery_diagnostic IS NULL
+          AND recovery_diagnostic IS NULL AND driver_kind = ${driver}
         RETURNING command_id`.pipe(Effect.mapError(() => storage));
       if (submitted.length === 0) {
         const [current] = yield* select.pipe(Effect.mapError(() => storage));
@@ -623,6 +660,7 @@ export const layer = Layer.effect(
             interactionMode: seat.interactionMode ?? "default",
             target: {
               providerInstanceId: model.instanceId,
+              driverKind: ProviderDriverKind.make(driver),
               model: model.model,
               options: model.options ?? [],
             },

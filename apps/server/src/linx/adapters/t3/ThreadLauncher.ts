@@ -95,7 +95,10 @@ export const layer = Layer.effect(
             (provider) =>
               provider.enabled &&
               provider.installed &&
-              provider.auth.status !== "unauthenticated" &&
+              provider.auth.status === "authenticated" &&
+              !provider.modelsRetained &&
+              provider.status !== "error" &&
+              provider.status !== "disabled" &&
               provider.availability !== "unavailable" &&
               resolveProjectProviderInstanceEnabled(current, input.projectId, provider.instanceId),
           );
@@ -121,22 +124,8 @@ export const layer = Layer.effect(
               message: "The explicitly selected model is unavailable for this project.",
             } satisfies LinxFailure);
           }
-          const selection = resolveSelection(preferred) ?? resolveSelection(configured ?? null);
+          const selection = resolveSelection(preferred ?? configured ?? null);
           if (selection !== undefined) return selection;
-          for (const provider of candidates) {
-            if (provider.driver !== "pi") continue;
-            const models = provider.models.filter((entry) => entry.slug !== "default");
-            const model = models.find((entry) => entry.isDefault) ?? models[0];
-            if (model === undefined) continue;
-            const selection = { instanceId: provider.instanceId, model: model.slug };
-            if (
-              yield* assertStandaloneExpertProvider(providerInstances, selection).pipe(
-                Effect.isSuccess,
-              )
-            ) {
-              return selection;
-            }
-          }
           return yield* Effect.fail({
             code: candidates.length === 0 ? "provider_unavailable" : "incompatible",
             message: "No enabled model supports isolated Expert execution for this project.",

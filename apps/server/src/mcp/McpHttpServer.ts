@@ -1619,6 +1619,22 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
   )?.thread;
   if (caller === undefined) return true;
+  if (isStandaloneExpertThread(caller.threadId)) {
+    if (
+      name === "delegate_task" ||
+      Object.hasOwn(suiteLeadTools, name) ||
+      Object.hasOwn(suiteV2ReferenceTools, name) ||
+      Object.hasOwn(suiteV2HandoffTools, name)
+    )
+      return false;
+    const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+    return (
+      Option.isSome(policy) &&
+      (yield* policy.value
+        .validateCaller(caller.threadId, caller.providerInstanceId)
+        .pipe(Effect.isSuccess))
+    );
+  }
   const roleV2 = suiteV2ThreadRole(caller.threadId);
   if (roleV2 !== undefined) {
     const coordinatorTool =
