@@ -6234,7 +6234,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
 
-    if (newRefName === undefined) {
+    if (recovery !== null) {
+      yield* recovery.claimBranch;
+      yield* checkout;
+    } else if (newRefName === undefined) {
       yield* checkout;
     } else {
       // Keep the shared-config lock off the checkout. Handoff to checkout cleanup
@@ -6242,7 +6245,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       yield* Effect.uninterruptibleMask((restore) =>
         createBranchAt(
           "GitVcsDriver.createWorktree.createBranch",
-          { cwd: input.cwd, branch: newRefName, startPoint: recovery?.commit ?? input.refName },
+          { cwd: input.cwd, branch: newRefName, startPoint: input.refName },
           "git branch failed",
         ).pipe(Effect.andThen(restore(checkout))),
       );

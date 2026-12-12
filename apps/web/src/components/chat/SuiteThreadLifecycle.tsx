@@ -1,12 +1,36 @@
-import type { EnvironmentId, LinxSuiteContextState, RunId, ThreadId } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import { Link } from "@tanstack/react-router";
+import type {
+  EnvironmentId,
+  LinxReplayRunResult,
+  LinxSuiteContextState,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { useGT } from "gt-react";
 import { useState } from "react";
 
-import { linxRunAudit } from "../../state/linx";
+import { randomUUID } from "../../lib/utils";
+import { linxRunAudit, replayLinxRun } from "../../state/linx";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Button } from "../ui/button";
 import { useEnvironmentQuery } from "../../state/query";
 
-export function SuiteThreadLifecycle({ state }: { state: LinxSuiteContextState | null }) {
+export function SuiteThreadLifecycle({
+  state,
+  replay,
+}: {
+  state: LinxSuiteContextState | null;
+  replay: boolean;
+}) {
   const gt = useGT();
+  if (replay)
+    return (
+      <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">
+        {gt("Historical replay · Read-only")}
+      </p>
+    );
   if (state === null || state.status === "open") return null;
 
   return (
@@ -18,6 +42,48 @@ export function SuiteThreadLifecycle({ state }: { state: LinxSuiteContextState |
           })
         : gt("This Suite workspace is closed. Thread history is read-only.")}
     </p>
+  );
+}
+
+function ReplayAction({
+  environmentId,
+  threadId,
+  runId,
+}: {
+  environmentId: EnvironmentId;
+  threadId: ThreadId;
+  runId: RunId;
+}) {
+  const gt = useGT();
+  const enabled = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
+    .capabilities.linxSuiteExecution;
+  const allowed = useAtomValue(replayLinxRun.permissionAtom(environmentId));
+  const replay = useAtomCommand(replayLinxRun);
+  const [clientRequestId] = useState(randomUUID);
+  const [state, setState] = useState<"ready" | "pending" | LinxReplayRunResult>("ready");
+  if (!enabled || !allowed) return null;
+  if (typeof state !== "string") {
+    return state.status === "started" ? (
+      <Link
+        className="underline"
+        to="/$environmentId/$threadId"
+        params={{ environmentId, threadId: state.replayThreadId }}
+      >
+        {gt("Open replay thread")}
+      </Link>
+    ) : (
+      <p role="status">{gt("Replay is no longer available for this run.")}</p>
+    );
+  }
+  const start = async () => {
+    setState("pending");
+    const result = await replay({ environmentId, input: { threadId, runId, clientRequestId } });
+    setState(result._tag === "Success" ? result.value : "ready");
+  };
+  return (
+    <Button size="sm" variant="outline" disabled={state === "pending"} onClick={() => void start()}>
+      {state === "pending" ? gt("Starting replay…") : gt("Replay in a read-only thread")}
+    </Button>
   );
 }
 
@@ -64,9 +130,33 @@ export function SuiteRunAudit({
                 ? gt("Some evidence could be verified. Exact replay is unavailable.")
                 : gt("The historical input can be reconstructed.")}
           </p>
+          {result.conclusion === "reconstructible" &&
+          result.threadId === threadId &&
+          result.runId === runId ? (
+            <ReplayAction
+              key={JSON.stringify([environmentId, threadId, runId])}
+              environmentId={environmentId}
+              threadId={threadId}
+              runId={runId}
+            />
+          ) : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 text-muted-foreground">
             <dt>{gt("Run")}</dt>
             <dd className="break-all font-mono">{result.runId}</dd>
+            {result.replayOf ? (
+              <>
+                <dt>{gt("Source run")}</dt>
+                <dd className="break-all font-mono">
+                  <Link
+                    className="underline"
+                    to="/$environmentId/$threadId"
+                    params={{ environmentId, threadId: result.replayOf.threadId }}
+                  >
+                    {result.replayOf.runId}
+                  </Link>
+                </dd>
+              </>
+            ) : null}
             <dt>{gt("Expert snapshot")}</dt>
             <dd className="break-all font-mono">{result.snapshotId}</dd>
             {result.suiteSnapshotId !== null ? (

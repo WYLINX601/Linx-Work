@@ -25,6 +25,7 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
+import { SuiteDraftReview } from "~/components/chat/SuiteDraftReview";
 import { SuiteRunAudit } from "~/components/chat/SuiteThreadLifecycle";
 import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -202,7 +203,8 @@ it("keeps the Expert launch request on retry and returns to native launch when d
     { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
     { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" },
   ]);
-  await picker.click();
+  await userEvent.click(editor);
+  await cdp().send("Input.insertText", { text: "@" });
   await page.getByRole("button", { name: "Experts" }).click();
   await page.getByRole("button", { name: "Reviewer" }).click();
   await vi.waitFor(() => expect(picker.element().textContent).toContain("Reviewer"));
@@ -288,14 +290,17 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
   const editor = page.getByTestId("composer-editor");
   const attach = page.getByRole("button", { name: "Attach files" });
 
-  await picker.click();
+  await userEvent.click(editor);
+  await cdp().send("Input.insertText", { text: "Review with " });
+  await cdp().send("Input.insertText", { text: "/" });
   await page.getByRole("button", { name: /Suites/ }).click();
   await page.getByRole("button", { name: /Review team \d+ members/ }).click();
   await expect.element(picker).toBeVisible();
   await expect.element(attach).toBeVisible();
   await expect.element(attach).toBeDisabled();
   await userEvent.click(editor);
-  await cdp().send("Input.insertText", { text: "Review with the team" });
+  await userEvent.keyboard("{End}");
+  await cdp().send("Input.insertText", { text: "the team" });
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByText("Suite launcher is unavailable.")).toBeVisible();
   expect(suiteCalls).toHaveLength(1);
@@ -375,6 +380,14 @@ it("opens the chosen Suite specialist from a capability-enabled draft without se
   using _binding = answerRpc(WS_METHODS.linxThreadsGetBinding, () =>
     Effect.succeed({
       threadId: specialist.id,
+      frozenSkills: [
+        {
+          packageId: "skill_123456789012345678901234",
+          name: "frozen-review",
+          category: "professional",
+          description: "Review only this scope",
+        },
+      ],
       snapshotId: "frozen-researcher",
       expertId: "researcher",
       revision: 1,
@@ -420,11 +433,20 @@ it("opens the chosen Suite specialist from a capability-enabled draft without se
   expect(openMember).toHaveBeenCalledExactlyOnceWith({ suiteContextId, memberKey: "researcher" });
   expect(dispatchedCommands().filter(({ type }) => type === "message.dispatch")).toEqual([]);
   expect(store.getComposerDraft(memberRef)?.prompt).toBe(text);
+  await userEvent.click(editor);
+  await userEvent.keyboard("{End}");
+  await cdp().send("Input.insertText", { text: " $fro" });
+  await expect.element(page.getByText(/Review only this scope/)).toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(store.getComposerDraft(memberRef)?.prompt).toBe(text + " $frozen-review "),
+  );
+  expect(dispatchedCommands().filter(({ type }) => type === "message.dispatch")).toEqual([]);
   expect(store.getComposerDraft(draftId)).toBeNull();
 });
 
 it("loads the selected historical Suite Run through the read RPC", async () => {
-  using _environment = installFakeEnvironment([]);
+  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
   const threadId = ThreadId.make("historical-suite-thread");
   const earlier = RunId.make("earlier-run");
   const latest = RunId.make("latest-run");
@@ -432,7 +454,7 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
     Effect.succeed({
       ...input,
       runStatus: "succeeded",
-      conclusion: "partial" as const,
+      conclusion: input.runId === earlier ? ("reconstructible" as const) : ("partial" as const),
       snapshotId: "frozen-expert",
       assemblyHash: "a".repeat(64),
       suiteContextId: "historical-context",
@@ -452,10 +474,17 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
       ],
       items: [],
       references: [],
-      gaps: ["reference_evidence_unavailable", "ordered_provider_input_unavailable"],
+      gaps:
+        input.runId === earlier
+          ? []
+          : ["reference_evidence_unavailable", "ordered_provider_input_unavailable"],
     }),
   );
   using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, audit);
+  const replay = vi.fn((input: LinxAuditRunInput) =>
+    audit(input).pipe(Effect.map((value) => ({ status: "not_available" as const, audit: value }))),
+  );
+  using _replay = answerRpc(WS_METHODS.linxThreadsReplayRun, replay);
   await using screen = await render(
     <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[earlier, latest]} />,
   );
@@ -464,6 +493,7 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
   await expect
     .element(screen.getByText("Some reference evidence is unavailable with the current access."))
     .toBeVisible();
+  expect(screen.getByRole("button", { name: "Replay in a read-only thread" }).query()).toBeNull();
   const runPicker = screen.getByRole("combobox", { name: "Run" }).element() as HTMLSelectElement;
   runPicker.value = earlier;
   runPicker.dispatchEvent(new Event("change", { bubbles: true }));
@@ -472,4 +502,92 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
     { threadId, runId: latest },
     { threadId, runId: earlier },
   ]);
+  expect(replay).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Replay in a read-only thread" }).click();
+  await expect
+    .element(screen.getByText("Replay is no longer available for this run."))
+    .toBeVisible();
+  expect(replay).toHaveBeenCalledExactlyOnceWith({
+    threadId,
+    runId: earlier,
+    clientRequestId: expect.any(String),
+  });
+});
+
+it("checks the draft gate chain before confirming and publishing an owner decision", async () => {
+  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
+  const suiteContextId = "context-review";
+  const threadId = ThreadId.make("suite-review");
+  const draftId = "draft-candidate";
+  let approved = false;
+  using _review = answerRpc(
+    WS_METHODS.linxSuitesReviewDraft,
+    (input: { draftId?: string; decision?: unknown }) =>
+      Effect.succeed({
+        contextRevision: 4,
+        canPublish: true,
+        canConfirm: !!input.decision,
+        confirmationId: null,
+        drafts: [{ draftId, title: "Design review", publishedVersion: null }],
+        selected: input.draftId
+          ? {
+              draftId,
+              title: "Design review",
+              producerMemberKey: "author",
+              content: "A frozen candidate",
+              kind: "inline",
+              gates: [
+                {
+                  gateId: "legal",
+                  reviewerMemberKey: "reviewer",
+                  receiptId: approved ? "gate-2" : null,
+                },
+              ],
+            }
+          : null,
+      }),
+  );
+  const confirm = vi.fn(() => Effect.succeed({ confirmationId: "owner-1" }));
+  const publish = vi.fn(() =>
+    Effect.succeed({ refId: "decision", version: "2", contextRevision: 5, sha256: "a".repeat(64) }),
+  );
+  using _confirm = answerRpc(WS_METHODS.linxSuitesConfirmDecisionOwner, confirm);
+  using _publish = answerRpc(WS_METHODS.linxSuitesPublishArtifact, publish);
+  await using screen = await render(
+    <SuiteDraftReview
+      environmentId={ENVIRONMENT_ID}
+      threadId={threadId}
+      suiteContextId={suiteContextId}
+    />,
+  );
+  await screen.getByRole("button", { name: "Review draft" }).click();
+  await expect.element(page.getByText("A frozen candidate")).toBeVisible();
+  await page.getByRole("textbox", { name: "Artifact reference" }).fill("decision");
+  await page.getByRole("checkbox", { name: /share with all/i }).click();
+  await expect.element(page.getByRole("button", { name: "Publish artifact" })).toBeDisabled();
+  approved = true;
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect.element(page.getByText("Approved", { exact: true })).toBeVisible();
+  await page.getByRole("checkbox", { name: "Authoritative decision" }).click();
+  await page.getByRole("textbox", { name: "Decision document path" }).fill("docs/design.md");
+  await page.getByRole("textbox", { name: "Decision scope" }).fill("design");
+  await page.getByRole("button", { name: "Check owner confirmation" }).click();
+  await page.getByRole("button", { name: "Confirm and publish" }).click();
+  await expect.element(screen.getByText("Published · Design review")).toBeVisible();
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(publish).toHaveBeenCalledExactlyOnceWith({
+    suiteContextId,
+    draftId,
+    refId: "decision",
+    expectedContextRevision: 4,
+    target: {
+      kind: "decision",
+      documentPath: "docs/design.md",
+      factScope: "design",
+      confirmationId: "owner-1",
+    },
+    readers: null,
+    gateReceiptIds: ["gate-2"],
+    clientRequestId: expect.any(String),
+  });
 });

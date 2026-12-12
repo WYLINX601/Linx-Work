@@ -13,6 +13,8 @@ import {
   PI_T3_SERVICE_TIER_COMMAND,
   T3_PI_INPUT_EVIDENCE_ENV,
   T3_PI_INPUT_EVIDENCE_STATUS,
+  T3_PI_INPUT_SEAL_STATUS,
+  T3_PI_REPLAY_DIGEST_ENV,
   T3_PI_STANDALONE_EXPERT_ENV,
 } from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
@@ -112,6 +114,91 @@ it("reports the final provider request digest and native cutoff without sending 
       .update(JSON.stringify(replacement))
       .digest("hex"),
   });
+});
+
+it("seals only a single plain user invocation at the native branch cutoff", async () => {
+  const { handlers } = await loadMcpBridge({
+    environment: {
+      [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+      [T3_PI_INPUT_EVIDENCE_ENV]: "1",
+    },
+  });
+  const text = "private source text";
+  const payload = {
+    messages: [
+      { role: "system", content: "identity" },
+      { role: "user", content: text },
+    ],
+  };
+  const leaf = {
+    id: "leaf",
+    type: "message",
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  const branch = [leaf];
+  const statuses = new Map<string, string>();
+  const ctx = {
+    model: { provider: "fixture" },
+    sessionManager: {
+      getSessionId: () => "session",
+      getLeafId: () => "leaf",
+      getBranch: () => branch,
+    },
+    ui: { setStatus: (key: string, value: string) => statuses.set(key, value) },
+  };
+  const hook = (name: string) =>
+    handlers.get(name) as unknown as (event: unknown, context: typeof ctx) => void;
+  const finish = () => hook("agent_end")({}, ctx);
+  const request = () => hook("before_provider_request")({ payload }, ctx);
+  hook("agent_start")({}, ctx);
+  request();
+  finish();
+  const seal = statuses.get(T3_PI_INPUT_SEAL_STATUS);
+  assert.isString(seal);
+  assert.notInclude(seal!, text);
+  assert.equal(
+    JSON.parse(seal!).singleUserTextSha256,
+    NodeCrypto.createHash("sha256").update(text).digest("hex"),
+  );
+  statuses.clear();
+  hook("agent_start")({}, ctx);
+  request();
+  request();
+  finish();
+  assert.isFalse(statuses.has(T3_PI_INPUT_SEAL_STATUS));
+  hook("agent_start")({}, ctx);
+  branch.unshift({ ...leaf, id: "old", message: { role: "assistant", content: [] } });
+  request();
+  finish();
+  assert.isFalse(statuses.has(T3_PI_INPUT_SEAL_STATUS));
+});
+
+it("stops the replay process before a changed or repeated provider request and blocks tool execution", async () => {
+  const payload = { model: "fixture", messages: [{ role: "user", content: "approved" }] };
+  const hash = NodeCrypto.createHash("sha256")
+    .update("linx-pi-provider-input/1\0")
+    .update(JSON.stringify(payload))
+    .digest("hex");
+  const isolated = async () => {
+    const { handlers } = await loadMcpBridge({
+      environment: { [T3_PI_STANDALONE_EXPERT_ENV]: "1", [T3_PI_REPLAY_DIGEST_ENV]: hash },
+    });
+    const before = handlers.get("before_provider_request") as unknown as RequestHook;
+    const call = handlers.get("tool_call") as unknown as (
+      event: { toolName: string },
+      context: unknown,
+    ) => Promise<{ block: boolean }>;
+    return {
+      send: (input: unknown) => before({ payload: input }, { model: { provider: "fixture" } }),
+      call,
+    };
+  };
+  const matching = await isolated();
+  assert.isUndefined(matching.send(payload));
+  assert.throws(() => matching.send(payload), "Pi exited with code 75");
+  const changed = await isolated();
+  assert.throws(() => changed.send({ ...payload, model: "other" }), "Pi exited with code 75");
+  assert.isTrue((await changed.call({ toolName: "read" }, {})).block);
 });
 
 describe("Pi orchestration prompt section", () => {

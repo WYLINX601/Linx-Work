@@ -42,7 +42,7 @@ import {
   type ResolvedSuiteContext,
   type SuiteContextActor,
 } from "./SuiteContextService.ts";
-import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
+import { isSuiteIsolatedReplay, SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteV2LaunchAuthority } from "./SuiteV2LaunchAuthority.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
@@ -547,6 +547,7 @@ export const layer = Layer.effect(
             if (
               prior !== undefined &&
               (prior.thread_id !== existing?.thread_id ||
+                prior.generation !== existing?.generation ||
                 shell === null ||
                 (shell.deletedAt === null && shell.archivedAt === null))
             ) {
@@ -668,6 +669,9 @@ export const layer = Layer.effect(
       SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, instance_id
       FROM suite_frontstage_slots WHERE thread_id = ${threadId}
       UNION ALL
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, json_extract(model_json, '$.instanceId') AS instance_id
+      FROM suite_isolated_replays WHERE thread_id = ${threadId}
+      UNION ALL
       SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id, NULL AS instance_id
       FROM suite_v2_delegations WHERE child_thread_id = ${threadId} AND state <> 'failed'
     `.pipe(Effect.mapError(() => storage));
@@ -714,8 +718,9 @@ export const layer = Layer.effect(
                 slot.instance_id === null ? null : ProviderInstanceId.make(slot.instance_id),
             }
           : {}),
-        entryKind:
-          slot.parent_thread_id !== null
+        entryKind: isSuiteIsolatedReplay(threadId)
+          ? "isolated-replay"
+          : slot.parent_thread_id !== null
             ? "delegated-child"
             : seat.roleType === "coordinator"
               ? "coordinator-root"

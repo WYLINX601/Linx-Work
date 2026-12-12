@@ -75,3 +75,29 @@ export const closeSuiteContext = createEnvironmentRpcCommand(connectionAtomRunti
       refreshSuiteWorkspaceCatalogs(registry);
     }),
 });
+
+// Recheck live access while the skill menu is open, even after the provider lock is final.
+export const linxFrozenSkills = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:frozen-skills",
+  tag: WS_METHODS.linxThreadsGetBinding,
+  staleTimeMs: 0,
+  refreshIntervalMs: 5000,
+});
+
+export const suiteDraftReview = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:review-draft",
+  tag: WS_METHODS.linxSuitesReviewDraft,
+  staleTimeMs: 0,
+  refreshIntervalMs: 10_000,
+});
+
+export const confirmSuiteDecision = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:confirm-decision",
+  tag: WS_METHODS.linxSuitesConfirmDecisionOwner,
+});
+
+export const publishSuiteArtifact = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:publish-artifact",
+  tag: WS_METHODS.linxSuitesPublishArtifact,
+  onSuccess: (_target, registry) => Effect.sync(() => refreshSuiteWorkspaceCatalogs(registry)),
+});

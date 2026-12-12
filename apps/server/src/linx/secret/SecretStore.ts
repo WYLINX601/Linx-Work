@@ -145,8 +145,11 @@ const keychainLayer = Layer.effect(
 
 type KeyringEntry = Pick<
   import("@napi-rs/keyring").AsyncEntry,
-  "getSecret" | "setSecret" | "deleteCredential"
->;
+  "setSecret" | "deleteCredential"
+> & {
+  // The Linux native binding also returns number arrays and null for missing entries.
+  getSecret(signal: AbortSignal): Promise<Uint8Array | number[] | null | undefined>;
+};
 
 export function systemKeyringLayer(entryFor: (account: string) => KeyringEntry) {
   const accountFromKeyringRef = (reference: string) => {
@@ -174,9 +177,16 @@ export function systemKeyringLayer(entryFor: (account: string) => KeyringEntry) 
       return yield* Effect.tryPromise({
         try: async (signal) => {
           const bytes = await entryFor(account).getSecret(signal);
-          return bytes === undefined
-            ? null
-            : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+          if (bytes == null) return null;
+          if (
+            Array.isArray(bytes) &&
+            bytes.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)
+          ) {
+            throw failure("resolve");
+          }
+          return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+            Array.isArray(bytes) ? Uint8Array.from(bytes) : bytes,
+          );
         },
         catch: () => failure("resolve"),
       });

@@ -7,6 +7,10 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
+import { SessionStore } from "../../auth/SessionStore.ts";
+import { layer as artifactLayer, SuiteArtifactService } from "./SuiteArtifactService.ts";
+import { layer as gateLayer } from "./SuiteGateStore.ts";
+import { SuiteProjectIndexRefresh } from "./SuiteProjectIndexRefresh.ts";
 import { WorkspaceFileSystem } from "../../workspace/WorkspaceFileSystem.ts";
 import { layer as resourceLayer } from "../persistence/LinxResourceStore.ts";
 import { layer as sqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
@@ -115,7 +119,7 @@ const fixture = <A, E>(
     readonly tempRoot: string;
     readonly changeSource: (text: string) => void;
     readonly revokeReviewer: () => void;
-  }) => Effect.Effect<A, E, SuiteDraftStore | LinxSqlClient>,
+  }) => Effect.Effect<A, E, SuiteDraftStore | LinxSqlClient | SuiteArtifactService>,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -137,7 +141,9 @@ const fixture = <A, E>(
       !(reviewerRevoked && session.actor === reviewer.actor)
         ? Effect.succeed(context)
         : Effect.fail({ code: "not_found", message: "Unavailable" } as const);
-    const services = layer.pipe(
+    const services = artifactLayer.pipe(
+      Layer.provideMerge(layer),
+      Layer.provide(gateLayer),
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(FileSystem.FileSystem, {
@@ -145,7 +151,18 @@ const fixture = <A, E>(
             realPath: (path) =>
               path === "/dedicated/producer" ? Effect.succeed(path) : fs.realPath(path),
           }),
-          Layer.mock(SuiteContextService)({ authorizeOpenMember: useContext }),
+          Layer.mock(SuiteContextService)({
+            authorizeOpenMember: useContext,
+            canPublish: (_, reader) => Effect.succeed(reader.canWriteProjectFiles === true),
+            isDecisionOwner: (_, reader, target) =>
+              Effect.succeed(
+                reader.actor === reviewer.actor &&
+                  target.documentPath === "design.md" &&
+                  target.factScope === "design",
+              ),
+          }),
+          Layer.mock(SessionStore)({ cookieName: "test", legacyCookieName: undefined }),
+          Layer.mock(SuiteProjectIndexRefresh)({}),
           Layer.mock(WorkspaceFileSystem)({
             readFile: (input) =>
               Effect.sync(() => {
@@ -383,6 +400,47 @@ it.effect("rejects unverified worktrees and retries against the staged file vers
       );
       const current = yield* drafts.stage(trusted, { ...different, clientRequestId: "another" });
       assert.notEqual(current.draftId, first.draftId);
+    }),
+  ),
+);
+
+it.effect("scopes draft discovery and exact-version review to the current project grants", () =>
+  fixture(false, ({ caller, other, revokeReviewer }) =>
+    Effect.gen(function* () {
+      const drafts = yield* SuiteDraftStore;
+      const artifacts = yield* SuiteArtifactService;
+      const { draftId } = yield* drafts.stage(caller, inline);
+      yield* drafts.stage(other, inline);
+      const input = { suiteContextId: caller.context.suiteContextId, threadId: caller.threadId };
+      const own = yield* artifacts.reviewDraft(input, actor);
+      assert.deepEqual(own.drafts, [{ draftId, title: inline.title, publishedVersion: null }]);
+      assert.equal(own.selected, null);
+      assert.deepEqual((yield* artifacts.reviewDraft(input, reviewer)).drafts, []);
+      const publisher = { ...reviewer, canWriteProjectFiles: true };
+      assert.deepEqual((yield* artifacts.reviewDraft(input, publisher)).drafts, []);
+      const shared = { ...input, draftId };
+      assert.equal(
+        (yield* artifacts.reviewDraft(shared, publisher)).selected?.content,
+        inline.source.text,
+      );
+      assert.equal((yield* Effect.flip(artifacts.reviewDraft(shared, reviewer))).code, "not_found");
+      const owner = { ...shared, decision: { documentPath: "design.md", factScope: "design" } };
+      const review = yield* artifacts.reviewDraft(owner, reviewer);
+      assert.equal(review.selected?.content, inline.source.text);
+      assert.deepEqual(
+        review.selected?.gates.map((item) => item.receiptId),
+        [null],
+      );
+      assert.isTrue(review.canConfirm);
+      assert.isFalse(review.canPublish);
+      assert.equal(
+        (yield* Effect.flip(
+          artifacts.reviewDraft(shared, { ...actor, canReadProjectFiles: false }),
+        )).code,
+        "not_found",
+      );
+      revokeReviewer();
+      assert.equal((yield* Effect.flip(artifacts.reviewDraft(owner, reviewer))).code, "not_found");
     }),
   ),
 );

@@ -8,6 +8,7 @@ import {
   type LinxExpertSkillFailure,
   type LinxWorkspaceImportAttachmentFailure,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -142,8 +143,6 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
       return failure("limit_exceeded", "The skill package exceeds an import limit.");
     case "LinxMcpTransportError":
       return failure("provider_unavailable", "The external MCP endpoint could not be used.");
-    case "LinxSecretStoreError":
-      return failure("unsupported", "A credential could not be stored securely on this machine.");
     case "LinxSnapshotConflictError":
       return failure("idempotency_conflict", "This expert revision already has different content.");
     case "LinxSnapshotIntegrityError":
@@ -305,6 +304,20 @@ export const layer = LinxWsRpcGroup.toLayer(
     );
     const suiteLaunches = yield* SuiteLaunchService;
     const connections = yield* McpConnectionService;
+    const platform = yield* HostProcess.Platform;
+    const mapConnectionError = (error: { readonly _tag: string }) =>
+      error._tag !== "LinxSecretStoreError"
+        ? mapError(error)
+        : failure(
+            "unsupported",
+            platform === "linux"
+              ? "Linux Secret Service is unavailable. Start a D-Bus user session and unlock the keyring for the server account, then retry."
+              : platform === "win32"
+                ? "Windows Credential Manager is unavailable. Check access for the server account and retry."
+                : platform === "darwin"
+                  ? "macOS Keychain is unavailable. Unlock the server account's login keychain and retry."
+                  : "This server does not support system credential storage.",
+          );
     const launches = yield* LinxLaunchService;
     const assetImports = yield* WorkspaceAssetImport;
 
@@ -455,6 +468,7 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesGet]: ({ suiteId }) => mapped(suites.get(suiteId)),
       [WS_METHODS.linxSuitesSave]: (input) => mapped(suites.save(input)),
       [WS_METHODS.linxSuitesPublishV2]: Effect.fn("LinxRpc.publishSuiteV2")(function* (input) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
         return yield* mapped(suitesV2.value.publish(input, yield* ExpertRpcActor));
       }),
@@ -516,8 +530,14 @@ export const layer = LinxWsRpcGroup.toLayer(
           includePending,
         );
       }),
+      [WS_METHODS.linxSuitesReviewDraft]: Effect.fn("LinxRpc.reviewDraft")(function* (input) {
+        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
+        return yield* suiteArtifacts.value.reviewDraft(input, yield* suiteActor);
+      }),
       [WS_METHODS.linxSuitesConfirmDecisionOwner]: Effect.fn("LinxRpc.confirmSuiteDecisionOwner")(
         function* (input) {
+          if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
           if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
           return yield* suiteArtifacts.value.confirmDecision(input, yield* suiteActor);
         },
@@ -530,6 +550,7 @@ export const layer = LinxWsRpcGroup.toLayer(
       }),
       [WS_METHODS.linxSuitesPublishArtifact]: Effect.fn("LinxRpc.publishSuiteArtifact")(
         function* (input) {
+          if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
           if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
           return yield* suiteArtifacts.value.publish(input, yield* suiteActor);
         },
@@ -546,8 +567,12 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxConnectionsList]: () => mapped(connections.list()),
       [WS_METHODS.linxConnectionsGet]: ({ connectionId }) => mapped(connections.get(connectionId)),
       [WS_METHODS.linxConnectionsTest]: (input) =>
-        mapped(connections.test(input)).pipe(Effect.map((result) => ({ tools: result.tools }))),
-      [WS_METHODS.linxConnectionsSave]: (input) => mapped(connections.save(input)),
+        connections.test(input).pipe(
+          Effect.mapError(mapConnectionError),
+          Effect.map((result) => ({ tools: result.tools })),
+        ),
+      [WS_METHODS.linxConnectionsSave]: (input) =>
+        connections.save(input).pipe(Effect.mapError(mapConnectionError)),
       [WS_METHODS.linxConnectionsDisable]: ({ connectionId, expectedRevision }) =>
         mapped(connections.disable(connectionId, expectedRevision)),
       [WS_METHODS.linxThreadsLaunch]: Effect.fn("LinxRpc.launchExpert")(function* (input) {
@@ -562,7 +587,10 @@ export const layer = LinxWsRpcGroup.toLayer(
         if (Option.isNone(runAudits)) return yield* Effect.fail(auditUnavailable);
         return yield* runAudits.value.replay(input, yield* suiteActor);
       }),
-      [WS_METHODS.linxThreadsGetBinding]: Effect.fn("LinxRpc.getBinding")(function* ({ threadId }) {
+      [WS_METHODS.linxThreadsGetBinding]: Effect.fn("LinxRpc.getBinding")(function* ({
+        threadId,
+        includeFrozenSkills,
+      }) {
         const binding = yield* bindings
           .getBinding(threadId)
           .pipe(
@@ -583,9 +611,41 @@ export const layer = LinxWsRpcGroup.toLayer(
             failure("snapshot_missing", "The bound expert snapshot does not exist."),
           );
         }
+        const actor = yield* suiteActor;
+        const frozenSkills = Effect.fnUntraced(function* () {
+          if (
+            includeFrozenSkills !== true ||
+            actor?.canReadProjectFiles !== true ||
+            snapshot.assemblyHash === undefined
+          )
+            return {};
+          const refs = yield* mapped(skills.frozenNodes(snapshot.assemblyHash));
+          const catalog = yield* Effect.forEach(refs, (ref) => mapped(skills.getByRef(ref)));
+          return {
+            frozenSkills: catalog.flatMap((entry) =>
+              entry === null
+                ? []
+                : [
+                    {
+                      packageId: entry.ref.packageId,
+                      name: entry.name,
+                      ...(entry.category !== undefined ? { category: entry.category } : {}),
+                      ...(entry.description !== undefined
+                        ? { description: entry.description }
+                        : {}),
+                    },
+                  ],
+            ),
+          };
+        });
         if (suiteV2ThreadRole(threadId) !== undefined) {
           if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
-          const suite = yield* suiteMembers.value.getBinding(threadId, yield* suiteActor);
+          const suite = yield* suiteMembers.value.getBinding(threadId, actor);
+          if (includeFrozenSkills) {
+            if (!suiteExecutionEnabled || !suite.suiteContextId || Option.isNone(suiteContexts))
+              return yield* Effect.fail(suiteUnavailable);
+            yield* suiteContexts.value.authorizeOpenMember(suite.suiteContextId, actor);
+          }
           return {
             threadId,
             projectId: ProjectId.make(binding.projectId),
@@ -593,6 +653,7 @@ export const layer = LinxWsRpcGroup.toLayer(
             expertId: snapshot.expertId,
             revision: snapshot.revision,
             contentHash: snapshot.contentHash,
+            ...(yield* frozenSkills()),
             expertTitle: suite.memberTitle ?? snapshot.expertId,
             suite,
             createdAt: binding.createdAt,
@@ -630,6 +691,7 @@ export const layer = LinxWsRpcGroup.toLayer(
           expertId: snapshot.expertId,
           revision: snapshot.revision,
           contentHash: snapshot.contentHash,
+          ...(yield* frozenSkills()),
           expertTitle,
           expertIcon: identity?.icon ?? null,
           ...(suite === null

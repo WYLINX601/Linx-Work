@@ -71,6 +71,9 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   suiteIsolation: Schema.optional(Schema.Literal(true)),
   standaloneExpertInstructions: Schema.optional(Schema.String),
   recordProviderInputEvidence: Schema.optional(Schema.Literal(true)),
+  isolatedReplayInputSha256: Schema.optional(
+    Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+  ),
   /**
    * The administrator's ceiling, when a managed policy sets one. `runtimeMode` is already under
    * it; adapters use it to refuse native mode choices a user makes beside T3 Code's own.
@@ -592,6 +595,8 @@ export interface ProviderAdapterV2EnsureThreadInput {
 const InputEvidenceIdentifier = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/));
 
 export const ProviderInputEvidence = Schema.Struct({
+  singleBranchSha256: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
+  singleUserTextSha256: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
   nativeSessionId: InputEvidenceIdentifier,
   cutoffEntryId: Schema.NullOr(InputEvidenceIdentifier),
   ancestorEntryIds: Schema.Array(InputEvidenceIdentifier).check(Schema.isMaxLength(4096)),

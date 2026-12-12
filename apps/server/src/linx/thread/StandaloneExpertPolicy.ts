@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
+import { supportedExpertCodexVersions } from "../../provider/CodexExpertRuntime.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
@@ -34,14 +35,27 @@ export const standaloneSkillEnvironment = {
 export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStandaloneProvider")(
   function* (providers: ProviderInstanceRegistry["Service"], model: ModelSelection) {
     const instance = yield* providers.getInstance(model.instanceId);
-    if (instance?.driverKind !== "pi" || !instance.enabled) {
+    if (!instance?.enabled || (instance.driverKind !== "pi" && instance.driverKind !== "codex")) {
       return yield* new StandaloneExpertRefused({
-        message: "Standalone Expert isolation requires an enabled Pi provider.",
+        message: "Standalone Expert isolation requires an enabled Pi or managed Codex provider.",
       });
     }
     const { version } = yield* instance.snapshot.getSnapshot;
     const platform = yield* HostProcess.Platform;
     const architecture = yield* HostProcess.Architecture;
+    if (instance.driverKind === "codex") {
+      if (
+        instance.managedExpertProfile &&
+        platform === "darwin" &&
+        architecture === "arm64" &&
+        version &&
+        supportedExpertCodexVersions.has(version)
+      )
+        return;
+      return yield* new StandaloneExpertRefused({
+        message: "This Codex instance cannot provide a verified private Expert profile.",
+      });
+    }
     if (
       version !== PI_STANDALONE_EXPERT_VERSION ||
       platform !== "darwin" ||

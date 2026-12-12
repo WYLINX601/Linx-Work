@@ -215,7 +215,12 @@ import {
   matchesSuiteV2DelegationWorkspace,
   suiteV2TaskOutcome,
 } from "../linx/suite/SuiteV2DelegationAuthority.ts";
-import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import {
+  isSuiteIsolatedReplay,
+  SuiteV2ExecutionPolicy,
+  suiteV2ThreadRole,
+} from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { replayRootCommands } from "../linx/suite/SuiteReplayInput.ts";
 import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
 import { suiteWorktreeBranch } from "../linx/suite/SuiteWorktree.ts";
 import {
@@ -1797,7 +1802,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   }) =>
     input.adapter.getCapabilities().pipe(
       Effect.flatMap((capabilities) =>
-        capabilities.sessions.supportsMultipleProviderThreadsPerSession
+        capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+        !isStandaloneExpertThread(input.threadId) &&
+        suiteV2ThreadRole(input.threadId) === undefined
           ? Effect.succeed(
               idAllocator.derive.providerSession({
                 providerInstanceId: input.providerInstanceId,
@@ -16598,6 +16605,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       return yield* suiteRefusal();
     }
+    if (isSuiteIsolatedReplay(threadId)) {
+      // Only the broker's single initial message can execute in a replay root.
+      if (command.type === "message.dispatch" && command.commandId !== threadId + ":first")
+        return yield* suiteRefusal();
+      if (!replayRootCommands.has(command.type)) return yield* suiteRefusal();
+    }
     const suiteV2Role = suiteV2ThreadRole(threadId);
     if (standaloneExpert && command.type === "thread.unarchive") {
       if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
@@ -16767,7 +16780,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const shell = yield* projectionStore.getThreadShell(threadId).pipe(mapDispatchError(command));
       if (shell?.latestRunId !== null) return yield* suiteRefusal();
     }
-    if (suiteV2Role !== undefined && suiteV2Role !== "delegated-child") {
+    if (
+      suiteV2Role !== undefined &&
+      suiteV2Role !== "delegated-child" &&
+      !isSuiteIsolatedReplay(threadId)
+    ) {
       if (command.type === "thread.archive") {
         if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
         const ready = yield* suiteV2Policy.value

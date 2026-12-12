@@ -14,6 +14,7 @@ import {
 } from "@t3tools/client-runtime/operations";
 import {
   createEnvironmentCommand,
+  createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
 } from "@t3tools/client-runtime/state/runtime";
 import { WS_METHODS, type EnvironmentId, type LinxSuiteContextState } from "@t3tools/contracts";
@@ -61,6 +62,11 @@ export const linxSuiteContextState = createEnvironmentRpcQueryAtomFamily(connect
   refreshIntervalMs: 5000,
   isFinal: (value) => value.status === "closed",
   staleTimeMs: 0,
+});
+
+export const replayLinxRun = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:replay-run",
+  tag: WS_METHODS.linxThreadsReplayRun,
 });
 
 export const linxRunAudit = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {

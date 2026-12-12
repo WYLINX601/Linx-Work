@@ -121,7 +121,9 @@ const makeServerConfig = (
       capabilities: {
         ...descriptor.capabilities,
         issues: supportsIssues,
-        ...(linxSuiteExecution === undefined ? {} : { linxSuiteExecution }),
+        ...(linxSuiteExecution === undefined
+          ? {}
+          : { linxSuiteExecution, linxSuiteDraftReview: linxSuiteExecution }),
       },
     },
     auth,

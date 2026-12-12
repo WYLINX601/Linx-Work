@@ -53,11 +53,11 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
     .capabilities;
   const [edition, setEdition] = useState<"v2" | "legacy" | null>(null);
   const suiteExecutionEnabled = capabilities?.linxSuiteExecution === true;
-  if (capabilities?.linxSuiteStudio !== true || !canManage) {
+  if (!suiteExecutionEnabled || capabilities?.linxSuiteStudio !== true || !canManage) {
     return <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />;
   }
 
-  const showV2 = (edition ?? (suiteExecutionEnabled ? "v2" : "legacy")) === "v2";
+  const showV2 = edition !== "legacy";
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="flex gap-1 border-b border-border px-5 py-2">

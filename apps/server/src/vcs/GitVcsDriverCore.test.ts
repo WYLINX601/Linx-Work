@@ -7379,6 +7379,58 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       }),
     );
 
+    it.effect("resumes only its own reserved branch when interrupted before checkout", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const recoveryFile = path.join(yield* fs.realPath(stateDir), "before-checkout.json");
+        const branch = "linx/suite-branch-only";
+        const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const create = driver
+          .createWorktree(
+            { cwd, path: null, refName: "HEAD", newRefName: branch },
+            { recoveryFile, fastCheckout: false, submodules: "none" },
+          )
+          .pipe(Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true));
+        const nonce = "4cc92c17-7a97-4300-8d28-1384833e5dba";
+        yield* fs.writeFileString(
+          recoveryFile,
+          JSON.stringify({
+            nonce,
+            branch,
+            commit,
+            commonDir: yield* fs.realPath(path.join(cwd, ".git")),
+          }),
+        );
+        yield* git(cwd, ["branch", branch, commit]);
+        assert.isTrue(yield* Effect.isFailure(create));
+        yield* git(cwd, ["branch", "-D", branch]);
+        yield* git(cwd, [
+          "update-ref",
+          "--create-reflog",
+          "-m",
+          "t3-suite-" + nonce,
+          "refs/heads/" + branch,
+          commit,
+          "0".repeat(commit.length),
+        ]);
+        yield* git(cwd, ["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+        const resumed = yield* create;
+        assert.equal(yield* git(resumed.worktree.path, ["rev-parse", "HEAD"]), commit);
+        assert.equal(yield* git(resumed.worktree.path, ["branch", "--show-current"]), branch);
+        yield* git(cwd, ["worktree", "remove", "--", resumed.worktree.path]);
+        yield* git(cwd, ["branch", "-D", branch]);
+        yield* git(cwd, ["branch", branch, commit]);
+        assert.isTrue(yield* Effect.isFailure(create));
+        assert.equal(yield* git(cwd, ["rev-parse", branch]), commit);
+        assert.isFalse(yield* fs.exists(resumed.worktree.path));
+      }),
+    );
+
     it.effect.each([
       { fixture: "owned", matches: true, complete: true },
       { fixture: "foreign", matches: false, complete: true },

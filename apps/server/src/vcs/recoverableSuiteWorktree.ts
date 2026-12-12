@@ -154,6 +154,21 @@ export const reserveSuiteWorktree = Effect.fn("reserveSuiteWorktree")(function* 
 
   const markReady = Effect.fnUntraced(
     function* (replace: boolean) {
+      const { stdout: ref } = yield* execute({
+        operation: "GitVcsDriver.SuiteWorktreeRecovery.verifyCheckoutBranch",
+        cwd: worktreePath,
+        args: ["symbolic-ref", "--quiet", "HEAD"],
+      });
+      const { stdout: tip } = yield* execute({
+        operation: "GitVcsDriver.SuiteWorktreeRecovery.verifyCheckoutTip",
+        cwd: worktreePath,
+        args: ["rev-parse", "--verify", "HEAD"],
+      });
+      if (ref.trimEnd() !== `refs/heads/${branch}` || tip.trimEnd() !== reservation.commit) {
+        return yield* refuse(
+          "The Suite checkout no longer points to its pinned branch and commit.",
+        );
+      }
       const { value: expected } = yield* fingerprint;
       yield* writeRecord(readyFile, expected, replace);
       if ((yield* readRegular(readyFile)) !== expected) {
@@ -174,7 +189,16 @@ export const reserveSuiteWorktree = Effect.fn("reserveSuiteWorktree")(function* 
       ),
       Effect.mapError(() => refuse("The Suite checkout destination could not be inspected.")),
     );
-    if (!occupied) return false;
+    if (!occupied) {
+      if (
+        yield* fs
+          .exists(readyFile)
+          .pipe(Effect.mapError(() => refuse("The Suite checkout receipt is unavailable.")))
+      ) {
+        return yield* refuse("The completed Suite checkout is missing.");
+      }
+      return false;
+    }
     const { stdout, stdoutTruncated } = yield* execute({
       operation: "GitVcsDriver.SuiteWorktreeRecovery.list",
       cwd,
@@ -296,5 +320,59 @@ export const reserveSuiteWorktree = Effect.fn("reserveSuiteWorktree")(function* 
     yield* markReady(false);
     return true;
   });
-  return { worktreePath, commit: reservation.commit, lockReason, markReady, recover };
+  // Creating the ref with its ownership record in Git lets a retry distinguish
+  // a pre-checkout interruption from an unrelated branch at the same commit.
+  const claimBranch = Effect.gen(function* () {
+    const ref = `refs/heads/${branch}`;
+    const symbolic = yield* execute({
+      operation: "GitVcsDriver.SuiteWorktreeRecovery.verifyBranch",
+      cwd,
+      args: ["symbolic-ref", "--quiet", "--", ref],
+      allowNonZeroExit: true,
+    });
+    const registrations = yield* execute({
+      operation: "GitVcsDriver.SuiteWorktreeRecovery.verifyBranch",
+      cwd,
+      args: ["worktree", "list", "--porcelain", "-z"],
+    });
+    if (
+      symbolic.exitCode !== 1 ||
+      registrations.stdoutTruncated ||
+      registrations.stdout
+        .split("\0")
+        .some((field) => field === `branch ${ref}` || field === `worktree ${worktreePath}`)
+    ) {
+      return yield* refuse("The Suite branch or checkout is already in use.");
+    }
+    const create = yield* execute({
+      operation: "GitVcsDriver.SuiteWorktreeRecovery.claimBranch",
+      cwd,
+      args: [
+        "update-ref",
+        "--no-deref",
+        "--create-reflog",
+        "-m",
+        lockReason,
+        ref,
+        reservation.commit,
+        "0".repeat(reservation.commit.length),
+      ],
+      allowNonZeroExit: true,
+    });
+    if (create.exitCode === 0) return;
+    const log = yield* execute({
+      operation: "GitVcsDriver.SuiteWorktreeRecovery.verifyBranch",
+      cwd,
+      args: ["reflog", "show", "-2", "--format=%H%x00%gs", ref, "--"],
+      allowNonZeroExit: true,
+    });
+    if (
+      log.exitCode !== 0 ||
+      log.stdoutTruncated ||
+      log.stdout.trimEnd() !== `${reservation.commit}\0${lockReason}`
+    ) {
+      return yield* refuse("The Suite branch is unavailable or belongs to another checkout.");
+    }
+  });
+  return { worktreePath, commit: reservation.commit, lockReason, markReady, recover, claimBranch };
 });

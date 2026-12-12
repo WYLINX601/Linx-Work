@@ -23,6 +23,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { layer as sqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import Migration015 from "../persistence/Migrations/015_SuiteFrontstageSlots.ts";
+import Migration027 from "../persistence/Migrations/027_SuiteIsolatedReplay.ts";
 import Migration026 from "../persistence/Migrations/026_SuiteProviderInputEvidence.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
@@ -136,6 +137,7 @@ it.effect(
       )
     `;
       yield* Effect.provideService(Migration026, SqlClient.SqlClient, sql);
+      yield* Effect.provideService(Migration027, SqlClient.SqlClient, sql);
       const evidence = {
         nativeSessionId: "provider-session",
         cutoffEntryId: "leaf",
@@ -149,10 +151,23 @@ it.effect(
       );
       yield* policy.recordProviderInput(threadId, runId, turnId, 1, evidence);
       yield* policy.recordProviderInput(threadId, runId, turnId, 1, evidence);
+      const sealed = {
+        ...evidence,
+        singleUserTextSha256: "b".repeat(64),
+        singleBranchSha256: "d".repeat(64),
+      };
+      yield* policy.recordProviderInput(threadId, runId, turnId, 1, sealed);
+      yield* policy.recordProviderInput(threadId, runId, turnId, 1, evidence);
+      assert.deepEqual(
+        yield* sql`SELECT single_user_text_sha256 FROM suite_provider_input_evidence`,
+        [{ single_user_text_sha256: sealed.singleUserTextSha256 }],
+      );
+      yield* Effect.flip(policy.recordProviderInput(threadId, runId, turnId, 2, sealed));
       yield* Effect.flip(
         policy.recordProviderInput(threadId, runId, turnId, 1, {
           ...evidence,
-          inputSha256: "b".repeat(64),
+          singleUserTextSha256: "c".repeat(64),
+          singleBranchSha256: sealed.singleBranchSha256,
         }),
       );
       yield* Effect.flip(policy.recordProviderInput(threadId, runId, turnId, 1, evidence));

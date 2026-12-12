@@ -85,6 +85,8 @@ import {
   PI_T3_SERVICE_TIER_COMMAND,
   T3_PI_INPUT_EVIDENCE_ENV,
   T3_PI_INPUT_EVIDENCE_STATUS,
+  T3_PI_INPUT_SEAL_STATUS,
+  T3_PI_REPLAY_DIGEST_ENV,
 } from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 import { parseCliVersionResult } from "@t3tools/provider-core/server/snapshotProbe";
@@ -511,6 +513,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
       const expertInstructions = input.runtimePolicy.standaloneExpertInstructions;
+      if (
+        input.runtimePolicy.isolatedReplayInputSha256 !== undefined &&
+        (input.initialNativeThreadId !== undefined || expertInstructions === undefined)
+      )
+        return yield* protocolError("Historical replay requires a new restricted Pi session.");
       if (expertInstructions !== undefined && mcpSession === undefined) {
         return yield* protocolError("The authenticated standalone Expert toolkit is unavailable.");
       }
@@ -593,6 +600,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             environment: {
               ...options.environment,
               T3CODE_THREAD_ID: input.threadId,
+              [T3_PI_REPLAY_DIGEST_ENV]: input.runtimePolicy.isolatedReplayInputSha256 ?? "",
               [T3_PI_INPUT_EVIDENCE_ENV]: input.runtimePolicy.recordProviderInputEvidence
                 ? "1"
                 : "0",
@@ -2329,14 +2337,21 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         // A native wake may wait for a turn owner; status belongs to the live session immediately.
         if (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {
-          if (recordString(event, "statusKey") === T3_PI_INPUT_EVIDENCE_STATUS) {
+          const statusKey = recordString(event, "statusKey");
+          if (statusKey === T3_PI_INPUT_EVIDENCE_STATUS || statusKey === T3_PI_INPUT_SEAL_STATUS) {
             const turn = threadState?.activeTurn;
             if (turn?.turnInput.recordProviderInput === undefined) return;
-            const ordinal = ++turn.inputEvidenceOrdinal;
+            const sealed = statusKey === T3_PI_INPUT_SEAL_STATUS;
+            const ordinal = sealed ? turn.inputEvidenceOrdinal : ++turn.inputEvidenceOrdinal;
+            if (sealed && ordinal !== 1) return;
             const json = recordString(event, "statusText");
             if (json === undefined || json.length > 560_000) return;
             const evidence = decodeInputEvidence(json);
-            if (Option.isNone(evidence)) return;
+            if (
+              Option.isNone(evidence) ||
+              sealed !== (evidence.value.singleUserTextSha256 !== undefined)
+            )
+              return;
             yield* turn.turnInput.recordProviderInput(
               turn.providerTurn.id,
               ordinal,
@@ -3513,7 +3528,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }),
         startTurn: Effect.fn("PiAdapter.startTurn")(
           function* (turnInput) {
-            if (turnInput.runtimePolicy.standaloneExpertInstructions !== expertInstructions) {
+            if (
+              turnInput.runtimePolicy.standaloneExpertInstructions !== expertInstructions ||
+              turnInput.runtimePolicy.isolatedReplayInputSha256 !==
+                input.runtimePolicy.isolatedReplayInputSha256
+            ) {
               return yield* protocolError(
                 "The Pi session does not match the standalone Expert policy.",
               );

@@ -312,16 +312,7 @@ export const layer = Layer.effect(
             category: "no-token-to-keep",
           });
         }
-        const token = yield* secrets.resolve(current.secret_ref).pipe(
-          Effect.mapError(
-            () =>
-              new LinxDependencyMissingError({
-                entity: "mcp secret",
-                id: current.secret_ref ?? "unknown",
-                category: "secret-store",
-              }),
-          ),
-        );
+        const token = yield* secrets.resolve(current.secret_ref);
         if (token === null) {
           return yield* new LinxDependencyMissingError({
             entity: "mcp secret",
@@ -401,7 +392,7 @@ export const layer = Layer.effect(
             AND revision.secret_ref IS NOT NULL
         `;
         if (saved === undefined) return yield* unavailable();
-        const kept = yield* secrets.resolve(saved.secret_ref).pipe(Effect.mapError(unavailable));
+        const kept = yield* secrets.resolve(saved.secret_ref);
         if (kept === null) return yield* unavailable();
         token = kept;
       }

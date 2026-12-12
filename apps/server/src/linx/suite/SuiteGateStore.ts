@@ -96,6 +96,15 @@ export class SuiteGateStore extends Context.Service<
     /** Targets are resolved from immutable, authorized server records by the caller. */
     readonly issue: (input: IssueInput) => Effect.Effect<SuiteGateReceipt, LinxFailure>;
     readonly revoke: (input: RevokeInput) => Effect.Effect<void, LinxFailure>;
+    /** Project the longest currently authorized prefix, never a publication grant. */
+    readonly reviewDraft: (
+      context: ResolvedSuiteContext,
+      target: SuiteGateTarget,
+      canReview: CanReview,
+    ) => Effect.Effect<
+      ReadonlyArray<{ gateId: string; reviewerMemberKey: string; receiptId: string | null }>,
+      LinxFailure
+    >;
     /** Run in the same Linx SQL transaction as the protected action's commit. */
     readonly assertApproved: (input: ApprovalInput) => Effect.Effect<void, LinxFailure>;
   }
@@ -433,6 +442,45 @@ export const layer = Layer.effect(
         .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
     });
 
-    return SuiteGateStore.of({ issue, revoke, assertApproved });
+    const reviewDraft = Effect.fn("SuiteGate.reviewDraft")(function* (
+      context: ResolvedSuiteContext,
+      target: SuiteGateTarget,
+      canReview: CanReview,
+    ) {
+      const gates = scopedGateRows(context, "publish", target.producerMemberKey);
+      const result = gates.map(({ gateId, reviewerMemberKey }) => ({
+        gateId,
+        reviewerMemberKey,
+        receiptId: null as string | null,
+      }));
+      if (gates.length === 0) return result;
+      const candidates = yield* sql<ReceiptRow>`
+        SELECT * FROM suite_gate_receipts WHERE suite_context_id = ${context.suiteContextId}
+        AND suite_snapshot_id = ${context.suiteSnapshotId} AND action = 'publish'
+        AND target_json = ${canonicalTargetSet([target])} AND revoked_at IS NULL
+        ORDER BY position DESC, issued_at DESC, receipt_id`.pipe(Effect.mapError(() => storage));
+      const byId = new Map(candidates.map((row) => [row.receipt_id, row]));
+      for (const tail of candidates) {
+        if (tail.position < 0 || tail.position >= gates.length) continue;
+        const chain = [tail];
+        while (chain.length <= tail.position) {
+          const parent = byId.get(chain[0]?.previous_receipt_id ?? "");
+          if (!parent || parent.position !== tail.position - chain.length) break;
+          chain.unshift(parent);
+        }
+        if (chain.length !== tail.position + 1) continue;
+        if (
+          yield* Effect.isSuccess(
+            checkChain(context, gates.slice(0, chain.length), [target], chain, canReview),
+          )
+        ) {
+          for (const [i, row] of chain.entries()) result[i]!.receiptId = row.receipt_id;
+          break;
+        }
+      }
+      return result;
+    });
+
+    return SuiteGateStore.of({ issue, revoke, assertApproved, reviewDraft });
   }),
 );

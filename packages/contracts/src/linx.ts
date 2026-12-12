@@ -910,6 +910,45 @@ export const LinxSuiteDecisionTarget = Schema.Struct({
 });
 export type LinxSuiteDecisionTarget = typeof LinxSuiteDecisionTarget.Type;
 
+export const LinxDraftReviewInput = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  threadId: ThreadId,
+  draftId: Schema.optionalKey(LinxExpertV2Identifier),
+  decision: Schema.optionalKey(LinxSuiteDecisionTarget),
+});
+export type LinxDraftReviewInput = typeof LinxDraftReviewInput.Type;
+
+export const LinxDraftReview = Schema.Struct({
+  contextRevision: LinxExpertV2Revision,
+  canPublish: Schema.Boolean,
+  canConfirm: Schema.Boolean,
+  confirmationId: Schema.NullOr(LinxExpertV2Identifier),
+  drafts: Schema.Array(
+    Schema.Struct({
+      draftId: LinxExpertV2Identifier,
+      title: Schema.String,
+      publishedVersion: Schema.NullOr(LinxExpertV2Revision),
+    }),
+  ),
+  selected: Schema.NullOr(
+    Schema.Struct({
+      draftId: LinxExpertV2Identifier,
+      title: Schema.String,
+      producerMemberKey: LinxExpertV2Identifier,
+      content: Schema.String,
+      kind: Schema.Literals(["inline", "worktree"]),
+      gates: Schema.Array(
+        Schema.Struct({
+          gateId: LinxExpertV2Identifier,
+          reviewerMemberKey: LinxExpertV2Identifier,
+          receiptId: Schema.NullOr(LinxExpertV2Identifier),
+        }),
+      ),
+    }),
+  ),
+});
+export type LinxDraftReview = typeof LinxDraftReview.Type;
+
 export const LinxConfirmSuiteDecisionInput = Schema.Struct({
   suiteContextId: LinxExpertV2Identifier,
   draftId: LinxExpertV2Identifier,
@@ -1124,6 +1163,16 @@ export const LinxThreadBinding = Schema.Struct({
   revision: NonNegativeInt,
   projectId: ProjectId,
   contentHash: Sha256Hex,
+  frozenSkills: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        packageId: TrimmedNonEmptyString,
+        name: TrimmedNonEmptyString,
+        description: Schema.optionalKey(Schema.String),
+        category: Schema.optionalKey(LinxSkillCategory),
+      }),
+    ),
+  ),
   expertTitle: Schema.optionalKey(TrimmedNonEmptyString),
   expertIcon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
   suite: Schema.optionalKey(
@@ -1139,7 +1188,12 @@ export const LinxThreadBinding = Schema.Struct({
       memberKey: Schema.optionalKey(LinxExpertV2Identifier),
       lockedProviderInstanceId: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
       entryKind: Schema.optionalKey(
-        Schema.Literals(["coordinator-root", "direct-member-root", "delegated-child"]),
+        Schema.Literals([
+          "coordinator-root",
+          "direct-member-root",
+          "delegated-child",
+          "isolated-replay",
+        ]),
       ),
     }),
   ),
@@ -1155,6 +1209,7 @@ export type LinxAuditRunInput = typeof LinxAuditRunInput.Type;
 
 export const LinxRunAudit = Schema.Struct({
   ...LinxAuditRunInput.fields,
+  replayOf: Schema.optionalKey(LinxAuditRunInput),
   runStatus: Schema.String,
   conclusion: Schema.Literals(["reconstructible", "partial", "integrity_failure"]),
   snapshotId: Schema.String,
@@ -1193,10 +1248,15 @@ export const LinxRunAudit = Schema.Struct({
 });
 export type LinxRunAudit = typeof LinxRunAudit.Type;
 
-export const LinxReplayRunResult = Schema.Struct({
-  status: Schema.Literal("not_available"),
-  audit: LinxRunAudit,
-});
+export const LinxReplayRunResult = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("not_available"), audit: LinxRunAudit }),
+  Schema.Struct({
+    status: Schema.Literal("started"),
+    audit: LinxRunAudit,
+    replayThreadId: ThreadId,
+    replayRunId: RunId,
+  }),
+]);
 export type LinxReplayRunResult = typeof LinxReplayRunResult.Type;
 
 export const LinxFailureCode = Schema.Literals([

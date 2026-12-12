@@ -153,7 +153,11 @@ vi.mock(import("../../state/linx"), async (original) => ({
 vi.mock(import("../../state/server"), async (original) => {
   const [actual, { Atom }] = await Promise.all([original(), import("effect/reactivity")]);
   const config = (linxStudioV2: boolean) =>
-    Atom.make({ environment: { capabilities: { linxStudioV2, linxSuiteExecution: false } } });
+    Atom.make({
+      environment: {
+        capabilities: { linxStudioV2, linxSuiteStudio: true, linxSuiteExecution: false },
+      },
+    });
   const legacy = config(false);
   const current = config(true);
   return {
@@ -565,6 +569,9 @@ describe("AI Studio domain", () => {
     await using screen = await render(<RouterProvider router={router} />, { router: false });
 
     await userEvent.click(screen.getByRole("button", { name: "New suite", exact: true }).first());
+    await expect
+      .element(screen.getByRole("button", { name: "Team suites" }))
+      .not.toBeInTheDocument();
     const sandbox = screen.getByRole("combobox", { name: "Sandbox" });
     const approval = screen.getByRole("combobox", { name: "Approval" });
     await userEvent.click(sandbox);

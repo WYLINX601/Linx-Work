@@ -108,6 +108,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesListV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesGetProjectRegistry]: AuthAccessWriteScope,
   [WS_METHODS.linxSuitesSetProjectRegistry]: AuthAccessWriteScope,
+  [WS_METHODS.linxSuitesReviewDraft]: AuthFilesystemReadScope,
   [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthFilesystemReadScope,
   [WS_METHODS.linxSuitesGetProjectIndex]: AuthFilesystemReadScope,
   [WS_METHODS.linxSuitesPublishArtifact]: AuthFilesystemWriteScope,
@@ -364,7 +365,10 @@ const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
-  if (method === WS_METHODS.linxSuitesConfirmDecisionOwner) {
+  if (
+    method === WS_METHODS.linxSuitesConfirmDecisionOwner ||
+    method === WS_METHODS.linxSuitesReviewDraft
+  ) {
     return [AuthOrchestrationOperateScope, AuthFilesystemReadScope];
   }
   if (method === WS_METHODS.linxSuitesPublishArtifact) {

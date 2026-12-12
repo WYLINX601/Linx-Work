@@ -49,3 +49,24 @@ it.effect("fails closed if the native credential store is unavailable", () =>
     ),
   ),
 );
+
+it.effect("handles Linux keyring arrays, missing records and invalid bytes", () => {
+  let bytes: number[] | null = Array.from(new TextEncoder().encode("\uFEFF隔离"));
+  return Effect.gen(function* () {
+    const store = yield* SecretStore;
+    const reference = yield* store.put("\uFEFF隔离");
+    assert.equal(yield* store.resolve(reference), "\uFEFF隔离");
+    bytes = [256];
+    assert.equal((yield* Effect.flip(store.resolve(reference))).category, "system-keyring");
+    bytes = null;
+    assert.isNull(yield* store.resolve(reference));
+  }).pipe(
+    Effect.provide(
+      systemKeyringLayer(() => ({
+        setSecret: async () => {},
+        getSecret: async () => bytes,
+        deleteCredential: async () => false,
+      })),
+    ),
+  );
+});

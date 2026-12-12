@@ -89,6 +89,8 @@ import {
   LinxConfirmSuiteDecisionInput,
   LinxSuiteDecisionConfirmation,
   LinxPublishSuiteArtifactInput,
+  LinxDraftReviewInput,
+  LinxDraftReview,
   LinxSuiteArtifact,
   LinxSuiteProjectIndex,
   LinxOpenSuiteMemberResult,
@@ -858,6 +860,7 @@ export const WS_METHODS = {
   linxSuitesGetContextState: "linx.suites.getSuiteContextState",
   linxSuitesWorkspaceCatalog: "linx.suites.workspaceCatalog",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
+  linxSuitesReviewDraft: "linx.suites.reviewDraft",
   linxSuitesConfirmDecisionOwner: "linx.suites.confirmDecisionOwner",
   linxSuitesGetProjectIndex: "linx.suites.getProjectIndex",
   linxSuitesPublishArtifact: "linx.suites.publishArtifact",
@@ -2818,6 +2821,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
     success: LinxSuiteWorkspaceCatalog,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesReviewDraft, {
+    payload: LinxDraftReviewInput,
+    success: LinxDraftReview,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesConfirmDecisionOwner, {
     payload: LinxConfirmSuiteDecisionInput,
     success: LinxSuiteDecisionConfirmation,
@@ -2844,7 +2852,7 @@ export const LinxWsRpcGroup = RpcGroup.make(
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxThreadsGetBinding, {
-    payload: { threadId: ThreadId },
+    payload: { threadId: ThreadId, includeFrozenSkills: Schema.optionalKey(Schema.Boolean) },
     success: Schema.NullOr(LinxThreadBinding),
     error: LinxFailure,
   }),
@@ -2854,7 +2862,10 @@ export const LinxWsRpcGroup = RpcGroup.make(
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxThreadsReplayRun, {
-    payload: LinxAuditRunInput,
+    payload: Schema.Struct({
+      ...LinxAuditRunInput.fields,
+      clientRequestId: Schema.optional(TrimmedNonEmptyString),
+    }),
     success: LinxReplayRunResult,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),

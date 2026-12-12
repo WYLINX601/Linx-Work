@@ -797,6 +797,8 @@ const make = Effect.gen(function* () {
         // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
         // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
         const recordedBaseResolves =
+          // Suite provisioning pins the first HEAD and can recover it after HEAD becomes unborn.
+          restrictedSuite ||
           !projectIsRepository ||
           fetchedBase ||
           startRef.startsWith(":") ||
@@ -808,13 +810,6 @@ const make = Effect.gen(function* () {
             })
             .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
         if (!recordedBaseResolves) {
-          if (restrictedSuite) {
-            return yield* mapError(
-              input,
-              "provision-worktree",
-              threadId,
-            )("A Suite worktree requires a local project HEAD commit.");
-          }
           const remoteName =
             remote?.remoteName ??
             (yield* git

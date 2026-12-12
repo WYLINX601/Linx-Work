@@ -366,6 +366,7 @@ import {
   hasPendingOrConflict as hasPendingFileSaveWork,
 } from "./files/fileSaveSessions";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
+import { SuiteDraftReview } from "./chat/SuiteDraftReview";
 import { LinxRolePicker } from "./chat/LinxRolePicker";
 import { readIdentityTitle } from "./linx/linxIdentityName";
 import { LinxThreadBindingBadge } from "./chat/LinxThreadBindingBadge";
@@ -1116,7 +1117,8 @@ export default function ChatView(props: ChatViewProps) {
         ? polledContext
         : closeReceipt;
   const suiteReadOnly =
-    suiteThread && (suiteContextQuery.error !== null || suiteContext?.status !== "open");
+    suiteEntryKind === "isolated-replay" ||
+    (suiteThread && (suiteContextQuery.error !== null || suiteContext?.status !== "open"));
 
   const linxSpeaker: LinxTimelineSpeaker | null =
     linxBinding === null
@@ -3950,7 +3952,21 @@ export default function ChatView(props: ChatViewProps) {
                     }
                   >
                     {suiteContextId !== undefined ? (
-                      <SuiteThreadLifecycle state={suiteContext} />
+                      <SuiteThreadLifecycle
+                        state={suiteContext}
+                        replay={suiteEntryKind === "isolated-replay"}
+                      />
+                    ) : null}
+                    {suiteContextId !== undefined &&
+                    activeThreadId !== null &&
+                    !suiteReadOnly &&
+                    serverConfig?.environment.capabilities.linxSuiteDraftReview === true ? (
+                      <SuiteDraftReview
+                        key={activeThreadKey}
+                        environmentId={environmentId}
+                        threadId={activeThreadId}
+                        suiteContextId={suiteContextId}
+                      />
                     ) : null}
                     {suiteReadOnly ? null : <ChildThreadApprovals threadRef={activeThreadRef} />}
                     <div className="relative">
@@ -3989,6 +4005,11 @@ export default function ChatView(props: ChatViewProps) {
                                 canOperateThread={canOperateThread && !suiteReadOnly}
                                 reportedModelSelection={reportedModelSelection}
                                 suiteModelLock={suiteModelLock}
+                                useFrozenSkills={
+                                  suiteThread ||
+                                  linxBinding !== null ||
+                                  activeThreadId?.startsWith("linx:standalone-expert:") === true
+                                }
                                 multipleModelSelections={multipleModelSelections}
                                 supportsMultipleModels={
                                   serverConfig?.environment.capabilities

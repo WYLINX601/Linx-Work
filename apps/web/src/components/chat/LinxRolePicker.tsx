@@ -22,7 +22,7 @@ import {
   UsersRoundIcon,
   XIcon,
 } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode, type RefObject } from "react";
 
 import {
   composerDraftHasUserContent,
@@ -46,6 +46,13 @@ import { ComposerControl } from "./ComposerControl";
 import { composerFloatingLayerProps } from "./composerEventScope";
 import { pendingDraftWork } from "./pendingDraftWork";
 import { countPreparingComposerImages } from "./preparingComposerImages";
+
+export interface RoleShortcut {
+  readonly prompt: string;
+  readonly before: string;
+}
+
+export const RoleShortcutContext = createContext<RefObject<RoleShortcut | null> | null>(null);
 
 type RoleView = "root" | "experts" | "suites" | "teams" | "seats";
 type SuiteWorkspaceChoice =
@@ -76,6 +83,8 @@ export function LinxRolePicker({
   const router = useRouter();
   const threadLocation = useContextualThreadLocation();
   const [open, setOpen] = useState(false);
+  const shortcutRequest = useContext(RoleShortcutContext);
+  const shortcut = useRef<RoleShortcut | null>(null);
   const [view, setView] = useState<RoleView>("root");
   const [query, setQuery] = useState("");
   const [workspaceChoice, setWorkspaceChoice] = useState<SuiteWorkspaceChoice | null>(null);
@@ -126,6 +135,17 @@ export function LinxRolePicker({
     setSeatOpenError(null);
   };
 
+  const withoutShortcut = (text: string) => {
+    const request = shortcut.current;
+    return request?.prompt === text ? request.before : text;
+  };
+  const consumeShortcut = () => {
+    const store = useComposerDraftStore.getState();
+    const text = store.getComposerDraft(draftTarget)?.prompt;
+    if (text && shortcut.current?.prompt === text)
+      store.setPrompt(draftTarget, withoutShortcut(text));
+  };
+
   const selectExpert = (expert: LinxExpertSummary) => {
     // Reselecting the frozen identity keeps its launch attempt, so a lost response can be
     // retried under the same client request id.
@@ -133,6 +153,7 @@ export function LinxRolePicker({
       close();
       return;
     }
+    consumeShortcut();
     const { personaPreview: _preview, ...stored } = expert;
     const store = useComposerDraftStore.getState();
     store.setLinxLaunch(draftTarget, { environmentId, expert: stored, attempt: null });
@@ -149,6 +170,7 @@ export function LinxRolePicker({
       return;
     }
     const store = useComposerDraftStore.getState();
+    consumeShortcut();
     store.setLinxSuiteLaunch(draftTarget, { environmentId, suite, attempt: null });
     store.setLinxLaunch(draftTarget, null);
     close();
@@ -273,7 +295,8 @@ export function LinxRolePicker({
         (!latestSource || !composerDraftHasUserContent({ ...latestSource, prompt: "" })) &&
         !composerDraftHasUserContent(latestStore.getComposerDraft(threadRef))
       ) {
-        if (latestSource?.prompt) latestStore.setPrompt(threadRef, latestSource.prompt);
+        const transferred = withoutShortcut(latestSource?.prompt ?? "");
+        if (transferred) latestStore.setPrompt(threadRef, transferred);
         latestStore.clearDraftThread(draftTarget);
       }
       close();
@@ -388,8 +411,10 @@ export function LinxRolePicker({
       open={open}
       onOpenChange={(next) => {
         if (opening.current) return;
-        if (next) setOpen(true);
-        else close();
+        if (next) {
+          shortcut.current = shortcutRequest?.current ?? null;
+          setOpen(true);
+        } else close();
       }}
     >
       {trigger}

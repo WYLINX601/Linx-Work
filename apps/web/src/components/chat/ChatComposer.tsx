@@ -1,3 +1,6 @@
+import { RoleShortcutContext, type RoleShortcut } from "./LinxRolePicker";
+import { linxFrozenSkills } from "../../state/linxSuite";
+import { useEnvironmentQuery } from "../../state/query";
 import { copySnapshot } from "./copySnapshot";
 import { VoiceInputSetup } from "./VoiceInputSetup";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
@@ -378,6 +381,7 @@ export interface ChatComposerProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   rolePicker?: React.ReactNode;
+  useFrozenSkills?: boolean;
   canOperateThread: boolean;
   attachmentUploadsCapabilityKnown: boolean;
   supportsAttachmentUploads: boolean;
@@ -1089,12 +1093,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         (multipleModelSelections === null ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
-  const selectedProviderSkills = selectedProviderStatus
-    ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
-    : NO_PROVIDER_SKILLS;
-  const selectedProviderSlashCommands = selectedProviderStatus
-    ? resolveProviderSlashCommandsForCwd(selectedProviderStatus, gitCwd)
-    : NO_PROVIDER_SLASH_COMMANDS;
+  const scopedSkills = props.useFrozenSkills || startingLinxThread;
+  const frozen = useEnvironmentQuery(
+    props.useFrozenSkills && activeThreadId !== null && prompt.includes("$")
+      ? linxFrozenSkills({
+          environmentId,
+          input: { threadId: activeThreadId, includeFrozenSkills: true },
+        })
+      : null,
+  );
+  const selectedProviderSkills = scopedSkills
+    ? (frozen.isSuccess ? (frozen.data?.frozenSkills ?? []) : []).map((skill) => ({
+        name: skill.name,
+        path: skill.packageId,
+        enabled: true,
+        description: [skill.category, skill.description].filter(Boolean).join(" · "),
+      }))
+    : selectedProviderStatus
+      ? resolveProviderSkillsForCwd(selectedProviderStatus, gitCwd)
+      : NO_PROVIDER_SKILLS;
+  const selectedProviderSlashCommands =
+    !scopedSkills && selectedProviderStatus
+      ? resolveProviderSlashCommandsForCwd(selectedProviderStatus, gitCwd)
+      : NO_PROVIDER_SLASH_COMMANDS;
   const { refresh: refreshWorkspaceSnapshotOnTyping, scanning: workspaceSkillsScanning } =
     useProviderWorkspaceSnapshotRefresh({
       environmentId,
@@ -1145,7 +1166,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
   );
   const composerTrigger =
-    startingLinxThread && detectedComposerTrigger?.kind === "path" ? null : detectedComposerTrigger;
+    scopedSkills && detectedComposerTrigger?.kind === "path" ? null : detectedComposerTrigger;
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
@@ -1182,6 +1203,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerEditorRef = useRef<ComposerPromptEditorHandle>(null);
   const pasteAsTextShortcutUntilRef = useRef(0);
   const composerFormRef = useRef<HTMLFormElement>(null);
+  const composing = useRef(false);
+  const roleShortcut = useRef<RoleShortcut | null>(null);
+  const rolePicker = props.rolePicker ? (
+    <RoleShortcutContext value={roleShortcut}>{props.rolePicker}</RoleShortcutContext>
+  ) : null;
   const composerAttachInputRef = useRef<HTMLInputElement>(null);
   const composerSurfaceRef = useRef<HTMLDivElement>(null);
   const providerInputRejectedRef = useRef(false);
@@ -1775,10 +1801,37 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     textChanged: boolean,
     fromHistory = false,
   ) => {
-    refreshWorkspaceSnapshotOnTyping();
-    const trigger = cursorAdjacentToMention
-      ? null
-      : detectComposerTrigger(nextPrompt, expandedCursor);
+    if (!scopedSkills) refreshWorkspaceSnapshotOnTyping();
+    let openedRolePicker = false;
+    if (
+      props.rolePicker &&
+      !startingLinxThread &&
+      !fromHistory &&
+      textChanged &&
+      !activePendingUserInput &&
+      !composing.current &&
+      expandedCursor > 0 &&
+      (nextPrompt[expandedCursor - 1] === "@" || nextPrompt[expandedCursor - 1] === "/") &&
+      (expandedCursor === 1 || /\s/u.test(nextPrompt[expandedCursor - 2] ?? "")) &&
+      nextPrompt.slice(0, expandedCursor - 1) + nextPrompt.slice(expandedCursor) ===
+        promptRef.current
+    ) {
+      const picker = Array.from(
+        composerFormRef.current?.querySelectorAll<HTMLButtonElement>(
+          "button[data-chat-role-picker]",
+        ) ?? [],
+      ).find((button) => !button.closest("[inert]") && button.checkVisibility());
+      if (picker) {
+        roleShortcut.current = { prompt: nextPrompt, before: promptRef.current };
+        picker.click();
+        roleShortcut.current = null;
+        openedRolePicker = true;
+      }
+    }
+    const trigger =
+      composing.current || cursorAdjacentToMention || openedRolePicker
+        ? null
+        : detectComposerTrigger(nextPrompt, expandedCursor);
     const updateTrigger = textChanged ? setComposerTrigger : followComposerCaret;
     if (activePendingProgress?.activeQuestion && pendingUserInputs.length > 0) {
       if (activePendingProgress.activeQuestion.allowCustomAnswer === false) return;
@@ -2134,7 +2187,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return {
       snapshot,
       trigger:
-        isLiteralPendingAnswer || (startingLinxThread && trigger?.kind === "path")
+        isLiteralPendingAnswer || (scopedSkills && trigger?.kind === "path")
           ? null
           : resolveComposerTrigger(trigger),
     };
@@ -3733,6 +3786,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   return (
     <form
       ref={composerFormRef}
+      onCompositionStartCapture={() => {
+        composing.current = true;
+        setComposerTrigger(null);
+      }}
+      onCompositionEndCapture={() => {
+        composing.current = false;
+      }}
       onSubmit={submitComposerStable}
       onKeyDown={(event) => {
         if (
@@ -4162,7 +4222,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <div className="me-2">{composerAttachButton}</div>
                 ) : null}
                 {props.rolePicker && !dictationTakesFooter ? (
-                  <div className="me-1 flex shrink-0 items-center">{props.rolePicker}</div>
+                  <div className="me-1 flex shrink-0 items-center">{rolePicker}</div>
                 ) : null}
                 <div
                   data-chat-composer-actions="right"
@@ -4286,7 +4346,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       !restingControlsVisible && "invisible",
                     )}
                   >
-                    {props.rolePicker}
+                    {rolePicker}
                     {composerControls}
                   </div>
                 </div>

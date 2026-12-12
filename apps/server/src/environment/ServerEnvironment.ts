@@ -227,6 +227,7 @@ export const make = Effect.gen(function* () {
       linxSuiteExecution,
       linxStudioV2: true,
       linxSuiteStudio: true,
+      linxSuiteDraftReview: linxSuiteExecution,
       attachmentUploads: true,
       accessTokenRenewal: true,
       questionAttachments: true,

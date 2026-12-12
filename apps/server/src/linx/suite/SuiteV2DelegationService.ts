@@ -377,7 +377,9 @@ export const layer = Layer.effect(
       const caller = yield* policy
         .activeCaller(scope.thread.threadId, scope.thread.providerInstanceId)
         .pipe(Effect.mapError(() => missing));
-      if (caller.role !== "coordinator-root") return yield* Effect.fail(missing);
+      if (caller.role !== "coordinator-root" || caller.frontstageGeneration === undefined)
+        return yield* Effect.fail(missing);
+      const generation = caller.frontstageGeneration;
       const { context, actor } = caller;
       const { configuration } = context.snapshot;
       const dedicatedWorktree =
@@ -481,6 +483,16 @@ export const layer = Layer.effect(
                 existing.model_json !== canonicalExpertV2Json(model))
             )
               return { existing };
+            // Archive can begin after the initial caller check. Serialize the seat check
+            // with both its drain marker and the quota reservation.
+            const [parentSlot] = yield* sql`
+              SELECT 1 FROM suite_frontstage_slots
+              WHERE thread_id = ${caller.thread.id} AND suite_context_id = ${context.suiteContextId}
+                AND environment_id = ${context.environmentId} AND actor = ${actor.actor}
+                AND member_key = ${caller.memberKey} AND generation = ${generation} AND released_at IS NULL
+                AND closing_command_id IS NULL AND restoring_command_id IS NULL
+            `;
+            if (parentSlot === undefined) return yield* Effect.fail(missing);
             const live = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
             yield* suites
               .assertActiveSeat(context.snapshot.suiteId, seat)

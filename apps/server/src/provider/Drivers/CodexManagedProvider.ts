@@ -302,6 +302,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     snapshot,
     orchestrationAdapter,
     textGeneration,
+    managedExpertProfile: true,
     auth: runtime.auth.controller,
     snapshotForCwd: (cwd: string) =>
       enabled

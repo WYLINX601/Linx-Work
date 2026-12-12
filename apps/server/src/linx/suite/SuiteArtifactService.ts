@@ -5,6 +5,8 @@ import {
   AuthOrchestrationOperateScope,
   type LinxConfirmSuiteDecisionInput,
   type LinxFailure,
+  type LinxDraftReviewInput,
+  type LinxDraftReview,
   type LinxPublishSuiteArtifactInput,
   type LinxSuiteArtifact,
   type LinxSuiteDecisionConfirmation,
@@ -48,6 +50,10 @@ export const draftGateTarget = (draft: SuiteDraft): SuiteGateTarget => ({
 export class SuiteArtifactService extends Context.Service<
   SuiteArtifactService,
   {
+    readonly reviewDraft: (
+      input: LinxDraftReviewInput,
+      actor: SuiteContextActor | undefined,
+    ) => Effect.Effect<LinxDraftReview, LinxFailure>;
     readonly listProjectIndex: (
       projectId: ProjectId,
       actor: SuiteContextActor | undefined,
@@ -128,6 +134,85 @@ export const layer = Layer.effect(
         Effect.flatMap((reader) => contexts.canReview(context, reader)),
         Effect.orElseSucceed(() => false),
       );
+
+    const reviewDraft = Effect.fn("SuiteArtifact.reviewDraft")(function* (
+      input: LinxDraftReviewInput,
+      actor: SuiteContextActor | undefined,
+    ) {
+      if (actor?.canReadProjectFiles !== true) return yield* Effect.fail(unavailable);
+      const context = yield* contexts.authorizeOpenMember(input.suiteContextId, actor);
+      const canPublish = yield* contexts.canPublish(context, actor);
+      const canConfirm =
+        input.decision !== undefined &&
+        (yield* contexts.isDecisionOwner(context, actor, input.decision));
+      // Discovery is private to the producer and thread. Owners and publishers can open a shared ID.
+      const rows = yield* sql<{ draftId: string; title: string; publishedVersion: number | null }>`
+        SELECT draft_id AS draftId, title, (
+          SELECT max(v.version) FROM suite_artifact_versions v WHERE v.draft_id = suite_drafts.draft_id
+          AND v.publisher_actor = ${actor.actor} AND v.suite_context_id = suite_drafts.suite_context_id
+        ) AS publishedVersion FROM suite_drafts
+        WHERE environment_id = ${actor.environmentId} AND project_id = ${context.projectId}
+        AND suite_context_id = ${context.suiteContextId} AND suite_snapshot_id = ${context.suiteSnapshotId}
+        AND producer_thread_id = ${input.threadId} AND producer_actor = ${actor.actor}
+        ORDER BY created_at DESC, rowid DESC LIMIT 50`.pipe(Effect.mapError(() => storage));
+      const base = {
+        contextRevision: context.contextRevision,
+        canPublish,
+        canConfirm,
+        drafts: rows,
+      };
+      if (input.draftId === undefined) return { ...base, selected: null, confirmationId: null };
+      const draft = yield* drafts.read(input.draftId, {
+        context,
+        actor,
+        access: canPublish
+          ? { kind: "publish", canWriteProjectFiles: true }
+          : canConfirm
+            ? { kind: "decision-owner", allowed: true }
+            : { kind: "producer", threadId: input.threadId },
+      });
+      const gateList = yield* gates.reviewDraft(context, draftGateTarget(draft), (reviewer) =>
+        canReview(context, reviewer),
+      );
+      let confirmationId: string | null = null;
+      if (
+        input.decision !== undefined &&
+        (canConfirm ||
+          (canPublish &&
+            (yield* contexts.canReadDecisionDocument(context, actor, input.decision.documentPath))))
+      ) {
+        const confirmations = yield* sql<ConfirmationRow>`
+          SELECT * FROM suite_decision_confirmations WHERE suite_context_id = ${context.suiteContextId}
+          AND draft_id = ${draft.draftId} AND sha256 = ${draft.sha256} AND document_path = ${input.decision.documentPath}
+          AND fact_scope = ${input.decision.factScope} ORDER BY created_at DESC`.pipe(
+          Effect.mapError(() => storage),
+        );
+        for (const row of confirmations) {
+          if (
+            yield* contexts.isDecisionOwner(
+              context,
+              yield* activeReader(context.environmentId, row.actor),
+              input.decision,
+            )
+          ) {
+            confirmationId = row.confirmation_id;
+            break;
+          }
+        }
+      }
+      return {
+        ...base,
+        confirmationId,
+        selected: {
+          draftId: draft.draftId,
+          title: draft.title,
+          producerMemberKey: draft.producerMemberKey,
+          kind: draft.kind,
+          content: draft.content,
+          gates: gateList,
+        },
+      };
+    });
 
     const confirmDecision = Effect.fn("SuiteArtifact.confirmDecision")(function* (
       input: LinxConfirmSuiteDecisionInput,
@@ -379,6 +464,12 @@ export const layer = Layer.effect(
       return { entries };
     });
 
-    return SuiteArtifactService.of({ listProjectIndex, canReview, confirmDecision, publish });
+    return SuiteArtifactService.of({
+      reviewDraft,
+      listProjectIndex,
+      canReview,
+      confirmDecision,
+      publish,
+    });
   }),
 );

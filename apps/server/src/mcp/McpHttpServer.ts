@@ -65,7 +65,11 @@ import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
 import { expertNativeToolCapability } from "../linx/expert/ExpertNativeTools.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import { SuiteExecutionPolicy, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
-import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import {
+  isSuiteIsolatedReplay,
+  SuiteV2ExecutionPolicy,
+  suiteV2ThreadRole,
+} from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -1720,7 +1724,13 @@ const layerSuiteToolPolicy = Layer.merge(
         }
         if (
           method === "tools/call" &&
-          (!(yield* suiteToolAllowed(target, true)) || !(yield* expertToolAllowed(target, payload)))
+          (isSuiteIsolatedReplay(
+            Option.getOrUndefined(
+              yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+            )?.thread?.threadId ?? "",
+          ) ||
+            !(yield* suiteToolAllowed(target, true)) ||
+            !(yield* expertToolAllowed(target, payload)))
         ) {
           return yield* new McpSchema.Forbidden({
             message: "This tool is not available to the bound Linx thread.",

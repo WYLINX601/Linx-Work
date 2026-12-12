@@ -194,6 +194,20 @@ it.effect(
       const receiptIds = [second.receiptId, first.receiptId];
       yield* gates.assertApproved({ ...publishApproval, receiptIds });
 
+      const chain = yield* gates.reviewDraft(context, productDraft, canReview);
+      assert.deepEqual(
+        chain.map((gate) => gate.receiptId),
+        [first.receiptId, second.receiptId],
+      );
+      const revised = yield* gates.reviewDraft(
+        context,
+        { ...productDraft, version: "6" },
+        canReview,
+      );
+      assert.deepEqual(
+        revised.map((gate) => gate.receiptId),
+        [null, null],
+      );
       const rejectedTargets = [
         [{ ...productDraft, version: "6" }],
         [{ ...productDraft, sha256: "4".repeat(64) }],
@@ -288,6 +302,11 @@ it.effect(
       yield* gates.revoke(revokeInput);
       yield* gates.revoke(revokeInput);
       assert.equal((yield* Effect.flip(gates.assertApproved(approval))).code, "dependency_missing");
+      const revoked = yield* gates.reviewDraft(context, productDraft, canReview);
+      assert.deepEqual(
+        revoked.map((gate) => gate.receiptId),
+        [null, null],
+      );
       const retryRevoked = yield* gates.issue(firstIssue);
       assert.equal(retryRevoked.receiptId, first.receiptId);
       assert.isNotNull(retryRevoked.revokedAt);

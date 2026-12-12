@@ -1,4 +1,9 @@
 import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
   ModelSelection,
   type LinxAuditRunInput,
   type LinxFailure,
@@ -13,12 +18,20 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
+import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
+import { suiteReplayTextHash, verifySuiteReplayBranch } from "../suite/SuiteReplayInput.ts";
+import { SuiteV2LaunchAuthority } from "../suite/SuiteV2LaunchAuthority.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SuiteContextService, type SuiteContextActor } from "../suite/SuiteContextService.ts";
 import { SuiteMemberService } from "../suite/SuiteMemberService.ts";
-import { suiteV2ThreadRole } from "../suite/SuiteV2ExecutionPolicy.ts";
+import {
+  isSuiteIsolatedReplay,
+  suiteV2MemberPrefix,
+  suiteV2ThreadRole,
+} from "../suite/SuiteV2ExecutionPolicy.ts";
 import { isStandaloneExpertThread } from "./StandaloneExpertPolicy.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
 
@@ -26,6 +39,7 @@ const unavailable: LinxFailure = {
   code: "not_found",
   message: "This historical run is unavailable.",
 };
+const encodeReplayKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 
 export class LinxRunAuditService extends Context.Service<
@@ -36,7 +50,7 @@ export class LinxRunAuditService extends Context.Service<
       actor: SuiteContextActor | undefined,
     ) => Effect.Effect<LinxRunAudit, LinxFailure>;
     readonly replay: (
-      input: LinxAuditRunInput,
+      input: LinxAuditRunInput & { readonly clientRequestId?: string | undefined },
       actor: SuiteContextActor | undefined,
     ) => Effect.Effect<LinxReplayRunResult, LinxFailure>;
   }
@@ -52,8 +66,10 @@ export const layer = Layer.effect(
     const bindings = yield* ThreadBindingRepository;
     const experts = yield* ExpertSnapshotService;
     const contexts = yield* SuiteContextService;
+    const launches = yield* ThreadLaunchService;
+    const threads = yield* ThreadManagementService;
 
-    const audit = Effect.fn("LinxRunAudit.audit")(function* (
+    const inspect = Effect.fn("LinxRunAudit.audit")(function* (
       { threadId, runId }: LinxAuditRunInput,
       actor: SuiteContextActor | undefined,
     ) {
@@ -167,10 +183,15 @@ export const layer = Layer.effect(
               provider_turn_id: string;
               invocations: number;
               last_ordinal: number;
+              native_session_id: string;
+              cutoff_entry_id: string | null;
+              ancestor_entry_ids_json: string;
+              single_branch_sha256: string | null;
+              single_user_text_sha256: string | null;
               conflicted: number;
             }>`
             SELECT provider_turn_id, COUNT(*) AS invocations, MAX(invocation_ordinal) AS last_ordinal,
-              MAX(conflicted) AS conflicted
+              MAX(native_session_id) AS native_session_id, MAX(cutoff_entry_id) AS cutoff_entry_id, MAX(ancestor_entry_ids_json) AS ancestor_entry_ids_json, MAX(single_branch_sha256) AS single_branch_sha256, MAX(conflicted) AS conflicted, MAX(single_user_text_sha256) AS single_user_text_sha256
             FROM suite_provider_input_evidence
             WHERE environment_id = ${actor.environmentId} AND run_id = ${runId}
             GROUP BY provider_turn_id
@@ -178,7 +199,65 @@ export const layer = Layer.effect(
       const matchedEvidence = evidence.filter(({ provider_turn_id }) =>
         nativeTurnIds.has(provider_turn_id),
       );
-      const inputConflict = matchedEvidence.some(({ conflicted }) => conflicted === 1);
+      const turnRef = nativeTurns[0]?.nativeThreadRef;
+      const sourcePath =
+        turnRef?.driver === "pi" && turnRef.strength === "strong" ? turnRef.nativeId : null;
+      const row = matchedEvidence[0];
+      const verification =
+        sourcePath !== null &&
+        row?.single_branch_sha256 != null &&
+        row.cutoff_entry_id !== null &&
+        matchedEvidence.length === 1 &&
+        row.invocations === 1
+          ? yield* verifySuiteReplayBranch(sourcePath, row)
+          : "missing";
+      const inputConflict =
+        verification === "conflict" ||
+        matchedEvidence.length !== evidence.length ||
+        matchedEvidence.some(({ conflicted }) => conflicted === 1);
+      const replaySource = isSuiteIsolatedReplay(threadId)
+        ? (yield* sql<{ source_thread_id: string; source_run_id: string }>`
+        SELECT source_thread_id, source_run_id FROM suite_isolated_replays
+        WHERE environment_id = ${actor.environmentId} AND actor = ${actor.actor} AND thread_id = ${threadId}
+      `.pipe(Effect.mapError(() => unavailable)))[0]
+        : undefined;
+      const seal = matchedEvidence[0]?.single_user_text_sha256;
+      const textMatches =
+        message !== undefined && seal != null && suiteReplayTextHash(message.text) === seal;
+      const replayable =
+        verification === "verified" &&
+        suite?.entryKind === "direct-member-root" &&
+        !isSuiteIsolatedReplay(threadId) &&
+        context?.snapshot.configuration.policy.sandbox === "read-only" &&
+        thread.worktreePath === null &&
+        run.ordinal === 1 &&
+        run.status === "completed" &&
+        continuationOfRunId === null &&
+        message?.role === "user" &&
+        message.context === undefined &&
+        message.attachments.length === 0 &&
+        !message.notification &&
+        !message.senderThreadId &&
+        !message.linkedSender &&
+        !message.workflowScript &&
+        !message.delegatedCompletion &&
+        !message.scheduledTaskId &&
+        !references.withheld &&
+        references.references.length === 0 &&
+        receipt?.provider_version === "1.5.2" &&
+        snapshot?.schemaVersion === 2 &&
+        nativeTurns.length === 1 &&
+        turns.length === 1 &&
+        turns[0]?.status === "completed" &&
+        turns[0]?.instanceId === modelSelection?.instanceId &&
+        turns[0]?.model === modelSelection?.model &&
+        attemptIds.length === 1 &&
+        matchedEvidence.length === 1 &&
+        matchedEvidence[0]?.invocations === 1 &&
+        matchedEvidence[0]?.last_ordinal === 1 &&
+        textMatches &&
+        !identityConflict &&
+        !inputConflict;
       const integrityFailure = identityConflict || inputConflict || snapshot?.schemaVersion !== 2;
       const gaps = [
         ...(!identityConflict && receipt === undefined ? ["run_receipt_missing"] : []),
@@ -186,6 +265,9 @@ export const layer = Layer.effect(
           ? ["frozen_identity_unverified"]
           : []),
         ...(inputConflict ? ["provider_input_receipt_conflict"] : []),
+        ...(row?.single_branch_sha256 && verification === "missing"
+          ? ["native_branch_unavailable"]
+          : []),
         ...(matchedEvidence.some((row) => row.invocations !== row.last_ordinal)
           ? ["provider_input_receipts_gap"]
           : []),
@@ -198,50 +280,168 @@ export const layer = Layer.effect(
         references.references.some((ref) => ref.verification === "unavailable")
           ? ["reference_evidence_unavailable"]
           : []),
-        "ordered_provider_input_unavailable",
+        ...(replayable ? [] : ["ordered_provider_input_unavailable"]),
       ];
       return {
-        threadId,
-        runId,
-        runStatus: run.status,
-        conclusion: integrityFailure ? "integrity_failure" : "partial",
-        snapshotId: binding.snapshotId,
-        assemblyHash: snapshot?.schemaVersion === 2 ? snapshot.assemblyHash : null,
-        suiteContextId: context?.suiteContextId ?? null,
-        suiteSnapshotId: context?.suiteSnapshotId ?? null,
-        memberKey: suite?.memberKey ?? null,
-        sandbox:
-          context?.snapshot.configuration.policy.sandbox ?? (suite === null ? "read-only" : null),
-        providerVersion: identityConflict ? null : (receipt?.provider_version ?? null),
-        modelSelection: identityConflict ? null : modelSelection,
-        continuationOfRunId,
-        turns: integrityFailure ? [] : turns,
-        items:
-          integrityFailure || references.withheld
-            ? []
-            : turnItems
-                .filter((item) => item.runId === runId)
-                .map(({ type, status }) => ({ type, status })),
-        references: integrityFailure ? [] : references.references,
-        ...(!integrityFailure && matchedEvidence.length > 0
-          ? {
-              providerInputEvidence: {
-                invocations: matchedEvidence.reduce((total, row) => total + row.invocations, 0),
-                turns: matchedEvidence.length,
-              },
-            }
-          : {}),
-        gaps,
-      } satisfies LinxRunAudit;
+        sourcePath,
+        audit: {
+          threadId,
+          runId,
+          runStatus: run.status,
+          conclusion: integrityFailure
+            ? "integrity_failure"
+            : replayable
+              ? "reconstructible"
+              : "partial",
+          snapshotId: binding.snapshotId,
+          assemblyHash: snapshot?.schemaVersion === 2 ? snapshot.assemblyHash : null,
+          suiteContextId: context?.suiteContextId ?? null,
+          suiteSnapshotId: context?.suiteSnapshotId ?? null,
+          memberKey: suite?.memberKey ?? null,
+          sandbox:
+            context?.snapshot.configuration.policy.sandbox ?? (suite === null ? "read-only" : null),
+          providerVersion: identityConflict ? null : (receipt?.provider_version ?? null),
+          modelSelection: identityConflict ? null : modelSelection,
+          continuationOfRunId,
+          ...(replaySource === undefined
+            ? {}
+            : {
+                replayOf: {
+                  threadId: ThreadId.make(replaySource.source_thread_id),
+                  runId: RunId.make(replaySource.source_run_id),
+                },
+              }),
+          turns: integrityFailure ? [] : turns,
+          items:
+            integrityFailure || references.withheld
+              ? []
+              : turnItems
+                  .filter((item) => item.runId === runId)
+                  .map(({ type, status }) => ({ type, status })),
+          references: integrityFailure ? [] : references.references,
+          ...(!integrityFailure && matchedEvidence.length > 0
+            ? {
+                providerInputEvidence: {
+                  invocations: matchedEvidence.reduce((total, row) => total + row.invocations, 0),
+                  turns: matchedEvidence.length,
+                },
+              }
+            : {}),
+          gaps,
+        } satisfies LinxRunAudit,
+      };
     });
 
+    const audit = (input: LinxAuditRunInput, actor: SuiteContextActor | undefined) =>
+      inspect(input, actor).pipe(Effect.map((result) => result.audit));
     const replay = Effect.fn("LinxRunAudit.replay")(function* (
-      input: LinxAuditRunInput,
+      input: LinxAuditRunInput & { readonly clientRequestId?: string | undefined },
       actor: SuiteContextActor | undefined,
     ) {
+      const { audit: source, sourcePath } = yield* inspect(input, actor);
+      const denied = { status: "not_available", audit: source } as const;
+      if (
+        sourcePath === null ||
+        source.conclusion !== "reconstructible" ||
+        source.modelSelection === null ||
+        actor === undefined ||
+        source.suiteContextId === null ||
+        source.memberKey === null
+      )
+        return denied;
+      const message = yield* native
+        .getRunMessage(input.threadId, input.runId)
+        .pipe(Effect.mapError(() => unavailable));
+      const binding = yield* bindings
+        .getBinding(input.threadId)
+        .pipe(Effect.mapError(() => unavailable));
+      if (message === undefined || binding === null) return denied;
+      const textSha = suiteReplayTextHash(message.text);
+      const commandKey = yield* encodeReplayKey([
+        actor.environmentId,
+        actor.actor,
+        input.threadId,
+        input.runId,
+        input.clientRequestId ?? "",
+      ]).pipe(Effect.mapError(() => unavailable));
+      const key = suiteReplayTextHash(commandKey);
+      const threadId = ThreadId.make(suiteV2MemberPrefix + "replay:" + key);
+      const reserved = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<{ input_sha256: string }>`
+          INSERT INTO suite_isolated_replays
+            (thread_id, environment_id, source_thread_id, source_run_id, suite_context_id, member_key, actor, model_json, provider_version, input_sha256, user_text_sha256, source_session_path)
+          SELECT ${threadId}, r.environment_id, r.thread_id, r.run_id, ${source.suiteContextId}, ${source.memberKey}, ${actor.actor},
+            r.model_selection_json, r.provider_version, e.input_sha256, e.single_user_text_sha256, ${sourcePath}
+          FROM suite_v2_run_receipts AS r JOIN suite_provider_input_evidence AS e
+            ON e.environment_id = r.environment_id AND e.run_id = r.run_id
+          WHERE r.environment_id = ${actor.environmentId} AND r.thread_id = ${input.threadId} AND r.run_id = ${input.runId}
+            AND e.provider_turn_id = ${source.turns[0]?.turnId ?? ""} AND e.single_user_text_sha256 = ${textSha}
+            AND e.invocation_ordinal = 1 AND e.conflicted = 0 AND e.cutoff_entry_id IS NOT NULL
+          ON CONFLICT(thread_id) DO UPDATE SET thread_id = excluded.thread_id
+            WHERE source_run_id = excluded.source_run_id AND actor = excluded.actor AND input_sha256 = excluded.input_sha256
+          RETURNING input_sha256
+        `;
+            if (rows.length !== 1) return false;
+            yield* sql`
+          INSERT INTO thread_expert_bindings
+            (t3_thread_id, snapshot_id, t3_project_id, parent_thread_id, suite_snapshot_id, suite_context_id, member_key, created_at)
+          VALUES (${threadId}, ${binding.snapshotId}, ${binding.projectId}, NULL, ${source.suiteSnapshotId}, ${source.suiteContextId}, ${source.memberKey}, CURRENT_TIMESTAMP)
+          ON CONFLICT(t3_thread_id) DO NOTHING
+        `;
+            return true;
+          }),
+        )
+        .pipe(Effect.mapError(() => unavailable));
+      if (!reserved) return denied;
+      const commandId = CommandId.make(threadId + ":create");
+      yield* launches
+        .launch({
+          threadId,
+          commandId,
+          projectId: ProjectId.make(binding.projectId),
+          title: "Historical replay",
+          titleRenamed: true,
+          modelSelection: source.modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          workspaceStrategy: { type: "root" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(
+          Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId }),
+          Effect.mapError(() => unavailable),
+        );
+      const first = CommandId.make(threadId + ":first");
+      const messageId = MessageId.make(first);
+      yield* threads
+        .dispatch({
+          type: "message.dispatch",
+          threadId,
+          commandId: first,
+          messageId,
+          text: message.text,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "start_immediately" },
+        })
+        .pipe(
+          Effect.provideService(SuiteV2LaunchAuthority, { threadId, commandId: first }),
+          Effect.mapError(() => unavailable),
+        );
+      const { runs } = yield* native
+        .getThreadRecords(threadId, ["runs"])
+        .pipe(Effect.mapError(() => unavailable));
+      const result = runs.find((run) => run.ordinal === 1 && run.userMessageId === messageId);
+      if (result === undefined || runs.length !== 1) return yield* Effect.fail(unavailable);
       return {
-        status: "not_available",
-        audit: yield* audit(input, actor),
+        status: "started",
+        replayThreadId: threadId,
+        replayRunId: result.id,
+        audit: source,
       } satisfies LinxReplayRunResult;
     });
     return LinxRunAuditService.of({ audit, replay });

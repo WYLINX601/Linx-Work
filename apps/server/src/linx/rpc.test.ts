@@ -1,5 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -15,6 +17,7 @@ import {
   type LinxSuiteV2Summary,
   type LinxSuiteWorkspaceCatalog,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -32,6 +35,7 @@ import {
 } from "./expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService, layer as expertSnapshots } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
+import { LinxSecretStoreError } from "./persistence/Errors.ts";
 import * as LinxResourceStore from "./persistence/LinxResourceStore.ts";
 import * as LinxSqlite from "./persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "./persistence/Migrations.ts";
@@ -479,6 +483,34 @@ it.effect.each([false, true])(
           assert.deepEqual(yield* operator[WS_METHODS.linxSuitesOpenContext](open), opened);
           assert.deepEqual(yield* operator[WS_METHODS.linxSuitesOpenMember](member), openedMember);
         } else {
+          const writer = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+            Effect.provide(
+              RpcAuthorization.layer([
+                AuthOrchestrationOperateScope,
+                AuthFilesystemReadScope,
+                AuthFilesystemWriteScope,
+              ]),
+            ),
+          );
+          const draft = { ...payload, draftId: "fixture-draft", clientRequestId: "off-request" };
+          const confirmation = yield* Effect.flip(
+            writer[WS_METHODS.linxSuitesConfirmDecisionOwner]({
+              ...draft,
+              target: { documentPath: "decision.md", factScope: "scope" },
+            }),
+          );
+          assert.propertyVal(confirmation, "code", "unsupported");
+          const publication = yield* Effect.flip(
+            writer[WS_METHODS.linxSuitesPublishArtifact]({
+              ...draft,
+              refId: "fixture-ref",
+              expectedContextRevision: 1,
+              gateReceiptIds: [],
+              readers: null,
+              target: { kind: "artifact" },
+            }),
+          );
+          assert.propertyVal(publication, "code", "unsupported");
           const disabled = yield* Effect.flip(operator[WS_METHODS.linxSuitesCloseContext](payload));
           assert.propertyVal(disabled, "code", "unsupported");
           const replayDisabled = yield* Effect.flip(operator[WS_METHODS.linxThreadsReplayRun](run));
@@ -508,6 +540,56 @@ it.effect.each([false, true])(
             ),
           ),
         ),
+      );
+    }),
+);
+
+it.effect.each([
+  ["linux", "Linux Secret Service"],
+  ["win32", "Windows Credential Manager"],
+  ["darwin", "macOS Keychain"],
+] as const)(
+  "identifies the %s server credential store without disclosing backend details",
+  ([platform, label]) =>
+    Effect.gen(function* () {
+      const unavailable = Effect.fail(
+        new LinxSecretStoreError({ operation: "resolve", category: "private-backend-details" }),
+      );
+      const services = Layer.mergeAll(
+        Layer.mock(ExpertDefinitionService)({}),
+        Layer.mock(ExpertSnapshotService)({}),
+        Layer.mock(ThreadBindingRepository)({}),
+        Layer.mock(LinxResourceStore.LinxResourceStore)({}),
+        Layer.mock(SkillPackageService.SkillPackageService)({}),
+        Layer.mock(SuiteService)({}),
+        Layer.mock(SuiteLaunchService)({}),
+        Layer.mock(McpConnectionService)({ test: () => unavailable, save: () => unavailable }),
+        Layer.mock(LinxLaunchService)({}),
+        Layer.mock(WorkspaceAssetImport)({}),
+      );
+      yield* Effect.gen(function* () {
+        const client = yield* RpcTest.makeClient(LinxWsRpcGroup);
+        const input = {
+          endpoint: "https://example.org/mcp",
+          authMode: "keep",
+          connectionId: "test",
+        } as const;
+        for (const error of [
+          yield* Effect.flip(client[WS_METHODS.linxConnectionsTest](input)),
+          yield* Effect.flip(client[WS_METHODS.linxConnectionsSave]({ ...input, name: "test" })),
+        ]) {
+          assert.propertyVal(error, "code", "unsupported");
+          assert.include(error.message, label);
+          assert.notInclude(error.message, "private-backend-details");
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            LinxRpc.layer.pipe(Layer.provide(services)),
+            RpcAuthorization.layer([AuthProvidersManageScope]),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, platform),
       );
     }),
 );
