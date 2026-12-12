@@ -420,6 +420,18 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     return {
       instanceId,
       driverKind: DRIVER_KIND,
+      ...(environment?.some(
+        (entry) =>
+          entry.name === "ANTHROPIC_API_KEY" &&
+          entry.sensitive &&
+          entry.value === processEnv.ANTHROPIC_API_KEY &&
+          Boolean(entry.value),
+      ) &&
+      !processEnv.ANTHROPIC_BASE_URL &&
+      !config.launchArgs.trim() &&
+      path.isAbsolute(effectiveConfig.binaryPath)
+        ? { managedExpertProfile: true as const }
+        : {}),
       continuationIdentity: {
         ...fallbackContinuationIdentity,
         continuationKey: continuationGroupKey,

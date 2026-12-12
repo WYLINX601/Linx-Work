@@ -48,10 +48,6 @@ export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStand
             : "The selected Expert engine is unavailable for this role.",
       });
     }
-    if (instance.driverKind === "claudeAgent")
-      return yield* new StandaloneExpertRefused({
-        message: "incompatible: Claude Code Expert isolation has not been verified.",
-      });
     const provider = yield* instance.snapshot.getSnapshot;
     if (
       !provider.enabled ||
@@ -70,6 +66,19 @@ export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStand
     const { version } = provider;
     const platform = yield* HostProcess.Platform;
     const architecture = yield* HostProcess.Architecture;
+    if (instance.driverKind === "claudeAgent") {
+      if (
+        instance.managedExpertProfile &&
+        platform === "darwin" &&
+        architecture === "arm64" &&
+        version === "2.1.335"
+      )
+        return { instance, provider };
+      return yield* new StandaloneExpertRefused({
+        message:
+          "incompatible: Claude Code requires a verified macOS arm64 CLI 2.1.335, absolute executable, private instance API key and no launch overrides.",
+      });
+    }
     if (instance.driverKind === "codex") {
       if (
         instance.managedExpertProfile &&

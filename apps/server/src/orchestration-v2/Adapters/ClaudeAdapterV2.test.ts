@@ -26641,3 +26641,21 @@ describe("ClaudeAdapterV2 query message stream", () => {
     }),
   );
 });
+
+it("keeps T3 approvals active for frozen Claude Expert tool calls", () => {
+  const policy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(
+    ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      cwd: "/project",
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+      standaloneExpertInstructions: "frozen",
+    }),
+  );
+  assert.deepEqual(policy, {
+    permissionMode: "default",
+    tools: [],
+    installPermissionCallback: true,
+  });
+});
