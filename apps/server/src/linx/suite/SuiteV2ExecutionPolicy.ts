@@ -172,6 +172,7 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       threadId: ThreadId,
       runId: RunId,
       model: ModelSelection,
+      nativeProvider: { readonly driver: string; readonly providerInstanceId: string },
     ) => PolicyEffect<void>;
     readonly recordProviderInput: (
       threadId: ThreadId,
@@ -546,7 +547,7 @@ export const layer = Layer.effect(
     const standaloneEngine = Effect.fn("linx.expert.standaloneEngine")(function* (
       threadId: ThreadId,
       model: ModelSelection,
-      lock: boolean,
+      lock: false | string,
     ) {
       const thread = yield* getThread(threadId);
       const binding = yield* bindings
@@ -574,6 +575,7 @@ export const layer = Layer.effect(
         if (!active || active.driver !== driver || active.providerInstanceId !== model.instanceId)
           return yield* modelUnavailable();
       }
+      if (lock !== false && lock !== driver) return yield* modelUnavailable();
       if (lock)
         yield* sql`INSERT INTO standalone_expert_engines (thread_id, instance_id, driver_kind)
         VALUES (${threadId}, ${model.instanceId}, ${driver}) ON CONFLICT (thread_id) DO NOTHING`.pipe(
@@ -670,14 +672,17 @@ export const layer = Layer.effect(
       threadId: ThreadId,
       runId: RunId,
       model: ModelSelection,
+      nativeProvider: { readonly driver: string; readonly providerInstanceId: string },
     ) {
+      if (nativeProvider.providerInstanceId !== model.instanceId) return yield* modelUnavailable();
       if (isStandaloneExpertThread(threadId)) {
-        yield* standaloneEngine(threadId, model, true);
+        yield* standaloneEngine(threadId, model, nativeProvider.driver);
         return;
       }
       const driver = yield* validateSelection(threadId, model);
       const instance = yield* providers.getInstance(model.instanceId);
-      if (instance?.driverKind !== driver) return yield* modelUnavailable();
+      if (instance?.driverKind !== driver || nativeProvider.driver !== driver)
+        return yield* modelUnavailable();
       const { version } = yield* instance.snapshot.getSnapshot;
       if (version === null) return yield* modelUnavailable();
       const modelJson = yield* Effect.try({

@@ -1224,6 +1224,7 @@ export const LinxRunAudit = Schema.Struct({
   turns: Schema.Array(
     Schema.Struct({
       turnId: Schema.String,
+      driver: Schema.optionalKey(Schema.String),
       instanceId: Schema.String,
       model: Schema.String,
       status: Schema.String,

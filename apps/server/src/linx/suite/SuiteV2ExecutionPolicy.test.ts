@@ -105,7 +105,10 @@ it.effect(
           for (const attempt of [
             policy.resolve(makeThread(id), model, base),
             policy.validateSelection(id, model),
-            policy.lockProvider(id, RunId.make("suite-run"), model),
+            policy.lockProvider(id, RunId.make("suite-run"), model, {
+              driver: "pi",
+              providerInstanceId: model.instanceId,
+            }),
             policy.validateCaller(id, model.instanceId),
             policy.readReference(id, model.instanceId, "$project"),
             policy.authorizeActor(id, { actor: "synthetic", environmentId }),

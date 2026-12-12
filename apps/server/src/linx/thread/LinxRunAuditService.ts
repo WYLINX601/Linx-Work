@@ -117,28 +117,31 @@ export const layer = Layer.effect(
           ? yield* sql<{
               thread_id: string;
               model_selection_json: string;
+              driver_kind: string | null;
               provider_version: null;
               continuation_of_run_id: string | null;
             }>`
             SELECT assembly.t3_thread_id AS thread_id, identity.model_selection_json,
-              NULL AS provider_version, assembly.continuation_of_run_id
+              engine.driver_kind, NULL AS provider_version, assembly.continuation_of_run_id
             FROM expert_run_identities AS identity
             JOIN run_skill_assemblies AS assembly ON assembly.t3_run_id = identity.run_id
+            LEFT JOIN standalone_expert_engines AS engine ON engine.thread_id=assembly.t3_thread_id
             WHERE identity.environment_id = ${actor.environmentId} AND identity.run_id = ${runId}
           `.pipe(Effect.mapError(() => unavailable))
           : yield* sql<{
               thread_id: string;
               model_selection_json: string;
+              driver_kind: string | null;
               provider_version: string;
               continuation_of_run_id: string | null;
             }>`
-            SELECT thread_id, model_selection_json, provider_version, continuation_of_run_id
+            SELECT thread_id, model_selection_json, driver_kind, provider_version, continuation_of_run_id
             FROM suite_v2_run_receipts WHERE environment_id = ${actor.environmentId} AND run_id = ${runId}
           `.pipe(Effect.mapError(() => unavailable));
       const continuationOfRunId = run.restartContinuationOfRunId ?? null;
       const modelSelection =
         receipt === undefined ? null : Option.getOrNull(decodeModel(receipt.model_selection_json));
-      const identityConflict =
+      const receiptConflict =
         receipt !== undefined &&
         (receipt.thread_id !== threadId ||
           modelSelection === null ||
@@ -161,15 +164,32 @@ export const layer = Layer.effect(
           : (yield* native
               .getThreadRecords(threadId, ["providerTurns"], { providerTurnAttemptIds: attemptIds })
               .pipe(Effect.mapError(() => unavailable))).providerTurns;
-      const instances = new Map(
-        providerThreads.map((provider) => [provider.id, provider.providerInstanceId]),
-      );
+      const instances = new Map(providerThreads.map((provider) => [provider.id, provider]));
       const turns = nativeTurns.flatMap((turn) => {
-        const instanceId = instances.get(turn.providerThreadId);
-        return instanceId === undefined || turn.model === undefined
+        const provider = instances.get(turn.providerThreadId);
+        return provider === undefined || turn.model === undefined
           ? []
-          : [{ turnId: turn.id, instanceId, model: turn.model, status: turn.status }];
+          : [
+              {
+                turnId: turn.id,
+                instanceId: provider.providerInstanceId,
+                driver: provider.driver,
+                model: turn.model,
+                status: turn.status,
+              },
+            ];
       });
+      const identityConflict =
+        receiptConflict ||
+        nativeTurns.some((turn) => {
+          const provider = instances.get(turn.providerThreadId);
+          return (
+            provider !== undefined &&
+            ((receipt?.driver_kind != null && provider.driver !== receipt.driver_kind) ||
+              (modelSelection !== null &&
+                provider.providerInstanceId !== modelSelection.instanceId))
+          );
+        });
       const references =
         context === null || memberKey === undefined || identityConflict
           ? { references: [], withheld: false }
@@ -244,7 +264,9 @@ export const layer = Layer.effect(
         !message.scheduledTaskId &&
         !references.withheld &&
         references.references.length === 0 &&
-        receipt?.provider_version === "1.5.2" &&
+        receipt?.driver_kind === "pi" &&
+        turns[0]?.driver === "pi" &&
+        receipt.provider_version === "1.5.2" &&
         snapshot?.schemaVersion === 2 &&
         nativeTurns.length === 1 &&
         turns.length === 1 &&
@@ -260,6 +282,9 @@ export const layer = Layer.effect(
         !inputConflict;
       const integrityFailure = identityConflict || inputConflict || snapshot?.schemaVersion !== 2;
       const gaps = [
+        ...(modelSelection !== null && turns.some((turn) => turn.model !== modelSelection.model)
+          ? ["actual_model_mismatch"]
+          : []),
         ...(!identityConflict && receipt === undefined ? ["run_receipt_missing"] : []),
         ...(identityConflict || snapshot?.schemaVersion !== 2
           ? ["frozen_identity_unverified"]

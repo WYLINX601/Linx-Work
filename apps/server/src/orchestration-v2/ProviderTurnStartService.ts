@@ -972,7 +972,7 @@ export const layer: Layer.Layer<
         const lock = Option.isNone(suiteV2Policy)
           ? undefined
           : yield* suiteV2Policy.value
-              .lockProvider(projection.thread.id, run.id, run.modelSelection)
+              .lockProvider(projection.thread.id, run.id, run.modelSelection, providerThread)
               .pipe(Effect.result);
         if (lock === undefined || lock._tag === "Failure") {
           const message = lock?.failure.message ?? "Suite v2 execution policy is unavailable.";
@@ -1087,6 +1087,21 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
+      if (
+        (isStandaloneExpertThread(projection.thread.id) ||
+          suiteV2ThreadRole(projection.thread.id) !== undefined) &&
+        (session.driver !== providerThread.driver ||
+          session.instanceId !== run.modelSelection.instanceId ||
+          session.providerSession.driver !== providerThread.driver ||
+          session.providerSession.providerInstanceId !== run.modelSelection.instanceId)
+      ) {
+        yield* settleStartFailure({
+          signal: "suite-execution-refused",
+          title: "Expert session identity mismatch",
+          error: new Error("The active provider session does not match the frozen Expert engine."),
+        });
+        return;
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
         load: Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapter.ProviderAdapterV2Error>,
