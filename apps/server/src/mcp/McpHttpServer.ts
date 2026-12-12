@@ -1,3 +1,4 @@
+import { suiteContextTools, suiteV2ReferenceTools } from "../linx/expert/ExpertToolkit.ts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -1586,23 +1587,6 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-const suiteContextTools = {
-  linx_expert_context: true,
-  linx_skill_search: true,
-  linx_skill_read: true,
-  linx_reference_read: true,
-  linx_mcp_list_tools: true,
-  linx_mcp_call: true,
-};
-const suiteV2ReferenceTools = {
-  linx_list_context_refs: true,
-  linx_read_context_ref: true,
-  linx_stage_draft: true,
-  linx_write_worktree_file: true,
-  linx_read_draft: true,
-  linx_issue_gate_receipt: true,
-  linx_revoke_gate_receipt: true,
-};
 const suiteV2HandoffTools = {
   linx_list_handoff_drafts: true,
   linx_record_handoff: true,

@@ -1,3 +1,6 @@
+import { suiteV2ThreadRole } from "../../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { suiteContextTools, suiteV2ReferenceTools } from "../../linx/expert/ExpertToolkit.ts";
+import { expertNativeToolCapability } from "../../linx/expert/ExpertNativeTools.ts";
 import {
   expertCodexArgs,
   isolationFailure,
@@ -2419,6 +2422,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             !session.endpoint
           )
             return yield* isolationFailure();
+          yield* expert.verify;
           const { config } = yield* client
             .request("config/read", { cwd: expert.cwd, includeLayers: false })
             .pipe(withAppServerDeadline("config/read"));
@@ -6641,6 +6645,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerRequest("mcpServer/elicitation/request", (payload) =>
           Effect.gen(function* () {
+            if (expert && payload.serverName !== "t3-code") return { action: "cancel" } as const;
             const acceptance = toMcpElicitationResponse(payload, "accept");
             if (acceptance.action !== "accept") {
               yield* Effect.logWarning("Cancelled an unsupported MCP elicitation.", {
@@ -6665,7 +6670,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               } satisfies CodexSchema.McpServerElicitationRequestResponse;
             }
 
-            if (context.input.runtimePolicy.runtimeMode === "full-access") {
+            if (!expert && context.input.runtimePolicy.runtimeMode === "full-access") {
               return acceptance;
             }
 
@@ -8148,7 +8153,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 status.data.length !== 1 ||
                 server?.name !== "t3-code" ||
                 !Object.hasOwn(server.tools, "linx_expert_context") ||
-                !Object.hasOwn(server.tools, "linx_skill_read")
+                !Object.hasOwn(server.tools, "linx_skill_read") ||
+                Object.keys(server.tools).some(
+                  (name) =>
+                    !Object.hasOwn(suiteContextTools, name) &&
+                    !(
+                      suiteV2ThreadRole(input.threadId) !== undefined &&
+                      Object.hasOwn(suiteV2ReferenceTools, name)
+                    ) &&
+                    expertNativeToolCapability(name) === undefined,
+                )
               ) {
                 return yield* isolationFailure();
               }
@@ -8196,7 +8210,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     workspace: undefined,
                     runtimeMode: "approval-required",
                     sandboxPolicy: { type: "readOnly", networkAccess: false },
-                    approvalPolicy: "never",
+                    // Keep filesystem and permission escalation disabled. T3 owns MCP decisions.
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
                   }
                 : turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,

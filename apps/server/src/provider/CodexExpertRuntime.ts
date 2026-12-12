@@ -1,3 +1,4 @@
+import * as Option from "effect/Option";
 import type { CodexEffectiveRuntime } from "./CodexManagedRuntime.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
@@ -58,13 +59,21 @@ export const prepareExpertCodex = Effect.fn("CodexExpertRuntime.prepare")(functi
   const root = stateDir + "/linx-codex/" + key;
   const cwd = root + "/workspace";
   const homePath = root + "/profile";
-  for (const dir of [stateDir + "/linx-codex", root, cwd, homePath]) {
+  const directories = [stateDir + "/linx-codex", root, cwd, homePath];
+  const identities = new Map<string, bigint>();
+  for (const dir of directories) {
     yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 });
     const stat = yield* fs.lstat(dir);
-    if (stat.type !== "Directory" || (stat.mode & 0o077) !== 0) return yield* isolationFailure();
+    if (stat.type !== "Directory" || (stat.mode & 0o077) !== 0 || Option.isNone(stat.ino))
+      return yield* isolationFailure();
+    identities.set(dir, stat.ino.value);
   }
   // Read names instead of following links. Broken links are also foreign profile state.
   const forbidden = new Set([
+    "hooks.json",
+    "instructions.md",
+    "rules",
+    "hooks",
     "config.toml",
     "auth.json",
     "agents.md",
@@ -74,11 +83,24 @@ export const prepareExpertCodex = Effect.fn("CodexExpertRuntime.prepare")(functi
     ".codex",
     ".agents",
   ]);
-  for (const dir of [root, cwd, homePath]) {
-    const names = yield* fs.readDirectory(dir);
-    if (names.some((name) => forbidden.has(name.toLowerCase()))) return yield* isolationFailure();
-  }
+  const verify = Effect.gen(function* () {
+    for (const dir of directories) {
+      const stat = yield* fs.lstat(dir);
+      if (
+        stat.type !== "Directory" ||
+        (stat.mode & 0o077) !== 0 ||
+        Option.getOrUndefined(stat.ino) !== identities.get(dir)
+      )
+        return yield* isolationFailure();
+    }
+    for (const dir of [root, cwd, homePath]) {
+      const names = yield* fs.readDirectory(dir);
+      if (names.some((name) => forbidden.has(name.toLowerCase()))) return yield* isolationFailure();
+    }
+  }).pipe(Effect.mapError(isolationFailure));
+  yield* verify;
   return {
+    verify,
     cwd,
     settings: { ...runtime.config, homePath },
     environment: { PATH: runtime.environment.PATH, HOME: root, CODEX_HOME: homePath },

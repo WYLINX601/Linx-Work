@@ -36,7 +36,8 @@ it.effect(
     Effect.gen(function* () {
       const { prepare } = yield* fixture;
       const first = yield* prepare();
-      assert.deepEqual(yield* prepare(), first);
+      assert.equal((yield* prepare()).cwd, first.cwd);
+      yield* first.verify;
       assert.deepEqual(Object.keys(first.environment).sort(), ["CODEX_HOME", "HOME", "PATH"]);
       assert.notEqual(first.settings.homePath, "/shared");
       assert.equal(first.settings.homePath, first.environment.CODEX_HOME);
@@ -64,5 +65,17 @@ it.effect("rejects external profiles, local overrides, and foreign links on resu
     const other = yield* prepare("other");
     yield* fs.symlink(dir + "/missing", other.cwd + "/.agents");
     assert.equal((yield* Effect.flip(prepare("other")))._tag, "SuiteExecutionRefused");
+  }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
+it.effect("rejects hooks and instruction overrides introduced between managed turns", () =>
+  Effect.gen(function* () {
+    const { prepare, fs } = yield* fixture;
+    for (const name of ["hooks.json", "instructions.md", "rules", "hooks"]) {
+      const first = yield* prepare(name);
+      yield* fs.writeFileString(first.settings.homePath + "/" + name, "foreign");
+      assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteExecutionRefused");
+      assert.equal((yield* Effect.flip(prepare(name)))._tag, "SuiteExecutionRefused");
+    }
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
