@@ -1,3 +1,4 @@
+import { assertStandaloneExpertProvider } from "../linx/thread/ExpertEngine.ts";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -540,7 +541,9 @@ export const layer = Layer.effect(
         ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
       );
     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
-      bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
+      bootProviders.map(({ linxExpertReady: _ignored, ...provider }) =>
+        classifyCompatibility(provider, initialManifest),
+      ),
     );
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
@@ -608,7 +611,30 @@ export const layer = Layer.effect(
       const manifest = yield* manifestService.current;
       const nextProvidersWithUpdateState = yield* Effect.forEach(
         nextProviders,
-        applyProviderUpdateState,
+        (provider) =>
+          Effect.gen(function* () {
+            const updated = yield* applyProviderUpdateState(provider);
+            const model = updated.models.find((m) => m.slug !== "default");
+            const { linxExpertReady: _stale, ...clean } = updated;
+            if (
+              !model ||
+              !updated.enabled ||
+              !updated.installed ||
+              updated.auth.status !== "authenticated" ||
+              updated.modelsRetained ||
+              updated.availability === "unavailable"
+            )
+              return clean;
+            const live = yield* assertStandaloneExpertProvider(instanceRegistry, {
+              instanceId: updated.instanceId,
+              model: model.slug,
+            }).pipe(Effect.option);
+            return Option.isSome(live) &&
+              live.value.provider.driver === updated.driver &&
+              live.value.provider.version === updated.version
+              ? { ...clean, linxExpertReady: true }
+              : clean;
+          }),
         {
           concurrency: "unbounded",
         },
@@ -633,9 +659,19 @@ export const layer = Layer.effect(
           }
 
           const providers = orderProviderSnapshots(
-            [...mergedProviders.values()].map((provider) =>
-              classifyCompatibility(provider, manifest),
-            ),
+            [...mergedProviders.values()].map((provider) => {
+              const classified = classifyCompatibility(provider, manifest);
+              if (
+                classified.modelsRetained ||
+                classified.availability === "unavailable" ||
+                classified.status === "error" ||
+                classified.status === "disabled"
+              ) {
+                const { linxExpertReady: _stale, ...clean } = classified;
+                return clean;
+              }
+              return classified;
+            }),
           );
           const providersToPersist = providers.filter((provider) =>
             updatedKeys.has(snapshotInstanceKey(provider)),

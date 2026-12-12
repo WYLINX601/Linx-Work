@@ -205,6 +205,7 @@ export function SuiteRunAudit({
               <div key={turn.turnId} className="contents">
                 <dt>{gt("Executed model")}</dt>
                 <dd className="break-all">
+                  {turn.driver ? turn.driver + " · " : ""}
                   {turn.model} · {turn.instanceId}
                 </dd>
               </div>

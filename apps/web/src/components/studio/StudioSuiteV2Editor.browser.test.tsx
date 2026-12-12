@@ -1,6 +1,8 @@
 import {
   EnvironmentId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  type ServerProvider,
   type LinxExpertDefinitionSummary,
   type LinxSuiteV2Revision,
 } from "@t3tools/contracts";
@@ -13,6 +15,12 @@ import { StudioSuiteV2Editor } from "./StudioSuiteV2Editor";
 
 const fixture = vi.hoisted(() => ({
   command: vi.fn(),
+  providers: new Map<EnvironmentId, ReadonlyArray<ServerProvider>>(),
+}));
+
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  useEnvironmentProviders: () => fixture.providers,
 }));
 
 vi.mock(import("../../state/use-atom-command"), async (original) => ({
@@ -194,4 +202,65 @@ it("keeps published configurations readable without exposing writes", async () =
     .element(screen.getByRole("button", { name: "Archive suite" }))
     .not.toBeInTheDocument();
   expect(fixture.command).not.toHaveBeenCalled();
+});
+
+it("restricts only the coordinator to Pi and clears an unavailable preset without fallback", async () => {
+  const provider = (driver: string, ready = true): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(driver + "-instance"),
+    driver: ProviderDriverKind.make(driver),
+    enabled: true,
+    installed: true,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: now,
+    version: "fixture",
+    skills: [],
+    slashCommands: [],
+    linxExpertReady: ready,
+    models: ["default", "fixture"].map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+  });
+  fixture.providers.set(environmentId, [
+    provider("pi"),
+    provider("codex"),
+    provider("claudeAgent", false),
+  ]);
+  fixture.command.mockReset().mockResolvedValue({ _tag: "Success", value: configuration });
+  try {
+    await using screen = await render(
+      <StudioSuiteV2Editor
+        environmentId={environmentId}
+        canWrite
+        initial={configuration}
+        experts={choices}
+        expertsError={null}
+        onChanged={() => {}}
+      />,
+    );
+    const picks = screen.getByRole("combobox", { name: "Execution model", exact: true });
+    const lead = picks.nth(0),
+      member = picks.nth(1);
+    expect(lead.element().textContent).toContain("saved-model");
+    expect(lead.element().textContent).toContain("pi-instance");
+    expect(lead.element().textContent).not.toContain("codex-instance");
+    expect(member.element().textContent).toContain("codex-instance");
+    expect(member.element().textContent).not.toContain("claudeAgent-instance");
+    expect(member.element().textContent).not.toContain("default");
+    await userEvent.selectOptions(lead, "");
+    await userEvent.selectOptions(member, JSON.stringify(["codex-instance", "fixture"]));
+    await userEvent.click(screen.getByRole("button", { name: "Publish revision" }));
+    await vi.waitFor(() => expect(fixture.command).toHaveBeenCalledOnce());
+    const sent = fixture.command.mock.calls[0]?.[0].input.configuration;
+    expect(sent.coordinator).not.toHaveProperty("modelSelection");
+    expect(sent.specialists[0].modelSelection).toEqual({
+      instanceId: "codex-instance",
+      model: "fixture",
+    });
+  } finally {
+    fixture.providers.clear();
+  }
 });

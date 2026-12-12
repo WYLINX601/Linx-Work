@@ -4,6 +4,7 @@ import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
+  ProviderInstanceId,
   type EnvironmentId,
   type LinxExpertSummary,
   type LinxSuiteSummary,
@@ -109,7 +110,9 @@ export function LinxRolePicker({
     (store) => store.getComposerDraft(draftTarget)?.linxSuiteLaunch,
   );
   const experts = useEnvironmentQuery(
-    canOperate && view === "experts" ? linxExperts({ environmentId, input: {} }) : null,
+    canOperate && view === "experts"
+      ? linxExperts({ environmentId, input: { includeV2: true } })
+      : null,
   );
   const suites = useEnvironmentQuery(
     canOperate && view === "suites" ? linxSuites({ environmentId, input: {} }) : null,
@@ -156,6 +159,16 @@ export function LinxRolePicker({
     consumeShortcut();
     const { personaPreview: _preview, ...stored } = expert;
     const store = useComposerDraftStore.getState();
+    if (expert.preferredModel && !store.getComposerDraft(draftTarget)?.modelSelectionExplicit) {
+      store.setModelSelection(
+        draftTarget,
+        {
+          instanceId: ProviderInstanceId.make(expert.preferredModel.instanceId),
+          model: expert.preferredModel.model,
+        },
+        { replaceOptions: true },
+      );
+    }
     store.setLinxLaunch(draftTarget, { environmentId, expert: stored, attempt: null });
     store.setLinxSuiteLaunch(draftTarget, null);
     close();

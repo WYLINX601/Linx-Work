@@ -20,6 +20,7 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
+import { StudioExpertModel } from "./StudioExpertModel";
 import { StudioSectionCard } from "./StudioShellChrome";
 
 type SuiteReference = LinxSuiteV2Configuration["referenceSelectors"][number];
@@ -98,12 +99,14 @@ function Choice<A extends string>({
 }
 
 function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
+  environmentId,
   seat,
   options,
   identityFixed,
   onChange,
   onRemove,
 }: {
+  readonly environmentId: EnvironmentId;
   readonly seat: T;
   readonly options: readonly LinxExpertDefinitionSummary[];
   readonly identityFixed: boolean;
@@ -202,6 +205,17 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
           ) : null}
         </div>
       ) : null}
+      <StudioExpertModel
+        environmentId={environmentId}
+        coordinatorSeat={seat.roleType === "coordinator"}
+        value={seat.modelSelection ?? null}
+        onChange={(selection) => {
+          const next: { -readonly [K in keyof T]: T[K] } = { ...seat };
+          if (selection === null) delete next.modelSelection;
+          else next.modelSelection = selection;
+          onChange(next);
+        }}
+      />
       <Field label={gt("Responsibilities")}>
         <Input
           value={seat.responsibilities}
@@ -422,6 +436,7 @@ export function StudioSuiteV2Editor({
           }
         >
           <SuiteSeatEditor
+            environmentId={environmentId}
             seat={config.coordinator}
             options={experts}
             identityFixed={fixedIdentity(config.coordinator.memberKey)}
@@ -429,6 +444,7 @@ export function StudioSuiteV2Editor({
           />
           {config.specialists.map((seat, index) => (
             <SuiteSeatEditor
+              environmentId={environmentId}
               key={seat.memberKey}
               seat={seat}
               options={experts}

@@ -197,6 +197,13 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       };
       const v2 = yield* client[WS_METHODS.linxExpertsPublishV2](publishV2);
       assert.deepEqual(yield* client[WS_METHODS.linxExpertsPublishV2](publishV2), v2);
+      const legacyList = yield* client[WS_METHODS.linxExpertsList]({});
+      assert.isFalse(legacyList.some((summary) => summary.expertId === v2.expertId));
+      const picker = yield* client[WS_METHODS.linxExpertsList]({ includeV2: true });
+      const listed = picker.find((summary) => summary.expertId === v2.expertId);
+      assert.equal(listed?.schemaVersion, 2);
+      assert.equal(listed?.snapshotId, v2.snapshotId);
+      assert.deepEqual(listed?.preferredModel, v2.configuration.preferredModel);
       assert.deepEqual(yield* reader[WS_METHODS.linxExpertsGetV2]({ expertId: v2.expertId }), v2);
       const historical = yield* reader[WS_METHODS.linxExpertsGetRevisionV2]({
         expertId: v2.expertId,

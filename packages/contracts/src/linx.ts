@@ -274,6 +274,8 @@ export const LinxExpertSnapshot = Schema.Struct({
 export type LinxExpertSnapshot = typeof LinxExpertSnapshot.Type;
 
 export const LinxExpertSummary = Schema.Struct({
+  preferredModel: Schema.optionalKey(LinxExpertConfiguration.fields.preferredModel),
+  schemaVersion: Schema.optionalKey(Schema.Literals([1, 2])),
   expertId: LinxExpertSnapshot.fields.expertId,
   title: TrimmedNonEmptyString,
   snapshotId: LinxExpertSnapshot.fields.snapshotId,
@@ -1186,6 +1188,7 @@ export const LinxThreadBinding = Schema.Struct({
       suiteContextId: Schema.optionalKey(LinxExpertV2Identifier),
       suiteSnapshotId: Schema.optionalKey(LinxExpertV2Identifier),
       memberKey: Schema.optionalKey(LinxExpertV2Identifier),
+      lockedDriver: Schema.optionalKey(Schema.NullOr(Schema.String)),
       lockedProviderInstanceId: Schema.optionalKey(Schema.NullOr(ProviderInstanceId)),
       entryKind: Schema.optionalKey(
         Schema.Literals([

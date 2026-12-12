@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 import { SuiteExecutionRefused } from "../linx/suite/SuiteExecutionPolicy.ts";
 
-export const supportedExpertCodexVersions = new Set(["0.174.0", "0.177.3"]);
+export { supportedExpertCodexVersions } from "../linx/thread/ExpertEngine.ts";
 
 const isolatedConfig = {
   "skills.bundled.enabled": false,

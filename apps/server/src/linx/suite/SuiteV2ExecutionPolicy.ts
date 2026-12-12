@@ -65,18 +65,14 @@ import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktre
 import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 
-export const suiteV2CoordinatorPrefix = "linx:suite:v2:coordinator:";
-export const suiteV2MemberPrefix = "linx:suite:v2:member:";
-export const isSuiteIsolatedReplay = (threadId: string) =>
-  threadId.startsWith(suiteV2MemberPrefix + "replay:");
-export const suiteV2ChildPrefix = IdAllocator.SUITE_V2_DELEGATION_THREAD_PREFIX;
-
-export function suiteV2ThreadRole(threadId: ThreadId) {
-  if (threadId.startsWith(suiteV2CoordinatorPrefix)) return "coordinator-root";
-  if (threadId.startsWith(suiteV2MemberPrefix)) return "direct-member-root";
-  if (threadId.startsWith(suiteV2ChildPrefix)) return "delegated-child";
-  return undefined;
-}
+import { suiteV2ThreadRole, isSuiteIsolatedReplay } from "./SuiteThreadRole.ts";
+export {
+  suiteV2ThreadRole,
+  isSuiteIsolatedReplay,
+  suiteV2CoordinatorPrefix,
+  suiteV2MemberPrefix,
+  suiteV2ChildPrefix,
+} from "./SuiteThreadRole.ts";
 
 export class SuiteV2ExecutionRefused extends Schema.TaggedError<SuiteV2ExecutionRefused>()(
   "SuiteV2ExecutionRefused",

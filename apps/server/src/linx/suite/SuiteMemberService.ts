@@ -674,14 +674,15 @@ export const layer = Layer.effect(
         environment_id: string;
         parent_thread_id: string | null;
         instance_id: string | null;
+        driver_kind: string | null;
       }>`
-      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, instance_id
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, instance_id,driver_kind
       FROM suite_frontstage_slots WHERE thread_id = ${threadId}
       UNION ALL
-      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, json_extract(model_json, '$.instanceId') AS instance_id
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, json_extract(model_json, '$.instanceId') AS instance_id, 'pi' AS driver_kind
       FROM suite_isolated_replays WHERE thread_id = ${threadId}
       UNION ALL
-      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id, NULL AS instance_id
+      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id, instance_id,driver_kind
       FROM suite_v2_delegations WHERE child_thread_id = ${threadId} AND state <> 'failed'
     `.pipe(Effect.mapError(() => storage));
       if (
@@ -727,6 +728,7 @@ export const layer = Layer.effect(
                 slot.instance_id === null ? null : ProviderInstanceId.make(slot.instance_id),
             }
           : {}),
+        lockedDriver: slot.driver_kind,
         entryKind: isSuiteIsolatedReplay(threadId)
           ? "isolated-replay"
           : slot.parent_thread_id !== null

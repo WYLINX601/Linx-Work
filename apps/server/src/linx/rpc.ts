@@ -365,9 +365,9 @@ export const layer = LinxWsRpcGroup.toLayer(
           );
         },
       ),
-      [WS_METHODS.linxExpertsList]: () =>
+      [WS_METHODS.linxExpertsList]: ({ includeV2 }) =>
         snapshots
-          .listLatest()
+          .listLatest(includeV2)
           .pipe(
             Effect.mapError((error) =>
               error._tag === "LinxSnapshotIntegrityError"

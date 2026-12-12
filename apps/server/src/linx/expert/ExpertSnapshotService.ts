@@ -243,7 +243,9 @@ export class ExpertSnapshotService extends Context.Service<
       LinxSnapshotIntegrityError | LinxStorageError | SqlError.SqlError
     >;
     /** Legacy launcher selector. Full v2 definitions are listed by the management service. */
-    readonly listLatest: () => Effect.Effect<
+    readonly listLatest: (
+      includeV2?: boolean,
+    ) => Effect.Effect<
       ReadonlyArray<LinxExpertSummary>,
       LinxSnapshotIntegrityError | SqlError.SqlError
     >;
@@ -405,7 +407,7 @@ export const layer = Layer.effect(
       return yield* verifiedSnapshot(row);
     });
 
-    const listLatest = Effect.fn("ExpertSnapshotService.listLatest")(function* () {
+    const listLatest = Effect.fn("ExpertSnapshotService.listLatest")(function* (includeV2 = false) {
       const rows = yield* sql<SnapshotRow>`
         SELECT snapshot.snapshot_id, snapshot.expert_id, snapshot.revision,
                snapshot.schema_version, snapshot.content_json, snapshot.content_hash, snapshot.created_at,
@@ -419,13 +421,19 @@ export const layer = Layer.effect(
         ) ON snapshot.expert_id = expert AND snapshot.revision = latest
         LEFT JOIN expert_definitions AS definition ON definition.expert_id = snapshot.expert_id
         WHERE definition.archived_at IS NULL
-          AND NOT EXISTS (
+          AND ((${includeV2 ? 1 : 0} = 1 AND snapshot.schema_version = 2
+            AND EXISTS (
+              SELECT 1 FROM expert_revisions AS published
+              WHERE published.expert_id = definition.expert_id
+                AND published.revision = definition.current_revision
+                AND published.snapshot_id = snapshot.snapshot_id
+            )) OR (NOT EXISTS (
             SELECT 1 FROM expert_revisions AS revision
             JOIN expert_snapshots AS current ON current.snapshot_id = revision.snapshot_id
             WHERE revision.expert_id = definition.expert_id
               AND revision.revision = definition.current_revision
               AND current.schema_version = 2
-          )
+          )))
         ORDER BY snapshot.expert_id
       `;
       const summaries: LinxExpertSummary[] = [];
@@ -439,6 +447,9 @@ export const layer = Layer.effect(
           snapshotId,
           revision,
           contentHash,
+          ...(snapshot.schemaVersion === 2
+            ? { schemaVersion: 2 as const, preferredModel: snapshot.configuration.preferredModel }
+            : {}),
           personaPreview: persona.slice(0, 160),
           icon: parseStoredIcon(row.icon_json ?? null),
         });

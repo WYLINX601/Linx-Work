@@ -1,4 +1,4 @@
-import { suiteV2ThreadRole } from "../../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { suiteV2ThreadRole } from "../../linx/suite/SuiteThreadRole.ts";
 import { suiteContextTools, suiteV2ReferenceTools } from "../../linx/expert/ExpertToolkit.ts";
 import { expertNativeToolCapability } from "../../linx/expert/ExpertNativeTools.ts";
 import {

@@ -2597,7 +2597,7 @@ export const LinxWsRpcGroup = RpcGroup.make(
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxExpertsList, {
-    payload: {},
+    payload: { includeV2: Schema.optionalKey(Schema.Boolean) },
     success: Schema.Array(LinxExpertSummary),
     error: LinxFailure,
   }),

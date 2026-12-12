@@ -1095,14 +1095,27 @@ export default function ChatView(props: ChatViewProps) {
   const suiteEntryKind = linxBinding?.suite?.entryKind;
   const suiteContextId = linxBinding?.suite?.suiteContextId;
   const suiteThread = activeThreadId?.startsWith("linx:suite:v2:") || suiteEntryKind !== undefined;
+  const standaloneExpert = activeThreadId?.startsWith("linx:standalone-expert:") === true;
+  const draftExpert = useComposerDraftStore(
+    (store) => store.getComposerDraft(composerDraftTarget)?.linxLaunch?.expert.schemaVersion === 2,
+  );
+  const coordinator =
+    suiteEntryKind === "coordinator-root" ||
+    activeThreadId?.startsWith("linx:suite:v2:coordinator:") === true;
+  const legacyCoordinator =
+    coordinator &&
+    linxBinding?.suite?.lockedProviderInstanceId != null &&
+    linxBinding.suite.lockedDriver !== "pi";
   const modelLocked = suiteEntryKind === "delegated-child";
   const suiteProviderInstance = modelLocked
     ? (activeProviderThread?.providerInstanceId ?? activeThread?.modelSelection.instanceId)
-    : linxBinding?.suite?.lockedProviderInstanceId;
+    : standaloneExpert
+      ? activeProviderThread?.providerInstanceId
+      : linxBinding?.suite?.lockedProviderInstanceId;
   const suiteModelLock =
     suiteProviderInstance == null ? undefined : { instanceId: suiteProviderInstance, modelLocked };
   const supportsProviderSwitchingViaHandoff =
-    !suiteThread && threadSupportsProviderHandoff(serverProjection);
+    !suiteThread && !standaloneExpert && threadSupportsProviderHandoff(serverProjection);
   const suiteContextQuery = useEnvironmentQuery(
     suiteContextId === undefined
       ? null
@@ -1117,6 +1130,7 @@ export default function ChatView(props: ChatViewProps) {
         ? polledContext
         : closeReceipt;
   const suiteReadOnly =
+    legacyCoordinator ||
     suiteEntryKind === "isolated-replay" ||
     (suiteThread && (suiteContextQuery.error !== null || suiteContext?.status !== "open"));
 
@@ -1419,12 +1433,57 @@ export default function ChatView(props: ChatViewProps) {
         worktreePath: activeThread?.worktreePath ?? null,
       })
     : null;
-  const providerStatuses = resolveProvidersForCwd(
+  const instanceStatuses =
     (providerEnvironmentId === undefined
       ? undefined
-      : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS,
-    gitCwd,
-  );
+      : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS;
+  const controlledExpert = suiteThread || standaloneExpert || (isLocalDraftThread && draftExpert);
+  const frozenDriver = linxBinding?.suite?.lockedDriver ?? activeProviderThread?.driver;
+  const providerStatuses = controlledExpert
+    ? instanceStatuses
+        .filter(
+          (provider) =>
+            provider.linxExpertReady === true &&
+            (!coordinator || provider.driver === "pi") &&
+            (suiteProviderInstance == null ||
+              (provider.instanceId === suiteProviderInstance &&
+                (!frozenDriver || provider.driver === frozenDriver))),
+        )
+        .map((provider) => ({
+          ...provider,
+          models: provider.models.filter((m) => m.slug !== "default"),
+          skills: [],
+          slashCommands: [],
+        }))
+    : resolveProvidersForCwd(instanceStatuses, gitCwd);
+  const requestedExpertModel = composerModelSelectionExplicit
+    ? composerSelectedModelSelection
+    : suiteThread && suiteProviderInstance == null
+      ? activeThread?.modelSelection
+      : isLocalDraftThread && draftExpert
+        ? composerSelectedModelSelection
+        : null;
+  const requestedModelMissing =
+    controlledExpert &&
+    requestedExpertModel != null &&
+    !providerStatuses.some(
+      (p) =>
+        p.instanceId === requestedExpertModel.instanceId &&
+        p.models.some(
+          (m) =>
+            m.slug === requestedExpertModel.model ||
+            m.aliases?.includes(requestedExpertModel.model),
+        ),
+    );
+  const engineIssue = legacyCoordinator
+    ? gt("This coordinator is read-only. Archive it and open a new Pi Agent coordinator.")
+    : controlledExpert && providerStatuses.length === 0
+      ? coordinator
+        ? gt("No available Pi Agent instance.")
+        : gt("No compatible Expert engine. Check installation, sign-in and project permissions.")
+      : requestedModelMissing
+        ? gt("The selected Expert model is unavailable. Choose a compatible model before sending.")
+        : null;
   const composerModelSelectionApplies = draftModelSelectionApplies(
     { modelSelectionExplicit: composerModelSelectionExplicit },
     threadHasStarted(activeThread),
@@ -1440,7 +1499,10 @@ export default function ChatView(props: ChatViewProps) {
     threadProvider,
     providers: providerStatuses,
   });
-  const modelPickerLockedProvider = supportsProviderSwitchingViaHandoff ? null : lockedProvider;
+  const modelPickerLockedProvider =
+    supportsProviderSwitchingViaHandoff || (controlledExpert && suiteProviderInstance == null)
+      ? null
+      : lockedProvider;
   const pullRequestsCapabilityKnown = serverConfig !== null;
   const supportsPullRequests = serverConfig !== null;
   const attachmentEnvironmentConfig = environmentById.get(environmentId)?.serverConfig ?? null;
@@ -2110,6 +2172,7 @@ export default function ChatView(props: ChatViewProps) {
   };
   const insertArtifactTemplateStable = useStableCallback(insertArtifactTemplate);
   const sendAppMessage = async (text: string) => {
+    if (engineIssue) throw new Error(engineIssue);
     if (suiteReadOnly) throw new Error(gt("This Suite workspace is read-only."));
     if (!isServerThread || activeThreadId === null) {
       throw new Error(gt("Messages from apps need a started thread."));
@@ -4000,6 +4063,11 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {engineIssue ? (
+                              <p role="status" className="px-3 py-1 text-xs text-muted-foreground">
+                                {engineIssue}
+                              </p>
+                            ) : null}
                             {!composerMounted ? null : (
                               <ChatComposer
                                 canOperateThread={canOperateThread && !suiteReadOnly}
@@ -4071,24 +4139,26 @@ export default function ChatView(props: ChatViewProps) {
                                 canResume={canResume && !suiteReadOnly}
                                 isRevertingCheckpoint={isRevertingCheckpoint}
                                 sendDisabledReason={
-                                  suiteReadOnly
-                                    ? (suiteContextQuery.error ??
-                                      (suiteContext === null
-                                        ? gt("Checking Suite workspace status.")
-                                        : gt("This Suite workspace is read-only.")))
-                                    : !canOperateThread
-                                      ? gt("This connection cannot change threads.")
-                                      : isEnvironmentChanging
-                                        ? gt("Preparing machine")
-                                        : isRevertingCheckpoint
-                                          ? gt("Rewinding conversation")
-                                          : feedbackUploading
-                                            ? gt("Sending feedback")
-                                            : threadDetailLoading
-                                              ? gt("Messages loading")
-                                              : worktreeSetupBlocksSend
-                                                ? gt("Preparing worktree")
-                                                : projectCloneSendBlockReason
+                                  engineIssue
+                                    ? engineIssue
+                                    : suiteReadOnly
+                                      ? (suiteContextQuery.error ??
+                                        (suiteContext === null
+                                          ? gt("Checking Suite workspace status.")
+                                          : gt("This Suite workspace is read-only.")))
+                                      : !canOperateThread
+                                        ? gt("This connection cannot change threads.")
+                                        : isEnvironmentChanging
+                                          ? gt("Preparing machine")
+                                          : isRevertingCheckpoint
+                                            ? gt("Rewinding conversation")
+                                            : feedbackUploading
+                                              ? gt("Sending feedback")
+                                              : threadDetailLoading
+                                                ? gt("Messages loading")
+                                                : worktreeSetupBlocksSend
+                                                  ? gt("Preparing worktree")
+                                                  : projectCloneSendBlockReason
                                 }
                                 isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                                 bannerItems={

@@ -3,7 +3,7 @@ import {
   verifyClaudeExpertBinary,
   verifiedClaudeToolkit,
 } from "../../provider/ClaudeExpertRuntime.ts";
-import { suiteV2ThreadRole } from "../../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { suiteV2ThreadRole } from "../../linx/suite/SuiteThreadRole.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
   compactDynamicToolOutput,

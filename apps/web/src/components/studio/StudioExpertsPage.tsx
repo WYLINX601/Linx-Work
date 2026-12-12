@@ -19,6 +19,7 @@ import { T, useGT, useMessages, Var } from "gt-react";
 import { BotIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
+import { StudioExpertModel } from "./StudioExpertModel";
 import { m } from "../../i18n/messages";
 import { randomUUID } from "../../lib/utils";
 import {
@@ -79,6 +80,7 @@ interface ExpertEditorForm {
   readonly description: string;
   readonly instructions: string;
   readonly roleType: LinxExpertConfiguration["roleType"];
+  readonly preferredModel: LinxExpertConfiguration["preferredModel"];
   readonly skills: ReadonlyArray<SkillChoice>;
   readonly grants: ReadonlyArray<GrantChoice>;
   readonly icon: LinxIdentityIcon | null;
@@ -90,6 +92,7 @@ const EMPTY_FORM: ExpertEditorForm = {
   description: "",
   instructions: "",
   roleType: "specialist",
+  preferredModel: null,
   skills: [],
   grants: [],
   icon: null,
@@ -213,6 +216,7 @@ export function StudioExpertsPage({
             description: loadedV2?.configuration.description ?? "",
             instructions: loadedV2?.configuration.instructions ?? "",
             roleType: loadedV2?.configuration.roleType ?? "specialist",
+            preferredModel: loadedV2?.configuration.preferredModel ?? null,
             skills:
               loadedV2?.configuration.skillRoots ??
               (v2Mode ? (loaded.skillRoots ?? loaded.skillSelection) : loaded.skillSelection),
@@ -292,13 +296,13 @@ export function StudioExpertsPage({
           roleSource: null,
           references: [],
           nativeTools: [],
-          preferredModel: null,
         }),
         title: form.title.trim(),
         persona: form.persona,
         description: form.description,
         instructions: form.instructions,
         roleType: form.roleType,
+        preferredModel: form.preferredModel,
         skillRoots: form.skills,
         mcpGrants: form.grants,
       };
@@ -728,6 +732,14 @@ export function StudioExpertsPage({
                             </SelectContent>
                           </Select>
                         </div>
+                        <StudioExpertModel
+                          environmentId={environmentId}
+                          value={form.preferredModel}
+                          disabled={!canEdit}
+                          onChange={(preferredModel) =>
+                            updateForm((current) => ({ ...current, preferredModel }))
+                          }
+                        />
                         <label className="block space-y-1.5">
                           <span className="text-xs font-medium text-muted-foreground">
                             {gt("Instructions")}

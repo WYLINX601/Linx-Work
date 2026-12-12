@@ -1204,7 +1204,10 @@ export function useComposerSend(input: ComposerSendInput) {
         snapshotId: expert.expert.snapshotId,
         projectId: activeProject.id,
         title: deriveThreadTitleSeed({ text: messageTextForSend, attachments: [] }, m),
-        modelSelection: ctxSelectedModelSelection,
+        ...(expert.expert.schemaVersion === 2 &&
+        !draftStore.getComposerDraft(composerDraftTarget)?.modelSelectionExplicit
+          ? {}
+          : { modelSelection: ctxSelectedModelSelection }),
         runtimeMode,
         interactionMode: DEFAULT_INTERACTION_MODE,
         workspaceStrategy: baseBranchForWorktree

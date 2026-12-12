@@ -55,7 +55,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
   return { ...actual, layer: Layer.succeed(actual.ConnectionDriver, fakeDriver) };
 });
 
-it.each(["coordinator-root", "delegated-child"] as const)(
+it.each(["coordinator-root", "direct-member-root", "delegated-child"] as const)(
   "enforces the Suite model lock for %s",
   async (entryKind) => {
     await page.viewport(1280, 800);
@@ -63,8 +63,9 @@ it.each(["coordinator-root", "delegated-child"] as const)(
     const secondaryInstanceId = ProviderInstanceId.make("codex-secondary");
     using _environment = installFakeEnvironment([thread], {
       providers: [
-        CODEX_PROVIDER,
+        { ...CODEX_PROVIDER, linxExpertReady: true },
         {
+          linxExpertReady: true,
           ...CODEX_PROVIDER,
           instanceId: secondaryInstanceId,
           models: [{ slug: "secondary-model", name: "Secondary model", isCustom: false }],
@@ -91,10 +92,11 @@ it.each(["coordinator-root", "delegated-child"] as const)(
       suite: {
         name: "Review team",
         revision: 1,
-        role: "lead",
+        role: entryKind === "coordinator-root" ? "lead" : "member",
         suiteContextId,
         entryKind,
-        ...(entryKind === "coordinator-root"
+        lockedDriver: "codex",
+        ...(entryKind !== "delegated-child"
           ? { lockedProviderInstanceId: ProviderInstanceId.make("codex") }
           : {}),
       },
@@ -119,6 +121,16 @@ it.each(["coordinator-root", "delegated-child"] as const)(
       input: { suiteContextId },
     });
     await vi.waitFor(() => expect(appAtomRegistry.get(contextAtom)._tag).toBe("Success"));
+    if (entryKind === "coordinator-root") {
+      await expect
+        .element(
+          screen.getByText(
+            "This coordinator is read-only. Archive it and open a new Pi Agent coordinator.",
+          ),
+        )
+        .toBeVisible();
+      return;
+    }
     const composer = screen.getByTestId("composer-editor");
     await expect.element(composer).toBeVisible();
     await composer.click();
@@ -145,109 +157,126 @@ it.each(["coordinator-root", "delegated-child"] as const)(
   },
 );
 
-it("keeps the Expert launch request on retry and returns to native launch when deselected", async () => {
-  await page.viewport(1280, 800);
-  using _environment = installFakeEnvironment([]);
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  const draftId = DraftId.make("draft-linx-launch");
-  const store = useComposerDraftStore.getState();
-  const threadId = ThreadId.make("reserved-linx-draft");
-  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, { threadId });
-  const fanout = draftFanoutSelectionsAtom(
-    scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId)),
-  );
-  using _fanout = { [Symbol.dispose]: () => appAtomRegistry.set(fanout, null) };
-  using _draft = { [Symbol.dispose]: () => store.clearDraftThread(draftId) };
-  using _experts = answerRpc(WS_METHODS.linxExpertsList, () =>
-    Effect.succeed([
-      {
-        expertId: "reviewer",
-        title: "Reviewer",
-        snapshotId: "snap-frozen-reviewer",
-        revision: 3,
-        contentHash: "a".repeat(64),
-        personaPreview: "Review",
-        icon: null,
+it.each([1, 2] as const)(
+  "keeps the v%i Expert launch request on retry and returns to native launch when deselected",
+  async (version) => {
+    await page.viewport(1280, 800);
+    using _environment = installFakeEnvironment([], {
+      providers: [{ ...CODEX_PROVIDER, linxExpertReady: true }],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const draftId = DraftId.make(`draft-linx-launch-${version}`);
+    const store = useComposerDraftStore.getState();
+    const threadId = ThreadId.make(`reserved-linx-draft-${version}`);
+    store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+      threadId,
+    });
+    const fanout = draftFanoutSelectionsAtom(
+      scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId)),
+    );
+    using _fanout = { [Symbol.dispose]: () => appAtomRegistry.set(fanout, null) };
+    using _draft = { [Symbol.dispose]: () => store.clearDraftThread(draftId) };
+    using _experts = answerRpc(WS_METHODS.linxExpertsList, () =>
+      Effect.succeed([
+        {
+          ...(version === 2
+            ? {
+                schemaVersion: 2 as const,
+                preferredModel: { instanceId: "codex", model: "gpt-5.4" },
+              }
+            : {}),
+          expertId: "reviewer",
+          title: "Reviewer",
+          snapshotId: "snap-frozen-reviewer",
+          revision: 3,
+          contentHash: "a".repeat(64),
+          personaPreview: "Review",
+          icon: null,
+        },
+      ]),
+    );
+    const expertCalls: LinxLaunchThreadInput[] = [];
+    using _expertLaunch = answerRpc(
+      WS_METHODS.linxThreadsLaunch,
+      (input: LinxLaunchThreadInput) => {
+        expertCalls.push(input);
+        return Effect.fail({ code: "launch_failed", message: "Expert launcher is unavailable." });
       },
-    ]),
-  );
-  const expertCalls: LinxLaunchThreadInput[] = [];
-  using _expertLaunch = answerRpc(WS_METHODS.linxThreadsLaunch, (input: LinxLaunchThreadInput) => {
-    expertCalls.push(input);
-    return Effect.fail({ code: "launch_failed", message: "Expert launcher is unavailable." });
-  });
-  const nativeLaunch = vi.fn(() => Effect.never);
-  using _nativeLaunch = answerRpc(ORCHESTRATION_V2_WS_METHODS.launchThread, nativeLaunch);
-  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
-  const picker = page.getByRole("button", { name: /choose an Expert or Suite/i });
-  const editor = page.getByTestId("composer-editor");
-  const attach = page.getByRole("button", { name: "Attach files" });
-  await expect.element(attach).toBeVisible();
-  await expect.element(picker).toBeVisible();
-  const modelButton = picker
-    .element()
-    .closest("[data-chat-composer-footer]")
-    ?.querySelector("[data-chat-provider-model-picker]");
-  if (!modelButton) throw new Error("The role picker and model picker must share the footer.");
-  expect(modelButton.getBoundingClientRect().width).toBeGreaterThan(0);
-  expect(picker.element().getBoundingClientRect().right).toBeLessThanOrEqual(
-    modelButton.getBoundingClientRect().left,
-  );
+    );
+    const nativeLaunch = vi.fn(() => Effect.never);
+    using _nativeLaunch = answerRpc(ORCHESTRATION_V2_WS_METHODS.launchThread, nativeLaunch);
+    const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    const picker = page.getByRole("button", { name: /choose an Expert or Suite/i });
+    const editor = page.getByTestId("composer-editor");
+    const attach = page.getByRole("button", { name: "Attach files" });
+    await expect.element(attach).toBeVisible();
+    await expect.element(picker).toBeVisible();
+    const modelButton = picker
+      .element()
+      .closest("[data-chat-composer-footer]")
+      ?.querySelector("[data-chat-provider-model-picker]");
+    if (!modelButton) throw new Error("The role picker and model picker must share the footer.");
+    expect(modelButton.getBoundingClientRect().width).toBeGreaterThan(0);
+    expect(picker.element().getBoundingClientRect().right).toBeLessThanOrEqual(
+      modelButton.getBoundingClientRect().left,
+    );
 
-  appAtomRegistry.set(fanout, [
-    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
-    { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" },
-  ]);
-  await userEvent.click(editor);
-  await cdp().send("Input.insertText", { text: "@" });
-  await page.getByRole("button", { name: "Experts" }).click();
-  await page.getByRole("button", { name: "Reviewer" }).click();
-  await vi.waitFor(() => expect(picker.element().textContent).toContain("Reviewer"));
-  expect(picker.element().closest("[data-chat-role-picker]")).not.toBeNull();
-  await userEvent.click(editor);
-  const threadMention = "@thread";
-  await cdp().send("Input.insertText", { text: threadMention });
-  await expect.element(page.getByRole("listbox")).not.toBeInTheDocument();
-  await userEvent.keyboard("{Backspace}".repeat(threadMention.length));
-  // The slot stays so the footer does not jump; only the action is disabled.
-  await expect.element(attach).toBeVisible();
-  await expect.element(attach).toBeDisabled();
-  await userEvent.click(editor);
-  await cdp().send("Input.insertText", { text: "Review the frozen input" });
-  await userEvent.keyboard("{Enter}");
-  await expect.element(page.getByText("Expert launcher is unavailable.")).toBeVisible();
-  expect(expertCalls).toHaveLength(1);
-  expect(expertCalls[0]).toMatchObject({
-    clientRequestId: expect.any(String),
-    projectId: PROJECT_ID,
-    snapshotId: "snap-frozen-reviewer",
-    initialMessage: { text: "Review the frozen input" },
-  });
-  await expect.element(editor).toHaveTextContent("Review the frozen input");
-  // Reselecting the same frozen expert must keep the first attempt's request id.
-  await picker.click();
-  await page.getByRole("button", { name: "Experts" }).click();
-  await page.getByRole("button", { name: "Reviewer" }).click();
-  await userEvent.click(editor);
-  await userEvent.keyboard("{Enter}");
-  await vi.waitFor(() => expect(expertCalls).toHaveLength(2));
-  expect(expertCalls[1]).toEqual(expertCalls[0]);
-  expect(nativeLaunch).not.toHaveBeenCalled();
+    appAtomRegistry.set(fanout, [
+      { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+      { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" },
+    ]);
+    await userEvent.click(editor);
+    await cdp().send("Input.insertText", { text: "@" });
+    await page.getByRole("button", { name: "Experts" }).click();
+    await page.getByRole("button", { name: "Reviewer" }).click();
+    await vi.waitFor(() => expect(picker.element().textContent).toContain("Reviewer"));
+    expect(picker.element().closest("[data-chat-role-picker]")).not.toBeNull();
+    await userEvent.click(editor);
+    const threadMention = "@thread";
+    await cdp().send("Input.insertText", { text: threadMention });
+    await expect.element(page.getByRole("listbox")).not.toBeInTheDocument();
+    await userEvent.keyboard("{Backspace}".repeat(threadMention.length));
+    // The slot stays so the footer does not jump; only the action is disabled.
+    await expect.element(attach).toBeVisible();
+    await expect.element(attach).toBeDisabled();
+    await userEvent.click(editor);
+    await cdp().send("Input.insertText", { text: "Review the frozen input" });
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByText("Expert launcher is unavailable.")).toBeVisible();
+    expect(expertCalls).toHaveLength(1);
+    expect(expertCalls[0]?.modelSelection === undefined).toBe(version === 2);
+    expect(expertCalls[0]).toMatchObject({
+      clientRequestId: expect.any(String),
+      projectId: PROJECT_ID,
+      snapshotId: "snap-frozen-reviewer",
+      initialMessage: { text: "Review the frozen input" },
+    });
+    await expect.element(editor).toHaveTextContent("Review the frozen input");
+    // Reselecting the same frozen expert must keep the first attempt's request id.
+    await picker.click();
+    await page.getByRole("button", { name: "Experts" }).click();
+    await page.getByRole("button", { name: "Reviewer" }).click();
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(expertCalls).toHaveLength(2));
+    expect(expertCalls[1]).toEqual(expertCalls[0]);
+    expect(nativeLaunch).not.toHaveBeenCalled();
 
-  await page.getByRole("button", { name: "Clear selection" }).first().click();
-  await expect.element(attach).toBeEnabled();
-  expect(appAtomRegistry.get(fanout)).toHaveLength(2);
-  appAtomRegistry.set(fanout, null);
-  await userEvent.click(editor);
-  await userEvent.keyboard("{Enter}");
-  await vi.waitFor(() => expect(nativeLaunch).toHaveBeenCalledOnce());
-  expect(expertCalls).toHaveLength(2);
-});
+    await page.getByRole("button", { name: "Clear selection" }).first().click();
+    await expect.element(attach).toBeEnabled();
+    expect(appAtomRegistry.get(fanout)).toHaveLength(2);
+    appAtomRegistry.set(fanout, null);
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(nativeLaunch).toHaveBeenCalledOnce());
+    expect(expertCalls).toHaveLength(2);
+  },
+);
 
 it("gates attachments for a Suite and keeps its launch idempotent across reselection", async () => {
   await page.viewport(1280, 800);
