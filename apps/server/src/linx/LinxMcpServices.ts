@@ -62,7 +62,7 @@ export const layerWithSecrets = (
         threadBindingLayer,
         skills,
         suites,
-        suiteV2Layer.pipe(Layer.provide(expertSnapshotLayer)),
+        suiteV2Layer.pipe(Layer.provide(expertSnapshotLayer), Layer.provide(skills)),
         suiteDelegations,
         mcpConnectionLayer.pipe(
           Layer.provideMerge(externalMcpLayer),

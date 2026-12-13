@@ -4,6 +4,7 @@ import {
   ProviderInstanceId,
   type ServerProvider,
   type LinxExpertDefinitionSummary,
+  type LinxSkillCatalogEntry,
   type LinxSuiteV2Revision,
 } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
@@ -46,6 +47,34 @@ const choices: readonly LinxExpertDefinitionSummary[] = experts.map((expert) => 
   metadataRevision: 1,
   preferredModel: null,
 }));
+const skillCatalog = [
+  {
+    ref: {
+      packageId: "skill_dddddddddddddddddddddddd",
+      revision: 1,
+      contentHash: "d".repeat(64),
+    },
+    name: "requirements-runbook",
+    version: "1.0.0",
+    description: "Requirements review runbook",
+    category: null,
+    source: "directory",
+    archived: false,
+  },
+  {
+    ref: {
+      packageId: "skill_eeeeeeeeeeeeeeeeeeeeeeee",
+      revision: 2,
+      contentHash: "e".repeat(64),
+    },
+    name: "delivery-runbook",
+    version: "2.0.0",
+    description: "Delivery runbook",
+    category: null,
+    source: "directory",
+    archived: false,
+  },
+] satisfies readonly LinxSkillCatalogEntry[];
 const configuration = {
   suiteId: "suite-existing",
   revision: 4,
@@ -90,20 +119,18 @@ const configuration = {
         requiredFor: ["ship"],
       },
     ],
-    gates: [
+    workflows: [
       {
-        gateId: "handoff",
-        action: "handoff",
-        producerMemberKey: "ship",
-        reviewerMemberKey: "coord",
-        evidenceKinds: ["diff"],
+        workflowId: "handoff",
+        title: "Handoff",
+        description: "Hand off deliverables.",
+        skillRef: skillCatalog[0]!.ref,
       },
       {
-        gateId: "publication",
-        action: "publish",
-        producerMemberKey: "ship",
-        reviewerMemberKey: "coord",
-        evidenceKinds: ["summary"],
+        workflowId: "publication",
+        title: "Publication",
+        description: "Publish deliverables.",
+        skillRef: skillCatalog[1]!.ref,
       },
     ],
   },
@@ -119,6 +146,8 @@ it("publishes a Suite with role-specific Expert picks at their current revisions
       initial={null}
       experts={choices}
       expertsError={null}
+      skills={skillCatalog}
+      skillsError={null}
       onChanged={onChanged}
     />,
   );
@@ -149,7 +178,7 @@ it("publishes a Suite with role-specific Expert picks at their current revisions
   });
 });
 
-it("saves an ordered gate change against the selected revision and preserves exact settings", async () => {
+it("adds a Workflow with a Skill runbook and preserves the selected revision settings", async () => {
   fixture.command.mockReset().mockResolvedValue({ _tag: "Success", value: configuration });
   const onChanged = vi.fn();
   await using screen = await render(
@@ -159,12 +188,23 @@ it("saves an ordered gate change against the selected revision and preserves exa
       initial={configuration}
       experts={choices}
       expertsError={null}
+      skills={skillCatalog}
+      skillsError={null}
       onChanged={onChanged}
     />,
   );
 
   await expect.element(screen.getByText("Expert revision 3")).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Move gate down" }).first());
+  await userEvent.click(screen.getByRole("button", { name: "Add Workflow" }));
+  await userEvent.fill(screen.getByRole("textbox", { name: "Workflow ID" }).last(), "extra-review");
+  await userEvent.fill(
+    screen.getByRole("textbox", { name: "Workflow title" }).last(),
+    "Extra review",
+  );
+  await userEvent.selectOptions(
+    screen.getByRole("combobox", { name: "Workflow Skill runbook" }).last(),
+    `${skillCatalog[0]!.ref.packageId}@${skillCatalog[0]!.ref.revision}@${skillCatalog[0]!.ref.contentHash}`,
+  );
   await userEvent.click(screen.getByRole("button", { name: "Publish revision" }));
   await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith(configuration.suiteId));
   expect(fixture.command).toHaveBeenCalledExactlyOnceWith({
@@ -173,10 +213,16 @@ it("saves an ordered gate change against the selected revision and preserves exa
       suiteId: configuration.suiteId,
       expectedRevision: 4,
       clientRequestId: expect.any(String),
-      configuration: {
-        ...configuration.configuration,
-        gates: [...configuration.configuration.gates].reverse(),
-      },
+      configuration: expect.objectContaining({
+        workflows: [
+          ...configuration.configuration.workflows,
+          expect.objectContaining({
+            workflowId: "extra-review",
+            title: "Extra review",
+            skillRef: skillCatalog[0]!.ref,
+          }),
+        ],
+      }),
     },
   });
 });
@@ -190,6 +236,8 @@ it("keeps published configurations readable without exposing writes", async () =
       initial={configuration}
       experts={choices}
       expertsError={null}
+      skills={skillCatalog}
+      skillsError={null}
       onChanged={() => {}}
     />,
   );
@@ -241,6 +289,8 @@ it("restricts only the coordinator to Pi and clears an unavailable preset withou
         initial={configuration}
         experts={choices}
         expertsError={null}
+        skills={skillCatalog}
+        skillsError={null}
         onChanged={() => {}}
       />,
     );

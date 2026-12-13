@@ -24,7 +24,9 @@ import Migration016 from "./Migrations/016_SuiteProjectRegistry.ts";
 import Migration023 from "./Migrations/023_SuiteProjectIndexRefresh.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "./LinxSqlite.ts";
 import { runLinxMigrations } from "./Migrations.ts";
+import { migrationsThrough } from "./Migrations.ts";
 import Migration031 from "./Migrations/031_ExpertMetadataRevision.ts";
+import Migration032 from "./Migrations/032_SuiteWorkflows.ts";
 import {
   ExpertDefinitionService,
   layer as expertDefinitions,
@@ -80,7 +82,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 31);
+    assert.equal(rows[0]?.count, 32);
   }).pipe(Effect.provide(layer));
 });
 
@@ -362,5 +364,62 @@ it.effect("backfills 11-field Expert preferences without rewriting the snapshot"
       yield* sql`SELECT content_json, content_hash FROM expert_snapshots WHERE snapshot_id = ${snapshotId}`,
       [{ content_json: contentJson, content_hash: contentHash }],
     );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("upgrades a 001–030 database through 031–032 without touching historical rows", () => {
+  const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
+  return Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    const runHistorical = Migrator.make({});
+    yield* Effect.provideService(
+      runHistorical({
+        loader: migrationsThrough("030_SuiteScratchReclaim"),
+        table: "linx_migrations",
+      }),
+      SqlClient.SqlClient,
+      sql,
+    );
+
+    const historicalSuiteContent = '{"gates":[{"gateId":"review"}]}';
+    yield* sql`
+      INSERT INTO suite_definitions (suite_id, name, current_revision, created_at, updated_at)
+      VALUES ('suite-legacy', 'Legacy suite', 1, '2026-12-01', '2026-12-01')
+    `;
+    yield* sql`
+      INSERT INTO suite_snapshots
+        (suite_snapshot_id, suite_id, revision, content_hash, content_json, created_at)
+      VALUES ('snapshot-legacy', 'suite-legacy', 1, 'hash-legacy', ${historicalSuiteContent}, '2026-12-01')
+    `;
+    yield* Effect.provideService(Migration031, SqlClient.SqlClient, sql);
+    yield* Effect.provideService(Migration032, SqlClient.SqlClient, sql);
+    // Re-running both migrations must be idempotent for already-upgraded databases.
+    yield* Effect.provideService(Migration031, SqlClient.SqlClient, sql);
+    yield* Effect.provideService(Migration032, SqlClient.SqlClient, sql);
+
+    assert.deepEqual(
+      yield* sql`SELECT content_json, content_hash FROM suite_snapshots WHERE suite_snapshot_id = 'snapshot-legacy'`,
+      [{ content_json: historicalSuiteContent, content_hash: "hash-legacy" }],
+    );
+    const columns = (
+      table: "suite_v2_run_receipts" | "thread_expert_bindings" | "suite_frontstage_slots",
+    ) =>
+      sql<{ readonly name: string }>`PRAGMA table_info(${sql.literal(table)})`.pipe(
+        Effect.map((rows) => new Set(rows.map(({ name }) => name))),
+      );
+    const receiptColumns = yield* columns("suite_v2_run_receipts");
+    assert.isTrue(receiptColumns.has("workflow_id"));
+    assert.isTrue(receiptColumns.has("workflow_assembly_hash"));
+    const bindingColumns = yield* columns("thread_expert_bindings");
+    assert.isTrue(bindingColumns.has("workflow_id"));
+    assert.isTrue(bindingColumns.has("workflow_skill_ref_json"));
+    assert.isTrue(bindingColumns.has("workflow_assembly_hash"));
+    assert.isTrue((yield* columns("suite_frontstage_slots")).has("workflow_id"));
+    assert.deepEqual(yield* sql`SELECT * FROM suite_v2_workflow_assemblies`, []);
+    const [expertDefinition] = yield* sql<{
+      readonly metadata_revision: number;
+      readonly preferred_model_json: string | null;
+    }>`SELECT metadata_revision, preferred_model_json FROM expert_definitions LIMIT 1`;
+    assert.isUndefined(expertDefinition);
   }).pipe(Effect.provide(layer));
 });

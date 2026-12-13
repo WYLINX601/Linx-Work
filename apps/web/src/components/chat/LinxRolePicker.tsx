@@ -18,11 +18,16 @@ import {
   ChevronRightIcon,
   SearchIcon,
   UsersRoundIcon,
+  WorkflowIcon,
   XIcon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
-import { type ComposerThreadTarget, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  type ComposerThreadTarget,
+  type LinxSuiteDraftLaunch,
+  useComposerDraftStore,
+} from "../../composerDraftStore";
 import { cn, randomUUID } from "../../lib/utils";
 import { linxExperts } from "../../state/linx";
 import { openSuiteContext, openSuiteMember, suiteWorkspaceCatalog } from "../../state/linxSuite";
@@ -73,6 +78,10 @@ export function LinxRolePicker({
   const [view, setView] = useState<RoleView>("root");
   const [query, setQuery] = useState("");
   const [workspaceChoice, setWorkspaceChoice] = useState<SuiteWorkspaceChoice | null>(null);
+  const [workflowChoice, setWorkflowChoice] = useState<{
+    readonly workflowId: string;
+    readonly title: string;
+  } | null>(null);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOpenContext = useAtomValue(openSuiteContext.permissionAtom(environmentId));
   const canOpenMember = useAtomValue(openSuiteMember.permissionAtom(environmentId));
@@ -118,6 +127,7 @@ export function LinxRolePicker({
     setView("root");
     setQuery("");
     setWorkspaceChoice(null);
+    setWorkflowChoice(null);
   };
 
   const selectExpert = (expert: LinxExpertSummary) => {
@@ -181,6 +191,7 @@ export function LinxRolePicker({
       suiteId: workspace.suiteId,
       name: workspace.name,
       seat,
+      ...(workflowChoice === null ? {} : { workflowId: workflowChoice.workflowId }),
       target,
       attempt: sameSelection && prior !== null ? prior.attempt : null,
       ...(sameSelection && prior !== null
@@ -205,6 +216,7 @@ export function LinxRolePicker({
   const chooseWorkspace = (choice: SuiteWorkspaceChoice) => {
     setQuery("");
     setWorkspaceChoice(choice);
+    setWorkflowChoice(null);
     setView("seats");
   };
 
@@ -212,6 +224,7 @@ export function LinxRolePicker({
     setQuery("");
     if (view === "seats") {
       setWorkspaceChoice(null);
+      setWorkflowChoice(null);
       setView("suites");
     } else {
       setView("root");
@@ -464,23 +477,15 @@ export function LinxRolePicker({
                   ))
                 )
               ) : view === "seats" ? (
-                <>
-                  {workspaceChoice?.workspace.seats.map((seat) => (
-                    <RoleRow
-                      key={seat.memberKey}
-                      selected={
-                        selectedSuite?.seat.memberKey === seat.memberKey &&
-                        selectedSuite.suiteId === workspaceChoice.workspace.suiteId
-                      }
-                      avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
-                      label={seat.title}
-                      detail={
-                        seat.roleType === "coordinator" ? gt("Coordinator") : gt("Specialist")
-                      }
-                      onClick={() => selectSeat(seat)}
-                    />
-                  ))}
-                </>
+                <SuiteSeatChoices
+                  workspace={workspaceChoice?.workspace ?? null}
+                  selectedSuite={selectedSuite}
+                  workflowChoice={workflowChoice}
+                  onWorkflow={(workflowId, title) =>
+                    setWorkflowChoice(workflowId === null ? null : { workflowId, title })
+                  }
+                  onSeat={selectSeat}
+                />
               ) : workspaceCatalog.error ? (
                 <RoleHint>{gt("Suites could not be loaded.")}</RoleHint>
               ) : workspaceCatalog.isPending ? (
@@ -592,6 +597,88 @@ function RoleRow({
 
 function RoleHint({ children }: { readonly children: ReactNode }) {
   return <p className="px-2 py-4 text-center text-xs text-muted-foreground">{children}</p>;
+}
+
+function SuiteSeatChoices({
+  workspace,
+  selectedSuite,
+  workflowChoice,
+  onWorkflow,
+  onSeat,
+}: {
+  readonly workspace:
+    | LinxSuiteWorkspaceCatalog["suites"][number]
+    | LinxSuiteWorkspaceCatalog["contexts"][number]
+    | null;
+  readonly selectedSuite: LinxSuiteDraftLaunch | null;
+  readonly workflowChoice: { readonly workflowId: string; readonly title: string } | null;
+  readonly onWorkflow: (workflowId: string | null, title: string) => void;
+  readonly onSeat: (seat: LinxSuiteWorkspaceSeat) => void;
+}) {
+  const gt = useGT();
+  if (workspace === null) return null;
+  const coordinator = workspace.seats.find(({ roleType }) => roleType === "coordinator");
+  const specialists = workspace.seats.filter(({ roleType }) => roleType === "specialist");
+  // The catalog only carries Workflows for Suite definitions, not existing Contexts.
+  const workflows = "workflows" in workspace ? workspace.workflows : [];
+  const selectedWorkflowId = selectedSuite?.workflowId ?? workflowChoice?.workflowId ?? null;
+  return (
+    <>
+      {workflows.length > 0 ? (
+        <div className="pb-1">
+          <RoleSectionLabel>{gt("Start Workflow")}</RoleSectionLabel>
+          <RoleRow
+            selected={selectedWorkflowId !== null}
+            avatar={<WorkflowIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+            label={gt("Start Workflow")}
+            detail={gt("New Context")}
+            disabled={coordinator === undefined}
+            onClick={() => onWorkflow(workflows[0]!.workflowId, workflows[0]!.title)}
+          />
+          {workflows.map((workflow) => (
+            <RoleRow
+              key={workflow.workflowId}
+              selected={selectedWorkflowId === workflow.workflowId}
+              avatar={<WorkflowIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+              label={workflow.title}
+              detail={gt("Read-only runbook")}
+              onClick={() => onWorkflow(workflow.workflowId, workflow.title)}
+            />
+          ))}
+        </div>
+      ) : null}
+      <RoleSectionLabel>{gt("Chat with members")}</RoleSectionLabel>
+      {coordinator !== undefined ? (
+        <RoleRow
+          selected={
+            selectedWorkflowId === null && selectedSuite?.seat.memberKey === coordinator.memberKey
+          }
+          avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+          label={coordinator.title}
+          detail={gt("Coordinator · Specialist")}
+          onClick={() => onSeat(coordinator)}
+        />
+      ) : null}
+      {specialists.map((seat) => (
+        <RoleRow
+          key={seat.memberKey}
+          selected={selectedWorkflowId === null && selectedSuite?.seat.memberKey === seat.memberKey}
+          avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+          label={seat.title}
+          detail={gt("Specialist")}
+          onClick={() => onSeat(seat)}
+        />
+      ))}
+    </>
+  );
+}
+
+function RoleSectionLabel({ children }: { readonly children: ReactNode }) {
+  return (
+    <p className="px-2 pb-1 pt-2 text-2xs font-medium uppercase tracking-wide text-muted-foreground">
+      {children}
+    </p>
+  );
 }
 
 function RoleEmpty({

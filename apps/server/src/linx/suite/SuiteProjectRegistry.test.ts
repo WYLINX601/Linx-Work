@@ -244,7 +244,7 @@ it.effect(
           workspaceIsolation: "shared",
           approval: "never",
         },
-        gates: [],
+        workflows: [],
         referenceSelectors: [
           {
             key: "remote",
@@ -298,6 +298,7 @@ it.effect(
                     assemblyHash: "b".repeat(64),
                   },
                 ]),
+              resolveWorkflows: () => Effect.succeed([]),
             }),
           ),
         ),

@@ -49,7 +49,12 @@ import {
   validSuiteProjectRegistry,
   type SuiteOutboundReference,
 } from "./SuiteProjectRegistry.ts";
-import { fingerprintSuiteV2, SuiteV2SnapshotContent } from "./SuiteV2Fingerprint.ts";
+import {
+  decodeLegacySuiteV2Snapshot,
+  fingerprintLegacySuiteV2,
+  fingerprintSuiteV2,
+  SuiteV2SnapshotContent,
+} from "./SuiteV2Fingerprint.ts";
 
 export interface SuiteContextActor {
   readonly environmentId: string;
@@ -99,6 +104,7 @@ const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelect
 const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(SuiteV2SnapshotContent), {
   onExcessProperty: "error",
 });
+const decodeLegacySnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const hash = (value: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
 
@@ -440,18 +446,54 @@ export const layer = Layer.effect(
       ) {
         return yield* Effect.fail(integrity);
       }
-      const evidence = yield* Effect.try({
-        try: () => fingerprintSuiteV2(content.value),
-        catch: () => integrity,
-      });
-      if (
-        evidence.canonical !== frozen.content_json ||
-        evidence.suiteSnapshotId !== row.suite_snapshot_id ||
-        evidence.contentHash !== frozen.content_hash ||
-        content.value.suiteId !== frozen.suite_id ||
-        content.value.suiteRevision !== frozen.revision
-      )
-        return yield* Effect.fail(integrity);
+      let snapshot: SuiteV2SnapshotContent | null = null;
+      if (Option.isSome(content)) {
+        const evidence = yield* Effect.try({
+          try: () => fingerprintSuiteV2(content.value),
+          catch: () => integrity,
+        });
+        if (
+          evidence.canonical !== frozen.content_json ||
+          evidence.suiteSnapshotId !== row.suite_snapshot_id ||
+          evidence.contentHash !== frozen.content_hash ||
+          content.value.suiteId !== frozen.suite_id ||
+          content.value.suiteRevision !== frozen.revision
+        )
+          return yield* Effect.fail(integrity);
+        snapshot = content.value;
+      } else {
+        const legacy = decodeLegacySnapshot(frozen.content_json);
+        if (Option.isNone(legacy)) return yield* Effect.fail(integrity);
+        const historical = decodeLegacySuiteV2Snapshot(legacy.value);
+        if (Option.isNone(historical)) return yield* Effect.fail(integrity);
+        const legacyEvidence = yield* Effect.try({
+          try: () => fingerprintLegacySuiteV2(historical.value),
+          catch: () => integrity,
+        });
+        if (
+          legacyEvidence.canonical !== frozen.content_json ||
+          legacyEvidence.suiteSnapshotId !== row.suite_snapshot_id ||
+          legacyEvidence.contentHash !== frozen.content_hash ||
+          historical.value.suiteId !== frozen.suite_id ||
+          historical.value.suiteRevision !== frozen.revision
+        )
+          return yield* Effect.fail(integrity);
+        // Historical snapshots keep their `gates[]` bytes on disk. The runtime only exposes
+        // a normalized read-only view with no Workflows; nothing is rewritten.
+        const { gates: _gates, ...legacyConfiguration } = historical.value.configuration;
+        snapshot = {
+          version: 2,
+          suiteId: historical.value.suiteId,
+          suiteRevision: historical.value.suiteRevision,
+          configuration: {
+            ...legacyConfiguration,
+            workflows: [],
+          } as unknown as SuiteV2SnapshotContent["configuration"],
+          resolvedSeats: historical.value.resolvedSeats,
+          resolvedWorkflows: [],
+        };
+      }
+      if (snapshot === null) return yield* Effect.fail(integrity);
       return {
         suiteContextId: id,
         environmentId: row.environment_id,
@@ -461,7 +503,7 @@ export const layer = Layer.effect(
         scope: scope.value,
         scopeRoot: row.scope_root,
         workspaceRoot: row.workspace_root,
-        snapshot: content.value,
+        snapshot,
         modelSelection: model?.value ?? null,
         contextRevision: row.context_revision,
       } satisfies ResolvedSuiteContext;
@@ -654,6 +696,10 @@ export const layer = Layer.effect(
               revision: revision.revision,
               name: revision.configuration.name,
               seats: seats.length === totalEnabled ? seats : [],
+              workflows: revision.configuration.workflows.map(({ workflowId, title }) => ({
+                workflowId,
+                title,
+              })),
             };
           }),
       );
@@ -682,17 +728,12 @@ export const layer = Layer.effect(
           const members = yield* sql<{
             thread_id: string;
             member_key: string;
-            delegated: number;
             active: number;
           }>`
-            SELECT thread_id, member_key, 0 AS delegated,
+            SELECT thread_id, member_key,
               (released_at IS NULL AND closing_command_id IS NULL) AS active
             FROM suite_frontstage_slots
             WHERE suite_context_id = ${row.suite_context_id} AND actor = ${actor.actor}
-            UNION ALL
-            SELECT child_thread_id AS thread_id, member_key, 1 AS delegated, 0 AS active
-            FROM suite_v2_delegations
-            WHERE suite_context_id = ${row.suite_context_id} AND actor = ${actor.actor} AND state <> 'failed'
           `.pipe(Effect.mapError(() => storageFailure));
           const threads = yield* Effect.forEach(
             members,
@@ -710,11 +751,9 @@ export const layer = Layer.effect(
                   active:
                     member.active === 1 && row.closed_at === null && shell.archivedAt === null,
                   entryKind:
-                    member.delegated === 1
-                      ? ("delegated-child" as const)
-                      : member.member_key === configuration.coordinator.memberKey
-                        ? ("coordinator-root" as const)
-                        : ("direct-member-root" as const),
+                    member.member_key === configuration.coordinator.memberKey
+                      ? ("coordinator-root" as const)
+                      : ("direct-member-root" as const),
                   createdAt: DateTime.toEpochMillis(shell.createdAt),
                 };
               }),
@@ -918,6 +957,7 @@ export const layer = Layer.effect(
         const replay = yield* authorizeOpenMember(receipt.suite_context_id, actor);
         yield* suite.assertActive(replay.snapshot.suiteId).pipe(
           Effect.andThen(suite.resolveSeats(replay.snapshot.configuration, true)),
+          Effect.andThen(suite.resolveWorkflows(replay.snapshot.configuration, true)),
           Effect.mapError(() =>
             failure(
               "dependency_missing",
@@ -1069,12 +1109,23 @@ export const layer = Layer.effect(
                 ),
               ),
             );
+            const resolvedWorkflows = yield* suite
+              .resolveWorkflows(revision.configuration, true)
+              .pipe(
+                Effect.mapError(() =>
+                  failure(
+                    "dependency_missing",
+                    "A frozen Workflow Skill is missing or its hash changed.",
+                  ),
+                ),
+              );
             const snapshot = {
               version: 2,
               suiteId: revision.suiteId,
               suiteRevision: revision.revision,
               configuration: revision.configuration,
               resolvedSeats,
+              resolvedWorkflows,
             } satisfies SuiteV2SnapshotContent;
             const fixed = yield* Effect.try({
               try: () => fingerprintSuiteV2(snapshot),

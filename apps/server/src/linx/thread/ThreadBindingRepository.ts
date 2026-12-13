@@ -16,6 +16,9 @@ export interface LinxThreadBinding {
   readonly suiteSnapshotId: string | null;
   readonly suiteContextId?: string;
   readonly memberKey: string | null;
+  readonly workflowId: string | null;
+  readonly workflowSkillRefJson: string | null;
+  readonly workflowAssemblyHash: string | null;
   readonly createdAt: string;
 }
 
@@ -48,6 +51,9 @@ export interface LinxBindAndEnqueueInput {
   readonly suiteSnapshotId?: string | null;
   readonly suiteContextId?: string;
   readonly memberKey?: string | null;
+  readonly workflowId?: string | null;
+  readonly workflowSkillRefJson?: string | null;
+  readonly workflowAssemblyHash?: string | null;
 }
 
 export interface LinxRunSkillAssemblyInput {
@@ -73,6 +79,9 @@ interface BindingRow {
   readonly suite_snapshot_id: string | null;
   readonly suite_context_id: string | null;
   readonly member_key: string | null;
+  readonly workflow_id: string | null;
+  readonly workflow_skill_ref_json: string | null;
+  readonly workflow_assembly_hash: string | null;
   readonly created_at: string;
 }
 
@@ -100,6 +109,9 @@ const toBinding = (row: BindingRow): LinxThreadBinding => ({
   suiteSnapshotId: row.suite_snapshot_id,
   ...(row.suite_context_id === null ? {} : { suiteContextId: row.suite_context_id }),
   memberKey: row.member_key,
+  workflowId: row.workflow_id,
+  workflowSkillRefJson: row.workflow_skill_ref_json,
+  workflowAssemblyHash: row.workflow_assembly_hash,
   createdAt: row.created_at,
 });
 
@@ -157,7 +169,8 @@ export const layer = Layer.effect(
     const selectBinding = (threadId: string) =>
       sql<BindingRow>`
         SELECT t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
-               suite_snapshot_id, suite_context_id, member_key, created_at
+               suite_snapshot_id, suite_context_id, member_key, workflow_id,
+               workflow_skill_ref_json, workflow_assembly_hash, created_at
         FROM thread_expert_bindings
         WHERE t3_thread_id = ${threadId}
       `;
@@ -208,11 +221,13 @@ export const layer = Layer.effect(
           yield* sql`
             INSERT INTO thread_expert_bindings
               (t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
-               suite_snapshot_id, suite_context_id, member_key, created_at)
+               suite_snapshot_id, suite_context_id, member_key, workflow_id,
+               workflow_skill_ref_json, workflow_assembly_hash, created_at)
             VALUES
               (${input.threadId}, ${input.snapshotId}, ${input.projectId}, ${input.runId ?? null},
                ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null}, ${input.suiteContextId ?? null},
-               ${input.memberKey ?? null}, ${createdAt})
+               ${input.memberKey ?? null}, ${input.workflowId ?? null},
+               ${input.workflowSkillRefJson ?? null}, ${input.workflowAssemblyHash ?? null}, ${createdAt})
           `;
           yield* sql`
             INSERT INTO linx_outbox

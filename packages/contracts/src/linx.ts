@@ -688,18 +688,37 @@ const suiteSeatFields = {
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
   runtimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optionalKey(ProviderInteractionMode),
+  sandbox: Schema.optionalKey(Schema.Literals(["read-only", "workspace-write"])),
 } as const;
+
+const suiteSeatRuntimeMode = Schema.Literals(["approval-required", "auto-accept-edits"]);
 
 export const LinxSuiteV2Coordinator = Schema.Struct({
   ...suiteSeatFields,
+  runtimeMode: Schema.optionalKey(suiteSeatRuntimeMode),
   roleType: Schema.Literal("coordinator"),
   enabled: Schema.Literal(true),
-});
+}).check(
+  Schema.makeFilter(
+    (seat) =>
+      seat.sandbox !== "read-only" ||
+      seat.runtimeMode !== "auto-accept-edits" ||
+      "A read-only seat cannot accept edits automatically.",
+  ),
+);
 export const LinxSuiteV2Specialist = Schema.Struct({
   ...suiteSeatFields,
+  runtimeMode: Schema.optionalKey(suiteSeatRuntimeMode),
   roleType: Schema.Literal("specialist"),
   enabled: Schema.Boolean,
-});
+}).check(
+  Schema.makeFilter(
+    (seat) =>
+      seat.sandbox !== "read-only" ||
+      seat.runtimeMode !== "auto-accept-edits" ||
+      "A read-only seat cannot accept edits automatically.",
+  ),
+);
 export type LinxSuiteV2Seat =
   | typeof LinxSuiteV2Coordinator.Type
   | typeof LinxSuiteV2Specialist.Type;
@@ -720,17 +739,6 @@ const LinxSuiteV2Policy = Schema.Struct({
       "Workspace writes require an isolated worktree.",
   ),
 );
-
-const LinxSuiteV2Gate = Schema.Struct({
-  gateId: LinxExpertV2Identifier,
-  action: Schema.Literals(["handoff", "publish"]),
-  producerMemberKey: LinxExpertV2Identifier,
-  reviewerMemberKey: LinxExpertV2Identifier,
-  evidenceKinds: Schema.Array(LinxExpertV2Identifier).check(
-    Schema.isMinLength(1),
-    uniqueBy((kind: string) => kind, "Gate evidence kinds must be unique."),
-  ),
-});
 
 const suiteSelectorPath = LinxExpertV2Text.check(
   Schema.isPattern(/^(?!\/)(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?!.*\/\/)(?!.*\/$)[^\\:\x00-\x1f]+$/u),
@@ -755,7 +763,17 @@ const LinxSuiteV2ReferenceSelector = Schema.Struct({
   ),
 });
 
-export const LinxSuiteV2Configuration = Schema.Struct({
+const workflowIdPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+
+export const LinxSuiteV2Workflow = Schema.Struct({
+  workflowId: Schema.String.check(Schema.isMaxLength(64), Schema.isPattern(workflowIdPattern)),
+  title: LinxExpertV2Identifier,
+  description: LinxExpertV2Text,
+  skillRef: LinxSkillRef,
+});
+export type LinxSuiteV2Workflow = typeof LinxSuiteV2Workflow.Type;
+
+const suiteV2ConfigurationFields = {
   name: LinxExpertV2Identifier,
   coordinator: LinxSuiteV2Coordinator,
   specialists: Schema.Array(LinxSuiteV2Specialist).check(
@@ -765,19 +783,59 @@ export const LinxSuiteV2Configuration = Schema.Struct({
       (seats) => seats.some((seat) => seat.enabled) || "Enable at least one Specialist.",
     ),
   ),
+  workflows: Schema.Array(LinxSuiteV2Workflow).check(
+    Schema.isMaxLength(32),
+    uniqueBy(
+      (workflow: LinxSuiteV2Workflow) => workflow.workflowId,
+      "Workflow ids must be unique.",
+    ),
+  ),
   instructions: LinxExpertV2Text,
   policy: LinxSuiteV2Policy,
-  gates: Schema.Array(LinxSuiteV2Gate).check(
-    uniqueBy((gate: typeof LinxSuiteV2Gate.Type) => gate.gateId, "Gate IDs must be unique."),
-  ),
   referenceSelectors: Schema.Array(LinxSuiteV2ReferenceSelector).check(
     uniqueBy(
       (selector: typeof LinxSuiteV2ReferenceSelector.Type) => selector.key,
       "Reference selector keys must be unique.",
     ),
   ),
-});
+} as const;
+
+export const LinxSuiteV2Configuration = Schema.Struct(suiteV2ConfigurationFields).check(
+  Schema.makeFilter((configuration) => {
+    const seats = [configuration.coordinator, ...configuration.specialists];
+    const rank = (sandbox: "read-only" | "workspace-write") =>
+      sandbox === "workspace-write" ? 1 : 0;
+    if (
+      seats.some(
+        (seat) =>
+          seat.sandbox !== undefined && rank(seat.sandbox) > rank(configuration.policy.sandbox),
+      )
+    ) {
+      return "A Suite seat sandbox cannot be wider than the Suite sandbox.";
+    }
+    if (seats.some((seat) => seat.roleType === "coordinator" && seat.enabled !== true)) {
+      return "A Suite requires exactly one enabled Coordinator.";
+    }
+    return seats.some(
+      (seat) =>
+        (seat.sandbox ?? configuration.policy.sandbox) === "read-only" &&
+        seat.runtimeMode === "auto-accept-edits",
+    )
+      ? "A read-only seat cannot accept edits automatically."
+      : undefined;
+  }),
+);
 export type LinxSuiteV2Configuration = typeof LinxSuiteV2Configuration.Type;
+
+const { workflows: _suiteV2Workflows, ...legacySuiteV2ConfigurationFields } =
+  suiteV2ConfigurationFields;
+
+/** Historical Suite snapshots persisted `gates[]` instead of governed `workflows[]`. */
+export const LinxLegacySuiteV2Configuration = Schema.Struct({
+  ...legacySuiteV2ConfigurationFields,
+  gates: Schema.Array(Schema.Unknown),
+});
+export type LinxLegacySuiteV2Configuration = typeof LinxLegacySuiteV2Configuration.Type;
 
 export const LinxPublishSuiteV2Input = Schema.Struct({
   suiteId: Schema.optionalKey(LinxExpertV2Identifier),
@@ -999,6 +1057,12 @@ export const LinxSuiteWorkspaceCatalog = Schema.Struct({
       revision: LinxExpertV2Revision,
       name: Schema.String,
       seats: Schema.Array(LinxSuiteWorkspaceSeat),
+      workflows: Schema.Array(
+        Schema.Struct({
+          workflowId: Schema.String.check(Schema.isMaxLength(64)),
+          title: LinxExpertV2Identifier,
+        }),
+      ),
     }),
   ),
   contexts: Schema.Array(
@@ -1033,6 +1097,7 @@ export type LinxSuiteWorkspaceCatalogInput = typeof LinxSuiteWorkspaceCatalogInp
 export const LinxOpenSuiteMemberInput = Schema.Struct({
   suiteContextId: LinxExpertV2Identifier,
   memberKey: LinxExpertV2Identifier,
+  workflowId: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   sessionProtocol: Schema.optionalKey(LinxSuiteSessionProtocol),
   clientRequestId: Schema.optionalKey(LinxExpertV2Identifier),
   expectedGeneration: Schema.optionalKey(LinxExpertV2Revision),
@@ -1228,6 +1293,7 @@ export const LinxThreadBinding = Schema.Struct({
           "isolated-replay",
         ]),
       ),
+      workflowId: Schema.optionalKey(TrimmedNonEmptyString),
     }),
   ),
   createdAt: TrimmedNonEmptyString,

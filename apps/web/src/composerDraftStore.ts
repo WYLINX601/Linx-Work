@@ -357,6 +357,7 @@ const SuiteDraftLaunch = Schema.Struct({
   suiteId: Schema.String,
   name: Schema.String,
   seat: LinxSuiteWorkspaceSeat,
+  workflowId: Schema.optionalKey(Schema.String),
   target: Schema.Union([
     Schema.Struct({
       kind: Schema.Literal("new"),

@@ -396,10 +396,10 @@ it.effect(
       } as const;
       const environmentId = EnvironmentId.make("env");
       const thread = yield* projections.getThread(parent);
-      for (const preferredModel of [modelSelection, null]) {
+      for (const variant of ["first-variant", "second-variant"] as const) {
         const expert = yield* experts.createV2({
           expertId: seat.expertId,
-          revision: preferredModel === null ? 2 : 1,
+          revision: variant === "second-variant" ? 2 : 1,
           assemblyHash: "a".repeat(64),
           configuration: {
             title: seat.title,
@@ -412,7 +412,6 @@ it.effect(
             references: [],
             nativeTools: [],
             mcpGrants: [],
-            preferredModel,
           },
         });
         const caller: SuiteActiveCaller = {
@@ -458,7 +457,7 @@ it.effect(
                 },
                 specialists: [{ ...seat, expertRevision: expert.revision }],
                 instructions: "",
-                gates: [],
+                workflows: [],
                 referenceSelectors: [],
                 policy: {
                   sandbox: "read-only",

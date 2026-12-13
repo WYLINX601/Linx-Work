@@ -141,7 +141,7 @@ it("drills into Experts and Suites without exposing versions, ids, or hashes", a
     expect(document.body.textContent).not.toContain("New workspace");
     expect(document.body.textContent).not.toContain("Existing research");
     await screen.getByRole("button", { name: /Research team/ }).click();
-    await screen.getByRole("button", { name: /Researcher Specialist/ }).click();
+    await screen.getByRole("button", { name: /Researcher/ }).click();
     await vi.waitFor(() => {
       expect(
         screen.getByRole("button", { name: /choose an Expert or Suite/i }).element().textContent,
@@ -274,7 +274,15 @@ function setupSuiteSeats() {
   fixture.canOperate = true;
   fixture.workspaceCatalog = {
     enabled: true,
-    suites: [{ suiteId: "v2-team", name: "Research team", revision: 3, seats: roster }],
+    suites: [
+      {
+        suiteId: "v2-team",
+        name: "Research team",
+        revision: 3,
+        seats: roster,
+        workflows: [{ workflowId: "review", title: "Review runbook" }],
+      },
+    ],
     contexts: [
       {
         suiteContextId: "existing-context",
@@ -333,8 +341,8 @@ it.each(["new", "existing"] as const)(
     );
     await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
     await screen.getByRole("button", { name: "Suites" }).click();
-    await screen.getByRole("button", { name: /Research team 2 members/ }).click();
-    await screen.getByRole("button", { name: /Researcher Specialist/ }).click();
+    await screen.getByRole("button", { name: /Research team/ }).click();
+    await screen.getByRole("button", { name: /Researcher/ }).click();
     const draft = store.getComposerDraft(draftTarget);
     expect(draft?.linxSuiteLaunch).toMatchObject({
       seat: roster[1],
@@ -359,8 +367,8 @@ it("keeps the explicit No project scope on a new Suite seat", async () => {
   );
   await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
   await screen.getByRole("button", { name: "Suites" }).click();
-  await screen.getByRole("button", { name: /Research team 2 members/ }).click();
-  await screen.getByRole("button", { name: /Researcher Specialist/ }).click();
+  await screen.getByRole("button", { name: /Research team/ }).click();
+  await screen.getByRole("button", { name: /Researcher/ }).click();
   expect(
     useComposerDraftStore.getState().getComposerDraft(draftTarget)?.linxSuiteLaunch?.scope,
   ).toEqual({ kind: "scratch" });

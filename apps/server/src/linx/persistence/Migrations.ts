@@ -31,11 +31,12 @@ import Migration028 from "./Migrations/028_ExpertDriver.ts";
 import Migration029 from "./Migrations/029_SuiteSession.ts";
 import Migration030 from "./Migrations/030_SuiteScratchReclaim.ts";
 import Migration031 from "./Migrations/031_ExpertMetadataRevision.ts";
+import Migration032 from "./Migrations/032_SuiteWorkflows.ts";
 import Migration027 from "./Migrations/027_SuiteIsolatedReplay.ts";
 import Migration026 from "./Migrations/026_SuiteProviderInputEvidence.ts";
 import { LinxSqlClient } from "./LinxSqlite.ts";
 
-const migrations = Migrator.fromRecord({
+const migrationRecord = {
   "001_Initial": Migration001,
   "002_ExpertDefinitionsSkills": Migration002,
   "003_McpConnections": Migration003,
@@ -67,9 +68,20 @@ const migrations = Migrator.fromRecord({
   "029_SuiteSession": Migration029,
   "030_SuiteScratchReclaim": Migration030,
   "031_ExpertMetadataRevision": Migration031,
-});
+  "032_SuiteWorkflows": Migration032,
+};
+
+const migrations = Migrator.fromRecord(migrationRecord);
 
 const run = Migrator.make({});
+
+/** Migrations up to and including `last`, for upgrade fixtures that pin a historical ledger. */
+export const migrationsThrough = (
+  last: keyof typeof migrationRecord,
+): ReturnType<typeof Migrator.fromRecord> =>
+  Migrator.fromRecord(
+    Object.fromEntries(Object.entries(migrationRecord).filter(([name]) => name <= last)),
+  );
 
 export const runLinxMigrations = Effect.gen(function* () {
   const client = yield* LinxSqlClient;

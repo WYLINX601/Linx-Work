@@ -50,6 +50,7 @@ import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
 interface FrontstageSlot {
   readonly generation: number;
   readonly thread_id: string;
+  readonly workflow_id: string | null;
   readonly launch_model_json: string;
   readonly initial_message_key: string | null;
   readonly initial_message_text: string | null;
@@ -514,6 +515,7 @@ export const layer = Layer.effect(
       const memberRequestHash = digest({
         suiteContextId: input.suiteContextId,
         memberKey: input.memberKey,
+        workflowId: input.workflowId ?? null,
         modelSelection: input.modelSelection ?? null,
         initialMessage: input.initialMessage ?? null,
       });
@@ -588,6 +590,25 @@ export const layer = Layer.effect(
         (candidate) => candidate.memberKey === input.memberKey,
       );
       if (seat === undefined || frozen === undefined) return yield* Effect.fail(missing);
+      if (input.workflowId !== undefined && seat.roleType !== "coordinator") {
+        return yield* Effect.fail(
+          failure("invalid_request", "Only the Coordinator can start a Suite Workflow."),
+        );
+      }
+      const workflow =
+        input.workflowId === undefined
+          ? undefined
+          : context.snapshot.resolvedWorkflows.find(
+              (candidate) => candidate.workflowId === input.workflowId,
+            );
+      if (input.workflowId !== undefined && workflow === undefined) {
+        return yield* Effect.fail(
+          failure(
+            "dependency_missing",
+            "The selected Workflow Skill is not frozen in this Suite Context.",
+          ),
+        );
+      }
       const verifyActive = suites
         .assertActiveSeat(context.snapshot.suiteId, seat)
         .pipe(
@@ -616,7 +637,7 @@ export const layer = Layer.effect(
       }
 
       const select = sql<FrontstageSlot>`
-      SELECT generation, thread_id, launch_model_json, initial_message_key, initial_message_text,
+      SELECT generation, thread_id, workflow_id, launch_model_json, initial_message_key, initial_message_text,
              closing_command_id, restoring_command_id
       FROM suite_frontstage_slots
       WHERE environment_id = ${actor.environmentId} AND suite_context_id = ${input.suiteContextId}
@@ -662,6 +683,14 @@ export const layer = Layer.effect(
         `;
       });
       const existing = (yield* select.pipe(Effect.mapError(() => storage)))[0];
+      if (existing !== undefined && (existing.workflow_id ?? null) !== (input.workflowId ?? null)) {
+        return yield* Effect.fail(
+          failure(
+            "revision_conflict",
+            "This Suite Context already started a different Workflow. Start a new Suite Context.",
+          ),
+        );
+      }
       if (existing?.closing_command_id != null || existing?.restoring_command_id != null) {
         return yield* Effect.fail(unavailableSlot);
       }
@@ -795,19 +824,30 @@ export const layer = Layer.effect(
               suiteSnapshotId: context.suiteSnapshotId,
               suiteContextId: context.suiteContextId,
               memberKey: seat.memberKey,
+              workflowId: workflow?.workflowId ?? null,
+              workflowSkillRefJson:
+                workflow === undefined
+                  ? null
+                  : canonicalExpertV2Json({
+                      packageId: workflow.packageId,
+                      revision: workflow.revision,
+                      contentHash: workflow.contentHash,
+                    }),
+              workflowAssemblyHash: workflow?.assemblyHash ?? null,
               launchModelJson: launchModel,
             });
             const messageKey = input.initialMessage?.clientRequestId ?? null;
             const messageText = input.initialMessage?.text ?? null;
             yield* sql`
         INSERT INTO suite_frontstage_slots (suite_context_id, environment_id, actor, member_key, generation,
-          thread_id, can_read_project_files, launch_model_json, initial_message_key, initial_message_text)
+          thread_id, workflow_id, can_read_project_files, launch_model_json, initial_message_key, initial_message_text)
         VALUES (${context.suiteContextId}, ${actor.environmentId}, ${actor.actor}, ${seat.memberKey}, ${generation},
-          ${threadId}, ${actor.canReadProjectFiles ? 1 : 0}, ${launchModel}, ${messageKey}, ${messageText})
+          ${threadId}, ${workflow?.workflowId ?? null}, ${actor.canReadProjectFiles ? 1 : 0}, ${launchModel}, ${messageKey}, ${messageText})
       `;
             const slot = {
               generation,
               thread_id: threadId,
+              workflow_id: workflow?.workflowId ?? null,
               launch_model_json: launchModel,
               initial_message_key: messageKey,
               initial_message_text: messageText,
@@ -848,14 +888,18 @@ export const layer = Layer.effect(
         parent_thread_id: string | null;
         instance_id: string | null;
         driver_kind: string | null;
+        workflow_id: string | null;
       }>`
-      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, instance_id,driver_kind
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id,
+        instance_id, driver_kind, workflow_id
       FROM suite_frontstage_slots WHERE thread_id = ${threadId}
       UNION ALL
-      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id, json_extract(model_json, '$.instanceId') AS instance_id, 'pi' AS driver_kind
+      SELECT suite_context_id, member_key, actor, environment_id, NULL AS parent_thread_id,
+        json_extract(model_json, '$.instanceId') AS instance_id, 'pi' AS driver_kind, NULL AS workflow_id
       FROM suite_isolated_replays WHERE thread_id = ${threadId}
       UNION ALL
-      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id, instance_id,driver_kind
+      SELECT suite_context_id, member_key, actor, environment_id, parent_thread_id,
+        instance_id, driver_kind, NULL AS workflow_id
       FROM suite_v2_delegations WHERE child_thread_id = ${threadId} AND state <> 'failed'
     `.pipe(Effect.mapError(() => storage));
       if (
@@ -882,7 +926,8 @@ export const layer = Layer.effect(
         binding.suiteContextId !== context.suiteContextId ||
         binding.memberKey !== slot.member_key ||
         binding.parentThreadId !== slot.parent_thread_id ||
-        binding.projectId !== context.projectId
+        binding.projectId !== context.projectId ||
+        (binding.workflowId ?? null) !== (slot.workflow_id ?? null)
       ) {
         return yield* Effect.fail(missing);
       }
@@ -902,6 +947,7 @@ export const layer = Layer.effect(
             }
           : {}),
         lockedDriver: slot.driver_kind,
+        ...(slot.workflow_id === null ? {} : { workflowId: slot.workflow_id }),
         entryKind: isSuiteIsolatedReplay(threadId)
           ? "isolated-replay"
           : slot.parent_thread_id !== null

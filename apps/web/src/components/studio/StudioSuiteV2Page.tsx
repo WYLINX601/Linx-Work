@@ -3,7 +3,7 @@ import { useGT } from "gt-react";
 import { PlusIcon, SearchIcon } from "lucide-react";
 import { useState } from "react";
 
-import { linxExpertDefinitions } from "../../state/linx";
+import { linxExpertDefinitions, linxSkillCatalog } from "../../state/linx";
 import { studioSuiteRevisionV2, studioSuitesV2 } from "../../state/linxSuiteStudio";
 import { useEnvironmentQuery } from "../../state/query";
 import { Badge } from "../ui/badge";
@@ -22,6 +22,7 @@ export function StudioSuiteV2Page({
   const gt = useGT();
   const suites = useEnvironmentQuery(studioSuitesV2({ environmentId, input: {} }));
   const experts = useEnvironmentQuery(linxExpertDefinitions({ environmentId, input: {} }));
+  const skills = useEnvironmentQuery(linxSkillCatalog({ environmentId, input: {} }));
   const [search, setSearch] = useState("");
   const [editingNew, setEditingNew] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -43,7 +44,7 @@ export function StudioSuiteV2Page({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <StudioViewHeader
         title={gt("Team suites")}
-        description={gt("Choose Expert revisions, reference requirements, and review gates.")}
+        description={gt("Choose Expert revisions, reference requirements, and Skill Workflows.")}
         actions={
           canWrite ? (
             <Button size="sm" onClick={() => setEditingNew(true)}>
@@ -141,6 +142,8 @@ export function StudioSuiteV2Page({
               initial={editingNew ? null : detail.data}
               experts={experts.data ?? []}
               expertsError={experts.error}
+              skills={skills.data ?? []}
+              skillsError={skills.error}
               onCancel={editingNew ? () => setEditingNew(false) : undefined}
               onChanged={(suiteId) => {
                 setEditingNew(false);

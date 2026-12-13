@@ -135,3 +135,48 @@ it.effect("ignores file and directory symlinks, foreign namespaces and noncanoni
     }),
   ),
 );
+
+it.effect("reports Workflow, run and historical-expert assemblies as retention roots", () =>
+  withFixture(() =>
+    Effect.gen(function* () {
+      const sql = yield* LinxSqlite.LinxSqlClient;
+      const retention = yield* Retention.SuiteResourceRetention;
+      const stamp = "2026-01-01T00:00:00.000Z";
+      const suiteHash = "a".repeat(64);
+      const expertHash = "b".repeat(64);
+      const runHash = "c".repeat(64);
+      for (const hash of [suiteHash, expertHash, runHash]) {
+        yield* sql`
+          INSERT INTO skill_assembly_locks (assembly_hash, assembly_json)
+          VALUES (${hash}, '[2,[],[],[]]')
+        `;
+      }
+      yield* sql`
+        INSERT INTO suite_definitions (suite_id, name, current_revision, created_at, updated_at)
+        VALUES ('suite-1', 'Suite', 1, ${stamp}, ${stamp})
+      `;
+      yield* sql`
+        INSERT INTO suite_v2_revisions (suite_id, revision, configuration_json, configuration_hash, created_at)
+        VALUES ('suite-1', 1, '{}', 'hash', ${stamp})
+      `;
+      yield* sql`
+        INSERT INTO expert_snapshots (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+        VALUES ('snapshot-1', 'legacy-expert', 1, '{}', 'legacy-hash', ${stamp})
+      `;
+      yield* sql`
+        INSERT INTO suite_v2_workflow_assemblies
+          (suite_id, revision, workflow_id, skill_ref_json, assembly_hash, created_at)
+        VALUES ('suite-1', 1, 'review', '{}', ${suiteHash}, ${stamp})
+      `;
+      yield* sql`
+        INSERT INTO run_skill_assemblies
+          (t3_run_id, t3_thread_id, snapshot_id, assembly_json, assembly_hash, created_at)
+        VALUES ('legacy-run', 'legacy-thread', 'snapshot-1', '[]', ${runHash}, ${stamp})
+      `;
+      const roots = yield* retention.retentionRoots();
+      assert.isTrue(roots.has(suiteHash));
+      assert.isTrue(roots.has(runHash));
+      assert.isFalse(roots.has(expertHash));
+    }),
+  ),
+);

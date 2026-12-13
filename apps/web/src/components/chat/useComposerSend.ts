@@ -1138,6 +1138,7 @@ export function useComposerSend(input: ComposerSendInput) {
         suiteId: suite.suiteId,
         name: suite.name,
         seat: suite.seat,
+        ...(suite.workflowId === undefined ? {} : { workflowId: suite.workflowId }),
         target: suite.target,
         ...(suite.sessionProtocol === 1 ? { sessionProtocol: 1 as const } : {}),
         ...(suite.memberThreadId === undefined ? {} : { memberThreadId: suite.memberThreadId }),
@@ -1192,6 +1193,7 @@ export function useComposerSend(input: ComposerSendInput) {
           input: {
             suiteContextId,
             memberKey: suite.seat.memberKey,
+            ...(suite.workflowId === undefined ? {} : { workflowId: suite.workflowId }),
             ...(suite.sessionProtocol === 1
               ? {
                   sessionProtocol: 1 as const,

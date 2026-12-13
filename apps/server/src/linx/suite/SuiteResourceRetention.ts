@@ -13,7 +13,14 @@ const retentionDelayMillis = Duration.toMillis(Duration.hours(1));
 
 export class SuiteResourceRetention extends Context.Service<
   SuiteResourceRetention,
-  { readonly sweep: () => Effect.Effect<void, SqlError | LinxStorageError> }
+  {
+    readonly sweep: () => Effect.Effect<void, SqlError | LinxStorageError>;
+    /**
+     * Assembly hashes that Skill/Lock GC must treat as live roots. Historical gate/draft
+     * tables stay out of this set but remain protected by their own read-only references.
+     */
+    readonly retentionRoots: () => Effect.Effect<ReadonlySet<string>, SqlError>;
+  }
 >()("t3/linx/suite/SuiteResourceRetention") {}
 
 export const layer = Layer.effect(
@@ -21,6 +28,25 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const sql = yield* LinxSqlClient;
     const resources = yield* LinxResourceStore;
+
+    const retentionRoots = Effect.fn("SuiteResourceRetention.retentionRoots")(function* () {
+      const rows = yield* sql<{ assembly_hash: string | null }>`
+        SELECT assembly_hash FROM expert_revisions WHERE assembly_hash IS NOT NULL
+        UNION SELECT assembly_hash FROM run_skill_assemblies
+        UNION SELECT assembly_hash FROM suite_v2_workflow_assemblies
+        UNION SELECT workflow_assembly_hash AS assembly_hash FROM thread_expert_bindings
+          WHERE workflow_assembly_hash IS NOT NULL
+        UNION SELECT workflow_assembly_hash AS assembly_hash FROM suite_v2_run_receipts
+          WHERE workflow_assembly_hash IS NOT NULL
+        UNION SELECT json_extract(value, '$.assemblyHash') AS assembly_hash
+          FROM suite_snapshots, json_each(suite_snapshots.content_json, '$.resolvedWorkflows')
+          WHERE json_valid(suite_snapshots.content_json)
+            AND json_extract(value, '$.assemblyHash') IS NOT NULL
+      `;
+      return new Set(
+        rows.flatMap(({ assembly_hash }) => (assembly_hash === null ? [] : [assembly_hash])),
+      );
+    });
 
     const sweep = Effect.fn("SuiteResourceRetention.sweep")(function* () {
       const candidates = new Set(yield* resources.listSuiteResources());
@@ -64,6 +90,6 @@ export const layer = Layer.effect(
       );
     });
 
-    return SuiteResourceRetention.of({ sweep });
+    return SuiteResourceRetention.of({ sweep, retentionRoots });
   }),
 );

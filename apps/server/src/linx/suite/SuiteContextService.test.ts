@@ -1,10 +1,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId, ProjectId, type LinxSuiteV2Configuration } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type LinxSuiteV2Configuration,
+} from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
+import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import { WorkspaceFileSystem } from "../../workspace/WorkspaceFileSystem.ts";
 import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
@@ -61,15 +67,7 @@ const configuration = (policy: LinxSuiteV2Configuration["policy"]): LinxSuiteV2C
   specialists: [producer, reviewer],
   instructions: "Keep all work inside this Suite context.",
   policy,
-  gates: [
-    {
-      gateId: "review-before-handoff",
-      action: "handoff",
-      producerMemberKey: producer.memberKey,
-      reviewerMemberKey: reviewer.memberKey,
-      evidenceKinds: ["draft"],
-    },
-  ],
+  workflows: [],
   referenceSelectors: [],
 });
 
@@ -109,11 +107,24 @@ const services = (suiteConfiguration: LinxSuiteV2Configuration) =>
               createdAt: "2026-12-13T00:00:00.000Z",
             }),
           assertActive: () => Effect.void,
+          assertActiveSeat: () => Effect.void,
           resolveSeats: () => Effect.succeed(resolvedSeats),
+          resolveWorkflows: () => Effect.succeed([]),
           listActive: () => Effect.succeed([]),
         }),
         Layer.mock(WorkspaceFileSystem)({}),
         Layer.mock(LinxResourceStore)({}),
+        Layer.mock(ProjectionStoreV2)({
+          getThreadShell: (threadId: ThreadId) =>
+            Effect.succeed({
+              id: threadId,
+              title: String(threadId),
+              projectId,
+              deletedAt: null,
+              archivedAt: null,
+              createdAt: "2026-12-13T00:00:00Z",
+            } as never),
+        }),
       ),
     ),
     Layer.provideMerge(
@@ -307,4 +318,70 @@ it.effect("blocks a Scratch seat whose required project reference is absent", ()
       }),
     ),
   ),
+);
+
+it.effect(
+  "lists only the Coordinator root, never delegated children, in the workspace catalog",
+  () =>
+    Effect.gen(function* () {
+      const contexts = yield* SuiteContextService;
+      const sql = yield* LinxSqlClient;
+      const opened = yield* contexts.open(input("catalog-scratch"), actor);
+      yield* sql`
+      INSERT INTO expert_snapshots
+        (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+      VALUES ('fixture-snapshot', 'fixture-expert', 1, '{}', 'fixture-hash', '2026-12-13T00:00:00Z')
+    `;
+      yield* sql`
+      INSERT INTO thread_expert_bindings
+        (t3_thread_id, snapshot_id, t3_project_id, parent_thread_id, created_at)
+      VALUES
+        ('coordinator-thread', 'fixture-snapshot', ${projectId}, NULL, '2026-12-13T00:00:00Z'),
+        ('direct-thread', 'fixture-snapshot', ${projectId}, NULL, '2026-12-13T00:00:00Z'),
+        ('child-thread', 'fixture-snapshot', ${projectId}, 'coordinator-thread', '2026-12-13T00:00:00Z')
+    `;
+      yield* sql`
+      INSERT INTO suite_frontstage_slots
+        (suite_context_id, environment_id, actor, member_key, generation, thread_id,
+         can_read_project_files, launch_model_json)
+      VALUES
+        (${opened.suiteContextId}, ${actor.environmentId}, ${actor.actor},
+         ${coordinator.memberKey}, 1, 'coordinator-thread', 1, '{}'),
+        (${opened.suiteContextId}, ${actor.environmentId}, ${actor.actor},
+         ${producer.memberKey}, 1, 'direct-thread', 1, '{}')
+    `;
+      // A delegated child must never leak into the default catalog projection.
+      yield* sql`
+      INSERT INTO suite_v2_delegations
+        (suite_context_id, environment_id, actor, parent_thread_id, child_thread_id,
+         command_id, task_id, parent_run_id, member_key, instance_id,
+         model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files,
+         state, created_at, client_request_id, request_hash)
+      VALUES (${opened.suiteContextId}, ${actor.environmentId}, ${actor.actor},
+        'coordinator-thread', 'child-thread', 'command-1', 'task-1', 'run-1',
+        ${producer.memberKey}, 'pi', '{}', '[]', '[]', 1,
+        'accepted', '2026-12-13T00:00:00Z', 'req-1', 'hash-1')
+    `;
+      const catalog = yield* contexts.workspaceCatalog(projectId, actor, { kind: "scratch" });
+      const [context] = catalog.contexts;
+      assert.deepEqual(
+        context?.threads.map(({ threadId, memberKey }) => ({ threadId, memberKey })),
+        [
+          { threadId: "coordinator-thread", memberKey: coordinator.memberKey },
+          { threadId: "direct-thread", memberKey: producer.memberKey },
+        ],
+      );
+      assert.notInclude(context?.threads.map(({ threadId }) => threadId) ?? [], "child-thread");
+    }).pipe(
+      Effect.provide(
+        services(
+          configuration({
+            maxActiveDelegations: 2,
+            sandbox: "read-only",
+            workspaceIsolation: "shared",
+            approval: "never",
+          }),
+        ),
+      ),
+    ),
 );

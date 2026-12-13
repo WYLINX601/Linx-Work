@@ -30,6 +30,7 @@ import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { SuiteContextService } from "./SuiteContextService.ts";
 import {
   layer,
+  mergeSkillClosure,
   SuiteV2ExecutionPolicy,
   suiteV2ChildPrefix,
   suiteV2CoordinatorPrefix,
@@ -180,3 +181,26 @@ it.effect(
       );
     }).pipe(Effect.provide(services)),
 );
+
+it("merges the Coordinator closure only when logical names do not conflict", () => {
+  const expert = { key: "pkg-a\0 1", name: "Reviewer" };
+  const workflow = { key: "pkg-b\0 1", name: "Runbook" };
+  assert.deepEqual(mergeSkillClosure([expert, workflow]), { ok: true });
+  assert.deepEqual(mergeSkillClosure([expert, { ...workflow, name: "reviewer" }]), {
+    ok: false,
+    reason: "conflict",
+  });
+  assert.deepEqual(
+    [expert, { ...expert }].reduce(
+      (state, entry) =>
+        state.ok ? mergeSkillClosure([{ ...entry, name: expert.name }, entry]) : state,
+      mergeSkillClosure([expert]) as ReturnType<typeof mergeSkillClosure>,
+    ),
+    { ok: true },
+  );
+  const oversized = Array.from({ length: 1025 }, (_, index) => ({
+    key: `pkg-${index}`,
+    name: `skill-${index}`,
+  }));
+  assert.deepEqual(mergeSkillClosure(oversized), { ok: false, reason: "limit" });
+});

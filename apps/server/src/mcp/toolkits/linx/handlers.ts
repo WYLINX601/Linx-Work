@@ -106,12 +106,38 @@ const suiteReferenceCaller = Effect.gen(function* () {
   return { thread, policy: policy.value };
 });
 
+/**
+ * The Coordinator root additionally sees the selected Workflow assembly as read-only
+ * text. Specialists and delegated children never receive it.
+ */
+const workflowClosure = Effect.gen(function* () {
+  const { thread } = yield* McpInvocationContext.McpInvocationContext;
+  if (thread === undefined || suiteV2ThreadRole(thread.threadId) !== "coordinator-root") {
+    return null;
+  }
+  const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+  if (Option.isNone(policy)) return null;
+  return yield* policy.value
+    .readSkillClosure(thread.threadId, thread.providerInstanceId)
+    .pipe(Effect.mapError(() => invalid("The Suite thread identity is unavailable.")));
+});
+
 const boundSkills = Effect.fn("linx.boundSkills")(function* (snapshot: LinxExpertSnapshot) {
   if (snapshot.assemblyHash === undefined) return snapshot.skillSelection;
   const skills = yield* SkillPackageService.SkillPackageService;
-  return yield* skills
+  const expert = yield* skills
     .frozenNodes(snapshot.assemblyHash)
     .pipe(Effect.mapError(() => invalid("The frozen skill assembly could not be verified.")));
+  const closure = yield* workflowClosure;
+  if (closure === null) return expert;
+  return [
+    ...new Map(
+      [...expert, ...closure.workflow.nodes].map((ref) => [
+        `${ref.packageId}\0${ref.revision}\0${ref.contentHash}`,
+        ref,
+      ]),
+    ).values(),
+  ];
 });
 
 interface SkillMatch {

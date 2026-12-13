@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off - the test allocates a temporary Linx resource root.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -9,8 +14,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
+import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { layer as linxSqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
+import { SkillPackageService, layer as skillPackageLayer } from "../skill/SkillPackageService.ts";
 import { SuiteV2Service, layer as suiteLayer } from "./SuiteV2Service.ts";
 
 const coordinator = {
@@ -38,21 +45,13 @@ const configuration = {
   coordinator,
   specialists: [specialist],
   instructions: "Review material changes.",
+  workflows: [],
   policy: {
     maxActiveDelegations: 4,
     sandbox: "read-only",
     workspaceIsolation: "shared",
     approval: "never",
   },
-  gates: [
-    {
-      gateId: "requirements-review",
-      action: "publish",
-      producerMemberKey: "product",
-      reviewerMemberKey: "lead",
-      evidenceKinds: ["review-decision"],
-    },
-  ],
   referenceSelectors: [
     {
       key: "standard",
@@ -67,7 +66,11 @@ const configuration = {
 const authority = { environmentId: "environment", actor: "maintainer", canManageExperts: true };
 
 const withServices = <A, E>(
-  run: () => Effect.Effect<A, E, SuiteV2Service | ExpertSnapshotService | LinxSqlClient>,
+  run: () => Effect.Effect<
+    A,
+    E,
+    SuiteV2Service | ExpertSnapshotService | SkillPackageService | LinxSqlClient
+  >,
 ) =>
   Effect.gen(function* () {
     yield* runLinxMigrations;
@@ -105,10 +108,19 @@ const withServices = <A, E>(
     return yield* run();
   }).pipe(
     Effect.provide(
-      suiteLayer.pipe(
-        Layer.provideMerge(expertLayer),
-        Layer.provideMerge(linxSqliteLayer(":memory:")),
-        Layer.provide(NodeServices.layer),
+      Layer.unwrap(
+        Effect.sync(() => {
+          const resourceDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-suite-v2-"));
+          const resources = resourcesLayer(resourceDir);
+          const skills = skillPackageLayer.pipe(Layer.provide(resources));
+          return suiteLayer.pipe(
+            Layer.provideMerge(expertLayer),
+            Layer.provideMerge(skills),
+            Layer.provideMerge(resources),
+            Layer.provideMerge(linxSqliteLayer(":memory:")),
+            Layer.provide(NodeServices.layer),
+          );
+        }),
       ),
     ),
   );
@@ -236,7 +248,6 @@ it.effect(
             configuration: {
               ...configuration,
               specialists: [{ ...specialist, memberKey: "new-seat" }],
-              gates: [],
               referenceSelectors: [],
             },
           },
@@ -326,10 +337,20 @@ it.effect(
     ),
 );
 
-it.effect("rejects invalid seat, gate and selector configurations before persisting", () =>
+it.effect("rejects invalid seat, workflow and selector configurations before persisting", () =>
   withServices(() =>
     Effect.gen(function* () {
       const service = yield* SuiteV2Service;
+      const workflow = {
+        workflowId: "requirements-review",
+        title: "Requirements review",
+        description: "Review requirements before delivery.",
+        skillRef: {
+          packageId: "skill_dddddddddddddddddddddddd",
+          revision: 1,
+          contentHash: "d".repeat(64),
+        },
+      } as const;
       const bad = [
         {
           value: { ...configuration, specialists: [{ ...specialist, memberKey: "lead" }] },
@@ -343,7 +364,6 @@ it.effect("rejects invalid seat, gate and selector configurations before persist
           value: {
             ...configuration,
             specialists: [{ ...specialist, expertId: "coordinator" }],
-            gates: [],
           },
           error: "LinxDependencyMissingError",
         },
@@ -352,14 +372,35 @@ it.effect("rejects invalid seat, gate and selector configurations before persist
           error: "LinxSuitePolicyError",
         },
         {
-          value: { ...configuration, gates: [...configuration.gates, ...configuration.gates] },
+          value: {
+            ...configuration,
+            workflows: [{ ...workflow, workflowId: "Not A Slug" }],
+          },
+          error: "LinxSuitePolicyError",
+        },
+        {
+          value: { ...configuration, workflows: [workflow, workflow] },
           error: "LinxSuitePolicyError",
         },
         {
           value: {
             ...configuration,
-            specialists: [specialist, { ...specialist, memberKey: "also-product" }],
-            gates: [{ ...configuration.gates[0]!, reviewerMemberKey: "also-product" }],
+            coordinator: { ...coordinator, sandbox: "workspace-write" },
+          },
+          error: "LinxSuitePolicyError",
+        },
+        {
+          value: {
+            ...configuration,
+            coordinator: { ...coordinator, runtimeMode: "auto-accept-edits" },
+          },
+          error: "LinxSuitePolicyError",
+        },
+        {
+          value: {
+            ...configuration,
+            policy: { ...configuration.policy, sandbox: "workspace-write" },
+            specialists: [{ ...specialist, runtimeMode: "auto" }],
           },
           error: "LinxSuitePolicyError",
         },
@@ -439,6 +480,84 @@ it.effect("resolves enabled seat snapshots and rechecks current archives", () =>
         (yield* Effect.flip(service.assertActive(published.suiteId)))._tag,
         "LinxDefinitionArchivedError",
       );
+    }),
+  ),
+);
+
+const writeWorkflowSkill = (root: string): void => {
+  NodeFS.mkdirSync(root, { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(root, "linx-skill.json"),
+    JSON.stringify({ name: "Review runbook", version: "1.0.0", entry: "SKILL.md" }),
+  );
+  NodeFS.writeFileSync(NodePath.join(root, "SKILL.md"), "# Review runbook\n\nRead only.\n");
+};
+
+it.effect("freezes Workflow Skill assemblies and rejects widening seat sandboxes", () =>
+  withServices(() =>
+    Effect.gen(function* () {
+      const service = yield* SuiteV2Service;
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-workflow-"));
+      try {
+        writeWorkflowSkill(directory);
+        const imported = yield* skills.importDirectory(directory);
+        assert.isDefined(imported.importedRef);
+        const workflow = {
+          workflowId: "requirements-review",
+          title: "Requirements review",
+          description: "Review requirements before delivery.",
+          skillRef: imported.importedRef!,
+        };
+        const published = yield* service.publish(
+          {
+            clientRequestId: "workflow-suite",
+            configuration: { ...configuration, workflows: [workflow] },
+          },
+          authority,
+        );
+        const resolved = yield* service.resolveWorkflows(published.configuration, true);
+        assert.deepEqual(
+          resolved.map(({ workflowId, packageId, revision, contentHash }) => ({
+            workflowId,
+            packageId,
+            revision,
+            contentHash,
+          })),
+          [
+            {
+              workflowId: "requirements-review",
+              packageId: imported.importedRef!.packageId,
+              revision: imported.importedRef!.revision,
+              contentHash: imported.importedRef!.contentHash,
+            },
+          ],
+        );
+        assert.deepEqual(
+          yield* sql<{ workflow_id: string }>`
+            SELECT workflow_id FROM suite_v2_workflow_assemblies
+            WHERE suite_id = ${published.suiteId}
+          `,
+          [{ workflow_id: "requirements-review" }],
+        );
+        const widened = yield* Effect.flip(
+          service.publish(
+            {
+              clientRequestId: "widen",
+              configuration: {
+                ...configuration,
+                policy: { ...configuration.policy, sandbox: "read-only" },
+                coordinator: { ...coordinator, sandbox: "workspace-write" },
+              },
+            },
+            authority,
+          ),
+        );
+        assert.equal(widened._tag, "LinxSuitePolicyError");
+      } finally {
+        NodeFS.rmSync(directory, { recursive: true, force: true });
+      }
     }),
   ),
 );

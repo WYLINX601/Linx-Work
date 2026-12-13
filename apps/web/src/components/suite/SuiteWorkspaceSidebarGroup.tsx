@@ -184,14 +184,14 @@ export function SuiteWorkspaceSidebarGroup({
                     onClick={() => onNavigate(ref)}
                   >
                     <span className="min-w-0 flex-1 truncate">{shell?.title ?? thread.title}</span>
-                    {thread.entryKind === "delegated-child" && (
-                      <span className="shrink-0 text-2xs text-muted-foreground">
-                        <T>Delegated</T>
-                      </span>
-                    )}
                     {thread.entryKind === "coordinator-root" && (
                       <span className="shrink-0 text-2xs text-muted-foreground">
                         <T>Coordinator</T>
+                      </span>
+                    )}
+                    {thread.entryKind === "direct-member-root" && (
+                      <span className="shrink-0 text-2xs text-muted-foreground">
+                        <T>Direct</T>
                       </span>
                     )}
                   </button>

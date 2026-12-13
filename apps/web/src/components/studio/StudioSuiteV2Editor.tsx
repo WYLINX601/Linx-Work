@@ -3,12 +3,13 @@ import {
   LinxSuiteV2Configuration,
   type EnvironmentId,
   type LinxExpertDefinitionSummary,
+  type LinxSkillCatalogEntry,
   type LinxSuiteV2Revision,
   type LinxSuiteV2Seat,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, ChevronUpIcon, PlusIcon, Trash2Icon } from "lucide-react";
+import { PlusIcon, Trash2Icon } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
@@ -24,8 +25,7 @@ import { StudioExpertModel } from "./StudioExpertModel";
 import { StudioSectionCard } from "./StudioShellChrome";
 
 type SuiteReference = LinxSuiteV2Configuration["referenceSelectors"][number];
-type SuiteGate = LinxSuiteV2Configuration["gates"][number];
-type GateDraft = Omit<SuiteGate, "evidenceKinds"> & { readonly evidenceText: string };
+type SuiteWorkflow = LinxSuiteV2Configuration["workflows"][number];
 type Row<A> = { readonly rowId: string; readonly value: A };
 
 function blankSeat<R extends LinxSuiteV2Seat["roleType"]>(roleType: R) {
@@ -48,7 +48,7 @@ function blankSuite(): LinxSuiteV2Configuration {
     coordinator: blankSeat("coordinator"),
     specialists: [blankSeat("specialist")],
     referenceSelectors: [],
-    gates: [],
+    workflows: [],
     policy: {
       sandbox: "read-only",
       workspaceIsolation: "shared",
@@ -235,17 +235,6 @@ function revise<A>(rows: readonly Row<A>[], rowId: string, value: A): readonly R
   return rows.map((entry) => (entry.rowId === rowId ? { rowId, value } : entry));
 }
 
-function moveGate(rows: readonly Row<GateDraft>[], index: number, offset: -1 | 1) {
-  const next = [...rows];
-  const source = next[index];
-  const target = next[index + offset];
-  if (source && target) {
-    next[index] = target;
-    next[index + offset] = source;
-  }
-  return next;
-}
-
 const isConfiguration = Schema.is(LinxSuiteV2Configuration);
 
 export function StudioSuiteV2Editor({
@@ -254,6 +243,8 @@ export function StudioSuiteV2Editor({
   initial,
   experts,
   expertsError,
+  skills,
+  skillsError,
   onCancel,
   onChanged,
 }: {
@@ -262,6 +253,8 @@ export function StudioSuiteV2Editor({
   readonly initial: LinxSuiteV2Revision | null;
   readonly experts: readonly LinxExpertDefinitionSummary[];
   readonly expertsError: string | null;
+  readonly skills: readonly LinxSkillCatalogEntry[];
+  readonly skillsError: string | null;
   readonly onCancel?: (() => void) | undefined;
   readonly onChanged: (suiteId: string) => void;
 }) {
@@ -271,13 +264,8 @@ export function StudioSuiteV2Editor({
   const [references, setReferences] = useState<readonly Row<SuiteReference>[]>(() =>
     config.referenceSelectors.map(row),
   );
-  const [gates, setGates] = useState<readonly Row<GateDraft>[]>(() =>
-    config.gates.map(({ evidenceKinds, ...gate }) =>
-      row({
-        ...gate,
-        evidenceText: evidenceKinds.join("\n"),
-      }),
-    ),
+  const [workflows, setWorkflows] = useState<readonly Row<SuiteWorkflow>[]>(() =>
+    config.workflows.map(row),
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -287,16 +275,24 @@ export function StudioSuiteV2Editor({
 
   const seats = [config.coordinator, ...config.specialists];
   const seatLabel = (key: string) => seats.find(({ memberKey }) => memberKey === key)?.title || key;
-  const enabledChoices = seats
-    .filter(({ enabled, expertId }) => enabled && expertId.length > 0)
-    .map(({ memberKey, title }) => ({ value: memberKey, label: title || memberKey }));
-  const gateSeatChoices = (key: string) => [
-    { value: "", label: gt("Select a seat") },
-    ...(key && !enabledChoices.some(({ value }) => value === key)
-      ? [{ value: key, label: seatLabel(key) }]
-      : []),
-    ...enabledChoices,
-  ];
+  const skillChoices = (current: SuiteWorkflow["skillRef"] | null) => {
+    const options = skills
+      .filter(({ archived }) => !archived)
+      .map((entry) => ({
+        value: `${entry.ref.packageId}@${entry.ref.revision}@${entry.ref.contentHash}`,
+        label: `${entry.name} v${entry.version}`,
+      }));
+    if (
+      current !== null &&
+      !options.some(({ value }) => value.startsWith(`${current.packageId}@${current.revision}@`))
+    ) {
+      options.unshift({
+        value: `${current.packageId}@${current.revision}@${current.contentHash}`,
+        label: current.packageId,
+      });
+    }
+    return [{ value: "", label: gt("Select a Skill") }, ...options];
+  };
   const fixedIdentity = (key: string) =>
     Boolean(
       initial &&
@@ -328,18 +324,16 @@ export function StudioSuiteV2Editor({
         ...value,
         key: value.key.trim(),
       })),
-      gates: gates.map(({ value: { evidenceText, ...gate } }) => ({
-        ...gate,
-        gateId: gate.gateId.trim(),
-        evidenceKinds: evidenceText
-          .split(/\r?\n/)
-          .map((text) => text.trim())
-          .filter(Boolean),
+      workflows: workflows.map(({ value }) => ({
+        ...value,
+        workflowId: value.workflowId.trim(),
+        title: value.title.trim(),
+        description: value.description.trim(),
       })),
     };
     if (!isConfiguration(configuration)) {
       setError(
-        gt("Complete the required Suite fields and check the reference paths and gate evidence."),
+        gt("Complete the required Suite fields and check the reference paths and Workflows."),
       );
       return;
     }
@@ -628,108 +622,121 @@ export function StudioSuiteV2Editor({
         </StudioSectionCard>
 
         <StudioSectionCard
-          title={gt("Review gates")}
+          title={gt("Workflows")}
           headerRight={
             canWrite ? (
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                disabled={workflows.length >= 32}
                 onClick={() =>
-                  setGates([
-                    ...gates,
+                  setWorkflows([
+                    ...workflows,
                     row({
-                      gateId: "",
-                      action: "handoff",
-                      producerMemberKey: "",
-                      reviewerMemberKey: "",
-                      evidenceText: "",
+                      workflowId: "",
+                      title: "",
+                      description: "",
+                      skillRef: {
+                        packageId: "skill_000000000000000000000000",
+                        revision: 1,
+                        contentHash: "0".repeat(64),
+                      },
                     }),
                   ])
                 }
               >
-                <PlusIcon /> {gt("Add review gate")}
+                <PlusIcon /> {gt("Add Workflow")}
               </Button>
             ) : null
           }
         >
-          {gates.map(({ rowId, value }, index) => {
-            const update = (next: GateDraft) => setGates(revise(gates, rowId, next));
+          <p className="text-xs text-muted-foreground">
+            {gt(
+              "Each Workflow is a read-only Skill runbook started by the Coordinator in a new Context. Review dispatch and human confirmation stay inside the runbook.",
+            )}
+          </p>
+          {workflows.map(({ rowId, value }) => {
+            const update = (next: SuiteWorkflow) => setWorkflows(revise(workflows, rowId, next));
+            const choices = skillChoices(value.skillRef);
+            const selectedSkillValue = choices.some(
+              ({ value: optionValue }) =>
+                optionValue ===
+                `${value.skillRef.packageId}@${value.skillRef.revision}@${value.skillRef.contentHash}`,
+            )
+              ? `${value.skillRef.packageId}@${value.skillRef.revision}@${value.skillRef.contentHash}`
+              : "";
             return (
               <div key={rowId} className="space-y-3 rounded-lg border border-border p-3">
                 <div className="grid grid-cols-1 gap-3 @[520px]:grid-cols-2">
-                  <Field label={gt("Gate ID")}>
+                  <Field label={gt("Workflow ID")}>
                     <Input
-                      value={value.gateId}
-                      onChange={(event) => update({ ...value, gateId: event.currentTarget.value })}
+                      value={value.workflowId}
+                      placeholder={gt("requirements-review")}
+                      onChange={(event) =>
+                        update({ ...value, workflowId: event.currentTarget.value })
+                      }
                     />
                   </Field>
-                  <Choice
-                    label={gt("Action")}
-                    options={[
-                      { value: "handoff", label: gt("Handoff") },
-                      { value: "publish", label: gt("Publish") },
-                    ]}
-                    value={value.action}
-                    onChange={(action) => update({ ...value, action })}
-                  />
-                  <Choice
-                    label={gt("Producer seat")}
-                    options={gateSeatChoices(value.producerMemberKey)}
-                    value={value.producerMemberKey}
-                    onChange={(producerMemberKey) => update({ ...value, producerMemberKey })}
-                  />
-                  <Choice
-                    label={gt("Reviewer seat")}
-                    options={gateSeatChoices(value.reviewerMemberKey)}
-                    value={value.reviewerMemberKey}
-                    onChange={(reviewerMemberKey) => update({ ...value, reviewerMemberKey })}
-                  />
+                  <Field label={gt("Workflow title")}>
+                    <Input
+                      value={value.title}
+                      onChange={(event) => update({ ...value, title: event.currentTarget.value })}
+                    />
+                  </Field>
                 </div>
-                <Field label={gt("Evidence kinds, one per line")}>
+                <Field label={gt("Workflow Skill runbook")}>
+                  <select
+                    className="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-inset focus:ring-ring disabled:opacity-60"
+                    value={selectedSkillValue}
+                    onChange={(event) => {
+                      const next = skills.find(
+                        (entry) =>
+                          `${entry.ref.packageId}@${entry.ref.revision}@${entry.ref.contentHash}` ===
+                          event.currentTarget.value,
+                      );
+                      if (next) update({ ...value, skillRef: next.ref });
+                    }}
+                  >
+                    {choices.map((choice) => (
+                      <option key={choice.value} value={choice.value}>
+                        {choice.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={gt("Workflow description")}>
                   <Textarea
-                    value={value.evidenceText}
+                    value={value.description}
                     rows={2}
                     onChange={(event) =>
-                      update({ ...value, evidenceText: event.currentTarget.value })
+                      update({ ...value, description: event.currentTarget.value })
                     }
                   />
                 </Field>
                 {canWrite ? (
-                  <div className="flex flex-wrap items-center gap-1">
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      aria-label={gt("Move gate up")}
-                      disabled={index === 0}
-                      onClick={() => setGates(moveGate(gates, index, -1))}
-                    >
-                      <ChevronUpIcon />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      aria-label={gt("Move gate down")}
-                      disabled={index === gates.length - 1}
-                      onClick={() => setGates(moveGate(gates, index, 1))}
-                    >
-                      <ChevronDownIcon />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => setGates(gates.filter((entry) => entry.rowId !== rowId))}
-                    >
-                      {gt("Remove review gate")}
-                    </Button>
-                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setWorkflows(workflows.filter((entry) => entry.rowId !== rowId))}
+                  >
+                    {gt("Remove Workflow")}
+                  </Button>
                 ) : null}
               </div>
             );
           })}
+          {skillsError ? (
+            <p className="text-xs text-destructive" role="alert">
+              {skillsError}
+            </p>
+          ) : null}
+          <p className="text-xs text-muted-foreground">
+            {gt(
+              "Editing a shared Registry Skill is not allowed here. Fork it to a new logical name, then bind the fork.",
+            )}
+          </p>
         </StudioSectionCard>
 
         {expertsError ? (
