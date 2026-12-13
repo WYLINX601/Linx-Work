@@ -48,6 +48,7 @@ import { GitVcsDriver } from "../../vcs/GitVcsDriver.ts";
 import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
 import { makeIsManagedWorktreePath } from "../../worktreesDirectory.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { readExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import {
   SkillPackageService,
@@ -55,6 +56,11 @@ import {
   frozenSkillIsolationMessage,
   frozenSkillPreparationMessage,
 } from "../skill/SkillPackageService.ts";
+import {
+  mergeSkillClosure,
+  type SkillClosureEdge,
+  type SkillClosureEntry,
+} from "../skill/SkillClosureLimits.ts";
 import {
   assertStandaloneExpertProvider,
   standaloneSkillEnvironment,
@@ -254,23 +260,7 @@ export interface LinxSkillReadClosure {
   } | null;
 }
 
-/**
- * The Coordinator reads two frozen assemblies side by side. Reject ambiguous logical names
- * and keep the combined closure within the resolver limits. Pure so it can be unit-tested.
- */
-export const mergeSkillClosure = (
-  entries: ReadonlyArray<{ readonly key: string; readonly name: string }>,
-): { readonly ok: true } | { readonly ok: false; readonly reason: "conflict" | "limit" } => {
-  if (entries.length > 512 * 2) return { ok: false, reason: "limit" };
-  const names = new Map<string, string>();
-  for (const entry of entries) {
-    const name = entry.name.normalize("NFC").toLowerCase();
-    const prior = names.get(name);
-    if (prior !== undefined && prior !== entry.key) return { ok: false, reason: "conflict" };
-    names.set(name, entry.key);
-  }
-  return { ok: true };
-};
+export { mergeSkillClosure };
 
 const decodeChildModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const childModelMatches = (row: ChildRow, selection: ModelSelection) =>
@@ -1495,7 +1485,7 @@ export const layer = Layer.effect(
           : null;
       if (workflow !== null) {
         const combined = [...nodes, ...workflow.nodes];
-        const entries: Array<{ readonly key: string; readonly name: string }> = [];
+        const entries: Array<SkillClosureEntry> = [];
         for (const ref of combined) {
           const pkg = yield* skills.getByRef(ref).pipe(Effect.mapError(identityUnavailable));
           if (pkg === null) return yield* identityUnavailable();
@@ -1504,7 +1494,25 @@ export const layer = Layer.effect(
             name: pkg.name,
           });
         }
-        const merged = mergeSkillClosure(entries);
+        const refKey = (ref: LinxSkillRef) =>
+          `${ref.packageId}\0${ref.revision}\0${ref.contentHash}`;
+        const expertAssembly = yield* readExpertAssembly(sql, identity.expert.assemblyHash).pipe(
+          Effect.mapError(identityUnavailable),
+        );
+        const workflowAssembly = yield* readExpertAssembly(sql, workflow.assemblyHash).pipe(
+          Effect.mapError(identityUnavailable),
+        );
+        const edges: Array<SkillClosureEdge> = [
+          ...expertAssembly.edges.map(([parent, child]) => ({
+            parentKey: refKey(parent),
+            childKey: refKey(child),
+          })),
+          ...workflowAssembly.edges.map(([parent, child]) => ({
+            parentKey: refKey(parent),
+            childKey: refKey(child),
+          })),
+        ];
+        const merged = mergeSkillClosure(entries, edges);
         if (!merged.ok && merged.reason === "conflict") {
           return yield* new SuiteV2ExecutionRefused({
             message: "The Expert and Workflow skill closures expose conflicting package names.",

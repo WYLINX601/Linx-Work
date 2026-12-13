@@ -198,9 +198,19 @@ it("merges the Coordinator closure only when logical names do not conflict", () 
     ),
     { ok: true },
   );
-  const oversized = Array.from({ length: 1025 }, (_, index) => ({
+  const oversized = Array.from({ length: 513 }, (_, index) => ({
     key: `pkg-${index}`,
     name: `skill-${index}`,
   }));
   assert.deepEqual(mergeSkillClosure(oversized), { ok: false, reason: "limit" });
+  assert.deepEqual(
+    mergeSkillClosure(
+      [expert],
+      Array.from({ length: 4097 }, (_, index) => ({
+        parentKey: `parent-${index}`,
+        childKey: `child-${index}`,
+      })),
+    ),
+    { ok: false, reason: "limit" },
+  );
 });

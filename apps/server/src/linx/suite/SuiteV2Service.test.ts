@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
+import { freezeExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { layer as linxSqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
@@ -76,12 +77,15 @@ const withServices = <A, E>(
     yield* runLinxMigrations;
     const sql = yield* LinxSqlClient;
     const experts = yield* ExpertSnapshotService;
+    const skills = yield* SkillPackageService;
+    const emptyAssembly = yield* skills.resolveV2Assembly([]);
+    yield* freezeExpertAssembly(sql, emptyAssembly);
     const now = "2026-12-10T12:00:00Z";
     for (const seat of [coordinator, specialist, { ...specialist, expertId: "replacement" }]) {
       const snapshot = yield* experts.createV2({
         expertId: seat.expertId,
         revision: 1,
-        assemblyHash: "c".repeat(64),
+        assemblyHash: emptyAssembly.assemblyHash,
         configuration: {
           title: seat.title,
           description: "",
@@ -557,6 +561,106 @@ it.effect("freezes Workflow Skill assemblies and rejects widening seat sandboxes
         assert.equal(widened._tag, "LinxSuitePolicyError");
       } finally {
         NodeFS.rmSync(directory, { recursive: true, force: true });
+      }
+    }),
+  ),
+);
+
+it.effect("rejects Workflows whose closures collide with the Coordinator or each other", () =>
+  withServices(() =>
+    Effect.gen(function* () {
+      const service = yield* SuiteV2Service;
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      const experts = yield* ExpertSnapshotService;
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-workflow-collision-"));
+      const write = (directoryName: string, version: string) => {
+        const directory = NodePath.join(root, directoryName);
+        NodeFS.mkdirSync(directory, { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(directory, "linx-skill.json"),
+          JSON.stringify({ name: "delivery-review", version, entry: "SKILL.md" }),
+        );
+        NodeFS.writeFileSync(NodePath.join(directory, "SKILL.md"), "# delivery-review\n");
+        return directory;
+      };
+      try {
+        const first = yield* skills.importDirectory(write("review-v1", "1.0.0"));
+        const second = yield* skills.importDirectory(write("review-v2", "2.0.0"));
+        assert.isDefined(first.importedRef);
+        assert.isDefined(second.importedRef);
+        assert.notEqual(first.packageId, second.packageId);
+        const coordinatorAssembly = yield* skills.resolveV2Assembly([first.importedRef!]);
+        yield* freezeExpertAssembly(sql, coordinatorAssembly);
+        const coordinatorSnapshot = yield* experts.createV2({
+          expertId: "coordinator",
+          revision: 2,
+          assemblyHash: coordinatorAssembly.assemblyHash,
+          configuration: {
+            title: coordinator.title,
+            description: "",
+            roleType: "coordinator",
+            persona: "Follow the task.",
+            instructions: "",
+            roleSource: null,
+            skillRoots: [first.importedRef!],
+            references: [],
+            nativeTools: [],
+            mcpGrants: [],
+          },
+        });
+        yield* sql`
+          INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at)
+          VALUES ('coordinator', 2, ${coordinatorSnapshot.snapshotId}, '2026-12-10T12:00:00Z')
+        `;
+        yield* sql`
+          UPDATE expert_definitions SET current_revision = 2 WHERE expert_id = 'coordinator'
+        `;
+        const collision = {
+          ...configuration,
+          coordinator: { ...coordinator, expertRevision: 2 },
+          workflows: [
+            {
+              workflowId: "first",
+              title: "first",
+              description: "first runbook",
+              skillRef: second.importedRef!,
+            },
+          ],
+        };
+        const firstError = yield* Effect.flip(
+          service.publish(
+            { clientRequestId: "workflow-collision", configuration: collision },
+            authority,
+          ),
+        );
+        assert.equal(firstError._tag, "LinxSuitePolicyError");
+        assert.match(firstError.message, /conflicting Skill names/);
+        const safe = yield* service.publish(
+          {
+            clientRequestId: "workflow-safe",
+            configuration: {
+              ...collision,
+              workflows: [{ ...collision.workflows[0]!, skillRef: first.importedRef! }],
+            },
+          },
+          authority,
+        );
+        const secondError = yield* Effect.flip(
+          service.publish(
+            {
+              clientRequestId: "workflow-collision-update",
+              suiteId: safe.suiteId,
+              expectedRevision: safe.revision,
+              configuration: collision,
+            },
+            authority,
+          ),
+        );
+        assert.equal(secondError._tag, "LinxSuitePolicyError");
+        assert.match(secondError.message, /conflicting Skill names/);
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
       }
     }),
   ),

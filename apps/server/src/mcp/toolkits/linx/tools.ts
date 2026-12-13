@@ -161,7 +161,7 @@ export const LinxSuiteArtifactToolkit = Toolkit.make(
 export const LinxSkillToolkit = Toolkit.make(
   Tool.make("linx_skill_search", {
     description:
-      "Search the frozen Linx skill packages selected by the calling thread's expert snapshot. Takes a query and an optional cursor.",
+      "Search the Skill packages frozen for the calling thread. Suite Coordinators also see the selected read-only Workflow Skill closure. Takes a query and an optional cursor.",
     parameters: Schema.Struct({
       query: Schema.String,
       cursor: Schema.optionalKey(Schema.String),
@@ -193,7 +193,7 @@ export const LinxSkillToolkit = Toolkit.make(
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
   Tool.make("linx_skill_read", {
     description:
-      "Read one text file from a skill package frozen in the calling thread's expert snapshot. Defaults to the package entry file.",
+      "Read one text file from a Skill package frozen for the calling thread. Suite Coordinators also see the selected read-only Workflow Skill closure. Defaults to the package entry file.",
     parameters: Schema.Struct({
       packageId: Schema.String,
       path: Schema.optionalKey(Schema.String),

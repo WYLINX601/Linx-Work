@@ -22,7 +22,7 @@ import type * as SqlError from "effect/sql/SqlError";
 import type { ExpertMutationActor } from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
-import { freezeExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
+import { readExpertAssembly, freezeExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import {
   LinxDefinitionArchivedError,
   LinxDefinitionMissingError,
@@ -35,6 +35,11 @@ import {
 } from "../persistence/Errors.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import {
+  mergeSkillClosure,
+  type SkillClosureEdge,
+  type SkillClosureEntry,
+} from "../skill/SkillClosureLimits.ts";
 import { allowsExpertDriver } from "../thread/ExpertEngine.ts";
 import { LinxSuitePolicyError } from "./SuiteService.ts";
 
@@ -464,6 +469,105 @@ export const layer = Layer.effect(
       );
     });
 
+    const validateWorkflowClosures = Effect.fn("SuiteV2Service.validateWorkflowClosures")(
+      function* (
+        coordinatorAssemblyHash: string,
+        workflows: ReadonlyArray<{
+          readonly workflowId: string;
+          readonly assembly: {
+            readonly nodes: ReadonlyArray<{
+              readonly packageId: string;
+              readonly revision: number;
+              readonly contentHash: string;
+            }>;
+            readonly edges: ReadonlyArray<
+              readonly [
+                {
+                  readonly packageId: string;
+                  readonly revision: number;
+                  readonly contentHash: string;
+                },
+                {
+                  readonly packageId: string;
+                  readonly revision: number;
+                  readonly contentHash: string;
+                },
+              ]
+            >;
+          };
+        }>,
+      ) {
+        const refKey = (ref: {
+          readonly packageId: string;
+          readonly revision: number;
+          readonly contentHash: string;
+        }) => JSON.stringify([ref.packageId, ref.revision, ref.contentHash]);
+        const names = new Map<string, string>();
+        const entriesFor = (
+          nodes: ReadonlyArray<{
+            readonly packageId: string;
+            readonly revision: number;
+            readonly contentHash: string;
+          }>,
+        ) =>
+          Effect.forEach(nodes, (ref) =>
+            Effect.gen(function* () {
+              const key = refKey(ref);
+              const cached = names.get(key);
+              if (cached !== undefined) return { key, name: cached } satisfies SkillClosureEntry;
+              const pkg = yield* skills.getByRef(ref);
+              if (pkg === null) {
+                return yield* new LinxDependencyMissingError({
+                  entity: "suite workflow",
+                  id: ref.packageId,
+                  category: "skill-assembly-unresolved",
+                });
+              }
+              names.set(key, pkg.name);
+              return { key, name: pkg.name } satisfies SkillClosureEntry;
+            }),
+          );
+        const coordinator = yield* readExpertAssembly(sql, coordinatorAssemblyHash).pipe(
+          Effect.mapError(
+            () =>
+              new LinxDependencyMissingError({
+                entity: "suite coordinator",
+                id: coordinatorAssemblyHash,
+                category: "skill-assembly-unresolved",
+              }),
+          ),
+        );
+        const coordinatorEntries = yield* entriesFor(coordinator.nodes);
+        const coordinatorEdges: ReadonlyArray<SkillClosureEdge> = coordinator.edges.map(
+          ([parent, child]) => ({
+            parentKey: refKey(parent),
+            childKey: refKey(child),
+          }),
+        );
+        for (const workflow of workflows) {
+          const workflowEntries = yield* entriesFor(workflow.assembly.nodes);
+          const workflowEdges: ReadonlyArray<SkillClosureEdge> = workflow.assembly.edges.map(
+            ([parent, child]) => ({
+              parentKey: refKey(parent),
+              childKey: refKey(child),
+            }),
+          );
+          const merged = mergeSkillClosure(
+            [...coordinatorEntries, ...workflowEntries],
+            [...coordinatorEdges, ...workflowEdges],
+          );
+          if (!merged.ok) {
+            return yield* new LinxSuitePolicyError({
+              message:
+                merged.reason === "conflict"
+                  ? `Workflow ${workflow.workflowId} and the Coordinator expose conflicting Skill names.`
+                  : `Workflow ${workflow.workflowId} and the Coordinator exceed the Skill assembly limits.`,
+            });
+          }
+        }
+      },
+    );
+
     const publish = Effect.fn("SuiteV2Service.publish")(function* (
       request: LinxPublishSuiteV2Input,
       authority?: ExpertMutationActor,
@@ -534,8 +638,19 @@ export const layer = Layer.effect(
 
           yield* validateSeatReferences(configuration);
           yield* validateWorkflows(configuration);
-          yield* resolveSeats(configuration, false);
+          const resolvedSeats = yield* resolveSeats(configuration, false);
           const resolvedWorkflows = yield* resolveWorkflowAssemblies(configuration, false);
+          if (resolvedWorkflows.length > 0) {
+            const coordinatorSeat = resolvedSeats.find(
+              (seat) => seat.memberKey === configuration.coordinator.memberKey,
+            );
+            if (coordinatorSeat === undefined) {
+              return yield* new LinxSuitePolicyError({
+                message: "The Coordinator seat is unavailable.",
+              });
+            }
+            yield* validateWorkflowClosures(coordinatorSeat.assemblyHash, resolvedWorkflows);
+          }
           const historicalSeats = yield* sql<{
             readonly member_key: string;
             readonly expert_id: string;

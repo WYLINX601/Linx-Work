@@ -57,7 +57,7 @@ export const readExpertAssembly = Effect.fn("ExpertSkillAssembly.read")(function
       category: "missing-or-invalid-assembly",
     });
   }
-  const [, , nodes] = yield* decodeLock(json).pipe(
+  const [, roots, nodes, edges] = yield* decodeLock(json).pipe(
     Effect.mapError(
       () =>
         new LinxStorageError({
@@ -70,11 +70,23 @@ export const readExpertAssembly = Effect.fn("ExpertSkillAssembly.read")(function
   return {
     assemblyHash: hash,
     assemblyJson: json,
+    roots: roots.map(([packageId, revision, contentHash]) => ({
+      packageId,
+      revision,
+      contentHash,
+    })),
     nodes: nodes.map(([packageId, revision, contentHash]) => ({
       packageId,
       revision,
       contentHash,
     })),
+    edges: edges.map(
+      ([parent, child]) =>
+        [
+          { packageId: parent[0], revision: parent[1], contentHash: parent[2] },
+          { packageId: child[0], revision: child[1], contentHash: child[2] },
+        ] as const,
+    ),
   };
 });
 
