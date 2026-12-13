@@ -1,8 +1,6 @@
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
-  AuthFilesystemReadScope,
-  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -45,7 +43,6 @@ import * as LinxRpc from "./rpc.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
 import * as SkillPackageService from "./skill/SkillPackageService.ts";
-import { SuiteArtifactService } from "./suite/SuiteArtifactService.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
@@ -428,15 +425,6 @@ it.effect.each([false, true])(
       let memberOpenings = 0;
       let closes = 0;
       let replayAttempts = 0;
-      let confirmations = 0;
-      let publications = 0;
-      const confirmation = { confirmationId: "fixture-confirmation" } as const;
-      const publishedArtifact = {
-        refId: "fixture-ref",
-        version: "1",
-        sha256: "a".repeat(64),
-        contextRevision: 1,
-      } as const;
       const services = Layer.mergeAll(
         Layer.mock(ExpertDefinitionService)({}),
         Layer.mock(ExpertSnapshotService)({}),
@@ -449,36 +437,6 @@ it.effect.each([false, true])(
         Layer.mock(McpConnectionService)({}),
         Layer.mock(LinxLaunchService)({}),
         Layer.mock(WorkspaceAssetImport)({}),
-        Layer.mock(SuiteArtifactService)({
-          confirmDecision: (input, authority) =>
-            Effect.sync(() => {
-              assert.deepEqual(input, {
-                ...payload,
-                draftId: "fixture-draft",
-                clientRequestId: "off-request",
-                target: { documentPath: "decision.md", factScope: "scope" },
-              });
-              assert.deepEqual(authority, actor);
-              confirmations++;
-              return confirmation;
-            }),
-          publish: (input, authority) =>
-            Effect.sync(() => {
-              assert.deepEqual(input, {
-                ...payload,
-                draftId: "fixture-draft",
-                clientRequestId: "off-request",
-                refId: "fixture-ref",
-                expectedContextRevision: 1,
-                gateReceiptIds: [],
-                readers: null,
-                target: { kind: "artifact" },
-              });
-              assert.deepEqual(authority, actor);
-              publications++;
-              return publishedArtifact;
-            }),
-        }),
         Layer.mock(LinxRunAuditService)({
           audit: (input, authority) =>
             Effect.sync(() => {
@@ -576,34 +534,6 @@ it.effect.each([false, true])(
           assert.deepEqual(yield* operator[WS_METHODS.linxSuitesOpenContext](open), opened);
           assert.deepEqual(yield* operator[WS_METHODS.linxSuitesOpenMember](member), openedMember);
         } else {
-          const writer = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
-            Effect.provide(
-              RpcAuthorization.layer([
-                AuthOrchestrationOperateScope,
-                AuthFilesystemReadScope,
-                AuthFilesystemWriteScope,
-              ]),
-            ),
-          );
-          const draft = { ...payload, draftId: "fixture-draft", clientRequestId: "off-request" };
-          assert.deepEqual(
-            yield* writer[WS_METHODS.linxSuitesConfirmDecisionOwner]({
-              ...draft,
-              target: { documentPath: "decision.md", factScope: "scope" },
-            }),
-            confirmation,
-          );
-          assert.deepEqual(
-            yield* writer[WS_METHODS.linxSuitesPublishArtifact]({
-              ...draft,
-              refId: "fixture-ref",
-              expectedContextRevision: 1,
-              gateReceiptIds: [],
-              readers: null,
-              target: { kind: "artifact" },
-            }),
-            publishedArtifact,
-          );
           assert.deepEqual(yield* operator[WS_METHODS.linxSuitesCloseContext](payload), status);
           const replayDisabled = yield* Effect.flip(operator[WS_METHODS.linxThreadsReplayRun](run));
           assert.propertyVal(replayDisabled, "code", "unsupported");
@@ -618,8 +548,6 @@ it.effect.each([false, true])(
         assert.equal(memberOpenings, enabled ? 1 : 0);
         assert.equal(closes, 1);
         assert.equal(replayAttempts, enabled ? 1 : 0);
-        assert.equal(confirmations, enabled ? 0 : 1);
-        assert.equal(publications, enabled ? 0 : 1);
       }).pipe(
         Effect.provideService(LinxRpc.ExpertRpcActor, actor),
         Effect.provide(

@@ -375,7 +375,6 @@ import {
   hasPendingOrConflict as hasPendingFileSaveWork,
 } from "./files/fileSaveSessions";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
-import { SuiteDraftReview } from "./chat/SuiteDraftReview";
 import { LinxRolePicker } from "./chat/LinxRolePicker";
 import { readIdentityTitle } from "./linx/linxIdentityName";
 import { LinxThreadBindingBadge } from "./chat/LinxThreadBindingBadge";
@@ -4174,17 +4173,6 @@ export default function ChatView(props: ChatViewProps) {
                       <SuiteThreadLifecycle
                         state={suiteContext}
                         replay={suiteEntryKind === "isolated-replay"}
-                      />
-                    ) : null}
-                    {suiteContextId !== undefined &&
-                    activeThreadId !== null &&
-                    !suiteReadOnly &&
-                    suiteSession.review ? (
-                      <SuiteDraftReview
-                        key={activeThreadKey}
-                        environmentId={environmentId}
-                        threadId={activeThreadId}
-                        suiteContextId={suiteContextId}
                       />
                     ) : null}
                     {suiteReadOnly ? null : <ChildThreadApprovals threadRef={activeThreadRef} />}

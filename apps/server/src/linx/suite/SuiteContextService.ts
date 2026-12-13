@@ -17,7 +17,6 @@ import {
   type LinxRunAudit,
   type LinxSuiteWorkspaceCatalog,
   type LinxSuiteV2Configuration,
-  type LinxSuiteDecisionTarget,
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -150,20 +149,6 @@ export class SuiteContextService extends Context.Service<
       input: LinxSetSuiteProjectRegistryInput,
       actor: SuiteContextActor | undefined,
     ) => Effect.Effect<LinxSuiteProjectRegistryRecord, LinxFailure>;
-    readonly canReview: (
-      context: ResolvedSuiteContext,
-      actor: SuiteContextActor,
-      memberKey?: string,
-    ) => Effect.Effect<boolean, LinxFailure>;
-    readonly canPublish: (
-      context: ResolvedSuiteContext,
-      actor: SuiteContextActor,
-    ) => Effect.Effect<boolean, LinxFailure>;
-    readonly isDecisionOwner: (
-      context: ResolvedSuiteContext,
-      actor: SuiteContextActor,
-      target: LinxSuiteDecisionTarget,
-    ) => Effect.Effect<boolean, LinxFailure>;
     readonly open: (
       input: LinxOpenSuiteContextInput,
       actor: SuiteContextActor | undefined,
@@ -420,70 +405,6 @@ export const layer = Layer.effect(
         return yield* Effect.fail(unavailable);
       }
       return { kind: "work", ...current } as const;
-    });
-
-    const canReview = Effect.fn("SuiteContext.canReview")(function* (
-      context: ResolvedSuiteContext,
-      actor: SuiteContextActor,
-      memberKey?: string,
-    ) {
-      const resolved = yield* resolveContextWork(context, actor);
-      if (resolved.kind === "scratch") {
-        if (context.ownerActor !== actor.actor || memberKey === undefined) return false;
-        const reviewable = context.snapshot.configuration.gates.some(
-          (gate) => gate.reviewerMemberKey === memberKey,
-        );
-        if (!reviewable) return false;
-        const [slot] = yield* sql<{ valid: number }>`
-          SELECT 1 AS valid FROM suite_frontstage_slots
-          WHERE environment_id = ${actor.environmentId}
-            AND suite_context_id = ${context.suiteContextId}
-            AND actor = ${actor.actor} AND member_key = ${memberKey}
-            AND released_at IS NULL AND closing_command_id IS NULL
-            AND restoring_command_id IS NULL
-        `.pipe(Effect.mapError(() => storageFailure));
-        return slot !== undefined;
-      }
-      return (
-        actor.canReadProjectFiles &&
-        (resolved.configuration?.collaboration?.reviewers.includes(actor.actor) ?? false)
-      );
-    });
-
-    const canPublish = Effect.fn("SuiteContext.canPublish")(function* (
-      context: ResolvedSuiteContext,
-      actor: SuiteContextActor,
-    ) {
-      const resolved = yield* resolveContextWork(context, actor);
-      if (resolved.kind === "scratch") return false;
-      return (
-        actor.canWriteProjectFiles === true &&
-        (resolved.configuration?.collaboration?.writers.includes(actor.actor) ?? false)
-      );
-    });
-
-    const isDecisionOwner = Effect.fn("SuiteContext.isDecisionOwner")(function* (
-      context: ResolvedSuiteContext,
-      actor: SuiteContextActor,
-      target: LinxSuiteDecisionTarget,
-    ) {
-      const resolved = yield* resolveContextWork(context, actor);
-      if (resolved.kind === "scratch") return false;
-      const { configuration, work } = resolved;
-      const document = suiteReferenceGrant(configuration, work, target.documentPath);
-      return (
-        actor.canReadProjectFiles &&
-        document !== undefined &&
-        outgoingSuiteReference(configuration, target.documentPath) === undefined &&
-        canReadSuiteReference(document, actor.actor) &&
-        (configuration?.collaboration?.decisionOwners.some(
-          (owner) =>
-            owner.actor === actor.actor &&
-            owner.documentPath === target.documentPath &&
-            owner.factScope === target.factScope,
-        ) ??
-          false)
-      );
     });
 
     const references = (id: string) =>
@@ -1616,9 +1537,6 @@ export const layer = Layer.effect(
       workspaceCatalog,
       getProjectRegistry,
       setProjectRegistry,
-      canReview,
-      canPublish,
-      isDecisionOwner,
       open,
       read,
       authorizeOpenMember,

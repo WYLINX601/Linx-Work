@@ -11,16 +11,9 @@ import {
   layer as suiteV2DelegationLayer,
 } from "./suite/SuiteV2DelegationService.ts";
 import { layer as suiteLaunchLayer } from "./suite/SuiteLaunchService.ts";
-import { layer as suiteArtifactLayer } from "./suite/SuiteArtifactService.ts";
-import { layer as suiteDraftLayer } from "./suite/SuiteDraftStore.ts";
-import { layer as suiteGateLayer } from "./suite/SuiteGateStore.ts";
 import { SuiteContextService, layer as suiteContextLayer } from "./suite/SuiteContextService.ts";
 import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
 import { SuiteMemberService, layer as suiteMemberLayer } from "./suite/SuiteMemberService.ts";
-import {
-  SuiteProjectIndexRefresh,
-  layer as suiteProjectIndexRefreshLayer,
-} from "./suite/SuiteProjectIndexRefresh.ts";
 import {
   SuiteResourceRetention,
   layer as suiteResourceRetentionLayer,
@@ -38,30 +31,9 @@ export const layer = Layer.mergeAll(definitions, launch, suiteLaunch).pipe(
 );
 
 export const layerSuiteContext = suiteContextLayer.pipe(Layer.provide(storageLayer));
-export const layerSuiteGate = suiteGateLayer.pipe(Layer.provide(storageLayer));
 export const layerSuiteScratchReservations = suiteScratchReservationsLayer.pipe(
   Layer.provide(storageLayer),
 );
-const suiteProjectIndexRefresh = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const index = yield* SuiteProjectIndexRefresh;
-    yield* index
-      .reconcile()
-      .pipe(
-        Effect.ignore({ log: true }),
-        Effect.repeat(Schedule.spaced("5 seconds")),
-        Effect.forkScoped,
-      );
-  }),
-).pipe(Layer.provideMerge(suiteProjectIndexRefreshLayer));
-
-const suiteCollaboration = suiteArtifactLayer.pipe(
-  Layer.provide(suiteProjectIndexRefresh),
-  Layer.provideMerge(Layer.mergeAll(suiteDraftLayer, suiteGateLayer)),
-  Layer.provide(layerSuiteContext),
-  Layer.provide(storageLayer),
-);
-
 const suiteDelegation = Layer.effectDiscard(
   Effect.gen(function* () {
     const service = yield* SuiteV2DelegationService;
@@ -127,7 +99,6 @@ export const layerProduction = Layer.mergeAll(
   sweepSuiteResources,
   suiteDelegation.pipe(
     Layer.provide(layerFromApplicationReceipts),
-    Layer.provideMerge(suiteCollaboration),
     Layer.provide(layerSuiteContext),
     Layer.provide(storageLayer),
   ),

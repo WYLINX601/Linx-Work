@@ -85,8 +85,8 @@ import {
   LinxExpertContextToolkit,
   LinxMcpToolkit,
   LinxSkillToolkit,
-  LinxSuiteToolkit,
   LinxSuiteArtifactToolkit,
+  LinxSuiteToolkit,
 } from "./toolkits/linx/tools.ts";
 import * as LinxExpertContextHandlers from "./toolkits/linx/handlers.ts";
 import * as LinxMcpServices from "../linx/LinxMcpServices.ts";
@@ -1587,10 +1587,6 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-const suiteV2HandoffTools = {
-  linx_list_handoff_drafts: true,
-  linx_record_handoff: true,
-};
 const suiteLeadTools = {
   linx_suite_members: true,
   linx_suite_delegate: true,
@@ -1607,8 +1603,7 @@ export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, check
     if (
       name === "delegate_task" ||
       Object.hasOwn(suiteLeadTools, name) ||
-      Object.hasOwn(suiteV2ReferenceTools, name) ||
-      Object.hasOwn(suiteV2HandoffTools, name)
+      Object.hasOwn(suiteV2ReferenceTools, name)
     )
       return false;
     const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
@@ -1621,8 +1616,7 @@ export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, check
   }
   const roleV2 = suiteV2ThreadRole(caller.threadId);
   if (roleV2 !== undefined) {
-    const coordinatorTool =
-      Object.hasOwn(suiteV2HandoffTools, name) || Object.hasOwn(suiteLeadTools, name);
+    const coordinatorTool = Object.hasOwn(suiteLeadTools, name);
     if (
       !Object.hasOwn(suiteContextTools, name) &&
       !Object.hasOwn(suiteV2ReferenceTools, name) &&
@@ -1647,8 +1641,7 @@ export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, check
       .validateCaller(caller.threadId, caller.providerInstanceId)
       .pipe(Effect.isSuccess);
   }
-  if (Object.hasOwn(suiteV2ReferenceTools, name) || Object.hasOwn(suiteV2HandoffTools, name))
-    return false;
+  if (Object.hasOwn(suiteV2ReferenceTools, name)) return false;
   const role = suiteThreadRole(caller.threadId);
   if (role === undefined) return true;
   if (
@@ -1677,7 +1670,7 @@ const expertToolAllowed = Effect.fnUntraced(function* (name: string, payload?: u
   if (
     scope.thread !== undefined &&
     suiteV2ThreadRole(scope.thread.threadId) === "coordinator-root" &&
-    (Object.hasOwn(suiteV2HandoffTools, name) || Object.hasOwn(suiteLeadTools, name))
+    Object.hasOwn(suiteLeadTools, name)
   )
     return true;
   const capability = expertNativeToolCapability(name);

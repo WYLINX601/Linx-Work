@@ -44,7 +44,7 @@ it("denies a foreign MCP server, nested delegation and missing frozen tools", ()
   assert.isTrue(verifiedClaudeToolkit([trusted], false));
   assert.isFalse(verifiedClaudeToolkit([trusted, trusted], false));
   assert.isFalse(verifiedClaudeToolkit([{ ...trusted, tools: [] }], false));
-  for (const name of ["Task", "Agent", "delegate_task", "linx_suite_delegate", "linx_stage_draft"])
+  for (const name of ["Task", "Agent", "delegate_task", "linx_suite_delegate"])
     assert.isFalse(
       verifiedClaudeToolkit([{ ...trusted, tools: [...trusted.tools, { name }] }], false),
     );

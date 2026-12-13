@@ -717,16 +717,6 @@ export function chatMarkdownImageSources(markdown: string): Array<string> {
 
 const linkDestinationProcessor = unified().use(remarkParse).use(remarkKeepWindowsPaths);
 
-/** HTML blocks inside quoted text, fenced code or enclosing HTML are not returned. */
-export function hasTopLevelMarkdownHtml(markdown: string, offset: number, html: string): boolean {
-  return linkDestinationProcessor
-    .parse(markdown)
-    .children.some(
-      (node) =>
-        node.type === "html" && node.position?.start.offset === offset && node.value === html,
-    );
-}
-
 // An angle destination cannot hold an unescaped `<` or `>`, or end on a lone backslash.
 const ANGLE_DESTINATION_CONTENT = /^(?:[^\\<>]|\\.)*$/;
 

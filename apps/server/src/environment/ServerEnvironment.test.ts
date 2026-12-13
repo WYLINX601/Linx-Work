@@ -327,7 +327,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         projectLaunch: true,
         scratchLaunch: true,
         history: true,
-        review: true,
         replay: false,
       });
       expect(second.capabilities.attachmentUploads).toBe(true);
@@ -369,7 +368,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         projectLaunch: false,
         scratchLaunch: false,
         history: true,
-        review: true,
         replay: false,
       });
     }),

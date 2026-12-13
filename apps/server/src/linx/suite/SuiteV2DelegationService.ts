@@ -27,12 +27,9 @@ import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
-import { SuiteArtifactService, draftGateTarget } from "./SuiteArtifactService.ts";
 import { SuiteContextService } from "./SuiteContextService.ts";
-import { SuiteDraftStore, type SuiteDraftReceipt } from "./SuiteDraftStore.ts";
-import { SuiteGateStore } from "./SuiteGateStore.ts";
 import { SuiteV2DelegationAuthority } from "./SuiteV2DelegationAuthority.ts";
-import { SuiteV2ExecutionPolicy, type SuiteActiveCaller } from "./SuiteV2ExecutionPolicy.ts";
+import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
@@ -58,7 +55,6 @@ interface Reservation {
   readonly handoff_evidence_json: string | null;
   readonly handoff: "accepted" | "returned" | "needs-deliverable" | null;
 }
-type HandoffDecision = "accepted" | "returned";
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 const missing = failure("not_found", "The Suite delegation is unavailable.");
 const storage = failure("launch_failed", "The Suite delegation could not be saved or verified.");
@@ -93,26 +89,6 @@ export class SuiteV2DelegationService extends Context.Service<
       OrchestratorMcpService
     >;
     readonly reconcile: (suiteContextId?: string) => Effect.Effect<void, LinxFailure>;
-    readonly listHandoffDrafts: (
-      caller: SuiteActiveCaller,
-      taskId: string,
-    ) => Effect.Effect<ReadonlyArray<SuiteDraftReceipt>, LinxFailure>;
-    readonly recordHandoff: (
-      caller: SuiteActiveCaller,
-      input: {
-        readonly taskId: string;
-        readonly decision: HandoffDecision;
-        readonly draftIds: ReadonlyArray<string>;
-        readonly gateReceiptIds: ReadonlyArray<string>;
-      },
-    ) => Effect.Effect<
-      {
-        readonly status: HandoffDecision | "needs-deliverable";
-        readonly taskId: string;
-        readonly childThreadId: string;
-      },
-      LinxFailure
-    >;
   }
 >()("t3/linx/suite/SuiteV2DelegationService") {}
 
@@ -127,9 +103,6 @@ export const layer = Layer.effect(
     const suites = yield* SuiteV2Service;
     const policy = yield* SuiteV2ExecutionPolicy;
     const experts = yield* ExpertSnapshotService;
-    const drafts = yield* SuiteDraftStore;
-    const gates = yield* SuiteGateStore;
-    const artifacts = yield* SuiteArtifactService;
     const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
     const releaseScratch = (threadId: ThreadId) =>
       Option.isSome(scratchReservations)
@@ -574,7 +547,6 @@ export const layer = Layer.effect(
                 ({ name }) => name,
               ),
             );
-            const targets = [];
             const pins = [];
             for (const reference of references) {
               if (!targetAllowed.has(reference.refId) || !sourceAllowed.has(reference.refId))
@@ -598,23 +570,6 @@ export const layer = Layer.effect(
                 version: String(artifact.version),
                 sha256: artifact.sha256,
                 resourcePath: artifact.resource_path,
-              });
-              targets.push({
-                refId: artifact.draft_id,
-                version: artifact.draft_id,
-                sha256: artifact.sha256,
-                producerMemberKey: artifact.producer_member_key,
-                producerExpertId: artifact.producer_expert_id,
-                producerThreadId: artifact.producer_thread_id,
-              });
-            }
-            if (targets.length > 0 || (input.gateReceiptIds?.length ?? 0) > 0) {
-              yield* gates.assertApproved({
-                context: live,
-                action: "handoff",
-                targets,
-                receiptIds: input.gateReceiptIds ?? [],
-                canReview: (reviewer) => artifacts.canReview(live, reviewer),
               });
             }
             if (existing !== undefined) return { existing: null };
@@ -649,8 +604,8 @@ export const layer = Layer.effect(
          request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files, state, created_at, native_submission_started)
         VALUES (${context.environmentId}, ${context.suiteContextId}, ${actor.actor}, ${seat.memberKey}, ${caller.thread.id},
           ${parentRunId}, ${input.clientRequestId}, ${requestHash}, ${commandId}, ${childThreadId}, ${taskId},
-          ${model.instanceId}, ${driver}, ${canonicalExpertV2Json(model)}, ${canonicalExpertV2Json(targets)},
-          ${canonicalExpertV2Json(input.gateReceiptIds ?? [])}, ${actor.canReadProjectFiles ? 1 : 0}, 'pending', ${now}, 0)`;
+          ${model.instanceId}, ${driver}, ${canonicalExpertV2Json(model)}, '[]',
+          '[]', ${actor.canReadProjectFiles ? 1 : 0}, 'pending', ${now}, 0)`;
             for (const pin of pins) {
               yield* sql`INSERT INTO suite_v2_delegated_refs
                 (child_thread_id, suite_context_id, ref_id, version, sha256, resource_path)
@@ -765,165 +720,6 @@ export const layer = Layer.effect(
       return yield* Effect.fail(storage);
     });
 
-    const delivered = Effect.fn("SuiteV2Delegation.delivered")(function* (
-      caller: SuiteActiveCaller,
-      taskId: string,
-    ) {
-      if (caller.role !== "coordinator-root") return yield* Effect.fail(missing);
-      const { context, actor } = caller;
-      yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
-      const [row] = yield* sql<Reservation>`
-        SELECT * FROM suite_v2_delegations
-        WHERE suite_context_id = ${context.suiteContextId} AND parent_thread_id = ${caller.thread.id}
-          AND task_id = ${taskId}`.pipe(Effect.mapError(() => storage));
-      if (row === undefined) return yield* Effect.fail(missing);
-      const observed = yield* nativeTask(row);
-      const task = observed?.task;
-      if (task?.status !== "completed" || task.completionDelivery?.state !== "delivered") {
-        return yield* Effect.fail(missing);
-      }
-      const childThreadId = ThreadId.make(row.child_thread_id);
-      const result = yield* projections
-        .getThreadRecords(childThreadId, ["runs", "contextTransfers"])
-        .pipe(Effect.mapError(() => storage));
-      const originalMessage = IdAllocator.derive.delegatedTaskMessage({
-        commandId: CommandId.make(row.command_id),
-      });
-      const run = result.runs.find(
-        (item) => item.userMessageId === originalMessage && item.status === "completed",
-      );
-      if (
-        run === undefined ||
-        !result.contextTransfers.some(
-          (item) =>
-            item.type === "subagent_result" &&
-            item.status === "consumed" &&
-            item.sourceThreadId === childThreadId &&
-            item.targetThreadId === caller.thread.id &&
-            item.sourcePoint.runId === run.id,
-        )
-      )
-        return yield* Effect.fail(missing);
-      return { row, childThreadId, childRunId: run.id };
-    });
-
-    const authorizeHandoffDrafts = Effect.fn("SuiteV2Delegation.authorizeHandoffDrafts")(function* (
-      caller: SuiteActiveCaller,
-      child: Effect.Success<ReturnType<typeof delivered>>,
-    ) {
-      if (!caller.actor.canReadProjectFiles && caller.context.scope.kind !== "scratch") {
-        return yield* Effect.fail(missing);
-      }
-      const readRun = { threadId: child.childThreadId, runId: child.childRunId };
-      yield* contexts.assertRunReferencesAuthorized(
-        caller.context,
-        child.row.member_key,
-        caller.actor,
-        readRun,
-      );
-      yield* contexts.assertRunReferencesAuthorized(
-        caller.context,
-        caller.memberKey,
-        caller.actor,
-        readRun,
-      );
-    });
-
-    const listHandoffDrafts = Effect.fn("SuiteV2Delegation.listHandoffDrafts")(function* (
-      caller: SuiteActiveCaller,
-      taskId: string,
-    ) {
-      const child = yield* delivered(caller, taskId);
-      if (!(yield* authorizeHandoffDrafts(caller, child).pipe(Effect.isSuccess))) return [];
-      const { childThreadId, childRunId } = child;
-      const rows = yield* sql<{
-        draft_id: string;
-        title: string;
-        sha256: string;
-        byte_length: number;
-      }>`
-        SELECT draft_id, title, sha256, byte_length FROM suite_drafts
-        WHERE suite_context_id = ${caller.context.suiteContextId}
-          AND producer_thread_id = ${childThreadId} AND producer_run_id = ${childRunId}
-          AND producer_actor = ${caller.actor.actor}
-        ORDER BY created_at, draft_id
-      `.pipe(Effect.mapError(() => storage));
-      return rows.map((row) => ({
-        draftId: row.draft_id,
-        title: row.title,
-        sha256: row.sha256,
-        byteLength: row.byte_length,
-      }));
-    });
-
-    const recordHandoff = Effect.fn("SuiteV2Delegation.recordHandoff")(function* (
-      caller: SuiteActiveCaller,
-      input: {
-        readonly taskId: string;
-        readonly decision: HandoffDecision;
-        readonly draftIds: ReadonlyArray<string>;
-        readonly gateReceiptIds: ReadonlyArray<string>;
-      },
-    ) {
-      if (caller.role !== "coordinator-root") return yield* Effect.fail(missing);
-      const { context, actor } = caller;
-      return yield* sql
-        .withTransaction(
-          Effect.gen(function* () {
-            const child = yield* delivered(caller, input.taskId);
-            const { row, childThreadId, childRunId } = child;
-            const targets = [];
-            if (input.draftIds.length > 0) {
-              yield* authorizeHandoffDrafts(caller, child);
-              for (const draftId of input.draftIds) {
-                const draft = yield* drafts.read(draftId, {
-                  context,
-                  actor,
-                  access: { kind: "handoff", childThreadId, childRunId },
-                });
-                if (draft.producerThreadId !== row.child_thread_id)
-                  return yield* Effect.fail(missing);
-                targets.push(draftGateTarget(draft));
-              }
-              yield* gates.assertApproved({
-                context,
-                action: "handoff",
-                targets,
-                receiptIds: input.gateReceiptIds,
-                canReview: (reviewer) => artifacts.canReview(context, reviewer),
-              });
-            }
-            const status: HandoffDecision | "needs-deliverable" =
-              targets.length === 0 && input.decision === "accepted"
-                ? "needs-deliverable"
-                : input.decision;
-            const evidence = canonicalExpertV2Json({
-              status,
-              childThreadId: row.child_thread_id,
-              targets,
-              gateReceiptIds: input.gateReceiptIds,
-              actor: actor.actor,
-              memberKey: caller.memberKey,
-            });
-            if (row.handoff !== null && row.handoff !== "needs-deliverable") {
-              if (row.handoff !== status || row.handoff_evidence_json !== evidence) {
-                return yield* Effect.fail(
-                  failure("revision_conflict", "The Suite handoff already has a decision."),
-                );
-              }
-              return { status, taskId: row.task_id, childThreadId: row.child_thread_id };
-            }
-            yield* sql`UPDATE suite_v2_delegations SET state = 'released', handoff = ${status},
-              handoff_evidence_json = ${evidence} WHERE command_id = ${row.command_id}`;
-            return { status, taskId: row.task_id, childThreadId: row.child_thread_id };
-          }),
-        )
-        .pipe(
-          Effect.mapError((error) => ("code" in error ? error : storage)),
-          Effect.tap((result) => releaseScratch(ThreadId.make(result.childThreadId))),
-        );
-    });
-
-    return SuiteV2DelegationService.of({ delegate, reconcile, listHandoffDrafts, recordHandoff });
+    return SuiteV2DelegationService.of({ delegate, reconcile });
   }),
 );

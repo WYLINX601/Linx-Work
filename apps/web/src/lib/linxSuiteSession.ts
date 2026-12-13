@@ -7,7 +7,6 @@ export interface SuiteSessionCapabilities {
   readonly projectLaunch: boolean;
   readonly scratchLaunch: boolean;
   readonly history: boolean;
-  readonly review: boolean;
   readonly replay: boolean;
   /** True only when the legacy protocol is in use, so new request fields must be omitted. */
   readonly legacy: boolean;
@@ -19,7 +18,6 @@ const closed: SuiteSessionCapabilities = {
   projectLaunch: false,
   scratchLaunch: false,
   history: false,
-  review: false,
   replay: false,
   legacy: false,
 };
@@ -40,7 +38,6 @@ export function resolveSuiteSessionCapabilities(
       typeof session.projectLaunch !== "boolean" ||
       typeof session.scratchLaunch !== "boolean" ||
       typeof session.history !== "boolean" ||
-      typeof session.review !== "boolean" ||
       typeof session.replay !== "boolean"
     ) {
       return closed;
@@ -51,13 +48,11 @@ export function resolveSuiteSessionCapabilities(
         session.projectLaunch ||
         session.scratchLaunch ||
         session.history ||
-        session.review ||
         session.replay,
       manage: session.manage,
       projectLaunch: session.projectLaunch,
       scratchLaunch: session.scratchLaunch,
       history: session.history,
-      review: session.review,
       replay: session.replay,
       legacy: false,
     };
@@ -65,15 +60,11 @@ export function resolveSuiteSessionCapabilities(
 
   const legacyExecution = capabilities.linxSuiteExecution === true;
   return {
-    supported:
-      capabilities.linxSuiteStudio === true ||
-      legacyExecution ||
-      capabilities.linxSuiteDraftReview === true,
+    supported: capabilities.linxSuiteStudio === true || legacyExecution,
     manage: capabilities.linxSuiteStudio === true,
     projectLaunch: legacyExecution,
     scratchLaunch: false,
     history: legacyExecution,
-    review: capabilities.linxSuiteDraftReview === true,
     replay: legacyExecution,
     legacy: true,
   };

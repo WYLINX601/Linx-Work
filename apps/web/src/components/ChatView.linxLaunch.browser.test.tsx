@@ -25,7 +25,6 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
-import { SuiteDraftReview } from "~/components/chat/SuiteDraftReview";
 import { SuiteRunAudit } from "~/components/chat/SuiteThreadLifecycle";
 import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
@@ -659,84 +658,6 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
   expect(replay).toHaveBeenCalledExactlyOnceWith({
     threadId,
     runId: earlier,
-    clientRequestId: expect.any(String),
-  });
-});
-
-it("checks the draft gate chain before confirming and publishing an owner decision", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const suiteContextId = "context-review";
-  const threadId = ThreadId.make("suite-review");
-  const draftId = "draft-candidate";
-  let approved = false;
-  using _review = answerRpc(
-    WS_METHODS.linxSuitesReviewDraft,
-    (input: { draftId?: string; decision?: unknown }) =>
-      Effect.succeed({
-        contextRevision: 4,
-        canPublish: true,
-        canConfirm: !!input.decision,
-        confirmationId: null,
-        drafts: [{ draftId, title: "Design review", publishedVersion: null }],
-        selected: input.draftId
-          ? {
-              draftId,
-              title: "Design review",
-              producerMemberKey: "author",
-              content: "A frozen candidate",
-              kind: "inline",
-              gates: [
-                {
-                  gateId: "legal",
-                  reviewerMemberKey: "reviewer",
-                  receiptId: approved ? "gate-2" : null,
-                },
-              ],
-            }
-          : null,
-      }),
-  );
-  const confirm = vi.fn(() => Effect.succeed({ confirmationId: "owner-1" }));
-  const publish = vi.fn(() =>
-    Effect.succeed({ refId: "decision", version: "2", contextRevision: 5, sha256: "a".repeat(64) }),
-  );
-  using _confirm = answerRpc(WS_METHODS.linxSuitesConfirmDecisionOwner, confirm);
-  using _publish = answerRpc(WS_METHODS.linxSuitesPublishArtifact, publish);
-  await using screen = await render(
-    <SuiteDraftReview
-      environmentId={ENVIRONMENT_ID}
-      threadId={threadId}
-      suiteContextId={suiteContextId}
-    />,
-  );
-  await screen.getByRole("button", { name: "Review draft" }).click();
-  await expect.element(page.getByText("A frozen candidate")).toBeVisible();
-  await page.getByRole("textbox", { name: "Artifact reference" }).fill("decision");
-  await page.getByRole("checkbox", { name: /share with all/i }).click();
-  await expect.element(page.getByRole("button", { name: "Publish artifact" })).toBeDisabled();
-  approved = true;
-  await page.getByRole("button", { name: "Refresh" }).click();
-  await expect.element(page.getByText("Approved", { exact: true })).toBeVisible();
-  await page.getByRole("checkbox", { name: "Authoritative decision" }).click();
-  await page.getByRole("textbox", { name: "Decision document path" }).fill("docs/design.md");
-  await page.getByRole("textbox", { name: "Decision scope" }).fill("design");
-  await page.getByRole("button", { name: "Check owner confirmation" }).click();
-  await page.getByRole("button", { name: "Confirm and publish" }).click();
-  await expect.element(screen.getByText("Published · Design review")).toBeVisible();
-  expect(confirm).toHaveBeenCalledOnce();
-  expect(publish).toHaveBeenCalledExactlyOnceWith({
-    suiteContextId,
-    draftId,
-    refId: "decision",
-    expectedContextRevision: 4,
-    target: {
-      kind: "decision",
-      documentPath: "docs/design.md",
-      factScope: "design",
-      confirmationId: "owner-1",
-    },
-    readers: null,
-    gateReceiptIds: ["gate-2"],
     clientRequestId: expect.any(String),
   });
 });

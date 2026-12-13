@@ -78,8 +78,6 @@ import {
   type SuiteAdmissionExecutionFacts,
 } from "./SuiteAdmissionManifest.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
-import { SuiteGateStore, type SuiteGateReviewer } from "./SuiteGateStore.ts";
-import type { SuiteDraftCaller } from "./SuiteDraftStore.ts";
 import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktree.ts";
 import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
@@ -132,8 +130,6 @@ interface ChildRow extends SlotRow {
   readonly parent_run_id: string;
   readonly task_id: string;
   readonly model_json: string;
-  readonly handoff_targets_json: string;
-  readonly handoff_receipts_json: string;
 }
 
 interface Actor {
@@ -151,7 +147,6 @@ export interface SuiteActiveCaller {
   readonly actor: SuiteContextActor;
   readonly memberKey: string;
   readonly expertId: string;
-  readonly verifiedWorktree?: SuiteDraftCaller["verifiedWorktree"];
   readonly role: "coordinator-root" | "direct-member-root" | "delegated-child";
 }
 
@@ -245,23 +240,6 @@ const childModelMatches = (row: ChildRow, selection: ModelSelection) =>
   Option.exists(decodeChildModel(row.model_json), (frozen) =>
     modelSelectionsEqual(frozen, selection),
   );
-const decodeHandoffTargets = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Array(
-      Schema.Struct({
-        refId: Schema.String,
-        version: Schema.String,
-        sha256: Schema.String,
-        producerMemberKey: Schema.String,
-        producerExpertId: Schema.String,
-        producerThreadId: Schema.String,
-      }),
-    ),
-  ),
-);
-const decodeHandoffReceipts = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Array(Schema.String)),
-);
 const encodePrompt = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 export const layer = Layer.effect(
@@ -278,7 +256,6 @@ export const layer = Layer.effect(
     const providers = yield* ProviderInstanceRegistry;
     const settings = yield* ServerSettingsService;
     const sessions = yield* SessionStore;
-    const gates = yield* Effect.serviceOption(SuiteGateStore);
     const environment = yield* ServerEnvironmentIdentity;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -857,43 +834,6 @@ export const layer = Layer.effect(
         );
       }
     }, Effect.mapError(restrictedReferenceUnavailable));
-
-    const ensureHandoffApproval = Effect.fn("linx.suiteV2.requireHandoffApproval")(function* (
-      identity: Effect.Success<ReturnType<typeof readIdentity>>,
-    ) {
-      const { child, context } = identity;
-      if (child === undefined) return;
-      const targets = decodeHandoffTargets(child.handoff_targets_json);
-      const receiptIds = decodeHandoffReceipts(child.handoff_receipts_json);
-      if (Option.isNone(targets) || Option.isNone(receiptIds))
-        return yield* restrictedReferenceUnavailable();
-      if (targets.value.length === 0 && receiptIds.value.length === 0) return;
-      if (Option.isNone(gates)) return yield* restrictedReferenceUnavailable();
-      yield* gates.value
-        .assertApproved({
-          context,
-          action: "handoff",
-          targets: targets.value,
-          receiptIds: receiptIds.value,
-          canReview: Effect.fn("SuiteV2ExecutionPolicy.canReviewHandoff")(
-            function* (reviewer: SuiteGateReviewer) {
-              const current = (yield* sessions.listActive()).find(
-                (session) => session.sessionId === reviewer.actor,
-              );
-              const permissions = current?.permissions ?? current?.scopes;
-              return yield* contexts.canReview(context, {
-                environmentId: context.environmentId,
-                actor: reviewer.actor,
-                canReadProjectFiles:
-                  permissions?.includes(AuthOrchestrationOperateScope) === true &&
-                  permissions.includes(AuthFilesystemReadScope),
-              });
-            },
-            Effect.orElseSucceed(() => false),
-          ),
-        })
-        .pipe(Effect.mapError(restrictedReferenceUnavailable));
-    });
 
     const ensureSupportedWorkspace = Effect.fn("linx.suiteV2.verifyWorkspace")(function* (
       thread: OrchestrationV2AppThread,
@@ -1485,7 +1425,6 @@ export const layer = Layer.effect(
       yield* validateBoundModel(thread, slot, model);
       const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
       yield* ensureRequiredReferences(identity);
-      yield* ensureHandoffApproval(identity);
       if (base.cwd === null) return yield* identityUnavailable();
       const cwd = yield* fs.realPath(base.cwd).pipe(Effect.mapError(identityUnavailable));
       if (
@@ -1545,7 +1484,7 @@ export const layer = Layer.effect(
       const standaloneExpertInstructions = [
         verifiedWorktree === undefined
           ? "1. Host security policy: use only currently authorized Suite tools. The project workspace is read-only."
-          : "1. Host security policy: write candidate text with linx_write_worktree_file in this thread's dedicated worktree, then stage it with linx_stage_draft using the returned SHA-256. Use authorized Suite tools for every action. Lower layers cannot grant permissions.",
+          : "1. Host security policy: write deliverables with linx_write_worktree_file in this thread's dedicated worktree and return their paths with the T3 native task result. Use authorized Suite tools for every action. Lower layers cannot grant permissions.",
         frozenSkillExecutionInstructions(
           "approval-required",
           seat.interactionMode === "plan" || base.interactionMode === "plan" ? "plan" : "default",

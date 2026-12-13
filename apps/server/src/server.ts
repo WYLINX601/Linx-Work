@@ -665,7 +665,6 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
     SuiteV2ExecutionPolicy.layer.pipe(
       Layer.provide(GitVcsDriver.layer),
       Layer.provide(LinxServices.layerSuiteContext.pipe(Layer.provide(ProjectionStoreV2.layer))),
-      Layer.provide(LinxServices.layerSuiteGate),
       Layer.provideMerge(LinxServices.layerSuiteScratchReservations),
       Layer.provide(LinxMcpServices.layer),
       Layer.provide(ProjectionStoreV2.layer),

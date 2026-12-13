@@ -2,8 +2,6 @@ import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
   AuthAccessWriteScope,
-  AuthFilesystemReadScope,
-  AuthFilesystemWriteScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -61,8 +59,6 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.linxSuitesArchiveV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesCloseContext]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesOpenContext]: AuthOrchestrationOperateScope,
-  [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthFilesystemReadScope,
-  [WS_METHODS.linxSuitesPublishArtifact]: AuthFilesystemWriteScope,
   [WS_METHODS.linxSuitesOpenMember]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxThreadsReplayRun]: AuthOrchestrationOperateScope,
   [WS_METHODS.sourceControlCloneRepository]: AuthSourceControlWriteScope,
@@ -123,10 +119,6 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
-  if (method === WS_METHODS.linxSuitesConfirmDecisionOwner)
-    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope];
-  if (method === WS_METHODS.linxSuitesPublishArtifact)
-    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);
     if (payload.mode === "worktree" && payload.threadId !== undefined)

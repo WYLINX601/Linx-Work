@@ -1,10 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  CommandId,
-  EnvironmentId,
-  ProjectId,
-  type LinxSuiteV2Configuration,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, type LinxSuiteV2Configuration } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -176,14 +171,7 @@ it.effect("opens an owner-bound Scratch Context with no project references", () 
     `;
     assert.equal(references[0]?.count, 0);
 
-    const context = yield* contexts.authorizeOpenMember(opened.suiteContextId, actor);
-    assert.isFalse(yield* contexts.canPublish(context, actor));
-    assert.isFalse(
-      yield* contexts.isDecisionOwner(context, actor, {
-        documentPath: "decision.md",
-        factScope: "decision",
-      }),
-    );
+    yield* contexts.authorizeOpenMember(opened.suiteContextId, actor);
     const other = yield* Effect.flip(
       contexts.authorizeOpenMember(opened.suiteContextId, { ...actor, actor: "other-owner" }),
     );
@@ -274,46 +262,6 @@ it.effect("rejects a real project passed as a Scratch container", () =>
       SELECT COUNT(*) AS count FROM suite_contexts
     `;
     assert.equal(rows[0]?.count, 0);
-  }).pipe(
-    Effect.provide(
-      services(
-        configuration({
-          maxActiveDelegations: 2,
-          sandbox: "read-only",
-          workspaceIsolation: "shared",
-          approval: "never",
-        }),
-      ),
-    ),
-  ),
-);
-
-it.effect("accepts a frozen reviewer only while its owner-bound seat is active", () =>
-  Effect.gen(function* () {
-    const contexts = yield* SuiteContextService;
-    const sql = yield* LinxSqlClient;
-    const opened = yield* contexts.open(input("review-scratch"), actor);
-    const context = yield* contexts.authorizeOpenMember(opened.suiteContextId, actor);
-    assert.isFalse(yield* contexts.canReview(context, actor, reviewer.memberKey));
-
-    const now = "2026-12-13T00:00:00.000Z";
-    yield* sql`INSERT INTO expert_snapshots
-      (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
-      VALUES ('reviewer-snapshot', 'reviewer-expert', 1, '{}', ${"c".repeat(64)}, ${now})`;
-    yield* sql`INSERT INTO thread_expert_bindings
-      (t3_thread_id, snapshot_id, t3_project_id, suite_snapshot_id, member_key, created_at)
-      VALUES ('reviewer-thread', 'reviewer-snapshot', ${projectId}, ${opened.suiteSnapshotId}, 'reviewer', ${now})`;
-    yield* sql`INSERT INTO suite_frontstage_slots
-      (suite_context_id, environment_id, actor, member_key, generation, thread_id,
-       can_read_project_files, launch_model_json)
-      VALUES (${opened.suiteContextId}, ${environmentId}, ${actor.actor}, 'reviewer', 1,
-        'reviewer-thread', 0, '{}')`;
-
-    assert.isTrue(yield* contexts.canReview(context, actor, reviewer.memberKey));
-    assert.isFalse(yield* contexts.canReview(context, actor, producer.memberKey));
-    yield* sql`UPDATE suite_frontstage_slots SET closing_command_id = ${CommandId.make("close-review")}
-      WHERE thread_id = 'reviewer-thread'`;
-    assert.isFalse(yield* contexts.canReview(context, actor, reviewer.memberKey));
   }).pipe(
     Effect.provide(
       services(
