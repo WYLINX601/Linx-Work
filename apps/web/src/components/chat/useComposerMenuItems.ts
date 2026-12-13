@@ -74,6 +74,7 @@ export function useComposerMenuItems({
   threadPullRequests,
   sideChatAvailable,
   sideChatDisabledReason,
+  modelPickerAvailable = true,
   freshSessionAvailable,
   compactSlashCommandAvailable,
   selectedProvider,
@@ -94,6 +95,7 @@ export function useComposerMenuItems({
   readonly threadPullRequests: ReadonlyArray<ThreadPullRequestLink> | undefined;
   readonly sideChatAvailable: boolean;
   readonly sideChatDisabledReason: string | null;
+  readonly modelPickerAvailable?: boolean;
   readonly freshSessionAvailable: boolean;
   readonly compactSlashCommandAvailable: boolean;
   readonly selectedProvider: ProviderDriverKind;
@@ -255,13 +257,17 @@ export function useComposerMenuItems({
     }
     if (composerTrigger.kind === "slash-command") {
       const builtInSlashCommandItems = [
-        {
-          id: "slash:model",
-          type: "slash-command",
-          command: "model",
-          label: "/model",
-          description: gt("Switch response model for this thread"),
-        },
+        ...(modelPickerAvailable
+          ? ([
+              {
+                id: "slash:model",
+                type: "slash-command",
+                command: "model",
+                label: "/model",
+                description: gt("Switch response model for this thread"),
+              },
+            ] as const)
+          : []),
         ...(sideChatAvailable
           ? ([
               {

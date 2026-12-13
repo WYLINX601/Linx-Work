@@ -1,3 +1,4 @@
+import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -83,6 +84,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
+import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
   isRestartNoteContinuation,
@@ -321,6 +323,7 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const suiteV2Policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
@@ -950,7 +953,8 @@ export const layer: Layer.Layer<
       if (resolvedPolicy._tag === "Failure") {
         const error = resolvedPolicy.failure;
         if (error._tag === "RuntimePolicyResolveError") return yield* error;
-        const suiteRefused = error._tag === "SuiteExecutionRefused";
+        const suiteRefused =
+          error._tag === "SuiteExecutionRefused" || error._tag === "SuiteV2ExecutionRefused";
         yield* settleStartFailure({
           signal: suiteRefused ? "suite-execution-refused" : "runtime-mode-above-ceiling",
           title: suiteRefused ? "Suite execution refused" : "Thread mode is above the policy limit",
@@ -961,6 +965,26 @@ export const layer: Layer.Layer<
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+      if (
+        isStandaloneExpertThread(projection.thread.id) ||
+        suiteV2ThreadRole(projection.thread.id) !== undefined
+      ) {
+        const lock = Option.isNone(suiteV2Policy)
+          ? undefined
+          : yield* suiteV2Policy.value
+              .lockProvider(projection.thread.id, run.id, run.modelSelection, providerThread)
+              .pipe(Effect.result);
+        if (lock === undefined || lock._tag === "Failure") {
+          const message = lock?.failure.message ?? "Suite v2 execution policy is unavailable.";
+          yield* settleStartFailure({
+            signal: "suite-execution-refused",
+            title: "Suite execution refused",
+            error: lock?.failure ?? new Error(message),
+            message,
+          });
+          return;
+        }
+      }
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
       );
@@ -1063,6 +1087,21 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
+      if (
+        (isStandaloneExpertThread(projection.thread.id) ||
+          suiteV2ThreadRole(projection.thread.id) !== undefined) &&
+        (session.driver !== providerThread.driver ||
+          session.instanceId !== run.modelSelection.instanceId ||
+          session.providerSession.driver !== providerThread.driver ||
+          session.providerSession.providerInstanceId !== run.modelSelection.instanceId)
+      ) {
+        yield* settleStartFailure({
+          signal: "suite-execution-refused",
+          title: "Expert session identity mismatch",
+          error: new Error("The active provider session does not match the frozen Expert engine."),
+        });
+        return;
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
         load: Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapter.ProviderAdapterV2Error>,
@@ -2369,6 +2408,14 @@ export const layer: Layer.Layer<
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
+        ...(resolvedRuntimePolicy.recordProviderInputEvidence && Option.isSome(suiteV2Policy)
+          ? {
+              recordProviderInput: (turnId, ordinal, evidence) =>
+                suiteV2Policy.value
+                  .recordProviderInput(run.threadId, run.id, turnId, ordinal, evidence)
+                  .pipe(Effect.ignore({ log: true })),
+            }
+          : {}),
       });
     });
 

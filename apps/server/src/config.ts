@@ -40,6 +40,7 @@ export interface ServerDerivedPaths {
   readonly stateDir: string;
   readonly dbPath: string;
   readonly linxDbPath: string;
+  readonly suiteAdmissionPath: string;
   readonly linxResourceDir: string;
   readonly keybindingsConfigPath: string;
   readonly settingsPath: string;
@@ -163,6 +164,7 @@ export const deriveServerPaths = Effect.fn(function* (
     stateDir,
     dbPath,
     linxDbPath: join(stateDir, "linx.sqlite"),
+    suiteAdmissionPath: join(baseDir, "suite-admission.json"),
     linxResourceDir: join(stateDir, "linx-resources"),
     keybindingsConfigPath: join(stateDir, "keybindings.json"),
     settingsPath: join(stateDir, "settings.json"),

@@ -77,10 +77,20 @@ import {
 import {
   buildPiRpcLaunch,
   materializePiT3McpExtension,
+  supportsPiExpert,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_FILE_CHANGE_TOOLS,
+  PI_T3_SERVICE_TIER_COMMAND,
+  T3_PI_INPUT_EVIDENCE_ENV,
+  T3_PI_INPUT_EVIDENCE_STATUS,
+  T3_PI_INPUT_SEAL_STATUS,
+  T3_PI_REPLAY_DIGEST_ENV,
+} from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
+import { parseCliVersionResult } from "@t3tools/provider-core/server/snapshotProbe";
+import { runPiVersionCommand } from "./status.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
 const PI_DRIVER_KIND = PI_PROVIDER;
@@ -92,6 +102,9 @@ const PI_INHERIT_MODEL_SLUG = "default";
 const STREAM_FLUSH_MS = 50;
 const PI_REQUEST_TIMEOUT_MS = 15_000;
 const PI_SUBAGENT_ASYNC_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
+const decodeInputEvidence = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ProviderAdapter.ProviderInputEvidence),
+);
 const decodePiJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const PI_SESSION_TIMEOUT_MS = 60_000;
 const MAX_EXTENSION_STATUSES = 32;
@@ -371,6 +384,7 @@ interface ActivePiTurn {
   readonly itemOrdinals: Map<string, number>;
   nextItemOrdinal: number;
   messageOrdinal: number;
+  inputEvidenceOrdinal: number;
   readonly streamItems: Map<string, PiStreamItemState>;
   readonly toolArgs: Map<string, unknown>;
   readonly toolStartedAt: Map<string, DateTime.Utc>;
@@ -498,6 +512,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
+      const expertInstructions = input.runtimePolicy.standaloneExpertInstructions;
+      if (
+        input.runtimePolicy.isolatedReplayInputSha256 !== undefined &&
+        (input.initialNativeThreadId !== undefined || expertInstructions === undefined)
+      )
+        return yield* protocolError("Historical replay requires a new restricted Pi session.");
+      if (expertInstructions !== undefined && mcpSession === undefined) {
+        return yield* protocolError("The authenticated standalone Expert toolkit is unavailable.");
+      }
       const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -514,7 +537,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const extensionPath = yield* provideCacheFs(
         materializePiT3McpExtension(host.paths.providerStatusCacheDir),
       );
-      const resolvedLaunchArgs = resolvePiLaunchArgs(options.settings.launchArgs);
+      const resolvedLaunchArgs = resolvePiLaunchArgs(
+        expertInstructions === undefined ? options.settings.launchArgs : "",
+      );
       if (!resolvedLaunchArgs.ok) {
         return yield* protocolError(resolvedLaunchArgs.message);
       }
@@ -542,14 +567,54 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
+          let expertPromptPath: string | undefined;
+          if (expertInstructions !== undefined) {
+            const version = yield* runPiVersionCommand(
+              options.settings,
+              options.environment,
+              cwd,
+            ).pipe(
+              Effect.timeoutOption("10 seconds"),
+              Effect.orElseSucceed(() => Option.none()),
+            );
+            if (
+              Option.isNone(version) ||
+              version.value.code !== 0 ||
+              !supportsPiExpert(
+                yield* HostProcess.Platform,
+                yield* HostProcess.Architecture,
+                parseCliVersionResult(version.value),
+                input.runtimePolicy.isolatedReplayInputSha256 !== undefined,
+              )
+            ) {
+              return yield* protocolError(
+                "This Pi runtime cannot enforce standalone Expert isolation.",
+              );
+            }
+            const directory = yield* fileSystem.makeTempDirectoryScoped({
+              prefix: "t3-expert-prompt-",
+            });
+            expertPromptPath = path.join(directory, "SYSTEM.md");
+            yield* fileSystem.writeFileString(expertPromptPath, expertInstructions, {
+              mode: 0o600,
+            });
+          }
           const launch = buildPiRpcLaunch({
             launchArgs: resolvedLaunchArgs.args,
             // PortScanner.AGENT_THREAD_ENV, as a literal because this package cannot reach apps/server.
-            environment: { ...options.environment, T3CODE_THREAD_ID: input.threadId },
+            environment: {
+              ...options.environment,
+              T3CODE_THREAD_ID: input.threadId,
+              [T3_PI_REPLAY_DIGEST_ENV]: input.runtimePolicy.isolatedReplayInputSha256 ?? "",
+              [T3_PI_INPUT_EVIDENCE_ENV]: input.runtimePolicy.recordProviderInputEvidence
+                ? "1"
+                : "0",
+            },
             mcpSession,
             extensionPath,
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
+            standaloneExpertPromptPath: expertPromptPath,
           });
           const scopedLaunch = yield* agentScope.wrap({
             command: options.settings.binaryPath || "pi",
@@ -2277,6 +2342,28 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         // A native wake may wait for a turn owner; status belongs to the live session immediately.
         if (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {
+          const statusKey = recordString(event, "statusKey");
+          if (statusKey === T3_PI_INPUT_EVIDENCE_STATUS || statusKey === T3_PI_INPUT_SEAL_STATUS) {
+            const turn = threadState?.activeTurn;
+            if (turn?.turnInput.recordProviderInput === undefined) return;
+            const sealed = statusKey === T3_PI_INPUT_SEAL_STATUS;
+            const ordinal = sealed ? turn.inputEvidenceOrdinal : ++turn.inputEvidenceOrdinal;
+            if (sealed && ordinal !== 1) return;
+            const json = recordString(event, "statusText");
+            if (json === undefined || json.length > 560_000) return;
+            const evidence = decodeInputEvidence(json);
+            if (
+              Option.isNone(evidence) ||
+              sealed !== (evidence.value.singleUserTextSha256 !== undefined)
+            )
+              return;
+            yield* turn.turnInput.recordProviderInput(
+              turn.providerTurn.id,
+              ordinal,
+              evidence.value,
+            );
+            return;
+          }
           yield* updateExtensionStatus(event);
           return;
         }
@@ -3446,6 +3533,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }),
         startTurn: Effect.fn("PiAdapter.startTurn")(
           function* (turnInput) {
+            if (
+              turnInput.runtimePolicy.standaloneExpertInstructions !== expertInstructions ||
+              turnInput.runtimePolicy.isolatedReplayInputSha256 !==
+                input.runtimePolicy.isolatedReplayInputSha256
+            ) {
+              return yield* protocolError(
+                "The Pi session does not match the standalone Expert policy.",
+              );
+            }
             if (registrationInProgress)
               return yield* protocolError("Cannot start a Pi turn during registration");
             if (rollbackBarrier !== null)
@@ -3521,6 +3617,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               itemOrdinals: new Map(),
               nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
               messageOrdinal: 0,
+              inputEvidenceOrdinal: 0,
               streamItems: new Map(),
               toolArgs: new Map(),
               toolStartedAt: new Map(),
@@ -3917,6 +4014,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         ),
         rollbackThread: Effect.fn("PiAdapter.rollbackThread")(
           function* (rollbackInput) {
+            if (expertInstructions !== undefined) {
+              return yield* protocolError(
+                "Pi history rewriting is unavailable for standalone Expert threads.",
+              );
+            }
             if (registrationInProgress)
               return yield* protocolError("Cannot roll back a Pi thread during registration");
             // A fresh runtime (restart or idle release) must load the persisted session before forking.

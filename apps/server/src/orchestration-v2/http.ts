@@ -2,6 +2,7 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   type OrchestrationProjectShell,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -19,6 +20,12 @@ import {
   failEnvironmentNotFound,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import {
+  canAccessSuiteThread,
+  SuiteV2ExecutionPolicy,
+  visibleSuiteThread,
+  visibleSuiteThreadIds,
+} from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -62,6 +69,16 @@ export const layer = HttpApiBuilder.group(
   Effect.fnUntraced(function* (handlers) {
     const sql = yield* SqlClient.SqlClient;
     const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
+    const suitePolicy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+    const environmentId = yield* environment.getEnvironmentId;
+    const canReadThread = (threadId: ThreadId, actor: string) =>
+      canAccessSuiteThread(suitePolicy, threadId, { environmentId, actor });
+    const requireThreadAccess = (threadId: ThreadId, actor: string) =>
+      canReadThread(threadId, actor).pipe(
+        Effect.flatMap((allowed) =>
+          allowed ? Effect.void : failEnvironmentNotFound("thread_not_found"),
+        ),
+      );
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
@@ -83,42 +100,58 @@ export const layer = HttpApiBuilder.group(
         ),
     );
 
-    const loadShellSnapshot = Effect.fn("http.orchestration.loadShellSnapshot")(
-      function* (options: {
+    const loadShellSnapshot = Effect.fn("http.orchestration.loadShellSnapshot")(function* (
+      options: {
         readonly omitIdleSubagents: boolean;
         readonly omitOlderSettled: boolean;
-      }) {
-        const { snapshot } = yield* loadSubscriberShellSnapshot({
-          sql,
-          listShellIndex: threadManagement.listActiveShellIndex(),
-          readThreads: (threadIds) =>
-            threadManagement.readShellSnapshot({
-              location: "active",
-              ...(threadIds === undefined ? {} : { threadIds }),
-            }),
-          listProjects: projectStore.listShells(),
-          latestSequence: applicationEvents.latestApplicationSequence,
-          options,
-        });
-        const projects = yield* enrichProjectShells(snapshot.projects);
-        return { ...snapshot, projects, projectIdentities: projectIdentitiesDigest(projects) };
       },
-    );
+      actor: string,
+    ) {
+      const visible = new Set(yield* visibleSuiteThreadIds(suitePolicy, { environmentId, actor }));
+      const { snapshot } = yield* loadSubscriberShellSnapshot({
+        sql,
+        listShellIndex: threadManagement
+          .listActiveShellIndex()
+          .pipe(Effect.map((rows) => rows.filter(({ id }) => visibleSuiteThread(visible, id)))),
+        readThreads: (threadIds) =>
+          threadManagement.readShellSnapshot({
+            location: "active",
+            ...(threadIds === undefined ? {} : { threadIds }),
+          }),
+        listProjects: projectStore.listShells(),
+        latestSequence: applicationEvents.latestApplicationSequence,
+        options,
+      });
+      const projects = yield* enrichProjectShells(snapshot.projects);
+      const threads = yield* Effect.filter(snapshot.threads, ({ id }) => canReadThread(id, actor));
+      return {
+        ...snapshot,
+        threads,
+        projects,
+        projectIdentities: projectIdentitiesDigest(projects),
+      };
+    });
 
     // A client that holds rows names their cursor; a small answer tells it to keep them.
-    const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")((query: {
-      readonly omitIdleSubagents?: string;
-      readonly omitOlderSettled?: string;
-      readonly resumeFrom?: string;
-    }) => {
+    const answerShellSnapshot = Effect.fn("http.orchestration.answerShellSnapshot")((
+      query: {
+        readonly omitIdleSubagents?: string;
+        readonly omitOlderSettled?: string;
+        readonly resumeFrom?: string;
+      },
+      actor: string,
+    ) => {
       const resumeFrom = query.resumeFrom === undefined ? Number.NaN : Number(query.resumeFrom);
       return loadShellUnlessResumable({
         events: applicationEvents,
         resumeFrom: Number.isSafeInteger(resumeFrom) && resumeFrom >= 0 ? resumeFrom : undefined,
-        loadSnapshot: loadShellSnapshot({
-          omitIdleSubagents: query.omitIdleSubagents === "1",
-          omitOlderSettled: query.omitOlderSettled === "1",
-        }),
+        loadSnapshot: loadShellSnapshot(
+          {
+            omitIdleSubagents: query.omitIdleSubagents === "1",
+            omitOlderSettled: query.omitOlderSettled === "1",
+          },
+          actor,
+        ),
       });
     });
 
@@ -189,8 +222,8 @@ export const layer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          return yield* answerShellSnapshot(args.query).pipe(
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          return yield* answerShellSnapshot(args.query, session.sessionId).pipe(
             traceLocalHandlerWork,
             Effect.catch((cause) =>
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
@@ -202,7 +235,8 @@ export const layer = HttpApiBuilder.group(
         "threadSnapshot",
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadAccess(args.params.threadId, session.sessionId);
           const body = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",
@@ -227,7 +261,8 @@ export const layer = HttpApiBuilder.group(
         "threadTranscript",
         Effect.fn("environment.orchestration.threadTranscript")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadAccess(args.params.threadId, session.sessionId);
           return yield* threadManagement.getThreadTranscript(args.params.threadId).pipe(
             Effect.provideService(ServerEnvironment.ServerEnvironmentIdentity, environment),
             traceLocalHandlerWork,
@@ -252,7 +287,8 @@ export const layer = HttpApiBuilder.group(
         "threadBoundedSnapshot",
         Effect.fn("environment.orchestration.threadBoundedSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadAccess(args.params.threadId, session.sessionId);
           const snapshot = yield* loadThreadSnapshotWindow(
             args.params.threadId,
             undefined,
@@ -278,7 +314,8 @@ export const layer = HttpApiBuilder.group(
         "threadHistoryPage",
         Effect.fn("environment.orchestration.threadHistoryPage")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireThreadAccess(args.params.threadId, session.sessionId);
           const decoded = Result.try(() => decodeThreadHistoryCursor(args.query.cursor));
           if (Result.isFailure(decoded)) {
             const cause = decoded.failure;

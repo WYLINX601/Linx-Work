@@ -7311,6 +7311,191 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("isolates managed worktree creation from Git hooks and checkout filters", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* writeTextFile(cwd, ".gitattributes", "asset.txt filter=test\n");
+        yield* writeTextFile(cwd, "asset.txt", "original\n");
+        yield* git(cwd, ["add", "."]);
+        yield* git(cwd, ["commit", "-m", "filtered asset"]);
+        yield* git(cwd, ["config", "filter.test.smudge", "sed s/original/filtered/g"]);
+        yield* git(cwd, ["config", "filter.test.required", "true"]);
+        for (const hook of ["post-checkout", "reference-transaction"]) {
+          const relativePath = `.git/hooks/${hook}`;
+          yield* writeTextFile(cwd, relativePath, "#!/bin/sh\nexit 1\n");
+          yield* fs.chmod(path.join(cwd, relativePath), 0o755);
+        }
+        const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "isolated");
+
+        yield* driver
+          .createWorktree({
+            cwd,
+            path: worktreePath,
+            refName: initialBranch,
+            newRefName: "feature/isolated",
+          })
+          .pipe(Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true));
+
+        assert.equal(yield* fs.readFileString(path.join(worktreePath, "asset.txt")), "original\n");
+        assert.equal(
+          yield* git(worktreePath, ["rev-parse", "HEAD"]),
+          yield* git(cwd, ["rev-parse", "HEAD"]),
+        );
+      }),
+    );
+
+    it.effect("reconciles a completed Suite checkout before native metadata is written", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const recoveryFile = path.join(yield* fs.realPath(stateDir), "reservations", "root.json");
+        const creation = driver
+          .createWorktree(
+            { cwd, path: null, refName: "HEAD", newRefName: "linx/suite-recovery" },
+            { recoveryFile, submodules: "none", fastCheckout: false },
+          )
+          .pipe(Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true));
+        const originalCommit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const original = yield* creation;
+        yield* git(cwd, ["commit", "--allow-empty", "-m", "new project head"]);
+        assert.deepEqual(yield* creation, original);
+        assert.equal(yield* git(original.worktree.path, ["rev-parse", "HEAD"]), originalCommit);
+
+        yield* writeTextFile(original.worktree.path, "unowned.txt", "leave me intact");
+        const refusal = yield* Effect.flip(creation);
+        assert.include(refusal.detail, "incomplete or modified");
+        assert.equal(
+          yield* fs.readFileString(path.join(original.worktree.path, "unowned.txt")),
+          "leave me intact",
+        );
+      }),
+    );
+
+    it.effect("resumes only its own reserved branch when interrupted before checkout", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const recoveryFile = path.join(yield* fs.realPath(stateDir), "before-checkout.json");
+        const branch = "linx/suite-branch-only";
+        const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const create = driver
+          .createWorktree(
+            { cwd, path: null, refName: "HEAD", newRefName: branch },
+            { recoveryFile, fastCheckout: false, submodules: "none" },
+          )
+          .pipe(Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true));
+        const nonce = "4cc92c17-7a97-4300-8d28-1384833e5dba";
+        yield* fs.writeFileString(
+          recoveryFile,
+          JSON.stringify({
+            nonce,
+            branch,
+            commit,
+            commonDir: yield* fs.realPath(path.join(cwd, ".git")),
+          }),
+        );
+        yield* git(cwd, ["branch", branch, commit]);
+        assert.isTrue(yield* Effect.isFailure(create));
+        yield* git(cwd, ["branch", "-D", branch]);
+        yield* git(cwd, [
+          "update-ref",
+          "--create-reflog",
+          "-m",
+          "t3-suite-" + nonce,
+          "refs/heads/" + branch,
+          commit,
+          "0".repeat(commit.length),
+        ]);
+        yield* git(cwd, ["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+        const resumed = yield* create;
+        assert.equal(yield* git(resumed.worktree.path, ["rev-parse", "HEAD"]), commit);
+        assert.equal(yield* git(resumed.worktree.path, ["branch", "--show-current"]), branch);
+        yield* git(cwd, ["worktree", "remove", "--", resumed.worktree.path]);
+        yield* git(cwd, ["branch", "-D", branch]);
+        yield* git(cwd, ["branch", branch, commit]);
+        assert.isTrue(yield* Effect.isFailure(create));
+        assert.equal(yield* git(cwd, ["rev-parse", branch]), commit);
+        assert.isFalse(yield* fs.exists(resumed.worktree.path));
+      }),
+    );
+
+    it.effect.each([
+      { fixture: "owned", matches: true, complete: true },
+      { fixture: "foreign", matches: false, complete: true },
+      { fixture: "partial", matches: true, complete: false },
+    ])(
+      "checks a $fixture Suite registration after interruption",
+      ({ fixture, matches, complete }) =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          yield* initRepoWithCommit(cwd);
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { stateDir, worktreesDir } = yield* ServerConfig.ServerConfig;
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const recoveryFile = path.join(yield* fs.realPath(stateDir), `${fixture}.json`);
+          const parent = path.join(worktreesDir, path.basename(cwd));
+          const nonce = "5b47e89e-73a0-4120-aee2-5823dc3ba60a";
+          const reason = matches ? `t3-suite-${nonce}` : "user-kept-worktree";
+          const checkout = path.join(parent, `linx-suite-${nonce}`);
+          const branch = "linx/suite-interrupted";
+          const commonDir = yield* fs.realPath(path.join(cwd, ".git"));
+          yield* fs.writeFileString(
+            recoveryFile,
+            JSON.stringify({
+              commonDir,
+              branch,
+              commit: yield* git(cwd, ["rev-parse", "HEAD"]),
+              nonce,
+            }),
+          );
+          yield* fs.makeDirectory(parent, { recursive: true });
+          // Materialize the durable state left by Git before the server can mark it ready.
+          yield* git(cwd, [
+            "worktree",
+            "add",
+            ...(complete ? [] : ["--no-checkout"]),
+            "--lock",
+            "--reason",
+            reason,
+            "-b",
+            branch,
+            checkout,
+          ]);
+          assert.isFalse(yield* fs.exists(`${recoveryFile}.ready`));
+          const creation = driver
+            .createWorktree(
+              { cwd, path: null, refName: "HEAD", newRefName: branch },
+              { recoveryFile, submodules: "none", fastCheckout: false },
+            )
+            .pipe(Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true));
+          if (matches && complete) {
+            assert.deepEqual(yield* creation, { worktree: { path: checkout, refName: branch } });
+            assert.isTrue(yield* fs.exists(`${recoveryFile}.ready`));
+            assert.notInclude(yield* git(cwd, ["worktree", "list", "--porcelain"]), "locked");
+          } else {
+            assert.include(
+              (yield* Effect.flip(creation)).detail,
+              matches ? "incomplete or modified" : "locked by another owner",
+            );
+            assert.include(yield* git(cwd, ["worktree", "list", "--porcelain"]), reason);
+            assert.isTrue(yield* fs.exists(checkout));
+          }
+        }),
+    );
+
     it.effect("uses parallel checkout without skipping filters or hooks", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();

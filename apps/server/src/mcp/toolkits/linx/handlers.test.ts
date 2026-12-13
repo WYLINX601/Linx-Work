@@ -1,4 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test runs a real local MCP endpoint.
+// @effect-diagnostics nodeBuiltinImport:off - fixtures use local files and a local MCP endpoint.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as NodeHttp from "node:http";
 
 import {
@@ -15,10 +17,14 @@ import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../../../config.ts";
 import { ExpertSnapshotService } from "../../../linx/expert/ExpertSnapshotService.ts";
+import { pinExpertReference } from "../../../linx/expert/ExpertReference.ts";
+import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
+import { freezeExpertAssembly } from "../../../linx/expert/ExpertSkillAssembly.ts";
 import * as LinxStorage from "../../../linx/LinxMcpServices.ts";
 import { McpConnectionService } from "../../../linx/mcp/McpConnectionService.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { layer as linxSqliteLayer, LinxSqlClient } from "../../../linx/persistence/LinxSqlite.ts";
+import { SkillPackageService } from "../../../linx/skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../../../linx/thread/ThreadBindingRepository.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
@@ -46,6 +52,74 @@ it.effect(
       });
       const snapshots = yield* ExpertSnapshotService;
       const bindings = yield* ThreadBindingRepository;
+      const config = yield* ServerConfig.ServerConfig;
+      const skills = yield* SkillPackageService;
+      const sql = yield* LinxSqlClient;
+      const importSkill = Effect.fn("LinxContextTest.importSkill")(function* (
+        name: string,
+        entry: string,
+        body: string,
+        dependencies: ReadonlyArray<object> = [],
+        files: Readonly<Record<string, string | Uint8Array>> = {},
+      ) {
+        const root = NodeFS.mkdtempSync(NodePath.join(NodePath.dirname(config.linxDbPath), name));
+        NodeFS.writeFileSync(
+          NodePath.join(root, "linx-skill.json"),
+          JSON.stringify({ name, version: "1.0.0", entry, dependencies }),
+        );
+        for (const [path, text] of Object.entries({ [entry]: body, ...files })) {
+          NodeFS.mkdirSync(NodePath.dirname(NodePath.join(root, path)), { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(root, path), text);
+        }
+        const { importedRef } = yield* skills.importDirectory(root);
+        if (importedRef === undefined)
+          throw new Error("Skill fixture did not return an exact ref.");
+        return importedRef;
+      });
+      const dependency = yield* importSkill("helper", "helper.md", "Frozen helper.", [], {
+        helper: "\uFEFFFrozen extra.",
+        "scripts/task.py": "print(1)",
+        "bad.bin": new Uint8Array([255]),
+        "nul.bin": "a\0b",
+        "large.txt": "x".repeat(262145),
+      });
+      const root = yield* importSkill("root-skill", "SKILL.md", "Root skill.", [dependency]);
+      const outsider = yield* importSkill("other", "SKILL.md", "Another thread's skill.");
+      const assembly = yield* skills.resolveV2Assembly([root]);
+      yield* freezeExpertAssembly(sql, assembly);
+      yield* skills.archive(dependency.packageId, dependency.revision);
+      const resources = yield* LinxResourceStore;
+      const reference = yield* pinExpertReference(resources, {
+        name: "Evidence",
+        base64: Buffer.from("Pinned evidence.").toString("base64"),
+      });
+      const v2 = yield* snapshots.createV2({
+        expertId: "pinned-expert",
+        revision: 1,
+        assemblyHash: assembly.assemblyHash,
+        configuration: {
+          title: "Reviewer",
+          description: "",
+          roleType: "specialist",
+          persona: "Review.",
+          instructions: "Use evidence.",
+          roleSource: null,
+          skillRoots: [root],
+          references: [reference],
+          nativeTools: [],
+          mcpGrants: [],
+          preferredModel: null,
+        },
+      });
+      yield* bindings.bindAndEnqueue({
+        idempotencyKey: "pinned",
+        requestHash: "pinned",
+        kind: "launch",
+        commandId: "pinned",
+        threadId: "pinned",
+        projectId: "project",
+        snapshotId: v2.snapshotId,
+      });
       const stored = new Map<string, string>();
       for (const id of ["parent", "child-a", "child-b"]) {
         const snapshot = yield* snapshots.create({
@@ -53,7 +127,8 @@ it.effect(
           revision: 1,
           persona: id,
           references: [],
-          skillSelection: [],
+          skillSelection: id.startsWith("child") ? [outsider] : [],
+          ...(id === "child-a" ? { assemblyHash: assembly.assemblyHash, skillRoots: [root] } : {}),
           mcpGrants: [],
           connectionRevisions: {},
         });
@@ -71,7 +146,12 @@ it.effect(
       }
       yield* Layer.build(
         HttpRouter.serve(
-          McpHttpServer.layerMcpTransport(McpHttpServer.layerLinxExpertContextToolkit).pipe(
+          McpHttpServer.layerMcpTransport(
+            Layer.merge(
+              McpHttpServer.layerLinxExpertContextToolkit,
+              McpHttpServer.layerLinxSkillToolkit,
+            ),
+          ).pipe(
             Layer.provide(ServerSettings.layerTest()),
             Layer.provide(liveThreadsLayer),
             Layer.provide(
@@ -140,6 +220,28 @@ it.effect(
           result: { structuredContent: { snapshotId: stored.get(id), persona: id } },
         });
       }
+      const pinned = yield* call("pinned", "tools/call", { name: tool, arguments: {} });
+      expect(pinned.result?.structuredContent).toMatchObject({
+        instructions: "Use evidence.",
+        references: [{ name: "Evidence", sha256: reference.sha256 }],
+      });
+      expect(JSON.stringify(pinned)).not.toContain(reference.relativePath);
+      const readPinned = (id: string) =>
+        call(id, "tools/call", {
+          name: "linx_reference_read",
+          arguments: { name: "Evidence" },
+        });
+      expect((yield* readPinned("pinned")).result?.structuredContent).toMatchObject({
+        content: "Pinned evidence.",
+      });
+      expect((yield* readPinned("child-a")).result?.isError).toBe(true);
+      NodeFS.writeFileSync(
+        NodePath.join(config.linxResourceDir, reference.relativePath),
+        "Replaced.",
+      );
+      const changed = yield* readPinned("pinned");
+      expect(changed.result?.isError).toBe(true);
+      expect(JSON.stringify(changed)).toContain(reference.sha256);
       const forged = yield* call("child-a", "tools/call", {
         name: tool,
         arguments: { threadId: "parent" },
@@ -155,7 +257,97 @@ it.effect(
       const direct = yield* call("outside", "tools/call", { name: tool, arguments: {} });
       expect(direct.error !== undefined || direct.result?.isError === true).toBe(true);
 
-      const config = yield* ServerConfig.ServerConfig;
+      const childContext = yield* call("child-a", "tools/call", { name: tool, arguments: {} });
+      expect(childContext.result?.structuredContent).toMatchObject({
+        skillSelection: assembly.nodes,
+      });
+      const read = (id: string, packageId: string, path?: string) =>
+        call(id, "tools/call", {
+          name: "linx_skill_read",
+          arguments: { packageId, ...(path === undefined ? {} : { path }) },
+        });
+      const search = (id: string, query: string) =>
+        call(id, "tools/call", { name: "linx_skill_search", arguments: { query } });
+      expect((yield* search("child-a", "helper")).result?.structuredContent).toMatchObject({
+        matches: [
+          { packageId: dependency.packageId, path: "helper" },
+          { packageId: dependency.packageId, path: "helper.md" },
+        ],
+      });
+      expect(
+        (yield* read("child-a", dependency.packageId)).result?.structuredContent,
+      ).toMatchObject({
+        path: "helper.md",
+        content: "Frozen helper.",
+      });
+      expect(
+        (yield* read("child-a", dependency.packageId, "scripts/task.py")).result?.structuredContent,
+      ).toMatchObject({ content: "print(1)" });
+      for (const [path, reason] of [
+        ["missing.txt", "not in"],
+        ["bad.bin", "UTF-8"],
+        ["nul.bin", "UTF-8"],
+        ["large.txt", "262144"],
+      ] as const) {
+        const response = yield* read("child-a", dependency.packageId, path);
+        expect(response.result?.isError).toBe(true);
+        expect(JSON.stringify(response.result)).toContain(reason);
+        expect(JSON.stringify(response.result)).not.toContain(path);
+      }
+      expect((yield* read("child-a", dependency.packageId, "../helper.md")).result?.isError).toBe(
+        true,
+      );
+      expect(
+        (yield* read("child-a", dependency.packageId, "helper")).result?.structuredContent,
+      ).toMatchObject({
+        content: "\uFEFFFrozen extra.",
+      });
+      expect((yield* search("child-a", "other")).result?.structuredContent).toMatchObject({
+        matches: [],
+      });
+      expect((yield* search("child-b", "other")).result?.structuredContent).toMatchObject({
+        matches: [{ packageId: outsider.packageId, path: "SKILL.md" }],
+      });
+      expect((yield* read("child-a", outsider.packageId)).result?.isError).toBe(true);
+      expect((yield* read("child-b", dependency.packageId)).result?.isError).toBe(true);
+      expect((yield* read("child-b", outsider.packageId)).result?.structuredContent).toMatchObject({
+        content: "Another thread's skill.",
+      });
+      expect(listed.result?.tools?.map(({ name }) => name)).not.toContain("linx_skill_read");
+      const outsideSkill = yield* read("outside", dependency.packageId);
+      expect(outsideSkill.error !== undefined || outsideSkill.result?.isError === true).toBe(true);
+
+      const [row] = yield* sql<{ readonly manifest_json: string }>`
+        SELECT manifest_json FROM skill_package_revisions
+        WHERE package_id = ${dependency.packageId} AND revision = ${dependency.revision}
+      `;
+      const uri = (
+        JSON.parse(row!.manifest_json) as {
+          files: Array<{ path: string; resourcePath: string }>;
+        }
+      ).files.find((file) => file.path === "helper.md")!.resourcePath;
+      const resource = NodePath.join(config.linxResourceDir, uri);
+      const replacement = `${resource}.replacement`;
+      NodeFS.renameSync(resource, replacement);
+      if (process.geteuid === undefined) {
+        NodeFS.writeFileSync(resource, "Substituted helper.");
+      } else {
+        NodeFS.symlinkSync(replacement, resource);
+      }
+      expect((yield* search("child-a", "helper")).result?.isError).toBe(true);
+      const damaged = yield* read("child-a", dependency.packageId);
+      expect(damaged.result?.isError).toBe(true);
+      expect(JSON.stringify(damaged.result)).toContain("integrity");
+      NodeFS.unlinkSync(resource);
+      NodeFS.renameSync(replacement, resource);
+
+      yield* sql`
+        UPDATE skill_assembly_locks SET assembly_json = '[2,[],[],[]]'
+        WHERE assembly_hash = ${assembly.assemblyHash}
+      `;
+      expect((yield* search("child-a", "helper")).result?.isError).toBe(true);
+      expect((yield* read("child-a", outsider.packageId)).result?.isError).toBe(true);
+
       yield* Effect.gen(function* () {
         const sql = yield* LinxSqlClient;
         yield* sql`
@@ -195,6 +387,8 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       capabilities: new Set(["orchestration"]),
       issuedAt: 0,
     });
+    let changedSchema = false;
+    let remoteCalls = 0;
     const tools = [
       {
         name: "echo",
@@ -244,10 +438,19 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
                 return;
               }
               if (body.method === "tools/list") {
-                reply({ jsonrpc: "2.0", id: body.id, result: { tools } });
+                reply({
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    tools: changedSchema
+                      ? [{ ...tools[0]!, inputSchema: { type: "object" } }]
+                      : tools,
+                  },
+                });
                 return;
               }
               if (body.method === "tools/call") {
+                remoteCalls++;
                 const text = body.params?.arguments?.text;
                 reply({
                   jsonrpc: "2.0",
@@ -316,6 +519,33 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       snapshotId: snapshot.snapshotId,
     });
 
+    const snapshotV2 = yield* snapshots.createV2({
+      expertId: "mcp-expert-v2",
+      revision: 1,
+      assemblyHash: "0".repeat(64),
+      configuration: {
+        title: "Expert",
+        description: "",
+        roleType: "specialist",
+        persona: "Use the grant.",
+        instructions: "",
+        roleSource: null,
+        skillRoots: [],
+        references: [],
+        nativeTools: [],
+        mcpGrants: snapshot.mcpGrants,
+        preferredModel: null,
+      },
+    });
+    yield* bindings.bindAndEnqueue({
+      idempotencyKey: "mcp-v2",
+      requestHash: "mcp-v2",
+      kind: "launch",
+      commandId: "mcp-v2",
+      threadId: "mcp-v2",
+      projectId: "project",
+      snapshotId: snapshotV2.snapshotId,
+    });
     yield* Layer.build(
       HttpRouter.serve(
         McpHttpServer.layerMcpTransport(McpHttpServer.layerLinxMcpToolkit).pipe(
@@ -402,6 +632,24 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       isError: false,
     });
 
+    const externalCall = {
+      name: "linx_mcp_call",
+      arguments: { connectionId: created.connectionId, tool: "echo", arguments: { text: "v2" } },
+    };
+    expect(
+      (yield* call("mcp-v2", "tools/call", externalCall)).result?.structuredContent?.text,
+    ).toBe("v2");
+    const beforeDrift = remoteCalls;
+    changedSchema = true;
+    expect(
+      (yield* call("mcp-v2", "tools/call", {
+        name: "linx_mcp_list_tools",
+        arguments: {},
+      })).result?.structuredContent?.connections,
+    ).toEqual([]);
+    expect((yield* call("mcp-v2", "tools/call", externalCall)).result?.isError).toBe(true);
+    expect(remoteCalls).toBe(beforeDrift);
+    changedSchema = false;
     const invalid = yield* call("mcp-parent", "tools/call", {
       name: "linx_mcp_call",
       arguments: { connectionId: created.connectionId, tool: "echo", arguments: { text: 1 } },

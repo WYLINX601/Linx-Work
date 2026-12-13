@@ -64,6 +64,11 @@ export interface ResolvedMcpConnection {
   readonly readOnlyTools: ReadonlyArray<string>;
 }
 
+export interface EffectiveMcpGrant extends ResolvedMcpConnection {
+  readonly policyRevision: number;
+  readonly revokedGeneration: number;
+}
+
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
 
@@ -210,7 +215,7 @@ export class McpConnectionService extends Context.Service<
       input: LinxTestMcpConnectionInput,
     ) => Effect.Effect<
       { readonly endpoint: string; readonly tools: ReadonlyArray<LinxMcpTool> },
-      LinxMcpTransportError | LinxDependencyMissingError | LinxSecretStoreError
+      LinxMcpTransportError | LinxDependencyMissingError | LinxSecretStoreError | SqlError.SqlError
     >;
     readonly save: (
       input: LinxSaveMcpConnectionInput,
@@ -238,6 +243,14 @@ export class McpConnectionService extends Context.Service<
       LinxMcpConnectionSummary,
       LinxDefinitionMissingError | LinxRevisionConflictError | LinxStorageError | SqlError.SqlError
     >;
+    readonly resolveCurrentGrant: (
+      connectionId: string,
+      revision: number,
+    ) => Effect.Effect<ResolvedMcpConnection | null, LinxStorageError | SqlError.SqlError>;
+    readonly resolveEffectiveGrant: (
+      connectionId: string,
+      revision: number,
+    ) => Effect.Effect<EffectiveMcpGrant | null, LinxStorageError | SqlError.SqlError>;
     readonly resolveRevision: (
       connectionId: string,
       revision: number,
@@ -299,16 +312,7 @@ export const layer = Layer.effect(
             category: "no-token-to-keep",
           });
         }
-        const token = yield* secrets.resolve(current.secret_ref).pipe(
-          Effect.mapError(
-            () =>
-              new LinxDependencyMissingError({
-                entity: "mcp secret",
-                id: current.secret_ref ?? "unknown",
-                category: "secret-store",
-              }),
-          ),
-        );
+        const token = yield* secrets.resolve(current.secret_ref);
         if (token === null) {
           return yield* new LinxDependencyMissingError({
             entity: "mcp secret",
@@ -364,7 +368,35 @@ export const layer = Layer.effect(
           category: "bearer-token-required",
         });
       }
-      const tools = yield* client.listTools(endpoint, input.bearerToken);
+      let token = input.bearerToken;
+      if (authMode === "keep") {
+        const unavailable = () =>
+          new LinxDependencyMissingError({
+            entity: "mcp connection",
+            id: input.connectionId ?? "test",
+            category: "saved-bearer-required-for-endpoint",
+          });
+        if (input.connectionId === undefined || token !== undefined) {
+          return yield* unavailable();
+        }
+        const [saved] = yield* sql<{ readonly secret_ref: string }>`
+          SELECT revision.secret_ref
+          FROM mcp_connections AS connection
+          JOIN mcp_connection_revisions AS revision
+            ON revision.connection_id = connection.connection_id
+            AND revision.revision = connection.current_revision
+          WHERE connection.connection_id = ${input.connectionId}
+            AND connection.disabled_at IS NULL
+            AND revision.endpoint = ${endpoint}
+            AND revision.auth_kind = 'bearer'
+            AND revision.secret_ref IS NOT NULL
+        `;
+        if (saved === undefined) return yield* unavailable();
+        const kept = yield* secrets.resolve(saved.secret_ref);
+        if (kept === null) return yield* unavailable();
+        token = kept;
+      }
+      const tools = yield* client.listTools(endpoint, token);
       return { endpoint, tools: toContractTools(tools) };
     });
 
@@ -406,6 +438,17 @@ export const layer = Layer.effect(
         });
       }
 
+      if (
+        input.authMode === "keep" &&
+        currentRevision?.auth_kind === "bearer" &&
+        currentRevision.endpoint !== endpoint
+      ) {
+        return yield* new LinxDependencyMissingError({
+          entity: "mcp connection",
+          id: currentRevision.connection_id,
+          category: "saved-bearer-required-for-endpoint",
+        });
+      }
       const auth = yield* authFor(input, currentRevision);
       const catalog = yield* client.listTools(endpoint, auth.token).pipe(
         Effect.mapError((error) => error),
@@ -693,6 +736,73 @@ export const layer = Layer.effect(
       } satisfies ResolvedMcpConnection;
     });
 
+    const resolveV2Grant = Effect.fn("McpConnectionService.resolveV2Grant")(function* (
+      connectionId: string,
+      revision: number,
+      currentOnly: boolean,
+    ) {
+      const [row] = yield* sql<{
+        readonly name: string;
+        readonly current_revision: number;
+        readonly revoked_generation: number;
+        readonly endpoint: string;
+        readonly auth_kind: "none" | "bearer";
+        readonly secret_ref: string | null;
+        readonly frozen_tools_json: string;
+        readonly current_tools_json: string;
+      }>`
+        SELECT c.name, c.current_revision, c.revoked_generation, current.endpoint,
+               current.auth_kind, current.secret_ref, frozen.tools_json AS frozen_tools_json,
+               current.tools_json AS current_tools_json
+        FROM mcp_connections AS c
+        JOIN mcp_connection_revisions AS frozen
+          ON frozen.connection_id = c.connection_id AND frozen.revision = ${revision}
+        JOIN mcp_connection_revisions AS current
+          ON current.connection_id = c.connection_id AND current.revision = c.current_revision
+        WHERE c.connection_id = ${connectionId} AND c.disabled_at IS NULL
+          AND (${currentOnly ? 1 : 0} = 0 OR c.current_revision = ${revision})
+          AND frozen.endpoint = current.endpoint AND frozen.auth_kind = current.auth_kind
+      `;
+      if (row === undefined) return null;
+      return yield* Effect.try({
+        try: () => {
+          const frozen = JSON.parse(row.frozen_tools_json) as ReadonlyArray<StoredMcpTool>;
+          const approved = new Map(
+            (JSON.parse(row.current_tools_json) as ReadonlyArray<StoredMcpTool>).map((tool) => [
+              tool.name,
+              tool,
+            ]),
+          );
+          const tools = frozen.filter(
+            (tool) => approved.get(tool.name)?.schemaHash === tool.schemaHash,
+          );
+          return {
+            connectionId,
+            name: row.name,
+            revision,
+            policyRevision: row.current_revision,
+            revokedGeneration: row.revoked_generation,
+            endpoint: row.endpoint,
+            authKind: row.auth_kind,
+            secretRef: row.secret_ref,
+            disabled: false,
+            tools,
+            readOnlyTools: tools
+              .filter(
+                (tool) => tool.readOnly === true && approved.get(tool.name)?.readOnly === true,
+              )
+              .map((tool) => tool.name),
+          } satisfies EffectiveMcpGrant;
+        },
+        catch: () =>
+          new LinxStorageError({
+            operation: "read",
+            entity: "mcp_connection_revisions",
+            category: "invalid-tool-catalog",
+          }),
+      });
+    });
+
     return McpConnectionService.of({
       test,
       save,
@@ -700,6 +810,12 @@ export const layer = Layer.effect(
       get,
       disable,
       resolveRevision,
+      resolveCurrentGrant: Effect.fn("McpConnectionService.resolveCurrentGrant")(
+        (connectionId, revision) => resolveV2Grant(connectionId, revision, true),
+      ),
+      resolveEffectiveGrant: Effect.fn("McpConnectionService.resolveEffectiveGrant")(
+        (connectionId, revision) => resolveV2Grant(connectionId, revision, false),
+      ),
     });
   }),
 );

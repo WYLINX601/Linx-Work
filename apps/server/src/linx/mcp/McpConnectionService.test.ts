@@ -42,10 +42,13 @@ const startServer = (
           endpoint: string;
           close: () => Promise<void>;
           calls: () => number;
+          receivedRequests: () => number;
         }>();
         {
           let calls = 0;
+          let receivedRequests = 0;
           const server = NodeHttp.createServer((request, response) => {
+            receivedRequests += 1;
             if (
               options.acceptedTokens !== undefined &&
               !options.acceptedTokens.includes(
@@ -121,6 +124,7 @@ const startServer = (
                 return closed.promise;
               },
               calls: () => calls,
+              receivedRequests: () => receivedRequests,
             });
           });
         }
@@ -233,11 +237,12 @@ it.live("rejects non-loopback http and credentials in the endpoint", () =>
     Effect.gen(function* () {
       const connections = yield* McpConnectionService;
       const plain = yield* Effect.flip(connections.test({ endpoint: "http://example.com/mcp" }));
-      assert.equal(plain._tag, "LinxMcpTransportError");
+      assert(plain._tag === "LinxMcpTransportError");
       assert.equal(plain.category, "http-requires-loopback");
       const credentials = yield* Effect.flip(
         connections.test({ endpoint: "http://user:pass@127.0.0.1:9/mcp" }),
       );
+      assert(credentials._tag === "LinxMcpTransportError");
       assert.equal(credentials.category, "credentials-in-url");
     }),
   ),
@@ -259,6 +264,64 @@ it.live("resolves a frozen revision and reads its endpoint", () =>
         assert.equal(resolved?.tools[0]?.schemaHash.length, 64);
         const missing = yield* connections.resolveRevision(created.connectionId, 9);
         assert.equal(missing, null);
+      }),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.live("tests with the saved bearer only for the enabled connection's canonical endpoint", () =>
+  Effect.gen(function* () {
+    const token = "linx-keep-test-token";
+    const endpoint = yield* startServer(ECHO_TOOLS, { acceptedTokens: [token] });
+    const other = yield* startServer(ECHO_TOOLS, { acceptedTokens: [token] });
+    return yield* withService(() =>
+      Effect.gen(function* () {
+        const connections = yield* McpConnectionService;
+        const client = yield* ExternalMcpClient;
+        const saved = yield* connections.save({
+          name: "Saved bearer",
+          endpoint: endpoint.endpoint,
+          authMode: "bearer",
+          bearerToken: token,
+        });
+        yield* client.forget(endpoint.endpoint);
+        const input = {
+          connectionId: saved.connectionId,
+          endpoint: endpoint.endpoint,
+          authMode: "keep",
+        } as const;
+        const tested = yield* connections.test({ ...input, endpoint: endpoint.endpoint + "/" });
+        assert.equal(tested.endpoint, endpoint.endpoint);
+        assert.deepEqual(
+          tested.tools.map(({ name }) => name),
+          ["echo"],
+        );
+
+        for (const request of [
+          { ...input, endpoint: other.endpoint },
+          { ...input, bearerToken: token },
+          { endpoint: endpoint.endpoint, authMode: "keep" } as const,
+        ]) {
+          assert.equal(
+            (yield* Effect.flip(connections.test(request)))._tag,
+            "LinxDependencyMissingError",
+          );
+        }
+        const moved = yield* Effect.flip(
+          connections.save({
+            ...input,
+            name: "Saved bearer",
+            endpoint: other.endpoint,
+            expectedRevision: saved.currentRevision,
+          }),
+        );
+        assert.equal(moved._tag, "LinxDependencyMissingError");
+        assert.equal(other.receivedRequests(), 0);
+        yield* connections.disable(saved.connectionId, saved.currentRevision);
+        assert.equal(
+          (yield* Effect.flip(connections.test(input)))._tag,
+          "LinxDependencyMissingError",
+        );
       }),
     );
   }).pipe(Effect.scoped),

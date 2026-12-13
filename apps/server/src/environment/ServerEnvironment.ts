@@ -10,6 +10,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -20,6 +21,12 @@ import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
+import { suiteLaunchEnabled } from "../linx/suite/SuiteFeature.ts";
+import {
+  noSuiteSessionAdmission,
+  SuiteSessionAdmission,
+} from "../linx/suite/SuiteSessionAdmission.ts";
+import { SUITE_BUILD_ID } from "../linx/suite/SuiteAdmissionManifest.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isSpeechPlatformSupported } from "../speech/platform.ts";
@@ -208,6 +215,26 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopTelemetryControlFd !== undefined;
 
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
+  const legacySuiteExecution = yield* suiteLaunchEnabled;
+  const suiteSessionAdmission = yield* Effect.serviceOption(SuiteSessionAdmission);
+  const hostAdmissionLayer = SuiteSessionAdmission.layerForHost({
+    build: SUITE_BUILD_ID,
+    os: platformOs(hostPlatform),
+    arch: platformArch(hostArchitecture),
+  });
+  const hostAdmission = yield* Effect.scoped(
+    Layer.build(hostAdmissionLayer).pipe(
+      Effect.map((context) => Context.get(context, SuiteSessionAdmission)),
+      Effect.orElseSucceed(() => undefined),
+    ),
+  );
+  const suiteSession = Option.match(suiteSessionAdmission, {
+    onNone: () => noSuiteSessionAdmission,
+    onSome: (admission) =>
+      hostAdmission !== undefined && hostAdmission.snapshot.source === "release"
+        ? hostAdmission.snapshot
+        : admission.snapshot,
+  });
   const descriptor: ExecutionEnvironmentDescriptor = {
     environmentId,
     label,
@@ -222,6 +249,19 @@ export const make = Effect.gen(function* () {
     capabilities: {
       repositoryIdentity: true,
       connectionProbe: true,
+      linxSuiteSession: {
+        version: 1,
+        manage: true,
+        projectLaunch: suiteSession.projectLaunch,
+        scratchLaunch: suiteSession.scratchLaunch,
+        history: true,
+        review: true,
+        replay: suiteSession.replay,
+      },
+      linxSuiteExecution: legacySuiteExecution,
+      linxStudioV2: true,
+      linxSuiteStudio: true,
+      linxSuiteDraftReview: legacySuiteExecution,
       attachmentUploads: true,
       accessTokenRenewal: true,
       questionAttachments: true,

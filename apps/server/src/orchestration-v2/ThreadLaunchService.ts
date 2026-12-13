@@ -1,6 +1,7 @@
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -34,8 +35,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -48,13 +51,18 @@ import {
   isTemporaryWorktreeBranch,
 } from "@t3tools/shared/git";
 
+import { ServerConfig } from "../config.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import { SuiteProvisioningThread, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
+import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
+import { suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "../linx/suite/SuiteWorktree.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -296,12 +304,16 @@ const make = Effect.gen(function* () {
   const eventSink = yield* EventSink.EventSinkV2;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const fs = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const path = yield* Effect.serviceOption(Path.Path);
+  const config = yield* Effect.serviceOption(ServerConfig);
   // A project-folder launch that names no branch records the folder's checkout, as the composer does.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
     strategy.type === "root" && strategy.branch === undefined
       ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
       : Effect.succeed(strategy.branch ?? null);
   const preparationScope = yield* Scope.make("sequential");
+  const suiteWorkspaceLocks = yield* KeyedLock.make<ThreadId>();
   const scheduledLaunches = yield* Ref.make<ReadonlySet<CommandId>>(new Set());
   yield* Effect.addFinalizer(() => Scope.close(preparationScope, Exit.void));
 
@@ -563,6 +575,61 @@ const make = Effect.gen(function* () {
     );
 
     const reused = input.reusedWorktree;
+    const restrictedSuite = suiteV2ThreadRole(threadId) !== undefined;
+    const restrictedExpert = isStandaloneExpertThread(threadId) || restrictedSuite;
+    let suiteWorktreeRecoveryFile: string | undefined;
+    if (restrictedSuite && input.workspaceStrategy.type === "worktree") {
+      const refused = mapError(input, "provision-worktree", threadId);
+      if (
+        input.workspaceStrategy.branch !== suiteWorktreeBranch(threadId) ||
+        input.workspaceStrategy.baseRef !== "HEAD" ||
+        input.workspaceStrategy.startFromOrigin === true ||
+        (input.workspaceStrategy.repositories?.length ?? 0) !== 0 ||
+        Option.isNone(config) ||
+        Option.isNone(fs) ||
+        Option.isNone(path)
+      ) {
+        return yield* refused("Suite worktrees must be provisioned from the registered project.");
+      }
+      const managed = config.value.worktreesDir;
+      const projectRoot = yield* fs.value
+        .realPath(project.workspaceRoot)
+        .pipe(Effect.mapError(refused));
+      const repositoryRoot = yield* git.repositoryRoot(projectRoot).pipe(Effect.mapError(refused));
+      if (repositoryRoot !== projectRoot) {
+        return yield* refused("The registered project must be the root of its Git checkout.");
+      }
+      const canonicalManaged = yield* fs.value.realPath(managed).pipe(Effect.mapError(refused));
+      const parent = path.value.join(
+        managed,
+        path.value.basename(path.value.resolve(project.workspaceRoot)),
+      );
+      const canonicalParent = yield* fs.value.realPath(parent).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound",
+          () => Effect.succeed(parent),
+        ),
+        Effect.mapError(refused),
+      );
+      if (
+        canonicalManaged !== managed ||
+        canonicalParent !== parent ||
+        !(yield* isSafeSuiteWorktreeLocation(managed, projectRoot).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs.value),
+          Effect.provideService(Path.Path, path.value),
+        ))
+      ) {
+        return yield* refused("The managed Suite worktree directory is unavailable or unsafe.");
+      }
+      const stateDir = yield* fs.value
+        .realPath(config.value.stateDir)
+        .pipe(Effect.mapError(refused));
+      suiteWorktreeRecoveryFile = path.value.join(
+        stateDir,
+        "linx-suite-worktree-reservations",
+        `${input.workspaceStrategy.branch.replace("/", "-")}.json`,
+      );
+    }
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
@@ -666,6 +733,7 @@ const make = Effect.gen(function* () {
           : null;
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
       const branchName =
+        !restrictedExpert &&
         reused === undefined &&
         initialMessage !== undefined &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
@@ -678,9 +746,11 @@ const make = Effect.gen(function* () {
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
       if (input.workspaceStrategy.type === "worktree") {
-        const taskPlan = yield* taskFolders
-          .plan({ projectId: project.id, repositories: input.workspaceStrategy.repositories })
-          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        const taskPlan = restrictedSuite
+          ? null
+          : yield* taskFolders
+              .plan({ projectId: project.id, repositories: input.workspaceStrategy.repositories })
+              .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
         // A plain project folder has no branch of its own to fetch or start from.
         const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
         if (runId !== null) {
@@ -727,6 +797,8 @@ const make = Effect.gen(function* () {
         // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
         // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
         const recordedBaseResolves =
+          // Suite provisioning pins the first HEAD and can recover it after HEAD becomes unborn.
+          restrictedSuite ||
           !projectIsRepository ||
           fetchedBase ||
           startRef.startsWith(":") ||
@@ -829,7 +901,17 @@ const make = Effect.gen(function* () {
                     baseRefName,
                     path: null,
                   },
-                  { progress },
+                  restrictedSuite
+                    ? {
+                        progress,
+                        submodules: "none",
+                        fastCheckout: false,
+                        worktreesDirectory: "",
+                        ...(suiteWorktreeRecoveryFile === undefined
+                          ? {}
+                          : { recoveryFile: suiteWorktreeRecoveryFile }),
+                      }
+                    : { progress },
                 )
                 .pipe(
                   Effect.catchIf(
@@ -876,8 +958,12 @@ const make = Effect.gen(function* () {
                 );
         worktreePath = worktree.path;
         branch = worktree.refName;
-        createdWorktreePath = worktreePath;
-        createdBranch = branch;
+        // Git's claim point already records a fresh Suite checkout. Recovery returns
+        // the existing checkout without a new claim, so failure cannot remove it.
+        if (!restrictedSuite) {
+          createdWorktreePath = worktreePath;
+          createdBranch = branch;
+        }
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,
@@ -904,11 +990,19 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.provideService(SuiteProvisioningThread, threadId),
             Effect.mapError(mapError(input, "update-thread", threadId)),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                workspaceRecorded = true;
+              }),
+            ),
+            Effect.uninterruptible,
           );
+      } else {
+        workspaceRecorded = true;
       }
-      workspaceRecorded = true;
 
       if (
+        !restrictedExpert &&
         reused === undefined &&
         worktreePath !== null &&
         branch !== null &&
@@ -1036,7 +1130,7 @@ const make = Effect.gen(function* () {
       }
       yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
-        worktreePath === null || suiteThreadRole(threadId) !== undefined
+        worktreePath === null || restrictedExpert || suiteThreadRole(threadId) !== undefined
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1153,7 +1247,8 @@ const make = Effect.gen(function* () {
           if (
             tracked &&
             createdWorktreePath &&
-            ((cancelled && !runReleased) || !workspaceRecorded)
+            ((!workspaceRecorded && !restrictedSuite) ||
+              (cancelled && !runReleased && (!restrictedSuite || runId !== null)))
           ) {
             if (branchRename !== null) yield* Fiber.interrupt(branchRename);
             yield* stopBranchName;
@@ -1324,7 +1419,12 @@ const make = Effect.gen(function* () {
     runId: RunId | null,
   ) {
     const preparation = Effect.gen(function* () {
-      const prepare = prepareInBackground(input, threadId, runId);
+      const prepare = prepareInBackground(input, threadId, runId).pipe(
+        Effect.provideService(
+          GitVcsDriver.IsolatedWorktreeCheckout,
+          suiteV2ThreadRole(threadId) !== undefined && input.workspaceStrategy.type === "worktree",
+        ),
+      );
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -1415,6 +1515,20 @@ const make = Effect.gen(function* () {
             .thread({ projectId: input.projectId })
             .pipe(Effect.mapError(mapError(input, "create-thread"))));
 
+        if (suiteV2ThreadRole(candidateThreadId) !== undefined) {
+          const authority = yield* SuiteV2LaunchAuthority;
+          if (
+            authority?.threadId !== candidateThreadId ||
+            authority.commandId !== input.commandId
+          ) {
+            return yield* mapError(
+              input,
+              "create-thread",
+              candidateThreadId,
+            )("Open this Suite thread through its authorized seat.");
+          }
+        }
+
         if (reusableLaunchReceipt !== undefined) {
           const shell = yield* threads
             .getThreadShell(candidateThreadId)
@@ -1436,7 +1550,9 @@ const make = Effect.gen(function* () {
         }
 
         const workspaceStrategy: ThreadLaunchWorkspaceStrategy =
-          input.workspaceStrategy.type === "root" && Option.isNone(launchReceipt)
+          input.workspaceStrategy.type === "root" &&
+          Option.isNone(launchReceipt) &&
+          suiteV2ThreadRole(candidateThreadId) === undefined
             ? Option.match(
                 yield* managedFolders
                   .folderForThread({
@@ -1583,9 +1699,29 @@ const make = Effect.gen(function* () {
           }
         }
 
-        // Fork preparation before the full projection read; it is only part of the reply.
-        const shouldSchedule = runId === null ? Option.isNone(launchReceipt) : true;
-        if (shouldSchedule && (yield* reservePreparation(input.commandId))) {
+        if (
+          runId === null &&
+          workspaceStrategy.type === "worktree" &&
+          suiteV2ThreadRole(threadId) !== undefined
+        ) {
+          yield* suiteWorkspaceLocks.withLock(
+            threadId,
+            Effect.gen(function* () {
+              const current = yield* threads
+                .getThreadShell(threadId)
+                .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+              if (current?.worktreePath == null) {
+                yield* prepareInBackground({ ...input, workspaceStrategy }, threadId, null).pipe(
+                  Effect.provideService(GitVcsDriver.IsolatedWorktreeCheckout, true),
+                );
+              }
+            }).pipe(Effect.interruptible),
+          );
+        } else if (
+          (runId !== null || Option.isNone(launchReceipt)) &&
+          (yield* reservePreparation(input.commandId))
+        ) {
+          // Fork ordinary preparation before the full projection read.
           yield* Effect.gen(function* () {
             const current =
               runId === null

@@ -1,0 +1,929 @@
+// @effect-diagnostics nodeBuiltinImport:off - persisted native reservation IDs are deterministic.
+import * as NodeCrypto from "node:crypto";
+import {
+  CommandId,
+  ModelSelection,
+  NodeId,
+  ProviderDriverKind,
+  RunId,
+  ThreadId,
+  type LinxFailure,
+  type LinxSuiteDelegateInput,
+} from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type { McpInvocationScope } from "../../mcp/McpInvocationContext.ts";
+import { OrchestratorMcpService } from "../../mcp/OrchestratorMcpService.ts";
+import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
+import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
+import { isTerminalRunStatus } from "../../orchestration-v2/ThreadManagementService.ts";
+import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
+import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
+import { SuiteArtifactService, draftGateTarget } from "./SuiteArtifactService.ts";
+import { SuiteContextService } from "./SuiteContextService.ts";
+import { SuiteDraftStore, type SuiteDraftReceipt } from "./SuiteDraftStore.ts";
+import { SuiteGateStore } from "./SuiteGateStore.ts";
+import { SuiteV2DelegationAuthority } from "./SuiteV2DelegationAuthority.ts";
+import { SuiteV2ExecutionPolicy, type SuiteActiveCaller } from "./SuiteV2ExecutionPolicy.ts";
+import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
+import { SuiteV2Service } from "./SuiteV2Service.ts";
+import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
+
+interface Reservation {
+  readonly environment_id: string;
+  readonly suite_context_id: string;
+  readonly actor: string;
+  readonly member_key: string;
+  readonly command_id: string;
+  readonly request_hash: string;
+  readonly parent_thread_id: string;
+  readonly parent_run_id: string;
+  readonly child_thread_id: string;
+  readonly task_id: string;
+  readonly state: "pending" | "accepted" | "released" | "failed";
+  readonly native_submission_started: 0 | 1 | null;
+  readonly recovery_diagnostic: string | null;
+  readonly created_at: string;
+  readonly instance_id: string;
+  readonly driver_kind: string | null;
+  readonly model_json: string;
+  readonly handoff_evidence_json: string | null;
+  readonly handoff: "accepted" | "returned" | "needs-deliverable" | null;
+}
+type HandoffDecision = "accepted" | "returned";
+const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
+const missing = failure("not_found", "The Suite delegation is unavailable.");
+const storage = failure("launch_failed", "The Suite delegation could not be saved or verified.");
+const blocked = failure("dependency_missing", "A required Suite dependency is unavailable.");
+const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
+const decodeFrozenModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+const unverifiable = failure(
+  "launch_failed",
+  "The native delegation result requires manual reconciliation.",
+);
+const unavailableModel = failure(
+  "launch_failed",
+  "The frozen native delegation model could not be verified.",
+);
+const recoveryWindowMs = 5 * 60_000;
+const neverSubmitted = (row: Reservation) =>
+  row.state === "pending" && row.native_submission_started === 0;
+const maySubmit = (row: Reservation) => neverSubmitted(row) && row.recovery_diagnostic === null;
+
+const digest = (value: unknown) =>
+  NodeCrypto.createHash("sha256").update(canonicalExpertV2Json(value)).digest("hex");
+
+export class SuiteV2DelegationService extends Context.Service<
+  SuiteV2DelegationService,
+  {
+    readonly delegate: (
+      scope: McpInvocationScope,
+      input: LinxSuiteDelegateInput,
+    ) => Effect.Effect<
+      { readonly memberKey: string; readonly taskId: string },
+      LinxFailure,
+      OrchestratorMcpService
+    >;
+    readonly reconcile: (suiteContextId?: string) => Effect.Effect<void, LinxFailure>;
+    readonly listHandoffDrafts: (
+      caller: SuiteActiveCaller,
+      taskId: string,
+    ) => Effect.Effect<ReadonlyArray<SuiteDraftReceipt>, LinxFailure>;
+    readonly recordHandoff: (
+      caller: SuiteActiveCaller,
+      input: {
+        readonly taskId: string;
+        readonly decision: HandoffDecision;
+        readonly draftIds: ReadonlyArray<string>;
+        readonly gateReceiptIds: ReadonlyArray<string>;
+      },
+    ) => Effect.Effect<
+      {
+        readonly status: HandoffDecision | "needs-deliverable";
+        readonly taskId: string;
+        readonly childThreadId: string;
+      },
+      LinxFailure
+    >;
+  }
+>()("t3/linx/suite/SuiteV2DelegationService") {}
+
+export const layer = Layer.effect(
+  SuiteV2DelegationService,
+  Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    const contexts = yield* SuiteContextService;
+    const bindings = yield* ThreadBindingRepository;
+    const projections = yield* ProjectionStoreV2;
+    const receipts = yield* CommandReceiptStoreV2;
+    const suites = yield* SuiteV2Service;
+    const policy = yield* SuiteV2ExecutionPolicy;
+    const experts = yield* ExpertSnapshotService;
+    const drafts = yield* SuiteDraftStore;
+    const gates = yield* SuiteGateStore;
+    const artifacts = yield* SuiteArtifactService;
+    const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
+    const releaseScratch = (threadId: ThreadId) =>
+      Option.isSome(scratchReservations)
+        ? scratchReservations.value.release(threadId).pipe(Effect.ignore)
+        : Effect.void;
+
+    const nativeTask = Effect.fn("SuiteV2Delegation.nativeTask")(function* (row: Reservation) {
+      const parentThread = ThreadId.make(row.parent_thread_id);
+      const taskId = NodeId.make(row.task_id);
+      const parent = yield* projections
+        .findThread(parentThread)
+        .pipe(Effect.mapError(() => storage));
+      if (parent === null) return undefined;
+      const task = (yield* projections
+        .getThreadRecords(parentThread, ["subagents"], { subagentIds: [taskId] })
+        .pipe(Effect.mapError(() => storage))).subagents.find(({ id }) => id === taskId);
+      if (
+        task !== undefined &&
+        (task.origin !== "app_owned" ||
+          task.threadId !== row.parent_thread_id ||
+          task.runId !== row.parent_run_id ||
+          task.childThreadId !== row.child_thread_id)
+      ) {
+        return yield* Effect.fail(unverifiable);
+      }
+      return task === undefined ? undefined : { parent, task };
+    });
+
+    const markDiagnostic = (row: Reservation, reason: string) => {
+      const storeUnavailable = reason === "native_store_unavailable";
+      return sql`UPDATE suite_v2_delegations SET recovery_diagnostic = ${reason},
+          native_submission_started = CASE
+            WHEN ${storeUnavailable ? 1 : 0} = 0 THEN 1 ELSE native_submission_started END
+          WHERE command_id = ${row.command_id} AND state IN ('pending', 'accepted')
+            AND recovery_diagnostic IS NOT ${reason}
+            AND (${storeUnavailable ? 1 : 0} = 0 OR recovery_diagnostic IS NULL)`.pipe(
+        Effect.mapError(() => storage),
+      );
+    };
+
+    const failReservation = Effect.fn("SuiteV2Delegation.failReservation")(function* (
+      row: Reservation,
+      reason: string,
+      neverSubmittedOnly: boolean,
+    ) {
+      const failed = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const updated =
+              yield* sql`UPDATE suite_v2_delegations SET state = 'failed', recovery_diagnostic = ${reason}
+              WHERE command_id = ${row.command_id} AND state = 'pending'
+                AND (${neverSubmittedOnly ? 1 : 0} = 0 OR native_submission_started = 0)
+              RETURNING command_id`;
+            if (updated.length === 0) return false;
+            yield* bindings.markFailed(row.command_id, reason);
+            return true;
+          }),
+        )
+        .pipe(Effect.mapError(() => storage));
+      if (failed) yield* releaseScratch(ThreadId.make(row.child_thread_id));
+    });
+
+    const reconcileReservation = Effect.fn("SuiteV2Delegation.reconcileReservation")(function* (
+      row: Reservation,
+    ) {
+      const commandId = CommandId.make(row.command_id);
+      const parentId = ThreadId.make(row.parent_thread_id);
+      const childId = ThreadId.make(row.child_thread_id);
+      const frozen = decodeFrozenModel(row.model_json);
+      if (
+        IdAllocator.derive.delegatedTaskThread({ commandId }) !== childId ||
+        IdAllocator.derive.delegatedTaskNode({ commandId }) !== row.task_id ||
+        Option.isNone(frozen) ||
+        frozen.value.instanceId !== row.instance_id
+      ) {
+        yield* markDiagnostic(row, "native_identity_conflict");
+        return;
+      }
+      const receipt = Option.getOrUndefined(
+        yield* receipts.getByCommandId(commandId).pipe(Effect.mapError(() => storage)),
+      );
+      if (
+        receipt !== undefined &&
+        (receipt.threadId !== parentId || receipt.commandType !== "delegated_task.request")
+      ) {
+        yield* markDiagnostic(row, "native_identity_conflict");
+        return;
+      }
+      const missingEvidence = Effect.fnUntraced(function* (reason: string) {
+        const now = DateTime.toEpochMillis(yield* DateTime.now);
+        const since =
+          receipt === undefined
+            ? Date.parse(row.created_at)
+            : DateTime.toEpochMillis(receipt.acceptedAt);
+        yield* markDiagnostic(
+          row,
+          !Number.isFinite(since) || now - since >= recoveryWindowMs
+            ? "native_identity_unverified"
+            : reason,
+        );
+      });
+      const observed = yield* nativeTask(row).pipe(
+        Effect.catchIf(
+          (error) => error === unverifiable,
+          () => markDiagnostic(row, "native_identity_conflict").pipe(Effect.as(null)),
+        ),
+      );
+      if (observed === null) return;
+      const child = yield* projections.findThread(childId).pipe(Effect.mapError(() => storage));
+      if (observed === undefined) {
+        if (child !== null) {
+          yield* missingEvidence("native_parent_task_missing");
+          return;
+        }
+        if (receipt?.status === "rejected") {
+          if (row.state === "pending") {
+            yield* failReservation(row, "native_delegation_rejected", false);
+          } else {
+            yield* markDiagnostic(row, "native_identity_conflict");
+          }
+          return;
+        }
+        if (receipt === undefined && neverSubmitted(row)) {
+          const parentRunId = RunId.make(row.parent_run_id);
+          const parentRun = yield* projections
+            .getRun(parentId, parentRunId)
+            .pipe(Effect.mapError(() => storage));
+          const parentStopping = yield* projections
+            .hasRunInterruptRequest(parentId, parentRunId)
+            .pipe(Effect.mapError(() => storage));
+          const [context] = yield* sql<{ closed_at: string | null; driver_kind: string | null }>`
+            SELECT c.closed_at, s.driver_kind FROM suite_contexts c
+            LEFT JOIN suite_frontstage_slots s ON s.suite_context_id = c.suite_context_id
+              AND s.environment_id = c.environment_id AND s.actor = ${row.actor}
+              AND s.thread_id = ${parentId} AND s.released_at IS NULL
+            WHERE c.suite_context_id = ${row.suite_context_id}
+              AND c.environment_id = ${row.environment_id}
+          `.pipe(Effect.mapError(() => storage));
+          if (
+            parentStopping ||
+            context?.closed_at != null ||
+            (parentRun !== undefined && isTerminalRunStatus(parentRun.status))
+          ) {
+            yield* failReservation(row, "parent_stopped_before_submission", true);
+          } else if (context?.driver_kind !== "pi") {
+            yield* failReservation(row, "coordinator_driver_unverified", true);
+          } else if (row.driver_kind === null) {
+            yield* failReservation(row, "target_driver_unverified", true);
+          } else if (row.recovery_diagnostic === "native_store_unavailable") {
+            yield* sql`UPDATE suite_v2_delegations SET recovery_diagnostic = NULL
+              WHERE command_id = ${row.command_id} AND state = 'pending'
+                AND native_submission_started = 0 AND recovery_diagnostic = 'native_store_unavailable'`.pipe(
+              Effect.mapError(() => storage),
+            );
+          }
+          return;
+        }
+        yield* missingEvidence("native_task_projection_pending");
+        return;
+      }
+
+      const { parent, task } = observed;
+      const binding = yield* bindings.getBinding(childId).pipe(Effect.mapError(() => storage));
+      const parentBinding = yield* bindings
+        .getBinding(parentId)
+        .pipe(Effect.mapError(() => storage));
+      if (
+        receipt?.status === "rejected" ||
+        binding === null ||
+        parentBinding === null ||
+        binding.parentThreadId !== parentId ||
+        binding.memberKey !== row.member_key ||
+        binding.projectId !== parent.projectId ||
+        parentBinding.projectId !== parent.projectId ||
+        binding.suiteContextId !== row.suite_context_id ||
+        parentBinding.suiteContextId !== row.suite_context_id ||
+        binding.suiteSnapshotId === null ||
+        binding.suiteSnapshotId !== parentBinding.suiteSnapshotId ||
+        (row.driver_kind !== null && task.driver !== row.driver_kind) ||
+        task.providerInstanceId !== frozen.value.instanceId ||
+        task.modelSelection == null ||
+        !modelSelectionsEqual(task.modelSelection, frozen.value)
+      ) {
+        yield* markDiagnostic(row, "native_identity_conflict");
+        return;
+      }
+      const cancelled = task.status === "cancelled" || task.status === "interrupted";
+      const released =
+        terminal.has(task.status) && (!cancelled || task.completionDelivery?.state === "disposed");
+      let childRunId = binding.runId;
+      if (child === null) {
+        if (!released || childRunId === null) {
+          yield* missingEvidence("native_child_projection_pending");
+          return;
+        }
+      } else {
+        if (
+          child.projectId !== parent.projectId ||
+          child.lineage.parentThreadId !== parentId ||
+          child.lineage.relationshipToParent !== "subagent" ||
+          child.lineage.rootThreadId !== parentId ||
+          child.forkedFrom?.type !== "node" ||
+          child.forkedFrom.nodeId !== task.id ||
+          child.providerInstanceId !== frozen.value.instanceId ||
+          !modelSelectionsEqual(child.modelSelection, frozen.value)
+        ) {
+          yield* markDiagnostic(row, "native_identity_conflict");
+          return;
+        }
+        const originalMessage = IdAllocator.derive.delegatedTaskMessage({ commandId });
+        const { runs } = yield* projections
+          .getThreadRecords(childId, ["runs"])
+          .pipe(Effect.mapError(() => storage));
+        const initialRuns = runs.filter((run) => run.userMessageId === originalMessage);
+        const initial = initialRuns[0];
+        if (initial === undefined) {
+          yield* missingEvidence("native_initial_run_projection_pending");
+          return;
+        }
+        if (
+          initialRuns.length !== 1 ||
+          initial.threadId !== childId ||
+          initial.providerInstanceId !== frozen.value.instanceId ||
+          !modelSelectionsEqual(initial.modelSelection, frozen.value) ||
+          (childRunId !== null && childRunId !== initial.id)
+        ) {
+          yield* markDiagnostic(row, "native_identity_conflict");
+          return;
+        }
+        childRunId = initial.id;
+      }
+
+      const verifiedRunId = childRunId;
+      yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const updated = yield* sql`UPDATE suite_v2_delegations
+            SET state = ${released ? "released" : "accepted"}, recovery_diagnostic = NULL
+            WHERE command_id = ${row.command_id} AND state IN ('pending', 'accepted')
+            RETURNING command_id`;
+            if (updated.length > 0 && (row.state === "pending" || binding.runId === null)) {
+              yield* bindings.markSent(row.command_id, verifiedRunId);
+            }
+          }),
+        )
+        .pipe(Effect.mapError(() => storage));
+    });
+
+    const reconcile = Effect.fn("SuiteV2Delegation.reconcile")(function* (suiteContextId?: string) {
+      if (Option.isSome(scratchReservations)) {
+        yield* scratchReservations.value.reconcile().pipe(Effect.ignore);
+        yield* scratchReservations.value.releaseTerminal().pipe(Effect.ignore);
+        yield* scratchReservations.value.reclaimReleased().pipe(Effect.ignore);
+      }
+      const pending = yield* sql<Reservation>`
+      SELECT * FROM suite_v2_delegations WHERE state IN ('pending', 'accepted')
+        AND (${suiteContextId ?? null} IS NULL OR suite_context_id = ${suiteContextId ?? null})
+    `.pipe(Effect.mapError(() => storage));
+      for (const row of pending) {
+        // Keep other reservations recoverable if one native read fails.
+        yield* reconcileReservation(row).pipe(
+          Effect.catch(() => markDiagnostic(row, "native_store_unavailable")),
+        );
+        if (Option.isSome(scratchReservations)) {
+          const currentRows = yield* sql<Reservation>`
+            SELECT * FROM suite_v2_delegations WHERE command_id = ${row.command_id}
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Reservation>));
+          const [current] = currentRows;
+          if (
+            current !== undefined &&
+            (current.state === "released" || current.state === "failed")
+          ) {
+            yield* scratchReservations.value
+              .release(ThreadId.make(current.child_thread_id))
+              .pipe(Effect.ignore);
+          }
+        }
+      }
+      const terminal = yield* sql<{ child_thread_id: string }>`
+        SELECT delegation.child_thread_id
+        FROM suite_v2_delegations AS delegation
+        JOIN suite_scratch_directory_reservations AS reservation
+          ON reservation.thread_id = delegation.child_thread_id
+        WHERE delegation.state IN ('released', 'failed')
+          AND reservation.state IN ('reserved', 'ready')
+          AND (${suiteContextId ?? null} IS NULL OR delegation.suite_context_id = ${suiteContextId ?? null})
+      `.pipe(Effect.mapError(() => storage));
+      yield* Effect.forEach(
+        terminal,
+        ({ child_thread_id }) => releaseScratch(ThreadId.make(child_thread_id)),
+        { discard: true },
+      );
+    });
+
+    const delegate = Effect.fn("SuiteV2Delegation.delegate")(function* (
+      scope: McpInvocationScope,
+      input: LinxSuiteDelegateInput,
+    ) {
+      const orchestrator = yield* OrchestratorMcpService;
+      if (
+        scope.thread === undefined ||
+        scope.thread.subagent === true ||
+        scope.client !== undefined
+      )
+        return yield* Effect.fail(missing);
+      const caller = yield* policy
+        .activeCaller(scope.thread.threadId, scope.thread.providerInstanceId)
+        .pipe(Effect.mapError(() => missing));
+      if (
+        caller.role !== "coordinator-root" ||
+        caller.frontstageGeneration === undefined ||
+        caller.context.environmentId !== scope.environmentId
+      )
+        return yield* Effect.fail(missing);
+      const generation = caller.frontstageGeneration;
+      const { context, actor } = caller;
+      const { configuration } = context.snapshot;
+      const dedicatedWorktree =
+        configuration.policy.sandbox === "workspace-write" &&
+        configuration.policy.workspaceIsolation === "worktree";
+      if (
+        dedicatedWorktree
+          ? caller.verifiedWorktree === undefined
+          : configuration.policy.sandbox !== "read-only" ||
+            configuration.policy.workspaceIsolation !== "shared"
+      ) {
+        return yield* Effect.fail(
+          failure("incompatible", "The Suite workspace cannot delegate safely."),
+        );
+      }
+      const seat = configuration.specialists.find(
+        (member) => member.memberKey === input.memberKey && member.enabled,
+      );
+      const frozen = context.snapshot.resolvedSeats.find(
+        (member) => member.memberKey === input.memberKey,
+      );
+      if (seat === undefined || frozen === undefined) return yield* Effect.fail(missing);
+      const requestHash = digest(input);
+      const commandId = CommandId.make(
+        IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX +
+          digest([context.environmentId, caller.thread.id, input.clientRequestId]),
+      );
+      const childThreadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+      const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+      const select = sql<Reservation>`SELECT * FROM suite_v2_delegations WHERE command_id = ${commandId}`;
+      const replay = Effect.fnUntraced(function* (existing: Reservation) {
+        if (existing.request_hash !== requestHash) {
+          return yield* Effect.fail(
+            failure("idempotency_conflict", "The Suite delegation request key was reused."),
+          );
+        }
+        let current = existing;
+        for (
+          let attempt = 0;
+          current.state === "pending" &&
+          current.recovery_diagnostic !== "native_identity_conflict" &&
+          current.recovery_diagnostic !== "native_identity_unverified" &&
+          attempt < 20;
+          attempt++
+        ) {
+          yield* Effect.sleep("100 millis");
+          const refreshed = (yield* select.pipe(Effect.mapError(() => storage)))[0];
+          if (refreshed === undefined) return yield* Effect.fail(storage);
+          current = refreshed;
+        }
+        if (
+          current.state === "pending" ||
+          (current.state === "accepted" && current.recovery_diagnostic !== null)
+        ) {
+          return yield* Effect.fail(unverifiable);
+        }
+        if (current.state === "failed") {
+          return yield* Effect.fail(storage);
+        }
+        return { memberKey: existing.member_key, taskId: existing.task_id };
+      });
+      yield* reconcile(context.suiteContextId);
+      const [prior] = yield* select.pipe(Effect.mapError(() => storage));
+      if (prior !== undefined && (!maySubmit(prior) || prior.request_hash !== requestHash)) {
+        return yield* replay(prior);
+      }
+      const parentRunId = yield* orchestrator
+        .resolveSuiteV2ParentRun(scope)
+        .pipe(Effect.mapError(() => missing));
+      if (
+        parentRunId !== caller.runId ||
+        (prior !== undefined && prior.parent_run_id !== parentRunId)
+      ) {
+        return yield* Effect.fail(missing);
+      }
+      const expert = yield* experts.getById(frozen.snapshotId).pipe(Effect.mapError(() => blocked));
+      if (expert?.schemaVersion !== 2) return yield* Effect.fail(blocked);
+      const model =
+        prior === undefined
+          ? (seat.modelSelection ?? context.modelSelection)
+          : Option.getOrUndefined(decodeFrozenModel(prior.model_json));
+      if (model == null || (prior !== undefined && prior.instance_id !== model.instanceId)) {
+        return yield* Effect.fail(unavailableModel);
+      }
+      const validateTarget = policy.validateModel(context.projectId, model, "delegated-child");
+      const driver = yield* validateTarget.pipe(Effect.mapError(() => blocked));
+      if (prior !== undefined && prior.driver_kind !== driver) {
+        yield* failReservation(prior, "target_driver_changed", true);
+        return yield* Effect.fail(unavailableModel);
+      }
+      const references = input.references ?? [];
+      const claimed = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const [existing] = yield* select;
+            if (
+              existing !== undefined &&
+              (!maySubmit(existing) ||
+                existing.request_hash !== requestHash ||
+                existing.parent_run_id !== parentRunId ||
+                existing.actor !== actor.actor ||
+                existing.suite_context_id !== context.suiteContextId ||
+                existing.driver_kind !== driver ||
+                existing.model_json !== canonicalExpertV2Json(model))
+            )
+              return { existing };
+            // Archive can begin after the initial caller check. Serialize the seat check
+            // with both its drain marker and the quota reservation.
+            const [parentSlot] = yield* sql`
+              SELECT 1 FROM suite_frontstage_slots
+              WHERE thread_id = ${caller.thread.id} AND suite_context_id = ${context.suiteContextId}
+                AND environment_id = ${context.environmentId} AND actor = ${actor.actor}
+                AND member_key = ${caller.memberKey} AND generation = ${generation} AND released_at IS NULL
+                AND instance_id = ${caller.thread.providerInstanceId} AND driver_kind = 'pi'
+                AND closing_command_id IS NULL AND restoring_command_id IS NULL
+            `;
+            if (parentSlot === undefined) return yield* Effect.fail(missing);
+            const live = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
+            yield* suites
+              .assertActiveSeat(context.snapshot.suiteId, seat)
+              .pipe(Effect.mapError(() => blocked));
+            yield* contexts.assertRequiredReferencesAvailable(live, seat.memberKey, actor);
+            const allowed = yield* contexts.listSeatReferences(live, seat.memberKey, actor);
+            const targetAllowed = new Set(allowed.map(({ name }) => name));
+            const sourceAllowed = new Set(
+              (yield* contexts.listSeatReferences(live, caller.memberKey, actor)).map(
+                ({ name }) => name,
+              ),
+            );
+            const targets = [];
+            const pins = [];
+            for (const reference of references) {
+              if (!targetAllowed.has(reference.refId) || !sourceAllowed.has(reference.refId))
+                return yield* Effect.fail(blocked);
+              const [artifact] = yield* sql<{
+                version: number;
+                sha256: string;
+                resource_path: string;
+                producer_member_key: string;
+                producer_expert_id: string;
+                producer_thread_id: string;
+                draft_id: string;
+              }>`
+          SELECT * FROM suite_artifact_versions WHERE suite_context_id = ${live.suiteContextId} AND ref_id = ${reference.refId}
+          ORDER BY version DESC LIMIT 1
+        `;
+              if (artifact === undefined || String(artifact.version) !== reference.version)
+                return yield* Effect.fail(blocked);
+              pins.push({
+                refId: reference.refId,
+                version: String(artifact.version),
+                sha256: artifact.sha256,
+                resourcePath: artifact.resource_path,
+              });
+              targets.push({
+                refId: artifact.draft_id,
+                version: artifact.draft_id,
+                sha256: artifact.sha256,
+                producerMemberKey: artifact.producer_member_key,
+                producerExpertId: artifact.producer_expert_id,
+                producerThreadId: artifact.producer_thread_id,
+              });
+            }
+            if (targets.length > 0 || (input.gateReceiptIds?.length ?? 0) > 0) {
+              yield* gates.assertApproved({
+                context: live,
+                action: "handoff",
+                targets,
+                receiptIds: input.gateReceiptIds ?? [],
+                canReview: (reviewer) => artifacts.canReview(live, reviewer),
+              });
+            }
+            if (existing !== undefined) return { existing: null };
+            const [quota] = yield* sql<{ count: number }>`
+        SELECT COUNT(*) AS count FROM suite_v2_delegations WHERE suite_context_id = ${context.suiteContextId}
+          AND state IN ('pending', 'accepted')
+      `;
+            if ((quota?.count ?? 0) >= configuration.policy.maxActiveDelegations) {
+              return yield* Effect.fail(
+                failure("limit_exceeded", "The Suite Context delegation limit is reached."),
+              );
+            }
+            yield* bindings
+              .bindAndEnqueue({
+                idempotencyKey: commandId,
+                requestHash,
+                commandId,
+                kind: "suite-v2-delegation",
+                threadId: childThreadId,
+                parentThreadId: caller.thread.id,
+                projectId: context.projectId,
+                snapshotId: frozen.snapshotId,
+                suiteSnapshotId: context.suiteSnapshotId,
+                suiteContextId: context.suiteContextId,
+                memberKey: seat.memberKey,
+                launchModelJson: canonicalExpertV2Json(model),
+              })
+              .pipe(Effect.mapError(() => storage));
+            const now = DateTime.formatIso(yield* DateTime.now);
+            yield* sql`INSERT INTO suite_v2_delegations
+        (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id, client_request_id,
+         request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files, state, created_at, native_submission_started)
+        VALUES (${context.environmentId}, ${context.suiteContextId}, ${actor.actor}, ${seat.memberKey}, ${caller.thread.id},
+          ${parentRunId}, ${input.clientRequestId}, ${requestHash}, ${commandId}, ${childThreadId}, ${taskId},
+          ${model.instanceId}, ${driver}, ${canonicalExpertV2Json(model)}, ${canonicalExpertV2Json(targets)},
+          ${canonicalExpertV2Json(input.gateReceiptIds ?? [])}, ${actor.canReadProjectFiles ? 1 : 0}, 'pending', ${now}, 0)`;
+            for (const pin of pins) {
+              yield* sql`INSERT INTO suite_v2_delegated_refs
+                (child_thread_id, suite_context_id, ref_id, version, sha256, resource_path)
+              VALUES (${childThreadId}, ${context.suiteContextId}, ${pin.refId}, ${pin.version}, ${pin.sha256}, ${pin.resourcePath})`;
+            }
+            return { existing: null };
+          }),
+        )
+        .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
+      if (claimed.existing !== null) return yield* replay(claimed.existing);
+
+      // Recheck both ends after the quota transaction and before crossing the native boundary.
+      const stillAuthorized = yield* Effect.all([
+        orchestrator.resolveSuiteV2ParentRun(scope).pipe(Effect.map((run) => run === parentRunId)),
+        validateTarget.pipe(Effect.map((current) => current === driver)),
+      ]).pipe(
+        Effect.map(([parent, target]) => parent && target),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!stillAuthorized) {
+        const [reserved] = yield* select.pipe(Effect.mapError(() => storage));
+        if (reserved !== undefined)
+          yield* failReservation(reserved, "dispatch_authorization_lost", true);
+        return yield* Effect.fail(blocked);
+      }
+
+      const scratchFolder = yield* Effect.gen(function* () {
+        if (context.scope.kind !== "scratch") return Option.none<string>();
+        if (Option.isNone(scratchReservations)) {
+          return yield* Effect.fail(blocked);
+        }
+        const prepared = yield* scratchReservations.value
+          .prepare({
+            environmentId: context.environmentId,
+            projectId: context.projectId,
+            suiteContextId: context.suiteContextId,
+            actor: actor.actor,
+            memberKey: seat.memberKey,
+            threadId: childThreadId,
+            commandId,
+            kind: "delegated",
+            parentThreadId: caller.thread.id,
+            parentRunId,
+          })
+          .pipe(Effect.mapError(() => blocked));
+        return Option.some(prepared.folder);
+      });
+      if (context.scope.kind === "scratch" && Option.isNone(scratchFolder)) {
+        return yield* Effect.fail(blocked);
+      }
+      const workspaceStrategy = dedicatedWorktree
+        ? suiteWorktreeStrategy(childThreadId)
+        : Option.isSome(scratchFolder)
+          ? { type: "existing_worktree" as const, worktreePath: scratchFolder.value }
+          : { type: "root" as const };
+
+      // Zero is durable proof that the request never crossed this boundary.
+      const submitted = yield* sql`UPDATE suite_v2_delegations SET native_submission_started = 1
+        WHERE command_id = ${commandId} AND state = 'pending' AND native_submission_started = 0
+          AND recovery_diagnostic IS NULL AND driver_kind = ${driver}
+        RETURNING command_id`.pipe(Effect.mapError(() => storage));
+      if (submitted.length === 0) {
+        const [current] = yield* select.pipe(Effect.mapError(() => storage));
+        if (current !== undefined) return yield* replay(current);
+        return yield* Effect.fail(storage);
+      }
+      yield* orchestrator
+        .delegateTaskWithCommand(
+          scope,
+          {
+            task: [
+              "Objective",
+              input.objective,
+              "Acceptance",
+              input.acceptance,
+              ...(references.length === 0
+                ? []
+                : ["Authorized references", canonicalExpertV2Json(references)]),
+            ].join("\n"),
+            title: seat.title,
+            mode: "async",
+            isolation: dedicatedWorktree ? "worktree" : "shared",
+            runtimeMode: "approval-required",
+            interactionMode: seat.interactionMode ?? "default",
+            target: {
+              providerInstanceId: model.instanceId,
+              driverKind: ProviderDriverKind.make(driver),
+              model: model.model,
+              options: model.options ?? [],
+            },
+          },
+          commandId,
+          parentRunId,
+        )
+        .pipe(
+          Effect.provideService(SuiteV2DelegationAuthority, {
+            commandId,
+            parentThreadId: caller.thread.id,
+            parentRunId,
+            parentWorktreePath: caller.thread.worktreePath,
+            childThreadId,
+            projectId: context.projectId,
+            environmentId: scope.environmentId,
+            modelSelection: model,
+            workspaceStrategy,
+          }),
+          Effect.ignore,
+        );
+      yield* reconcile(context.suiteContextId);
+      const [recorded] = yield* select.pipe(Effect.mapError(() => storage));
+      if (recorded !== undefined) return yield* replay(recorded);
+      return yield* Effect.fail(storage);
+    });
+
+    const delivered = Effect.fn("SuiteV2Delegation.delivered")(function* (
+      caller: SuiteActiveCaller,
+      taskId: string,
+    ) {
+      if (caller.role !== "coordinator-root") return yield* Effect.fail(missing);
+      const { context, actor } = caller;
+      yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
+      const [row] = yield* sql<Reservation>`
+        SELECT * FROM suite_v2_delegations
+        WHERE suite_context_id = ${context.suiteContextId} AND parent_thread_id = ${caller.thread.id}
+          AND task_id = ${taskId}`.pipe(Effect.mapError(() => storage));
+      if (row === undefined) return yield* Effect.fail(missing);
+      const observed = yield* nativeTask(row);
+      const task = observed?.task;
+      if (task?.status !== "completed" || task.completionDelivery?.state !== "delivered") {
+        return yield* Effect.fail(missing);
+      }
+      const childThreadId = ThreadId.make(row.child_thread_id);
+      const result = yield* projections
+        .getThreadRecords(childThreadId, ["runs", "contextTransfers"])
+        .pipe(Effect.mapError(() => storage));
+      const originalMessage = IdAllocator.derive.delegatedTaskMessage({
+        commandId: CommandId.make(row.command_id),
+      });
+      const run = result.runs.find(
+        (item) => item.userMessageId === originalMessage && item.status === "completed",
+      );
+      if (
+        run === undefined ||
+        !result.contextTransfers.some(
+          (item) =>
+            item.type === "subagent_result" &&
+            item.status === "consumed" &&
+            item.sourceThreadId === childThreadId &&
+            item.targetThreadId === caller.thread.id &&
+            item.sourcePoint.runId === run.id,
+        )
+      )
+        return yield* Effect.fail(missing);
+      return { row, childThreadId, childRunId: run.id };
+    });
+
+    const authorizeHandoffDrafts = Effect.fn("SuiteV2Delegation.authorizeHandoffDrafts")(function* (
+      caller: SuiteActiveCaller,
+      child: Effect.Success<ReturnType<typeof delivered>>,
+    ) {
+      if (!caller.actor.canReadProjectFiles && caller.context.scope.kind !== "scratch") {
+        return yield* Effect.fail(missing);
+      }
+      const readRun = { threadId: child.childThreadId, runId: child.childRunId };
+      yield* contexts.assertRunReferencesAuthorized(
+        caller.context,
+        child.row.member_key,
+        caller.actor,
+        readRun,
+      );
+      yield* contexts.assertRunReferencesAuthorized(
+        caller.context,
+        caller.memberKey,
+        caller.actor,
+        readRun,
+      );
+    });
+
+    const listHandoffDrafts = Effect.fn("SuiteV2Delegation.listHandoffDrafts")(function* (
+      caller: SuiteActiveCaller,
+      taskId: string,
+    ) {
+      const child = yield* delivered(caller, taskId);
+      if (!(yield* authorizeHandoffDrafts(caller, child).pipe(Effect.isSuccess))) return [];
+      const { childThreadId, childRunId } = child;
+      const rows = yield* sql<{
+        draft_id: string;
+        title: string;
+        sha256: string;
+        byte_length: number;
+      }>`
+        SELECT draft_id, title, sha256, byte_length FROM suite_drafts
+        WHERE suite_context_id = ${caller.context.suiteContextId}
+          AND producer_thread_id = ${childThreadId} AND producer_run_id = ${childRunId}
+          AND producer_actor = ${caller.actor.actor}
+        ORDER BY created_at, draft_id
+      `.pipe(Effect.mapError(() => storage));
+      return rows.map((row) => ({
+        draftId: row.draft_id,
+        title: row.title,
+        sha256: row.sha256,
+        byteLength: row.byte_length,
+      }));
+    });
+
+    const recordHandoff = Effect.fn("SuiteV2Delegation.recordHandoff")(function* (
+      caller: SuiteActiveCaller,
+      input: {
+        readonly taskId: string;
+        readonly decision: HandoffDecision;
+        readonly draftIds: ReadonlyArray<string>;
+        readonly gateReceiptIds: ReadonlyArray<string>;
+      },
+    ) {
+      if (caller.role !== "coordinator-root") return yield* Effect.fail(missing);
+      const { context, actor } = caller;
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const child = yield* delivered(caller, input.taskId);
+            const { row, childThreadId, childRunId } = child;
+            const targets = [];
+            if (input.draftIds.length > 0) {
+              yield* authorizeHandoffDrafts(caller, child);
+              for (const draftId of input.draftIds) {
+                const draft = yield* drafts.read(draftId, {
+                  context,
+                  actor,
+                  access: { kind: "handoff", childThreadId, childRunId },
+                });
+                if (draft.producerThreadId !== row.child_thread_id)
+                  return yield* Effect.fail(missing);
+                targets.push(draftGateTarget(draft));
+              }
+              yield* gates.assertApproved({
+                context,
+                action: "handoff",
+                targets,
+                receiptIds: input.gateReceiptIds,
+                canReview: (reviewer) => artifacts.canReview(context, reviewer),
+              });
+            }
+            const status: HandoffDecision | "needs-deliverable" =
+              targets.length === 0 && input.decision === "accepted"
+                ? "needs-deliverable"
+                : input.decision;
+            const evidence = canonicalExpertV2Json({
+              status,
+              childThreadId: row.child_thread_id,
+              targets,
+              gateReceiptIds: input.gateReceiptIds,
+              actor: actor.actor,
+              memberKey: caller.memberKey,
+            });
+            if (row.handoff !== null && row.handoff !== "needs-deliverable") {
+              if (row.handoff !== status || row.handoff_evidence_json !== evidence) {
+                return yield* Effect.fail(
+                  failure("revision_conflict", "The Suite handoff already has a decision."),
+                );
+              }
+              return { status, taskId: row.task_id, childThreadId: row.child_thread_id };
+            }
+            yield* sql`UPDATE suite_v2_delegations SET state = 'released', handoff = ${status},
+              handoff_evidence_json = ${evidence} WHERE command_id = ${row.command_id}`;
+            return { status, taskId: row.task_id, childThreadId: row.child_thread_id };
+          }),
+        )
+        .pipe(
+          Effect.mapError((error) => ("code" in error ? error : storage)),
+          Effect.tap((result) => releaseScratch(ThreadId.make(result.childThreadId))),
+        );
+    });
+
+    return SuiteV2DelegationService.of({ delegate, reconcile, listHandoffDrafts, recordHandoff });
+  }),
+);

@@ -385,6 +385,65 @@ it.effect("still knows No project when its folder is the target of a symlinked S
   ),
 );
 
+it.effect("allocates a verifiable Suite Scratch folder outside the shared Scratch root", () =>
+  withScratch(() =>
+    Effect.gen(function* () {
+      const scratch = yield* ManagedProjectFolders.ManagedProjectFolders;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { projectId } = yield* scratch.ensureScratchProject;
+      const suiteRoot = Option.getOrThrow(yield* scratch.suiteScratchRoot);
+      const sharedRoot = yield* requireRoot;
+      const input = {
+        projectId,
+        suiteContextId: "sctx_fixture",
+        threadId: ThreadId.make("linx:suite:v2:member:fixture"),
+        commandId: CommandId.make("linx:suite:v2:member:fixture"),
+      } as const;
+
+      const folder = Option.getOrThrow(yield* scratch.suiteScratchFolderForThread(input));
+      assert.isTrue(yield* fileSystem.exists(folder));
+      assert.isTrue(folder.startsWith(suiteRoot + path.sep));
+      const relative = path.relative(sharedRoot, folder);
+      assert.isTrue(relative === ".." || relative.startsWith(".." + path.sep));
+      assert.isTrue(yield* scratch.isSuiteScratchThreadFolder(input.threadId, folder));
+      assert.equal(Option.getOrThrow(yield* scratch.suiteScratchFolderForThread(input)), folder);
+      const owner = JSON.parse(
+        yield* fileSystem.readFileString(path.join(folder, ".t3-suite-owner.json")),
+      ) as { directoryId: string; suiteContextId: string; threadId: string };
+      assert.equal(owner.suiteContextId, input.suiteContextId);
+      assert.equal(owner.threadId, input.threadId);
+      assert.isNotEmpty(owner.directoryId);
+
+      const other = {
+        ...input,
+        threadId: ThreadId.make("linx:suite:v2:member:other"),
+        commandId: CommandId.make("linx:suite:v2:member:other"),
+      } as const;
+      const otherFolder = Option.getOrThrow(yield* scratch.suiteScratchFolderForThread(other));
+      assert.notEqual(otherFolder, folder);
+      assert.equal(path.dirname(folder), path.dirname(otherFolder));
+      assert.isTrue(path.dirname(folder).startsWith(suiteRoot + path.sep));
+      assert.isFalse(yield* scratch.isSuiteScratchThreadFolder(input.threadId, otherFolder));
+      const wrongCommand = yield* Effect.flip(
+        scratch.suiteScratchFolderForThread({
+          ...input,
+          commandId: CommandId.make("linx:suite:v2:member:replayed"),
+        }),
+      );
+      assert.equal(wrongCommand._tag, "ScratchFolderError");
+
+      yield* fileSystem.remove(folder, { recursive: true });
+      yield* fileSystem.makeDirectory(folder);
+      const replaced = yield* Effect.flip(scratch.suiteScratchFolderForThread(input));
+      assert.equal(replaced._tag, "ScratchFolderError");
+      assert.isFalse(yield* scratch.isSuiteScratchThreadFolder(input.threadId, folder));
+      yield* fileSystem.remove(folder, { recursive: true });
+      assert.isFalse(yield* scratch.isSuiteScratchThreadFolder(input.threadId, folder));
+    }),
+  ),
+);
+
 const GIT_IDENTITY_KEYS = [
   "GIT_AUTHOR_NAME",
   "GIT_AUTHOR_EMAIL",

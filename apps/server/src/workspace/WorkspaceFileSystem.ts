@@ -175,6 +175,7 @@ export const WorkspaceFileSystemError = Schema.Union([
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
 const isRevisionConflictError = Schema.is(WorkspaceFileRevisionConflictError);
+const isCanonicalWriteRefused = Schema.is(WorkspaceFilePathEscapeError);
 
 export interface WorkspaceWriteBytesInput {
   readonly cwd: string;
@@ -182,6 +183,22 @@ export interface WorkspaceWriteBytesInput {
   readonly bytes: Uint8Array;
   readonly mimeType: WorkspaceImageMimeType;
 }
+
+type WorkspaceReadInput = ProjectReadFileInput & {
+  /** Server-internal read for resources whose authorization is keyed by canonical path. */
+  readonly canonicalOnly?: boolean;
+};
+
+// Host-only option. Public project writes never set the canonical authorization boundary.
+type WorkspaceWriteInput = ProjectWriteFileInput &
+  (
+    | { readonly canonicalOnly?: false }
+    | {
+        readonly canonicalOnly: true;
+        readonly expectedSha256: string | null;
+        readonly maxBytes?: number;
+      }
+  );
 
 export class WorkspaceFileSystem extends Context.Service<
   WorkspaceFileSystem,
@@ -191,14 +208,14 @@ export class WorkspaceFileSystem extends Context.Service<
     ) => Effect.Effect<FilesystemGetMetadataResult>;
 
     readonly readFile: (
-      input: ProjectReadFileInput,
+      input: WorkspaceReadInput,
     ) => Effect.Effect<
       ProjectReadFileResult,
       WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
     >;
     /** Writes inside a known workspace only. */
     readonly writeFile: (
-      input: ProjectWriteFileInput,
+      input: WorkspaceWriteInput,
     ) => Effect.Effect<
       ProjectWriteFileResult,
       | WorkspaceFileSystemError
@@ -251,6 +268,8 @@ interface WriteTarget {
   readonly cwd: string;
   readonly relativePath: string;
   readonly realTargetPath: string;
+  readonly canonicalOnly?: boolean;
+  readonly maxBytes?: number;
 }
 
 interface ExistingRevision {
@@ -273,6 +292,65 @@ const writeOperationError = (
     operation,
     cause,
   });
+
+const canonicalWriteRefused = (target: WriteTarget) =>
+  new WorkspaceFilePathEscapeError({
+    workspaceRoot: target.cwd,
+    relativePath: target.relativePath,
+    resolvedWorkspaceRoot: target.cwd,
+    resolvedPath: target.realTargetPath,
+  });
+
+async function assertCanonicalParent(target: WriteTarget): Promise<void> {
+  if (target.canonicalOnly !== true) return;
+  const parent = NodePath.dirname(target.realTargetPath);
+  const canonical = await NodeFSP.realpath(parent).catch(() => null);
+  if (canonical !== parent) throw canonicalWriteRefused(target);
+}
+
+async function assertCanonicalOpenFile(target: WriteTarget, stat: NodeFS.Stats): Promise<void> {
+  if (target.canonicalOnly !== true) return;
+  const [resolved, named] = await Promise.all([
+    NodeFSP.realpath(target.realTargetPath).catch(() => null),
+    NodeFSP.lstat(target.realTargetPath).catch(() => null),
+  ]);
+  if (
+    resolved !== target.realTargetPath ||
+    named?.isFile() !== true ||
+    stat.nlink !== 1 ||
+    named.nlink !== 1 ||
+    named.dev !== stat.dev ||
+    named.ino !== stat.ino
+  ) {
+    throw canonicalWriteRefused(target);
+  }
+}
+
+async function removeCreatedFile(target: WriteTarget, opened: NodeFS.Stats | undefined) {
+  if (target.canonicalOnly === true) {
+    if (opened === undefined) return;
+    await assertCanonicalOpenFile(target, opened);
+  }
+  await NodeFSP.unlink(target.realTargetPath);
+}
+
+async function makeCanonicalWriteDirectory(target: WriteTarget): Promise<void> {
+  const parts = NodePath.relative(target.cwd, NodePath.dirname(target.realTargetPath))
+    .split(NodePath.sep)
+    .filter(Boolean);
+  let directory = target.cwd;
+  for (const part of parts) {
+    if ((await NodeFSP.realpath(directory)) !== directory) throw canonicalWriteRefused(target);
+    directory = NodePath.join(directory, part);
+    try {
+      await NodeFSP.mkdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    if ((await NodeFSP.realpath(directory)) !== directory) throw canonicalWriteRefused(target);
+  }
+  await assertCanonicalParent(target);
+}
 
 const revisionConflict = (
   target: WriteTarget,
@@ -345,8 +423,30 @@ async function renameWithWindowsRetry(
   }
 }
 
+function checkWriteSize(target: WriteTarget, byteLength: number): void {
+  if (target.maxBytes !== undefined && byteLength > target.maxBytes) {
+    throw writeOperationError(
+      target,
+      "write-file",
+      new Error("The file exceeds the write budget."),
+    );
+  }
+}
+
+async function readBoundedRevision(handle: NodeFSP.FileHandle, maxBytes: number) {
+  const buffer = Buffer.alloc(maxBytes + 1);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return buffer.subarray(0, offset);
+}
+
 /** Reads digest, mode and BOM from one open handle; null only when the path is absent. */
 async function readExistingRevision(target: WriteTarget): Promise<ExistingRevision | null> {
+  await assertCanonicalParent(target);
   let handle: NodeFSP.FileHandle;
   try {
     handle = await NodeFSP.open(
@@ -371,9 +471,15 @@ async function readExistingRevision(target: WriteTarget): Promise<ExistingRevisi
         resolvedPath: target.realTargetPath,
       });
     }
-    const bytes = await handle
-      .readFile()
-      .catch((error: unknown) => Promise.reject(writeOperationError(target, "read", error)));
+    await assertCanonicalOpenFile(target, stat);
+    checkWriteSize(target, stat.size);
+    const bytes = await (
+      target.maxBytes === undefined
+        ? handle.readFile()
+        : readBoundedRevision(handle, target.maxBytes)
+    ).catch((error: unknown) => Promise.reject(writeOperationError(target, "read", error)));
+    checkWriteSize(target, bytes.length);
+    await assertCanonicalOpenFile(target, stat);
     return { sha256: sha256Hex(bytes), mode: stat.mode, hasUtf8Bom: hasUtf8BomBytes(bytes) };
   } finally {
     await handle.close().catch(() => undefined);
@@ -386,6 +492,8 @@ async function createExclusiveFile(
   bytes: Uint8Array,
   mode: number,
 ): Promise<{ sha256: string; byteLength: number; mtimeMs: number }> {
+  checkWriteSize(target, bytes.length);
+  await assertCanonicalParent(target);
   let handle: NodeFSP.FileHandle;
   try {
     handle = await NodeFSP.open(
@@ -407,7 +515,15 @@ async function createExclusiveFile(
     throw writeOperationError(target, "open", error);
   }
   let wrote = false;
+  let opened: NodeFS.Stats | undefined;
   try {
+    if (target.canonicalOnly === true) {
+      const stat: NodeFS.Stats = await handle
+        .stat()
+        .catch((error: unknown) => Promise.reject(writeOperationError(target, "stat", error)));
+      opened = stat;
+      await assertCanonicalOpenFile(target, stat);
+    }
     await handle
       .writeFile(bytes)
       .catch((error: unknown) => Promise.reject(writeOperationError(target, "write-file", error)));
@@ -417,11 +533,14 @@ async function createExclusiveFile(
     const stat = await handle
       .stat()
       .catch((error: unknown) => Promise.reject(writeOperationError(target, "stat", error)));
+    await assertCanonicalOpenFile(target, stat);
     wrote = true;
     return { sha256: sha256Hex(bytes), byteLength: bytes.length, mtimeMs: stat.mtimeMs };
   } finally {
     await handle.close().catch(() => undefined);
-    if (!wrote) await NodeFSP.unlink(target.realTargetPath).catch(() => undefined);
+    if (!wrote) {
+      await removeCreatedFile(target, opened).catch(() => undefined);
+    }
   }
 }
 
@@ -445,12 +564,16 @@ async function casWriteFile(
       current.hasUtf8Bom && !contents.startsWith(UTF8_BOM)
         ? Buffer.concat([UTF8_BOM_BYTES, Buffer.from(contents, "utf8")])
         : Buffer.from(contents, "utf8");
+    checkWriteSize(target, composedBytes.length);
     const tempPath = NodePath.join(
       NodePath.dirname(target.realTargetPath),
       `.linx-tmp-${NodeCrypto.randomUUID()}`,
     );
+    const tempTarget: WriteTarget = { ...target, realTargetPath: tempPath };
     let handle: NodeFSP.FileHandle | null = null;
+    let opened: NodeFS.Stats | undefined;
     try {
+      await assertCanonicalParent(target);
       const tempHandle = await NodeFSP.open(
         tempPath,
         NodeFS.constants.O_WRONLY |
@@ -462,6 +585,15 @@ async function casWriteFile(
         Promise.reject(writeOperationError(target, "open", error, tempPath)),
       );
       handle = tempHandle;
+      if (target.canonicalOnly === true) {
+        const stat: NodeFS.Stats = await tempHandle
+          .stat()
+          .catch((error: unknown) =>
+            Promise.reject(writeOperationError(target, "stat", error, tempPath)),
+          );
+        opened = stat;
+        await assertCanonicalOpenFile(tempTarget, stat);
+      }
       await tempHandle
         .writeFile(composedBytes)
         .catch((error: unknown) =>
@@ -488,18 +620,21 @@ async function casWriteFile(
       if (recheck === null || recheck.sha256 !== expectedSha256) {
         throw revisionConflict(target, expectedSha256, recheck?.sha256 ?? null);
       }
+      if (opened !== undefined) await assertCanonicalOpenFile(tempTarget, opened);
       await renameWithWindowsRetry(tempPath, target.realTargetPath, platform, async () => {
         const retried = await readExistingRevision(target);
         if (retried === null || retried.sha256 !== expectedSha256) {
           throw revisionConflict(target, expectedSha256, retried?.sha256 ?? null);
         }
+        if (opened !== undefined) await assertCanonicalOpenFile(tempTarget, opened);
       }).catch((error: unknown) => {
-        if (isRevisionConflictError(error)) throw error;
+        if (isRevisionConflictError(error) || isCanonicalWriteRefused(error)) throw error;
         throw writeOperationError(target, "write-file", error, tempPath);
       });
       const stat = await NodeFSP.stat(target.realTargetPath).catch((error: unknown) =>
         Promise.reject(writeOperationError(target, "stat", error)),
       );
+      if (opened !== undefined) await assertCanonicalOpenFile(target, opened);
       return {
         sha256: sha256Hex(composedBytes),
         byteLength: composedBytes.length,
@@ -507,7 +642,7 @@ async function casWriteFile(
       };
     } finally {
       await handle?.close().catch(() => undefined);
-      await NodeFSP.unlink(tempPath).catch(() => undefined);
+      await removeCreatedFile(tempTarget, opened).catch(() => undefined);
     }
   });
 }
@@ -614,7 +749,7 @@ export const make = Effect.gen(function* () {
    * Windows signs in to its host with the user's NTLM credentials.
    */
   const resolveReadTarget = Effect.fn("WorkspaceFileSystem.resolveReadTarget")(function* (
-    input: ProjectReadFileInput,
+    input: WorkspaceReadInput,
   ) {
     const requestedPath = input.relativePath;
     const hostPath =
@@ -723,7 +858,11 @@ export const make = Effect.gen(function* () {
           cause,
         }),
     });
-    if (!isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath)) {
+    if (
+      !isInsideRealRoot(realWorkspaceRoot, resolved.realTargetPath) ||
+      (input.canonicalOnly === true &&
+        path.join(realWorkspaceRoot, target.relativePath) !== resolved.realTargetPath)
+    ) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -763,7 +902,9 @@ export const make = Effect.gen(function* () {
         try: () =>
           NodeFSP.open(
             realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+            NodeFS.constants.O_RDONLY |
+              (NodeFS.constants.O_NONBLOCK ?? 0) |
+              (input.canonicalOnly === true ? (NodeFS.constants.O_NOFOLLOW ?? 0) : 0),
           ),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({
@@ -827,6 +968,43 @@ export const make = Effect.gen(function* () {
             if (bytesRead <= 0) break;
             offset += bytesRead;
           }
+          if (input.canonicalOnly === true) {
+            const unchanged = yield* Effect.tryPromise({
+              try: async () => {
+                const targetAfterRead = await NodeFSP.realpath(realTargetPath);
+                const [named, opened] = await Promise.all([
+                  NodeFSP.lstat(realTargetPath),
+                  handle.stat(),
+                ]);
+                return (
+                  targetAfterRead === realTargetPath &&
+                  named.isFile() &&
+                  stat.nlink === 1 &&
+                  named.nlink === 1 &&
+                  named.dev === stat.dev &&
+                  named.ino === stat.ino &&
+                  opened.size === stat.size &&
+                  opened.ctimeMs === stat.ctimeMs &&
+                  opened.mtimeMs === stat.mtimeMs
+                );
+              },
+              catch: () =>
+                new WorkspaceFilePathEscapeError({
+                  workspaceRoot: input.cwd,
+                  relativePath: input.relativePath,
+                  resolvedWorkspaceRoot: input.cwd,
+                  resolvedPath: realTargetPath,
+                }),
+            });
+            if (!unchanged) {
+              return yield* new WorkspaceFilePathEscapeError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedWorkspaceRoot: input.cwd,
+                resolvedPath: realTargetPath,
+              });
+            }
+          }
           const fileBytes = buffer.subarray(0, offset);
           const truncated = stat.size > readLimit;
           const binaryFileError = () =>
@@ -873,7 +1051,7 @@ export const make = Effect.gen(function* () {
 
   // Resolve existing ancestors and reject dangling links so creation cannot follow symlinks outside root.
   const resolveWriteTarget = Effect.fn("WorkspaceFileSystem.resolveWriteTarget")(function* (
-    input: ProjectWriteFileInput,
+    input: WorkspaceWriteInput,
   ) {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
@@ -940,6 +1118,12 @@ export const make = Effect.gen(function* () {
     );
     if (
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
+      (input.canonicalOnly === true &&
+        (realWorkspaceRoot !== input.cwd ||
+          path.dirname(realWorkspaceRoot) === realWorkspaceRoot ||
+          target.relativePath !== input.relativePath ||
+          namedTargetPath !== realTargetPath ||
+          (yield* isServerInternalPath(realTargetPath)))) ||
       (yield* inGitFolder(realTargetPath)) ||
       (yield* inGitFolder(namedTargetPath))
     ) {
@@ -962,19 +1146,32 @@ export const make = Effect.gen(function* () {
       cwd: input.cwd,
       relativePath: target.relativePath,
       realTargetPath: target.realTargetPath,
+      canonicalOnly: input.canonicalOnly === true,
+      ...(input.canonicalOnly === true && input.maxBytes !== undefined
+        ? { maxBytes: input.maxBytes }
+        : {}),
     };
-    yield* fileSystem
-      .makeDirectory(path.dirname(target.realTargetPath), { recursive: true })
-      .pipe(
-        Effect.mapError((cause) =>
-          writeOperationError(
-            writeTarget,
-            "make-directory",
-            cause,
-            path.dirname(target.realTargetPath),
+    const directory = path.dirname(target.realTargetPath);
+    if (input.canonicalOnly === true) {
+      yield* Effect.tryPromise({
+        try: () =>
+          input.expectedSha256 === null
+            ? makeCanonicalWriteDirectory(writeTarget)
+            : assertCanonicalParent(writeTarget),
+        catch: (cause) =>
+          isCanonicalWriteRefused(cause)
+            ? cause
+            : writeOperationError(writeTarget, "make-directory", cause, directory),
+      });
+    } else {
+      yield* fileSystem
+        .makeDirectory(directory, { recursive: true })
+        .pipe(
+          Effect.mapError((cause) =>
+            writeOperationError(writeTarget, "make-directory", cause, directory),
           ),
-        ),
-      );
+        );
+    }
     const attempt = <A>(run: () => Promise<A>) =>
       Effect.tryPromise({ try: run, catch: (cause) => cause as WorkspaceFileSystemError });
 

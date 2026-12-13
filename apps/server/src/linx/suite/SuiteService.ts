@@ -28,6 +28,7 @@ import {
   LinxRevisionConflictError,
   LinxSnapshotIntegrityError,
   LinxStorageError,
+  LinxVersionIncompatibleError,
 } from "../persistence/Errors.ts";
 import {
   encodeStoredIcon,
@@ -75,6 +76,7 @@ export interface LinxSuiteSnapshot {
 
 interface DefinitionRow {
   readonly suite_id: string;
+  readonly schema_version: 1 | 2;
   readonly name: string;
   readonly current_revision: number;
   readonly archived_at: string | null;
@@ -182,6 +184,7 @@ export class SuiteService extends Context.Service<
       LinxSuiteDetail,
       | LinxDependencyMissingError
       | LinxDefinitionMissingError
+      | LinxVersionIncompatibleError
       | LinxSuitePolicyError
       | LinxDefinitionArchivedError
       | LinxRevisionConflictError
@@ -207,7 +210,11 @@ export class SuiteService extends Context.Service<
       expectedRevision: number,
     ) => Effect.Effect<
       LinxSuiteSummary,
-      LinxDefinitionMissingError | LinxRevisionConflictError | LinxStorageError | SqlError.SqlError
+      | LinxVersionIncompatibleError
+      | LinxDefinitionMissingError
+      | LinxRevisionConflictError
+      | LinxStorageError
+      | SqlError.SqlError
     >;
     readonly freeze: (
       suiteId: string,
@@ -218,6 +225,7 @@ export class SuiteService extends Context.Service<
       | LinxDependencyMissingError
       | LinxDefinitionMissingError
       | LinxDefinitionArchivedError
+      | LinxVersionIncompatibleError
       | LinxDependencyMissingError
       | LinxSnapshotIntegrityError
       | LinxStorageError
@@ -241,7 +249,7 @@ export const layer = Layer.effect(
 
     const selectDefinition = (suiteId: string) =>
       sql<DefinitionRow>`
-        SELECT suite_id, name, current_revision, archived_at, created_at, updated_at, icon_json
+        SELECT suite_id, schema_version, name, current_revision, archived_at, created_at, updated_at, icon_json
         FROM suite_definitions WHERE suite_id = ${suiteId}
       `;
     const selectRevision = (suiteId: string, revision: number) =>
@@ -268,11 +276,12 @@ export const layer = Layer.effect(
       member: LinxSuiteMemberInput,
     ) {
       const snapshot = yield* snapshots.getByRevision(member.expertId, member.revision);
-      if (snapshot === null) {
+      if (snapshot === null || snapshot.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${member.expertId}@${member.revision}`,
-          category: "member-snapshot-missing",
+          category:
+            snapshot === null ? "member-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       return {
@@ -298,11 +307,11 @@ export const layer = Layer.effect(
         revision.lead_expert_id,
         revision.lead_expert_revision,
       );
-      if (lead === null) {
+      if (lead === null || lead.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${revision.lead_expert_id}@${revision.lead_expert_revision}`,
-          category: "lead-snapshot-missing",
+          category: lead === null ? "lead-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       const members: LinxSuiteMember[] = [];
@@ -326,23 +335,48 @@ export const layer = Layer.effect(
       } satisfies LinxSuiteDetail;
     });
 
+    const checkSelectedExperts = Effect.fn("SuiteService.checkSelectedExperts")(function* (
+      input: LinxSaveSuiteInput,
+    ) {
+      const expertIds = [
+        ...new Set([input.leadExpertId, ...input.members.map((member) => member.expertId)]),
+      ];
+      const [archived] = yield* sql<{ readonly expert_id: string }>`
+        SELECT d.expert_id FROM expert_definitions AS d
+        JOIN expert_revisions AS r ON r.expert_id = d.expert_id AND r.revision = d.current_revision
+        JOIN expert_snapshots AS s ON s.snapshot_id = r.snapshot_id
+        WHERE d.expert_id IN ${sql.in(expertIds)}
+          AND d.archived_at IS NOT NULL AND s.schema_version = 2
+        LIMIT 1
+      `;
+      if (archived !== undefined) {
+        return yield* new LinxDefinitionArchivedError({ entity: "expert", id: archived.expert_id });
+      }
+    });
+
     const save = Effect.fn("SuiteService.save")(function* (input: LinxSaveSuiteInput) {
+      if (input.suiteId !== undefined) {
+        const [definition] = yield* selectDefinition(input.suiteId);
+        if (definition?.schema_version === 2)
+          return yield* new LinxVersionIncompatibleError({ entity: "Suite" });
+      }
       yield* validateMembers(input.members);
       const lead = yield* snapshots.getByRevision(input.leadExpertId, input.leadExpertRevision);
-      if (lead === null) {
+      if (lead === null || lead.assemblyHash !== undefined) {
         return yield* new LinxDependencyMissingError({
           entity: "expert",
           id: `${input.leadExpertId}@${input.leadExpertRevision}`,
-          category: "lead-snapshot-missing",
+          category: lead === null ? "lead-snapshot-missing" : "skill-assembly-runtime-required",
         });
       }
       for (const member of input.members) {
         const resolved = yield* snapshots.getByRevision(member.expertId, member.revision);
-        if (resolved === null) {
+        if (resolved === null || resolved.assemblyHash !== undefined) {
           return yield* new LinxDependencyMissingError({
             entity: "expert",
             id: `${member.expertId}@${member.revision}`,
-            category: "member-snapshot-missing",
+            category:
+              resolved === null ? "member-snapshot-missing" : "skill-assembly-runtime-required",
           });
         }
       }
@@ -360,6 +394,7 @@ export const layer = Layer.effect(
         return yield* sql
           .withTransaction(
             Effect.gen(function* () {
+              yield* checkSelectedExperts(input);
               const now = DateTime.formatIso(yield* DateTime.now);
               yield* sql`
                 INSERT INTO suite_definitions
@@ -405,6 +440,9 @@ export const layer = Layer.effect(
           if (definition === undefined) {
             return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
           }
+          if (definition.schema_version !== 1) {
+            return yield* new LinxVersionIncompatibleError({ entity: "Suite" });
+          }
           if (definition.archived_at !== null) {
             return yield* new LinxDefinitionArchivedError({ entity: "suite", id: suiteId });
           }
@@ -415,6 +453,7 @@ export const layer = Layer.effect(
               actualRevision: definition.current_revision,
             });
           }
+          yield* checkSelectedExperts(input);
           const nextRevision = definition.current_revision + 1;
           const now = DateTime.formatIso(yield* DateTime.now);
           // An absent icon keeps whatever the definition had; only an explicit null clears it.
@@ -473,6 +512,7 @@ export const layer = Layer.effect(
         FROM suite_definitions AS d
         INNER JOIN suite_revisions AS r
           ON r.suite_id = d.suite_id AND r.revision = d.current_revision
+        WHERE d.schema_version = 1
         ORDER BY d.name, d.suite_id
       `;
       return rows.map((row) => ({
@@ -489,7 +529,7 @@ export const layer = Layer.effect(
 
     const get = Effect.fn("SuiteService.get")(function* (suiteId: string) {
       const definition = (yield* selectDefinition(suiteId))[0];
-      if (definition === undefined) return null;
+      if (definition === undefined || definition.schema_version !== 1) return null;
       const revision = (yield* selectRevision(suiteId, definition.current_revision))[0];
       if (revision === undefined) {
         return yield* new LinxStorageError({
@@ -514,13 +554,16 @@ export const layer = Layer.effect(
       const updated = yield* sql<{ readonly revision: number }>`
         UPDATE suite_definitions
         SET archived_at = ${now}, updated_at = ${now}
-        WHERE suite_id = ${suiteId} AND current_revision = ${expectedRevision}
+        WHERE suite_id = ${suiteId} AND current_revision = ${expectedRevision} AND schema_version = 1
         RETURNING current_revision AS revision
       `;
       if (updated.length === 0) {
         const definition = (yield* selectDefinition(suiteId))[0];
         if (definition === undefined) {
           return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
+        }
+        if (definition.schema_version !== 1) {
+          return yield* new LinxVersionIncompatibleError({ entity: "Suite" });
         }
         return yield* new LinxRevisionConflictError({
           entity: "suite",
@@ -554,54 +597,59 @@ export const layer = Layer.effect(
       revision?: number,
       leadModelSelection?: ModelSelection,
     ) {
-      const definition = (yield* selectDefinition(suiteId))[0];
-      if (definition === undefined) {
-        return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
-      }
-      if (definition.archived_at !== null) {
-        return yield* new LinxDefinitionArchivedError({ entity: "suite", id: suiteId });
-      }
-      const targetRevision = revision ?? definition.current_revision;
-      const row = (yield* selectRevision(suiteId, targetRevision))[0];
-      if (row === undefined) {
-        return yield* new LinxDefinitionMissingError({
-          entity: "suite revision",
-          id: `${suiteId}@${targetRevision}`,
-        });
-      }
-      const lead = yield* snapshots.getByRevision(row.lead_expert_id, row.lead_expert_revision);
-      if (lead === null) {
-        return yield* new LinxDependencyMissingError({
-          entity: "expert",
-          id: `${row.lead_expert_id}@${row.lead_expert_revision}`,
-          category: "lead-snapshot-missing",
-        });
-      }
-      const members: LinxSuiteSnapshotMember[] = [];
-      for (const member of parseMembers(row)) {
-        members.push(yield* resolveMember(member));
-      }
-      members.sort((left, right) => left.memberKey.localeCompare(right.memberKey));
-      const content: LinxSuiteSnapshotContent = {
-        version: 1,
-        suiteId,
-        suiteRevision: targetRevision,
-        name: definition.name,
-        lead: {
-          expertId: lead.expertId,
-          revision: lead.revision,
-          snapshotId: lead.snapshotId,
-          contentHash: lead.contentHash,
-        },
-        ...(leadModelSelection === undefined ? {} : { leadModelSelection }),
-        members,
-        policy: normalizedPolicy(parsePolicy(row)),
-      };
-      const contentJson = canonicalJson(content);
-      const contentHash = sha256(`linx-suite/1\0${contentJson}`);
-      const suiteSnapshotId = `ssnap_${contentHash.slice(0, 32)}`;
-      const now = DateTime.formatIso(yield* DateTime.now);
-      const inserted = yield* sql<SnapshotRow>`
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const definition = (yield* selectDefinition(suiteId))[0];
+          if (definition === undefined) {
+            return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
+          }
+          if (definition.schema_version !== 1) {
+            return yield* new LinxVersionIncompatibleError({ entity: "Suite" });
+          }
+          if (definition.archived_at !== null) {
+            return yield* new LinxDefinitionArchivedError({ entity: "suite", id: suiteId });
+          }
+          const targetRevision = revision ?? definition.current_revision;
+          const row = (yield* selectRevision(suiteId, targetRevision))[0];
+          if (row === undefined) {
+            return yield* new LinxDefinitionMissingError({
+              entity: "suite revision",
+              id: `${suiteId}@${targetRevision}`,
+            });
+          }
+          const lead = yield* snapshots.getByRevision(row.lead_expert_id, row.lead_expert_revision);
+          if (lead === null || lead.assemblyHash !== undefined) {
+            return yield* new LinxDependencyMissingError({
+              entity: "expert",
+              id: `${row.lead_expert_id}@${row.lead_expert_revision}`,
+              category: lead === null ? "lead-snapshot-missing" : "skill-assembly-runtime-required",
+            });
+          }
+          const members: LinxSuiteSnapshotMember[] = [];
+          for (const member of parseMembers(row)) {
+            members.push(yield* resolveMember(member));
+          }
+          members.sort((left, right) => left.memberKey.localeCompare(right.memberKey));
+          const content: LinxSuiteSnapshotContent = {
+            version: 1,
+            suiteId,
+            suiteRevision: targetRevision,
+            name: definition.name,
+            lead: {
+              expertId: lead.expertId,
+              revision: lead.revision,
+              snapshotId: lead.snapshotId,
+              contentHash: lead.contentHash,
+            },
+            ...(leadModelSelection === undefined ? {} : { leadModelSelection }),
+            members,
+            policy: normalizedPolicy(parsePolicy(row)),
+          };
+          const contentJson = canonicalJson(content);
+          const contentHash = sha256(`linx-suite/1\0${contentJson}`);
+          const suiteSnapshotId = `ssnap_${contentHash.slice(0, 32)}`;
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const inserted = yield* sql<SnapshotRow>`
         INSERT INTO suite_snapshots
           (suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at)
         VALUES (${suiteSnapshotId}, ${suiteId}, ${targetRevision}, ${contentJson},
@@ -609,20 +657,22 @@ export const layer = Layer.effect(
         ON CONFLICT(suite_snapshot_id) DO NOTHING
         RETURNING suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at
       `;
-      const stored = inserted[0] ?? (yield* selectSnapshot(suiteSnapshotId))[0];
-      if (stored === undefined) {
-        return yield* new LinxStorageError({
-          operation: "write",
-          entity: "suite_snapshots",
-          category: "missing-after-insert",
-        });
-      }
-      return {
-        suiteSnapshotId: stored.suite_snapshot_id,
-        content,
-        contentHash: stored.content_hash,
-        createdAt: stored.created_at,
-      } satisfies LinxSuiteSnapshot;
+          const stored = inserted[0] ?? (yield* selectSnapshot(suiteSnapshotId))[0];
+          if (stored === undefined) {
+            return yield* new LinxStorageError({
+              operation: "write",
+              entity: "suite_snapshots",
+              category: "missing-after-insert",
+            });
+          }
+          return {
+            suiteSnapshotId: stored.suite_snapshot_id,
+            content,
+            contentHash: stored.content_hash,
+            createdAt: stored.created_at,
+          } satisfies LinxSuiteSnapshot;
+        }),
+      );
     });
 
     const getSnapshot = Effect.fn("SuiteService.getSnapshot")(function* (suiteSnapshotId: string) {
@@ -632,6 +682,7 @@ export const layer = Layer.effect(
       const contentHash = sha256(`linx-suite/1\0${canonicalJson(content)}`);
       const policy = decodePolicy(content.policy);
       if (
+        content.version !== 1 ||
         contentHash !== row.content_hash ||
         `ssnap_${contentHash.slice(0, 32)}` !== suiteSnapshotId ||
         content.suiteId !== row.suite_id ||

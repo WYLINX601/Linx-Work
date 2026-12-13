@@ -925,6 +925,99 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }),
     );
 
+    it.effect("creates and replaces canonical files using byte revisions", () =>
+      Effect.gen(function* () {
+        const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fs.realPath(yield* makeTempDir);
+        const relativePath = "docs/subdir/report.md";
+        const target = { cwd, relativePath, canonicalOnly: true } as const;
+
+        const created = yield* workspace.writeFile({
+          ...target,
+          contents: "\uFEFForiginal\n",
+          expectedSha256: null,
+        });
+        const originalSha = sha256Of("\uFEFForiginal\n");
+        expect(created.sha256).toBe(originalSha);
+        const exceedsComposedLimit = yield* workspace
+          .writeFile({
+            ...target,
+            contents: "12345678901",
+            expectedSha256: originalSha,
+            maxBytes: 12,
+          })
+          .pipe(Effect.flip);
+        expect(exceedsComposedLimit).toBeInstanceOf(
+          WorkspaceFileSystem.WorkspaceFileSystemOperationError,
+        );
+        const exceedsReadLimit = yield* workspace
+          .writeFile({
+            ...target,
+            contents: "small",
+            expectedSha256: originalSha,
+            maxBytes: 8,
+          })
+          .pipe(Effect.flip);
+        expect(exceedsReadLimit).toBeInstanceOf(
+          WorkspaceFileSystem.WorkspaceFileSystemOperationError,
+        );
+        const saved = yield* workspace.writeFile({
+          ...target,
+          contents: "updated\n",
+          expectedSha256: originalSha,
+        });
+        expect(Buffer.from(yield* fs.readFile(path.join(cwd, relativePath))).toString("utf8")).toBe(
+          "\uFEFFupdated\n",
+        );
+        expect(saved.sha256).toBe(sha256Of("\uFEFFupdated\n"));
+        const stale = yield* workspace
+          .writeFile({ ...target, contents: "stale", expectedSha256: originalSha })
+          .pipe(Effect.flip);
+        expect(stale).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFileRevisionConflictError);
+      }),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "rejects canonical writes through aliases and hard links",
+      () =>
+        Effect.gen(function* () {
+          const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const parent = yield* fs.realPath(yield* makeTempDir);
+          const cwd = path.join(parent, "workspace");
+          const cwdAlias = path.join(parent, "alias");
+          yield* writeTextFile(cwd, "docs/README.md", "human prose");
+          const sourcePath = path.join(cwd, "docs", "README.md");
+          yield* fs.symlink(cwd, cwdAlias);
+          yield* fs.symlink(path.join(cwd, "docs"), path.join(cwd, "docs-alias"));
+          yield* fs.symlink(sourcePath, path.join(cwd, "file-alias.md"));
+          yield* fs.link(sourcePath, path.join(cwd, "hard-link.md"));
+
+          for (const [root, relativePath, expectedSha256] of [
+            [cwdAlias, "new.md", null],
+            [cwd, "docs-alias/nested/new.md", null],
+            [cwd, "file-alias.md", sha256Of("human prose")],
+            [cwd, "hard-link.md", sha256Of("human prose")],
+          ] as const) {
+            const error = yield* workspace
+              .writeFile({
+                cwd: root,
+                relativePath,
+                canonicalOnly: true,
+                expectedSha256,
+                contents: "changed",
+              })
+              .pipe(Effect.flip);
+            expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          }
+          expect(yield* fs.readFileString(sourcePath)).toBe("human prose");
+          expect(yield* fs.readDirectory(path.join(cwd, "docs"))).toEqual(["README.md"]);
+        }),
+    );
+
     // On Windows `\` is a separator, so the name cannot exist there.
     it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       "keeps a backslash in a file name as part of the name",

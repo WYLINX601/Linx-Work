@@ -85,6 +85,7 @@ const layerSuiteExecutionPolicy = SuiteExecutionPolicy.layer.pipe(
 );
 
 const layerRuntimePolicyProvided = RuntimePolicy.layerFromProjectStore.pipe(
+  Layer.provide(LinxMcpServices.layer),
   Layer.provide(layerWorkspaceFoldersProvided),
   Layer.provide(ProjectStore.layer),
   Layer.provide(layerSuiteExecutionPolicy),

@@ -19,11 +19,24 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
+import { SkillPackageService } from "../linx/skill/SkillPackageService.ts";
+import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
+import {
+  isStandaloneExpertThread,
+  resolveStandaloneExpertPolicy,
+  StandaloneExpertRefused,
+} from "../linx/thread/StandaloneExpertPolicy.ts";
 import {
   resolveSuitePolicy,
   SuiteExecutionPolicy,
   SuiteExecutionRefused,
 } from "../linx/suite/SuiteExecutionPolicy.ts";
+import {
+  SuiteV2ExecutionPolicy,
+  SuiteV2ExecutionRefused,
+  suiteV2ThreadRole,
+} from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 
 export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyResolveError>()(
   "RuntimePolicyResolveError",
@@ -63,6 +76,8 @@ export const RuntimePolicyV2Error = Schema.Union([
   RuntimePolicyResolveError,
   RuntimePolicyAboveCeilingError,
   SuiteExecutionRefused,
+  SuiteV2ExecutionRefused,
+  StandaloneExpertRefused,
 ]);
 export type RuntimePolicyV2Error = typeof RuntimePolicyV2Error.Type;
 
@@ -150,6 +165,10 @@ export const layerFromProjectStore: Layer.Layer<
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
     const suitePolicy = yield* Effect.serviceOption(SuiteExecutionPolicy);
+    const suiteV2Policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+    const expertBindings = yield* Effect.serviceOption(ThreadBindingRepository);
+    const expertSnapshots = yield* Effect.serviceOption(ExpertSnapshotService);
+    const expertSkills = yield* Effect.serviceOption(SkillPackageService);
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
     return RuntimePolicyV2.of({
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
@@ -204,6 +223,35 @@ export const layerFromProjectStore: Layer.Layer<
           ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
         });
+        if (isStandaloneExpertThread(input.thread.id)) {
+          if (
+            Option.isNone(expertBindings) ||
+            Option.isNone(expertSnapshots) ||
+            Option.isNone(expertSkills)
+          ) {
+            return yield* new StandaloneExpertRefused({
+              message: "The standalone Expert policy is unavailable.",
+            });
+          }
+          return yield* resolveStandaloneExpertPolicy(
+            providerInstances,
+            input.thread,
+            input.modelSelection,
+            base,
+          ).pipe(
+            Effect.provideService(ThreadBindingRepository, expertBindings.value),
+            Effect.provideService(ExpertSnapshotService, expertSnapshots.value),
+            Effect.provideService(SkillPackageService, expertSkills.value),
+          );
+        }
+        if (suiteV2ThreadRole(input.thread.id) !== undefined) {
+          if (Option.isNone(suiteV2Policy)) {
+            return yield* new SuiteV2ExecutionRefused({
+              message: "Suite v2 execution policy is unavailable.",
+            });
+          }
+          return yield* suiteV2Policy.value.resolve(input.thread, input.modelSelection, base);
+        }
         return yield* resolveSuitePolicy(suitePolicy, input.thread, input.modelSelection, base);
       }),
     });

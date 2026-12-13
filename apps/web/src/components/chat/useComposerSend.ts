@@ -24,7 +24,7 @@ import {
   AuthOrchestrationOperateScope,
   DEFAULT_MODEL,
   type EnvironmentId,
-  type LinxLaunchSuiteInput,
+  CommandId,
   type LinxLaunchThreadInput,
   type ModelSelection,
   type PreviewAnnotationPayload,
@@ -68,7 +68,7 @@ import { type ChatMessage, DEFAULT_INTERACTION_MODE } from "../../types";
 import { recordPromptSent } from "../GitHubStarPrompt";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
-import { newMessageId, newThreadId } from "~/lib/utils";
+import { newMessageId, newThreadId, randomUUID } from "~/lib/utils";
 import { readPendingWorkspaceDefault, useNewThreadHandler } from "../../hooks/useHandleNewThread";
 import { useContextualThreadLocation } from "../../lib/contextualThreadLocation";
 import {
@@ -131,7 +131,9 @@ import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { readEnvironmentScope } from "../../state/session";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
-import { launchExpertThread, launchSuiteThread } from "../../state/linx";
+import { openSuiteContext, openSuiteMember } from "../../state/linxSuite";
+import { pendingDraftWork } from "./pendingDraftWork";
+import { launchExpertThread } from "../../state/linx";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   threadContextsOutsideEnvironment,
@@ -392,7 +394,8 @@ export function useComposerSend(input: ComposerSendInput) {
     reportFailure: false,
   });
   const launchExpert = useOrchestrationCommand(launchExpertThread, { reportFailure: false });
-  const launchSuite = useOrchestrationCommand(launchSuiteThread, { reportFailure: false });
+  const openContext = useOrchestrationCommand(openSuiteContext, { reportFailure: false });
+  const openMember = useOrchestrationCommand(openSuiteMember, { reportFailure: false });
   const uploadThreadFeedback = useOrchestrationCommand(threadEnvironment.uploadFeedback, {
     reportFailure: false,
   });
@@ -1102,7 +1105,12 @@ export function useComposerSend(input: ComposerSendInput) {
     const suite = isLocalDraftThread
       ? draftStore.getComposerDraft(composerDraftTarget)?.linxSuiteLaunch
       : undefined;
-    if (suite?.environmentId === environmentId) {
+    if (suite) {
+      const unavailable = m(msg("Could not start the Suite thread. Your draft was kept."));
+      if (suite.environmentId !== environmentId || suite.projectId !== activeProject.id) {
+        setThreadError(threadIdForSend, unavailable);
+        return;
+      }
       if (!composerHoldsOnlyText || outgoingMessageContext !== undefined || !messageTextForSend) {
         setThreadError(
           threadIdForSend,
@@ -1116,68 +1124,187 @@ export function useComposerSend(input: ComposerSendInput) {
         setThreadError(threadIdForSend, m(msg("Choose one model to start a Suite thread.")));
         return;
       }
-      const payload: Omit<LinxLaunchSuiteInput, "clientRequestId"> = {
-        suiteId: suite.suite.suiteId,
-        projectId: activeProject.id,
-        title: deriveThreadTitleSeed({ text: messageTextForSend, attachments: [] }, m),
-        modelSelection: ctxSelectedModelSelection,
-        runtimeMode,
-        interactionMode: DEFAULT_INTERACTION_MODE,
-        workspaceStrategy: baseBranchForWorktree
-          ? {
-              type: "worktree",
-              baseRef: baseBranchForWorktree,
-              ...(startFromOrigin ? { startFromOrigin: true } : {}),
-              ...(worktreeRepositories ? { repositories: worktreeRepositories } : {}),
-            }
-          : activeThread.worktreePath
-            ? {
-                type: "existing_worktree",
-                worktreePath: activeThread.worktreePath,
-                ...(activeThreadBranch ? { branch: activeThreadBranch } : {}),
-              }
-            : { type: "root", ...(activeThreadBranch ? { branch: activeThreadBranch } : {}) },
-        initialMessage: { text: outgoingMessageText },
+      const attempt =
+        suite.attempt?.text === outgoingMessageText
+          ? suite.attempt
+          : { messageId: messageIdForSend, createdAt: messageCreatedAt, text: outgoingMessageText };
+      const selected = draftStore.getComposerDraft(composerDraftTarget)?.modelSelectionExplicit
+        ? { modelSelection: ctxSelectedModelSelection }
+        : {};
+      const memberRequestId = suite.memberRequestId ?? randomUUID();
+      let pending = {
+        environmentId: suite.environmentId,
+        projectId: suite.projectId,
+        suiteId: suite.suiteId,
+        name: suite.name,
+        seat: suite.seat,
+        target: suite.target,
+        ...(suite.sessionProtocol === 1 ? { sessionProtocol: 1 as const } : {}),
+        ...(suite.memberThreadId === undefined ? {} : { memberThreadId: suite.memberThreadId }),
+        ...(suite.memberGeneration === undefined
+          ? {}
+          : { memberGeneration: suite.memberGeneration }),
+        attempt,
+        memberRequestId,
+        stage:
+          suite.memberGeneration !== undefined
+            ? ("turn" as const)
+            : suite.target.kind === "existing"
+              ? ("member" as const)
+              : ("context" as const),
       };
-      const previous = suite.attempt;
-      const clientRequestId =
-        previous !== null &&
-        JSON.stringify(previous) ===
-          JSON.stringify({ ...payload, clientRequestId: previous.clientRequestId })
-          ? previous.clientRequestId
-          : newMessageId();
-      const attempt = { ...payload, clientRequestId };
-      draftStore.setLinxSuiteLaunch(composerDraftTarget, { ...suite, attempt });
+      draftStore.setLinxSuiteLaunch(composerDraftTarget, pending);
+      const currentDraft = () =>
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      const stillSelected = () => currentDraft()?.linxSuiteLaunch === pending;
       sendInFlightRef.current = true;
       if (isCurrentRouteThread())
         beginLocalDispatch({ preparingWorktree: false, submissionIntent: "foreground" });
-      const result = await launchSuite({ environmentId, input: attempt }).finally(() => {
-        sendInFlightRef.current = false;
-        if (isCurrentRouteThread()) resetLocalDispatch();
-      });
-      if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
+      try {
+        let suiteContextId: string;
+        if (suite.target.kind === "existing") suiteContextId = suite.target.suiteContextId;
+        else {
+          const opened = await openContext({
+            environmentId,
+            input: {
+              suiteId: suite.suiteId,
+              revision: suite.target.revision,
+              projectId: suite.projectId,
+              scope: suite.scope ?? { kind: "project" },
+              ...(suite.sessionProtocol === 1 ? { sessionProtocol: 1 as const } : {}),
+              clientRequestId: suite.target.requestId,
+            },
+          });
+          if (opened._tag === "Failure") throw squashAtomCommandFailure(opened);
+          if (!stillSelected()) return;
+          suiteContextId = opened.value.suiteContextId;
+          // A failed seat claim must resume this workspace, including after a reload.
+          pending = {
+            ...pending,
+            target: { kind: "existing", suiteContextId },
+            stage: "member",
+          };
+          useComposerDraftStore.getState().setLinxSuiteLaunch(composerDraftTarget, pending);
+        }
+        if (!stillSelected()) return;
+        const seat = await openMember({
+          environmentId,
+          input: {
+            suiteContextId,
+            memberKey: suite.seat.memberKey,
+            ...(suite.sessionProtocol === 1
+              ? {
+                  sessionProtocol: 1 as const,
+                  clientRequestId: memberRequestId,
+                  ...(pending.memberGeneration === undefined
+                    ? {}
+                    : { expectedGeneration: pending.memberGeneration }),
+                }
+              : {}),
+            ...selected,
+          },
+        });
+        if (seat._tag === "Failure") throw squashAtomCommandFailure(seat);
+        if (!stillSelected()) return;
+        if (
+          pending.memberThreadId !== undefined &&
+          pending.memberThreadId !== seat.value.threadId
+        ) {
+          throw new Error(m(msg("The Suite seat generation changed. Start a new request.")));
+        }
+        if (
+          pending.memberGeneration !== undefined &&
+          pending.memberGeneration !== seat.value.generation
+        ) {
+          throw new Error(m(msg("The Suite seat generation changed. Start a new request.")));
+        }
+        pending = {
+          ...pending,
+          memberThreadId: seat.value.threadId,
+          memberGeneration: seat.value.generation,
+          stage: "turn",
+        };
+        useComposerDraftStore.getState().setLinxSuiteLaunch(composerDraftTarget, pending);
+        const threadRef = scopeThreadRef(environmentId, seat.value.threadId);
+        const key = composerTargetKey(threadRef);
+        if (
+          composerDraftHasUserContent(
+            useComposerDraftStore.getState().getComposerDraft(threadRef),
+          ) ||
+          pendingDraftWork.has(key) ||
+          countPreparingComposerImages(key) > 0
+        ) {
           setThreadError(
             threadIdForSend,
-            errorDisplayMessage(squashAtomCommandFailure(result), m) ??
-              m(msg("Could not start the Suite thread. Your draft was kept.")),
+            m(msg("This member already has a draft. Open the conversation from the sidebar.")),
           );
+          return;
         }
-        return;
-      }
-      const threadRef = scopeThreadRef(environmentId, result.value.threadId);
-      const latest = useComposerDraftStore.getState();
-      if (latest.getComposerDraft(composerDraftTarget)?.prompt === promptAtSend) {
-        clearComposerDraftContent(composerDraftTarget);
-      }
-      latest.setLinxSuiteLaunch(composerDraftTarget, null);
-      latest.markDraftThreadPromoting(composerDraftTarget, threadRef);
-      if (isCurrentRouteThread()) {
-        await navigate({
-          ...threadLocation({ kind: "server", threadRef }, targetProjectKey),
+        // Opening a seat may reuse a thread. Only the dispatch receipt confirms the message.
+        const sent = await startThreadTurn({
+          environmentId,
+          input: {
+            threadId: threadRef.threadId,
+            commandId: CommandId.make(attempt.messageId),
+            message: {
+              messageId: attempt.messageId,
+              role: "user",
+              text: attempt.text,
+              attachments: [],
+            },
+            ...selected,
+            ...(suite.sessionProtocol === 1
+              ? { suiteExpectedGeneration: seat.value.generation }
+              : {}),
+            runtimeMode: "approval-required",
+            interactionMode: DEFAULT_INTERACTION_MODE,
+            dispatchMode: "start",
+            createdAt: attempt.createdAt,
+          },
         });
+        if (sent._tag === "Failure") throw squashAtomCommandFailure(sent);
+        void recordPromptSent(environmentId);
+        if (
+          !stillSelected() ||
+          currentDraft()?.prompt !== promptAtSend ||
+          draftHasNonPromptContent(composerDraftTarget)
+        )
+          return;
+        const latest = useComposerDraftStore.getState();
+        clearComposerDraftContent(composerDraftTarget);
+        latest.setLinxSuiteLaunch(composerDraftTarget, null);
+        latest.markDraftThreadPromoting(composerDraftTarget, threadRef);
+        if (isCurrentRouteThread())
+          await navigate({ ...threadLocation({ kind: "server", threadRef }, targetProjectKey) });
+      } catch (error) {
+        const message = errorDisplayMessage(error, m) ?? unavailable;
+        if (
+          suite.sessionProtocol === 1 &&
+          /generation changed|no longer active|request expired/i.test(message)
+        ) {
+          const current = useComposerDraftStore
+            .getState()
+            .getComposerDraft(composerDraftTarget)?.linxSuiteLaunch;
+          if (current !== undefined) {
+            const {
+              memberThreadId: _memberThreadId,
+              memberGeneration: _memberGeneration,
+              ...withoutMemberIdentity
+            } = current;
+            void _memberThreadId;
+            void _memberGeneration;
+            useComposerDraftStore.getState().setLinxSuiteLaunch(composerDraftTarget, {
+              ...withoutMemberIdentity,
+              memberRequestId: randomUUID(),
+              stage: current.target.kind === "existing" ? "member" : "context",
+            });
+          }
+        }
+        setThreadError(threadIdForSend, message);
+      } finally {
+        sendInFlightRef.current = false;
+        if (isCurrentRouteThread()) resetLocalDispatch();
       }
-      void recordPromptSent(environmentId);
       return;
     }
 
@@ -1204,7 +1331,10 @@ export function useComposerSend(input: ComposerSendInput) {
         snapshotId: expert.expert.snapshotId,
         projectId: activeProject.id,
         title: deriveThreadTitleSeed({ text: messageTextForSend, attachments: [] }, m),
-        modelSelection: ctxSelectedModelSelection,
+        ...(expert.expert.schemaVersion === 2 &&
+        !draftStore.getComposerDraft(composerDraftTarget)?.modelSelectionExplicit
+          ? {}
+          : { modelSelection: ctxSelectedModelSelection }),
         runtimeMode,
         interactionMode: DEFAULT_INTERACTION_MODE,
         workspaceStrategy: baseBranchForWorktree

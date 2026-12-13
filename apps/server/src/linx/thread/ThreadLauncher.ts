@@ -1,13 +1,20 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 
-import type { LinxFailure, LinxLaunchThreadInput } from "@t3tools/contracts";
+import type { LinxFailure, LinxLaunchThreadInput, ModelSelection } from "@t3tools/contracts";
+
+import type { FrozenSkillAccess, IsolatedSkillEnvironment } from "../skill/SkillPackageService.ts";
+
+export type ResolvedLinxLaunchInput = LinxLaunchThreadInput & {
+  readonly modelSelection: ModelSelection;
+};
 
 export interface LinxThreadLaunchRequest {
   readonly commandId: string;
   readonly threadId: string;
   readonly messageId: string;
-  readonly input: LinxLaunchThreadInput;
+  readonly input: ResolvedLinxLaunchInput;
+  readonly skillAccess?: FrozenSkillAccess;
 }
 
 export interface LinxThreadLaunchOutcome {
@@ -19,6 +26,18 @@ export interface LinxThreadLaunchOutcome {
 export class ThreadLauncher extends Context.Service<
   ThreadLauncher,
   {
+    readonly assertProjectAccess?: (
+      input: LinxLaunchThreadInput,
+    ) => Effect.Effect<void, LinxFailure>;
+    readonly resolveExpertModel?: (
+      input: LinxLaunchThreadInput,
+      preferred: ModelSelection | null,
+    ) => Effect.Effect<ModelSelection, LinxFailure>;
+    /** Null until the adapter can enforce and verify the selected run's isolation. */
+    readonly isolatedSkillEnvironment: (
+      input: ResolvedLinxLaunchInput,
+      expertV2: boolean,
+    ) => Effect.Effect<IsolatedSkillEnvironment | null, LinxFailure>;
     readonly launch: (
       request: LinxThreadLaunchRequest,
     ) => Effect.Effect<LinxThreadLaunchOutcome, LinxFailure>;

@@ -61,6 +61,7 @@ function makeEnvironment(
 }
 
 const fixture = vi.hoisted(() => ({
+  studioV2: false,
   environments: [] as ReadonlyArray<StudioEnvironmentSummary>,
   primaryEnvironmentId: null as EnvironmentId | null,
   isReady: true,
@@ -149,6 +150,24 @@ vi.mock(import("../../state/linx"), async (original) => ({
     id: input.suiteId,
   })) as never,
 }));
+vi.mock(import("../../state/server"), async (original) => {
+  const [actual, { Atom }] = await Promise.all([original(), import("effect/reactivity")]);
+  const config = (linxStudioV2: boolean) =>
+    Atom.make({
+      environment: {
+        capabilities: { linxStudioV2, linxSuiteStudio: true, linxSuiteExecution: false },
+      },
+    });
+  const legacy = config(false);
+  const current = config(true);
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      configValueAtom: (() => (fixture.studioV2 ? current : legacy)) as never,
+    },
+  };
+});
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: ((query: QueryTag | null) => {
@@ -275,7 +294,7 @@ function resetFixtures() {
         connectionId: "mcp-1",
         name: "GitHub Tools",
         endpoint: "http://127.0.0.1:4100/mcp",
-        authKind: "none",
+        authKind: "bearer",
         currentRevision: 1,
         toolCount: 2,
         disabled: false,
@@ -498,6 +517,74 @@ describe("AI Studio domain", () => {
     await userEvent.click(screen.getByRole("combobox", { name: "Authentication" }));
     await userEvent.click(page.getByRole("option", { name: "Bearer token" }));
     await expect.element(screen.getByLabelText("Bearer token")).toHaveValue("");
+  });
+
+  it("tests a saved MCP connection with its current authentication", async () => {
+    using _state = setupShellState();
+    fixture.studioV2 = true;
+    using _restoreCapability = {
+      [Symbol.dispose]: () => {
+        fixture.studioV2 = false;
+      },
+    };
+    await page.viewport(1280, 800);
+    const endpoint = "http://127.0.0.1:4100/mcp";
+    fixture.command.mockResolvedValue({ _tag: "Success", value: { endpoint, tools: [] } });
+    const router = createStudioRouter("/studio/mcp");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    await expect
+      .element(screen.getByRole("combobox", { name: "Authentication" }))
+      .toHaveTextContent("Keep current token");
+    await expect.element(screen.getByLabelText("Bearer token")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Test", exact: true }));
+
+    expect(fixture.command).toHaveBeenCalledExactlyOnceWith({
+      environmentId: ENV_1,
+      input: { endpoint, authMode: "keep", connectionId: "mcp-1" },
+    });
+  });
+
+  it("leaves a saved MCP token in place on servers that require a new token for testing", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/mcp");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await expect
+      .element(screen.getByRole("combobox", { name: "Authentication" }))
+      .toHaveTextContent("Keep current token");
+    await screen.getByRole("button", { name: "Test", exact: true }).click();
+    await expect
+      .element(
+        screen.getByText("This server requires an entered bearer token to test the connection."),
+      )
+      .toBeVisible();
+    expect(fixture.command).not.toHaveBeenCalled();
+  });
+
+  it("resets approval when the Suite sandbox becomes read-only", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/suites");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    await userEvent.click(screen.getByRole("button", { name: "New suite", exact: true }).first());
+    await expect
+      .element(screen.getByRole("button", { name: "Team suites" }))
+      .not.toBeInTheDocument();
+    const sandbox = screen.getByRole("combobox", { name: "Sandbox" });
+    const approval = screen.getByRole("combobox", { name: "Approval" });
+    await userEvent.click(sandbox);
+    await userEvent.click(page.getByRole("option", { name: "Workspace write" }));
+    await userEvent.click(approval);
+    await userEvent.click(page.getByRole("option", { name: "On request" }));
+    await expect.element(approval).toHaveTextContent("On request");
+
+    await userEvent.click(sandbox);
+    await userEvent.click(page.getByRole("option", { name: "Read-only" }));
+    await expect.element(sandbox).toHaveTextContent("Read-only");
+    await expect.element(approval).toHaveTextContent("Never");
+    await expect.element(approval).toBeDisabled();
   });
 
   it("blocks silent fallback on an offline target environment until the user explicitly switches", async () => {

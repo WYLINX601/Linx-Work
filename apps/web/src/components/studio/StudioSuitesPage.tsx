@@ -7,6 +7,7 @@ import {
   type LinxSuiteMemberInput,
   type LinxSuiteSummary,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -14,6 +15,7 @@ import { PlusIcon, SearchIcon, UsersRoundIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { m } from "../../i18n/messages";
+import { resolveSuiteSessionCapabilities } from "../../lib/linxSuiteSession";
 import {
   archiveSuite,
   linxExpertDefinitions,
@@ -23,6 +25,7 @@ import {
   saveSuite,
 } from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
@@ -42,8 +45,50 @@ import {
   StudioSectionCard,
   StudioViewHeader,
 } from "./StudioShellChrome";
+import { StudioSuiteV2Page } from "./StudioSuiteV2Page";
 
 export function StudioSuitesPage({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const capabilities = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
+    .capabilities;
+  const suiteSession = resolveSuiteSessionCapabilities(capabilities);
+  const [edition, setEdition] = useState<"v2" | "legacy" | null>(null);
+  if (!suiteSession.manage || capabilities?.linxSuiteStudio !== true || !canManage) {
+    return <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />;
+  }
+
+  const showV2 = edition !== "legacy";
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex gap-1 border-b border-border px-5 py-2">
+        <Button
+          variant={showV2 ? "secondary" : "ghost"}
+          size="sm"
+          aria-pressed={showV2}
+          onClick={() => setEdition("v2")}
+        >
+          {gt("Team suites")}
+        </Button>
+        <Button
+          variant={showV2 ? "ghost" : "secondary"}
+          size="sm"
+          aria-pressed={!showV2}
+          onClick={() => setEdition("legacy")}
+        >
+          {gt("Legacy suites")}
+        </Button>
+      </div>
+      {showV2 ? (
+        <StudioSuiteV2Page key={environmentId} environmentId={environmentId} canWrite={canManage} />
+      ) : (
+        <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />
+      )}
+    </div>
+  );
+}
+
+function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
   const mf = useMessages();
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
@@ -615,7 +660,7 @@ function StudioSuiteEditor({
                         workspaceIsolation: "worktree",
                       }));
                     } else if (value === "read-only") {
-                      setPolicy((current) => ({ ...current, sandbox: value }));
+                      setPolicy((current) => ({ ...current, sandbox: value, approval: "never" }));
                     }
                   }}
                 >
@@ -659,11 +704,15 @@ function StudioSuiteEditor({
               <div className="space-y-1.5">
                 <span className="block text-xs text-muted-foreground">{approvalLabel}</span>
                 <Select
-                  disabled={readOnly}
+                  disabled={readOnly || !workspaceWrite}
                   value={policy.approval}
                   onValueChange={(value) => {
                     if (value === "never" || value === "on-request") {
-                      setPolicy((current) => ({ ...current, approval: value }));
+                      setPolicy((current) =>
+                        current.sandbox === "workspace-write"
+                          ? { ...current, approval: value }
+                          : current,
+                      );
                     }
                   }}
                 >

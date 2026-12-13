@@ -1,5 +1,6 @@
 import * as LinxServices from "../linx/LinxServices.ts";
 import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
+import { ExpertDefinitionService } from "../linx/expert/ExpertDefinitionService.ts";
 import { LinxLaunchService } from "../linx/thread/LinxLaunchService.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
@@ -2726,6 +2727,51 @@ it.effect("creates a strong provider-thread mapping for an imported native sessi
       launched.projection.providerThreads[0]?.id,
     );
   }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("rejects frozen Skill launches in the T3 adapter before durable effects", () => {
+  const harness = makeHarness();
+  const dependencies = ServerConfig.layerTest(process.cwd(), {
+    prefix: "linx-launch-skill-admission-",
+  }).pipe(
+    Layer.provideMerge(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+    Layer.merge(harness.layer),
+  );
+  const services = LinxServices.layer.pipe(
+    Layer.provide(Layer.mock(ProviderInstanceRegistry)({})),
+    Layer.provideMerge(dependencies),
+  );
+  return Effect.gen(function* () {
+    const definitions = yield* ExpertDefinitionService;
+    const launches = yield* LinxLaunchService;
+    const bindings = yield* ThreadBindingRepository;
+    const draft = { skillRoots: [] };
+    const preview = yield* definitions.previewSkills(draft);
+    const published = yield* definitions.publishSkills({
+      ...draft,
+      title: "Frozen Expert",
+      persona: "Use only approved skills.",
+      references: [],
+      mcpGrants: [],
+      approvedAssemblyHash: preview.assembly.assemblyHash,
+    });
+    const error = yield* Effect.flip(
+      launches.launch({
+        clientRequestId: "frozen-skill-admission",
+        snapshotId: published.snapshotId,
+        projectId,
+        title: "Frozen Expert",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "root" },
+        initialMessage: { text: "Start." },
+      }),
+    );
+    assert.equal(error.code, "incompatible");
+    assert.isUndefined(error.threadId);
+    assert.isNull(yield* bindings.getOutbox("frozen-skill-admission"));
+  }).pipe(Effect.provide(services));
 });
 
 it.effect(

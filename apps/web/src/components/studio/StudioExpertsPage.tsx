@@ -1,17 +1,27 @@
 import {
   AuthProvidersManageScope,
+  LinxExpertSkillFailure,
   type EnvironmentId,
+  type LinxExpertConfiguration,
+  type LinxExpertSkillPreview,
+  type LinxPublishExpertV2Input,
   type LinxIdentityIcon,
   type LinxMcpConnectionSummary,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { Link } from "@tanstack/react-router";
+import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { BotIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
+import { StudioExpertModel } from "./StudioExpertModel";
 import { m } from "../../i18n/messages";
+import { randomUUID } from "../../lib/utils";
 import {
   archiveExpert,
   linxExpertDefinition,
@@ -22,7 +32,14 @@ import {
   refreshLinxIdentityCaches,
   saveExpert,
 } from "../../state/linx";
+import {
+  archiveExpertV2,
+  expertV2Definition,
+  previewExpertClosure,
+  publishExpertV2,
+} from "../../state/linxExpertV2";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Badge } from "../ui/badge";
@@ -30,11 +47,13 @@ import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty";
 import { Input } from "../ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Spinner } from "../ui/spinner";
 import { Textarea } from "../ui/textarea";
 import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
 import { LinxIdentityIconButton } from "../linx/LinxIdentityIconButton";
 import { LinxIdentityIconDialog } from "../linx/LinxIdentityIconDialog";
+import { ExpertClosurePreviewModal } from "./ExpertClosurePreviewModal";
 import {
   StudioIndexItem,
   StudioMasterDetailLayout,
@@ -58,7 +77,12 @@ interface GrantChoice {
 interface ExpertEditorForm {
   readonly title: string;
   readonly persona: string;
+  readonly description: string;
+  readonly instructions: string;
+  readonly roleType: LinxExpertConfiguration["roleType"];
+  readonly preferredModel: LinxExpertConfiguration["preferredModel"];
   readonly skills: ReadonlyArray<SkillChoice>;
+  readonly nativeTools: LinxExpertConfiguration["nativeTools"];
   readonly grants: ReadonlyArray<GrantChoice>;
   readonly icon: LinxIdentityIcon | null;
 }
@@ -66,10 +90,31 @@ interface ExpertEditorForm {
 const EMPTY_FORM: ExpertEditorForm = {
   title: "",
   persona: "",
+  description: "",
+  instructions: "",
+  roleType: "specialist",
+  preferredModel: null,
   skills: [],
+  nativeTools: [],
   grants: [],
   icon: null,
 };
+
+interface ExpertPublication {
+  readonly selectionKey: string;
+  readonly input: Omit<LinxPublishExpertV2Input, "approvedAssemblyHash">;
+  readonly preview: LinxExpertSkillPreview | null;
+  readonly error: string | null;
+  readonly resolution: LinxExpertSkillFailure["resolution"];
+}
+
+const isExpertSkillFailure = Schema.is(LinxExpertSkillFailure);
+
+function getExpertSkillFailure(result: AtomCommandResult<unknown, unknown>) {
+  if (result._tag !== "Failure") return undefined;
+  const failure = Option.getOrUndefined(Cause.findErrorOption(result.cause));
+  return isExpertSkillFailure(failure) ? failure : undefined;
+}
 
 export function StudioExpertsPage({
   environmentId,
@@ -81,6 +126,9 @@ export function StudioExpertsPage({
   const gt = useGT();
   const mf = useMessages();
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const v2Enabled =
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
+      .linxStudioV2 === true;
   const definitions = useEnvironmentQuery(linxExpertDefinitions({ environmentId, input: {} }));
   const skills = useEnvironmentQuery(linxSkillPackages({ environmentId, input: {} }));
   const connections = useEnvironmentQuery(linxMcpConnections({ environmentId, input: {} }));
@@ -96,9 +144,15 @@ export function StudioExpertsPage({
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [iconDialogOpen, setIconDialogOpen] = useState(false);
+  const [upgradeKey, setUpgradeKey] = useState<string | null>(null);
+  const [publication, setPublication] = useState<ExpertPublication | null>(null);
+  const previewTrigger = useRef<HTMLButtonElement>(null);
 
   const runSave = useAtomCommand(saveExpert, { reportFailure: false });
   const runArchive = useAtomCommand(archiveExpert, { reportFailure: false });
+  const runArchiveV2 = useAtomCommand(archiveExpertV2, { reportFailure: false });
+  const runPreview = useAtomCommand(previewExpertClosure, { reportFailure: false });
+  const runPublish = useAtomCommand(publishExpertV2, { reportFailure: false });
 
   const errorText = (result: AtomCommandResult<unknown, unknown> | null): string | null => {
     if (result?._tag !== "Failure") return null;
@@ -126,39 +180,73 @@ export function StudioExpertsPage({
       : null,
   );
 
+  const v2Detail = useEnvironmentQuery(
+    v2Enabled && effectiveSelectedId !== null
+      ? expertV2Definition({ environmentId, input: { expertId: effectiveSelectedId } })
+      : null,
+  );
   const loaded = creating ? null : detail.data;
+  const loadedV2 = v2Detail.data;
   const archived = loaded?.archived ?? false;
   const selectionKey = creating
     ? "new"
     : loaded === null || loaded === undefined
       ? "empty"
       : `${loaded.expertId}:${loaded.currentRevision}`;
+  const wantsUpgrade = upgradeKey === selectionKey;
+  const v2Mode = v2Enabled && (creating || loadedV2 !== null || wantsUpgrade);
+  const revisionReady =
+    creating ||
+    (loaded !== null &&
+      (!v2Enabled ||
+        (v2Detail.isSuccess &&
+          (loadedV2 === null || loadedV2.currentRevision === loaded.currentRevision))));
+  const canEdit = canManage && !archived && pending === null && revisionReady;
+  const canUpgrade = v2Enabled && loaded !== null && loadedV2 === null && v2Detail.isSuccess;
+  const upgradeBlocked = canUpgrade && loaded.references.length > 0;
+  const selectedPublication = publication?.selectionKey === selectionKey ? publication : null;
+  const editorKey = loadedV2 === null ? selectionKey : `${selectionKey}:v2`;
+
   const form: ExpertEditorForm =
-    edit?.key === selectionKey
+    edit?.key === editorKey
       ? edit.form
       : creating || loaded === null || loaded === undefined
         ? EMPTY_FORM
         : {
-            title: loaded.title,
-            persona: loaded.persona,
-            skills: loaded.skillSelection,
-            grants: loaded.mcpGrants,
-            icon: loaded.icon ?? null,
+            title: loadedV2?.configuration.title ?? loaded.title,
+            persona: loadedV2?.configuration.persona ?? loaded.persona,
+            description: loadedV2?.configuration.description ?? "",
+            instructions: loadedV2?.configuration.instructions ?? "",
+            roleType: loadedV2?.configuration.roleType ?? "specialist",
+            preferredModel: loadedV2?.configuration.preferredModel ?? null,
+            skills:
+              loadedV2?.configuration.skillRoots ??
+              (v2Mode ? (loaded.skillRoots ?? loaded.skillSelection) : loaded.skillSelection),
+            nativeTools:
+              loadedV2?.configuration.nativeTools.filter((tool) => tool !== "skill-script") ?? [],
+            grants: loadedV2?.configuration.mcpGrants ?? loaded.mcpGrants,
+            icon: loadedV2?.icon ?? loaded.icon ?? null,
           };
 
   const updateForm = (update: (current: ExpertEditorForm) => ExpertEditorForm) => {
-    setEdit({ key: selectionKey, form: update(form) });
+    setEdit({ key: editorKey, form: update(form) });
   };
 
   const startNew = () => {
+    if (pending !== null) return;
     setCreating(true);
+    setUpgradeKey(null);
+    setPublication(null);
     setSelectedId(null);
     setEdit(null);
     setError(null);
   };
 
   const selectExpert = (expertId: string) => {
+    if (pending !== null) return;
     setCreating(false);
+    setUpgradeKey(null);
+    setPublication(null);
     setSelectedId(expertId);
     setEdit(null);
     setError(null);
@@ -189,7 +277,7 @@ export function StudioExpertsPage({
   };
 
   const save = async () => {
-    if (!canManage || pending !== null) return;
+    if (!canEdit) return;
     if (form.title.trim().length === 0) {
       setError(mf(m("Give the expert a title.")));
       return;
@@ -198,6 +286,70 @@ export function StudioExpertsPage({
       setError(mf(m("Select at least one MCP tool for every granted connection.")));
       return;
     }
+    if (v2Mode) {
+      if (upgradeBlocked) {
+        setError(gt("Migrate this expert’s legacy references before upgrading."));
+        return;
+      }
+      if (form.persona.trim() === "") {
+        setError(gt("Enter a persona for the expert."));
+        return;
+      }
+      const configuration: LinxExpertConfiguration = {
+        ...(loadedV2?.configuration ?? {
+          roleSource: null,
+          references: [],
+        }),
+        nativeTools: form.nativeTools,
+        title: form.title.trim(),
+        persona: form.persona,
+        description: form.description,
+        instructions: form.instructions,
+        roleType: form.roleType,
+        preferredModel: form.preferredModel,
+        skillRoots: form.skills,
+        mcpGrants: form.grants,
+      };
+      const input = {
+        ...(loaded === null
+          ? {}
+          : { expertId: loaded.expertId, expectedRevision: loaded.currentRevision }),
+        configuration,
+        icon: form.icon,
+        clientRequestId: randomUUID(),
+      };
+      const review: ExpertPublication = {
+        selectionKey,
+        input,
+        preview: null,
+        error: null,
+        resolution: undefined,
+      };
+      setError(null);
+      setPublication(review);
+      setPending("preview");
+      const result = await runPreview({
+        environmentId,
+        input: {
+          ...(input.expertId === undefined ? {} : { expertId: input.expertId }),
+          skillRoots: configuration.skillRoots,
+        },
+      });
+      setPending(null);
+      const failure = getExpertSkillFailure(result);
+      const preview = result._tag === "Success" ? result.value : null;
+      setPublication({
+        ...review,
+        preview,
+        error:
+          preview !== null && preview.baseRevision !== (input.expectedRevision ?? null)
+            ? gt("The expert changed. Close the preview and reload the current revision.")
+            : errorText(result),
+        resolution: failure?.resolution,
+      });
+      return;
+    }
+
     setPending("save");
     setError(null);
     const content = {
@@ -235,11 +387,65 @@ export function StudioExpertsPage({
     detail.refresh();
   };
 
+  const confirmPublication = async () => {
+    const review = selectedPublication;
+    if (
+      !v2Mode ||
+      !canEdit ||
+      review === null ||
+      review.preview === null ||
+      review.preview.baseRevision !== (review.input.expectedRevision ?? null)
+    )
+      return;
+    setPending("publish");
+    const result = await runPublish({
+      environmentId,
+      input: { ...review.input, approvedAssemblyHash: review.preview.assembly.assemblyHash },
+    });
+    setPending(null);
+    if (result._tag === "Success") {
+      setPublication(null);
+      setCreating(false);
+      setEdit(null);
+      setSelectedId(result.value.expertId);
+      setUpgradeKey(null);
+      refreshLinxIdentityCaches();
+      definitions.refresh();
+      detail.refresh();
+      v2Detail.refresh();
+      return;
+    }
+    const failure = getExpertSkillFailure(result);
+    const stalePreview = failure?.preview;
+    const revisionChanged =
+      stalePreview !== undefined
+        ? stalePreview.baseRevision !== (review.input.expectedRevision ?? null)
+        : failure?.code === "revision_conflict";
+    setPublication({
+      ...review,
+      ...(stalePreview === undefined
+        ? {}
+        : { input: { ...review.input, clientRequestId: randomUUID() }, preview: stalePreview }),
+      error: revisionChanged
+        ? gt("The expert changed. Close the preview and reload the current revision.")
+        : stalePreview === undefined
+          ? errorText(result)
+          : gt("The skill assembly changed. Review the updated closure before publishing."),
+      resolution: failure?.resolution,
+      ...(failure?.resolution === undefined && !revisionChanged ? {} : { preview: null }),
+    });
+    if (revisionChanged) {
+      detail.refresh();
+      v2Detail.refresh();
+    }
+  };
+
   const archive = async () => {
-    if (!canManage || loaded === null || loaded === undefined || pending !== null) return;
+    if (!canEdit || loaded === null) return;
     setPending("archive");
     setError(null);
-    const result = await runArchive({
+    const archiveDefinition = loadedV2 === null ? runArchive : runArchiveV2;
+    const result = await archiveDefinition({
       environmentId,
       input: { expertId: loaded.expertId, expectedRevision: loaded.currentRevision },
     });
@@ -252,8 +458,10 @@ export function StudioExpertsPage({
     refreshLinxIdentityCaches();
     definitions.refresh();
     detail.refresh();
+    v2Detail.refresh();
   };
 
+  const skillNames = new Map(packages.map(({ packageId, name }) => [packageId, name]));
   const studioSearch = environmentSearch ? { environment: environmentSearch } : {};
   const showEditor = creating || effectiveSelectedId !== null;
 
@@ -399,7 +607,7 @@ export function StudioExpertsPage({
                 {gt("New expert")}
               </Button>
             </Empty>
-          ) : !creating && detail.isPending && loaded === undefined ? (
+          ) : !creating && !revisionReady && (detail.isPending || v2Detail.isPending) ? (
             <div className="flex flex-1 items-center justify-center">
               <Spinner />
             </div>
@@ -408,6 +616,31 @@ export function StudioExpertsPage({
               <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-6 py-5">
                 <div className="mx-auto w-full max-w-3xl space-y-5">
                   {!canManage ? <StudioPermissionNotice /> : null}
+                  {!creating && !revisionReady ? (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
+                    >
+                      {detail.error ??
+                        v2Detail.error ??
+                        gt("The current expert revision is unavailable.")}
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          detail.refresh();
+                          v2Detail.refresh();
+                        }}
+                      >
+                        {gt("Reload")}
+                      </Button>
+                    </div>
+                  ) : null}
+                  {upgradeBlocked ? (
+                    <p role="status" className="text-sm text-muted-foreground">
+                      {gt("Migrate this expert’s legacy references before upgrading.")}
+                    </p>
+                  ) : null}
                   <StudioSectionCard
                     title={creating ? gt("New expert") : (loaded?.title ?? gt("Expert editor"))}
                     description={
@@ -432,7 +665,7 @@ export function StudioExpertsPage({
                         name={form.title}
                         entityId={loaded?.expertId}
                         kind="expert"
-                        disabled={!canManage || archived || pending !== null}
+                        disabled={!canEdit}
                         onClick={() => setIconDialogOpen(true)}
                       />
                       <label className="block min-w-0 flex-1 space-y-1.5">
@@ -441,7 +674,7 @@ export function StudioExpertsPage({
                         </span>
                         <Input
                           value={form.title}
-                          disabled={!canManage || archived || pending !== null}
+                          disabled={!canEdit}
                           onChange={(event) =>
                             updateForm((current) => ({ ...current, title: event.target.value }))
                           }
@@ -455,12 +688,80 @@ export function StudioExpertsPage({
                       <Textarea
                         rows={8}
                         value={form.persona}
-                        disabled={!canManage || archived || pending !== null}
+                        disabled={!canEdit}
                         onChange={(event) =>
                           updateForm((current) => ({ ...current, persona: event.target.value }))
                         }
                       />
                     </label>
+                    {v2Mode ? (
+                      <>
+                        <label className="block space-y-1.5">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            {gt("Description")}
+                          </span>
+                          <Input
+                            value={form.description}
+                            disabled={!canEdit}
+                            onChange={(event) =>
+                              updateForm((current) => ({
+                                ...current,
+                                description: event.target.value,
+                              }))
+                            }
+                          />
+                        </label>
+                        <div className="space-y-1.5">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            {gt("Role")}
+                          </span>
+                          <Select
+                            value={form.roleType}
+                            disabled={!canEdit}
+                            onValueChange={(roleType) => {
+                              if (roleType === "specialist" || roleType === "coordinator")
+                                updateForm((current) => ({ ...current, roleType }));
+                            }}
+                          >
+                            <SelectTrigger aria-label={gt("Expert role")}>
+                              <SelectValue>
+                                {form.roleType === "specialist"
+                                  ? gt("Specialist")
+                                  : gt("Coordinator")}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="specialist">{gt("Specialist")}</SelectItem>
+                              <SelectItem value="coordinator">{gt("Coordinator")}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <StudioExpertModel
+                          environmentId={environmentId}
+                          value={form.preferredModel}
+                          disabled={!canEdit}
+                          onChange={(preferredModel) =>
+                            updateForm((current) => ({ ...current, preferredModel }))
+                          }
+                        />
+                        <label className="block space-y-1.5">
+                          <span className="text-xs font-medium text-muted-foreground">
+                            {gt("Instructions")}
+                          </span>
+                          <Textarea
+                            rows={5}
+                            value={form.instructions}
+                            disabled={!canEdit}
+                            onChange={(event) =>
+                              updateForm((current) => ({
+                                ...current,
+                                instructions: event.target.value,
+                              }))
+                            }
+                          />
+                        </label>
+                      </>
+                    ) : null}
                   </StudioSectionCard>
 
                   <StudioSectionCard
@@ -497,7 +798,7 @@ export function StudioExpertsPage({
                                 aria-label={installed.name}
                                 checked={selected !== undefined}
                                 disabled={
-                                  !canManage || archived || pending !== null || installed.archived
+                                  !canEdit || (installed.archived && selected === undefined)
                                 }
                                 onCheckedChange={(checked) =>
                                   toggleSkill(installed.packageId, checked === true)
@@ -561,7 +862,7 @@ export function StudioExpertsPage({
                             grant={form.grants.find(
                               (grant) => grant.connectionId === connection.connectionId,
                             )}
-                            disabled={!canManage || archived || pending !== null}
+                            disabled={!canEdit}
                             onChange={(next) =>
                               updateForm((current) => ({
                                 ...current,
@@ -618,18 +919,40 @@ export function StudioExpertsPage({
                         onClick={() => {
                           setCreating(false);
                           setEdit(null);
+                          setUpgradeKey(null);
                           setError(null);
                         }}
                       >
                         {gt("Cancel")}
                       </Button>
                     ) : null}
+                    {canUpgrade && !upgradeBlocked && !wantsUpgrade ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!canEdit}
+                        onClick={() => {
+                          setUpgradeKey(selectionKey);
+                          const storedRoots = loaded.skillRoots;
+                          if (storedRoots !== undefined && form.skills === loaded.skillSelection) {
+                            updateForm((current) => ({ ...current, skills: storedRoots }));
+                          }
+                        }}
+                      >
+                        {gt("Upgrade to v2")}
+                      </Button>
+                    ) : null}
                     <Button
+                      ref={previewTrigger}
                       size="sm"
-                      disabled={!canManage || archived || pending !== null}
+                      disabled={!canEdit}
                       onClick={() => void save()}
                     >
-                      {creating ? gt("Create expert") : gt("Save revision")}
+                      {v2Mode
+                        ? gt("Preview and publish")
+                        : creating
+                          ? gt("Create expert")
+                          : gt("Save revision")}
                     </Button>
                   </div>
                 </div>
@@ -638,6 +961,25 @@ export function StudioExpertsPage({
           )
         }
       />
+      {selectedPublication !== null && v2Enabled ? (
+        <ExpertClosurePreviewModal
+          preview={selectedPublication.preview}
+          requestId={selectedPublication.input.clientRequestId}
+          nameFor={(packageId) => skillNames.get(packageId) ?? packageId}
+          busy={pending !== null}
+          canPublish={
+            canEdit &&
+            selectedPublication.preview !== null &&
+            selectedPublication.preview.baseRevision ===
+              (selectedPublication.input.expectedRevision ?? null)
+          }
+          error={selectedPublication.error}
+          resolution={selectedPublication.resolution}
+          triggerRef={previewTrigger}
+          onClose={() => setPublication(null)}
+          onConfirm={() => void confirmPublication()}
+        />
+      ) : null}
       <LinxIdentityIconDialog
         environmentId={environmentId}
         kind="expert"

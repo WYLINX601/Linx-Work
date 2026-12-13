@@ -8,6 +8,11 @@ export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+export const T3_PI_STANDALONE_EXPERT_ENV = "T3_PI_STANDALONE_EXPERT";
+export const T3_PI_INPUT_EVIDENCE_ENV = "T3_PI_INPUT_EVIDENCE";
+export const T3_PI_REPLAY_DIGEST_ENV = "T3_PI_REPLAY_INPUT_SHA256";
+export const T3_PI_INPUT_SEAL_STATUS = "t3:provider-single-input-seal";
+export const T3_PI_INPUT_EVIDENCE_STATUS = "t3:provider-input-evidence";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
@@ -24,6 +29,11 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const STANDALONE_EXPERT_ENV = ${JSON.stringify(T3_PI_STANDALONE_EXPERT_ENV)};
+const INPUT_EVIDENCE_ENV = ${JSON.stringify(T3_PI_INPUT_EVIDENCE_ENV)};
+const REPLAY_DIGEST_ENV = ${JSON.stringify(T3_PI_REPLAY_DIGEST_ENV)};
+const INPUT_SEAL_STATUS = ${JSON.stringify(T3_PI_INPUT_SEAL_STATUS)};
+const INPUT_EVIDENCE_STATUS = ${JSON.stringify(T3_PI_INPUT_EVIDENCE_STATUS)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
@@ -253,6 +263,22 @@ function createMcpClient(endpoint: string, token: string) {
 }
 
 export default async function t3McpExtension(pi: ExtensionAPI) {
+  const standaloneExpert = env(STANDALONE_EXPERT_ENV) === "1";
+  const recordInputEvidence = standaloneExpert && env(INPUT_EVIDENCE_ENV) === "1";
+  const replayDigest = standaloneExpert ? env(REPLAY_DIGEST_ENV) : undefined;
+  let replayRequestSent = false;
+  let inputCount = 0;
+  let seal: Record<string, unknown> | undefined;
+  if (recordInputEvidence) {
+    pi.on("agent_start", () => { inputCount = 0; seal = undefined; });
+    pi.on("agent_end", (_event, ctx) => {
+      if (inputCount === 1 && seal !== undefined)
+        ctx.ui.setStatus(INPUT_SEAL_STATUS, JSON.stringify(seal));
+      seal = undefined;
+    });
+  }
+  // Idle cache warming would resend retained context without a T3 Run or a fresh authorization check.
+  if (standaloneExpert) pi.on("cache_warming_decision", () => ({ action: "stop" }));
   // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
   // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
   // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
@@ -311,7 +337,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
 
   pi.on("before_provider_request", (event, ctx) => {
     const payload = event.payload;
-    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return;
+    if (recordInputEvidence) inputCount++;
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      if (replayDigest !== undefined) process.exit(75);
+      return;
+    }
     const replacement = { ...payload } as Record<string, unknown>;
     let changed = false;
     // Workaround for an upstream Pi context-budgeting bug: pi-ai reuses the
@@ -336,6 +366,48 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     ) {
       replacement.service_tier = serviceTier;
       changed = true;
+    }
+    const digest = (value: unknown) => NodeCrypto.createHash("sha256")
+      .update("linx-pi-provider-input/1\\0").update(JSON.stringify(value)).digest("hex");
+    if (replayDigest !== undefined) {
+      // Pi catches hook exceptions and sends the original request. Close this private
+      // replay process before transport on any mismatch, retry, or second invocation.
+      let verified = false;
+      try {
+        verified = !replayRequestSent && digest(changed ? replacement : payload) === replayDigest;
+      } finally {
+        if (!verified) process.exit(75);
+      }
+      replayRequestSent = true;
+    }
+    if (recordInputEvidence) {
+      const branch = ctx.sessionManager.getBranch();
+      if (branch.length <= 4096) {
+        const evidence = {
+          nativeSessionId: ctx.sessionManager.getSessionId(),
+          cutoffEntryId: ctx.sessionManager.getLeafId(),
+          ancestorEntryIds: branch.map(({ id }) => id),
+          inputSha256: digest(changed ? replacement : payload),
+        };
+        const messages = replacement.messages;
+        const user = Array.isArray(messages) && messages.length === 2 &&
+          messages[0]?.role === "system" && typeof messages[0]?.content === "string" &&
+          messages[1]?.role === "user" ? messages[1].content : undefined;
+        const text = typeof user === "string" ? user :
+          Array.isArray(user) && user.length === 1 && user[0]?.type === "text" ? user[0].text : undefined;
+        const leaf = branch.at(-1);
+        const plainText = (content: unknown) => typeof content === "string" ? content :
+          Array.isArray(content) && content.length === 1 && content[0].type === "text" ? content[0].text : undefined;
+        if (inputCount === 1 && typeof text === "string" && !/^[!/]/.test(text.trimStart()) &&
+          leaf?.type === "message" && leaf.message.role === "user" &&
+          plainText(leaf.message.content) === text && leaf.id === evidence.cutoffEntryId &&
+          branch.every(entry => entry.type !== "message" || entry === leaf || entry.message.role === "system")) {
+          const branchHash = NodeCrypto.createHash("sha256");
+          for (const entry of branch) branchHash.update(JSON.stringify(entry)).update("\\n");
+          seal = { ...evidence, singleBranchSha256: branchHash.digest("hex"), singleUserTextSha256: NodeCrypto.createHash("sha256").update(text).digest("hex") };
+        }
+        ctx.ui.setStatus(INPUT_EVIDENCE_STATUS, JSON.stringify(evidence));
+      }
     }
     if (changed) return replacement;
   });
@@ -363,6 +435,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   };
 
   pi.on("tool_call", async (event, ctx) => {
+    if (replayDigest !== undefined) return { block: true, reason: "Historical replay cannot execute tools." };
     const mode = runtimeMode();
     if (mode === "full-access") return;
     if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
@@ -384,6 +457,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   const endpoint = env(URL_ENV);
   const token = env(TOKEN_ENV);
   if (endpoint === undefined || token === undefined) {
+    if (standaloneExpert) throw new Error("Missing standalone Expert MCP credentials.");
     pi.on("session_start", async (_event, ctx) => {
       ctx.ui.notify(
         "t3-code MCP unavailable: T3_MCP_URL or T3_MCP_BEARER_TOKEN is missing.",
@@ -485,7 +559,19 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // CLI extensions load before builtins, and Pi keeps the first registration
   // of a tool name. Register now so the bridge owns the T3 namespace even when
   // mcp.json configures it; retry a failed connection at session_start.
-  await ensureStarted().catch(() => undefined);
+  await ensureStarted().catch(() => {
+    if (standaloneExpert) {
+      // Pi reports a failed extension and can continue without it.
+      console.error("The authenticated standalone Expert toolkit is unavailable.");
+      process.exit(1);
+    }
+  });
+  if (standaloneExpert && !["linx_expert_context", "linx_skill_read"].every(
+    (name) => catalog.some((tool) => tool.name === name),
+  )) {
+    console.error("The authenticated standalone Expert toolkit is incomplete.");
+    process.exit(1);
+  }
 
   const reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
     if (!supportsExposure) return;
@@ -552,6 +638,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", (event, ctx) => {
     reconcileDiscovery(ctx);
+    if (standaloneExpert) return;
     const instructions = ORCHESTRATION_INSTRUCTIONS + "\\n\\n" + PULL_REQUEST_LINKING_INSTRUCTIONS;
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {

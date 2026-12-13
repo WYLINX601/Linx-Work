@@ -112,11 +112,19 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
+  settings: Partial<ServerConfig["settings"]> = {},
+  linxSuiteExecution?: boolean,
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
       ...descriptor,
-      capabilities: { ...descriptor.capabilities, issues: supportsIssues },
+      capabilities: {
+        ...descriptor.capabilities,
+        issues: supportsIssues,
+        ...(linxSuiteExecution === undefined
+          ? {}
+          : { linxSuiteExecution, linxSuiteDraftReview: linxSuiteExecution }),
+      },
     },
     auth,
     cwd: "/workspace/render",
@@ -131,7 +139,7 @@ const makeServerConfig = (
       otlpTracesEnabled: false,
       otlpMetricsEnabled: false,
     },
-    settings: {},
+    settings,
     threadSnapshotPagination: true,
     threadResumeCompletionMarker: true,
     shellResumeCompletionMarker: true,
@@ -629,6 +637,8 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    readonly settings?: Partial<ServerConfig["settings"]>;
+    readonly linxSuiteExecution?: boolean;
   },
 ): Disposable {
   threads = fixtures;
@@ -636,11 +646,15 @@ export function installFakeEnvironment(
     ...makeServerConfig(
       options?.providers ?? [CODEX_PROVIDER],
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      options?.settings,
+      options?.linxSuiteExecution,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   // The environment lease can outlive the previous render's fixture.
-  if (options?.keybindings !== undefined) publishFakeConfig();
+  if (options?.keybindings !== undefined || options?.linxSuiteExecution !== undefined) {
+    publishFakeConfig();
+  }
   dispatched = [];
   acceptCommands = options?.acceptCommands === true;
   projects = [
@@ -674,7 +688,9 @@ export function installFakeEnvironment(
       globalThis.fetch = realFetch;
       threads = [];
       baseServerConfig = makeServerConfig([CODEX_PROVIDER]);
-      if (options?.keybindings !== undefined) publishFakeConfig();
+      if (options?.keybindings !== undefined || options?.linxSuiteExecution !== undefined) {
+        publishFakeConfig();
+      }
       dispatched = [];
       acceptCommands = false;
       projects = [project];

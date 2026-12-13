@@ -1,3 +1,4 @@
+import { claudeExpertAuth } from "../ClaudeExpertRuntime.ts";
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
@@ -420,6 +421,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     return {
       instanceId,
       driverKind: DRIVER_KIND,
+      expertAuthAvailable: Effect.succeed(
+        !config.launchArgs.trim() && !!claudeExpertAuth(processEnv),
+      ),
       continuationIdentity: {
         ...fallbackContinuationIdentity,
         continuationKey: continuationGroupKey,

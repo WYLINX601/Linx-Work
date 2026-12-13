@@ -163,6 +163,14 @@ export interface CreateWorktreeProgress {
   }) => Effect.Effect<void, never>;
 }
 
+/** Host-owned checkout. Disable executable repository configuration for its Git commands. */
+export const IsolatedWorktreeCheckout = Context.Reference<boolean>(
+  "t3/vcs/IsolatedWorktreeCheckout",
+  {
+    defaultValue: () => false,
+  },
+);
+
 export interface CreateWorktreeOptions {
   readonly progress?: CreateWorktreeProgress;
   /** Null or omitted defers to the checkout's t3.json. */
@@ -170,6 +178,8 @@ export interface CreateWorktreeOptions {
   readonly worktreesDirectory?: string;
   /** Clone the checkout from the macOS worktree checkout cache. */
   readonly fastCheckout?: boolean;
+  /** Private server-side reservation for a Suite checkout awaiting thread registration. */
+  readonly recoveryFile?: string;
 }
 
 export interface GitCommitProgress {

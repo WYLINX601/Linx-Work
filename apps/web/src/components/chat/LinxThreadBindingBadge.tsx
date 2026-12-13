@@ -1,10 +1,18 @@
+import { useAtomValue } from "@effect/atom-react";
+import { serverEnvironment } from "../../state/server";
+import { resolveSuiteSessionCapabilities } from "../../lib/linxSuiteSession";
+import { SuiteDraftReview } from "./SuiteDraftReview";
 import { AuthOrchestrationReadScope, type ScopedThreadRef } from "@t3tools/contracts";
 import { useGT } from "gt-react";
 
 import { cn } from "../../lib/utils";
 import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
 import { readIdentityTitle } from "../linx/linxIdentityName";
-import { linxThreadBinding } from "../../state/linx";
+import {
+  linxThreadBinding,
+  linxSuiteContextState,
+  suiteContextCloseReceipt,
+} from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 import { Badge } from "../ui/badge";
@@ -25,13 +33,26 @@ export function LinxThreadBindingBadge({
   readonly compact?: boolean;
 }) {
   const gt = useGT();
+  const reviewEnabled = resolveSuiteSessionCapabilities(
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities,
+  ).review;
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const query = useEnvironmentQuery(
     canRead ? linxThreadBinding({ environmentId, input: { threadId } }) : null,
   );
-  if (!canRead) return null;
   const binding = query.data;
   const suite = binding?.suite;
+  const contextId =
+    reviewEnabled && !memberDetail && suite?.entryKind !== "isolated-replay"
+      ? suite?.suiteContextId
+      : undefined;
+  const state = useEnvironmentQuery(
+    contextId
+      ? linxSuiteContextState({ environmentId, input: { suiteContextId: contextId } })
+      : null,
+  );
+  const closed = useAtomValue(suiteContextCloseReceipt(environmentId, contextId ?? ""));
+  if (!canRead) return null;
   const isSuiteLead = suite !== undefined && suite.role === "lead";
   const expertName =
     readIdentityTitle(binding?.expertTitle, binding?.expertId ?? "") ?? gt("Untitled Expert");
@@ -68,12 +89,22 @@ export function LinxThreadBindingBadge({
       aria-live="polite"
       data-linx-binding-slot
     >
-      {pill ??
+      {contextId && state.isSuccess && state.data?.status === "open" && closed === null ? (
+        <SuiteDraftReview
+          key={threadId}
+          environmentId={environmentId}
+          threadId={threadId}
+          suiteContextId={contextId}
+          trigger={pill}
+        />
+      ) : (
+        (pill ??
         (query.isPending ? (
           <span className="sr-only">{gt("Loading Expert binding…")}</span>
         ) : query.error ? (
           <span className="sr-only">{gt("Expert binding could not be read.")}</span>
-        ) : null)}
+        ) : null))
+      )}
     </span>
   );
 }

@@ -24,6 +24,7 @@ import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { standaloneExpertThreadId } from "../linx/thread/StandaloneExpertPolicy.ts";
 
 const projectId = ProjectId.make("project:runtime-policy");
 const providerInstanceId = ProviderInstanceId.make("codex");
@@ -166,6 +167,21 @@ const layerTaskFolderPolicy = layerWithPolicy(
 ).pipe(Layer.provideMerge(layerTaskFolderStore));
 
 it.layer(layerTest)("RuntimePolicyV2", (it) => {
+  it.effect("refuses a persisted standalone Expert when its policy services are unavailable", () =>
+    Effect.gen(function* () {
+      const policy = yield* RuntimePolicy.RuntimePolicyV2;
+      const thread = makeThread({ now: yield* DateTime.now, worktreePath: null });
+      const id = standaloneExpertThreadId("launch-with-missing-policy");
+      const error = yield* Effect.flip(
+        policy.resolve({
+          thread: { ...thread, id, lineage: { ...thread.lineage, rootThreadId: id } },
+          modelSelection,
+        }),
+      );
+      assert.equal(error._tag, "StandaloneExpertRefused");
+    }),
+  );
+
   it.effect("asks for Antigravity command approval when a stored Auto thread falls back", () =>
     Effect.gen(function* () {
       const policy = yield* RuntimePolicy.RuntimePolicyV2;

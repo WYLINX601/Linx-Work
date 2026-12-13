@@ -14,6 +14,7 @@ export interface LinxThreadBinding {
   readonly runId: string | null;
   readonly parentThreadId: string | null;
   readonly suiteSnapshotId: string | null;
+  readonly suiteContextId?: string;
   readonly memberKey: string | null;
   readonly createdAt: string;
 }
@@ -28,6 +29,7 @@ export interface LinxOutboxRecord {
   readonly state: "pending" | "sent" | "failed";
   readonly attempts: number;
   readonly lastError: string | null;
+  readonly launchModelJson: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -41,8 +43,10 @@ export interface LinxBindAndEnqueueInput {
   readonly projectId: string;
   readonly snapshotId: string;
   readonly runId?: string | null;
+  readonly launchModelJson?: string;
   readonly parentThreadId?: string | null;
   readonly suiteSnapshotId?: string | null;
+  readonly suiteContextId?: string;
   readonly memberKey?: string | null;
 }
 
@@ -51,6 +55,7 @@ export interface LinxRunSkillAssemblyInput {
   readonly assemblyJson: string;
   readonly assemblyHash: string;
   readonly continuationOfRunId?: string | null;
+  readonly environmentId?: string;
 }
 
 export interface LinxBindAndEnqueueResult {
@@ -66,6 +71,7 @@ interface BindingRow {
   readonly t3_run_id: string | null;
   readonly parent_thread_id: string | null;
   readonly suite_snapshot_id: string | null;
+  readonly suite_context_id: string | null;
   readonly member_key: string | null;
   readonly created_at: string;
 }
@@ -80,6 +86,7 @@ interface OutboxRow {
   readonly state: "pending" | "sent" | "failed";
   readonly attempts: number;
   readonly last_error: string | null;
+  readonly launch_model_json: string | null;
   readonly created_at: string;
   readonly updated_at: string;
 }
@@ -91,6 +98,7 @@ const toBinding = (row: BindingRow): LinxThreadBinding => ({
   runId: row.t3_run_id,
   parentThreadId: row.parent_thread_id,
   suiteSnapshotId: row.suite_snapshot_id,
+  ...(row.suite_context_id === null ? {} : { suiteContextId: row.suite_context_id }),
   memberKey: row.member_key,
   createdAt: row.created_at,
 });
@@ -105,6 +113,7 @@ const toOutbox = (row: OutboxRow): LinxOutboxRecord => ({
   state: row.state,
   attempts: row.attempts,
   lastError: row.last_error,
+  launchModelJson: row.launch_model_json,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -148,7 +157,7 @@ export const layer = Layer.effect(
     const selectBinding = (threadId: string) =>
       sql<BindingRow>`
         SELECT t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
-               suite_snapshot_id, member_key, created_at
+               suite_snapshot_id, suite_context_id, member_key, created_at
         FROM thread_expert_bindings
         WHERE t3_thread_id = ${threadId}
       `;
@@ -156,7 +165,7 @@ export const layer = Layer.effect(
     const selectOutbox = (idempotencyKey: string) =>
       sql<OutboxRow>`
         SELECT idempotency_key, kind, request_hash, command_id, t3_thread_id, t3_project_id,
-               state, attempts, last_error, created_at, updated_at
+               state, attempts, last_error, created_at, updated_at, launch_model_json
         FROM linx_outbox
         WHERE idempotency_key = ${idempotencyKey}
       `;
@@ -199,19 +208,19 @@ export const layer = Layer.effect(
           yield* sql`
             INSERT INTO thread_expert_bindings
               (t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
-               suite_snapshot_id, member_key, created_at)
+               suite_snapshot_id, suite_context_id, member_key, created_at)
             VALUES
               (${input.threadId}, ${input.snapshotId}, ${input.projectId}, ${input.runId ?? null},
-               ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null},
+               ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null}, ${input.suiteContextId ?? null},
                ${input.memberKey ?? null}, ${createdAt})
           `;
           yield* sql`
             INSERT INTO linx_outbox
               (idempotency_key, kind, request_hash, command_id, t3_thread_id, t3_project_id,
-               state, attempts, last_error, created_at, updated_at)
+               state, attempts, last_error, created_at, updated_at, launch_model_json)
             VALUES
               (${input.idempotencyKey}, ${input.kind}, ${input.requestHash}, ${input.commandId},
-               ${input.threadId}, ${input.projectId}, 'pending', 0, NULL, ${createdAt}, ${createdAt})
+               ${input.threadId}, ${input.projectId}, 'pending', 0, NULL, ${createdAt}, ${createdAt}, ${input.launchModelJson ?? null})
           `;
           const binding = (yield* selectBinding(input.threadId))[0];
           const outbox = (yield* selectOutbox(input.idempotencyKey))[0];
@@ -270,6 +279,44 @@ export const layer = Layer.effect(
                 WHERE outbox.idempotency_key = ${idempotencyKey}
                 ON CONFLICT(t3_run_id) DO NOTHING
               `;
+              const [stored] = yield* sql<{ readonly t3_run_id: string }>`
+                SELECT a.t3_run_id
+                FROM run_skill_assemblies AS a
+                JOIN linx_outbox AS o ON o.t3_thread_id = a.t3_thread_id
+                WHERE o.idempotency_key = ${idempotencyKey} AND a.t3_run_id = ${runId}
+                  AND a.snapshot_id = ${assembly.snapshotId}
+                  AND a.assembly_json = ${assembly.assemblyJson}
+                  AND a.assembly_hash = ${assembly.assemblyHash}
+                  AND a.continuation_of_run_id IS ${assembly.continuationOfRunId ?? null}
+              `;
+              if (stored === undefined) {
+                return yield* new LinxStorageError({
+                  operation: "write",
+                  entity: "run_skill_assemblies",
+                  category: "run-assembly-conflict",
+                });
+              }
+              if (assembly.environmentId !== undefined) {
+                yield* sql`
+                  INSERT INTO expert_run_identities (environment_id, run_id, model_selection_json)
+                  SELECT ${assembly.environmentId}, ${runId}, launch_model_json
+                  FROM linx_outbox WHERE idempotency_key = ${idempotencyKey}
+                  ON CONFLICT(environment_id, run_id) DO NOTHING
+                `;
+                const [identity] = yield* sql<{ readonly run_id: string }>`
+                  SELECT identity.run_id FROM expert_run_identities AS identity
+                  JOIN linx_outbox AS outbox ON identity.model_selection_json = outbox.launch_model_json
+                  WHERE outbox.idempotency_key = ${idempotencyKey}
+                    AND identity.environment_id = ${assembly.environmentId} AND identity.run_id = ${runId}
+                `;
+                if (identity === undefined) {
+                  return yield* new LinxStorageError({
+                    operation: "write",
+                    entity: "expert_run_identities",
+                    category: "identity-conflict",
+                  });
+                }
+              }
             }
           }
           yield* sql`

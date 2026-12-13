@@ -1,3 +1,4 @@
+import { readCodexExpertLogin } from "../CodexExpertRuntime.ts";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
@@ -417,6 +418,9 @@ export const CodexDriver: ProviderDriver<
     return {
       instanceId,
       driverKind: DRIVER_KIND,
+      expertAuthAvailable: config.launchArgs.trim()
+        ? Effect.succeed(false)
+        : readCodexExpertLogin(fileSystem, accountKey).pipe(Effect.isSuccess),
       continuationIdentity,
       displayName,
       accentColor,

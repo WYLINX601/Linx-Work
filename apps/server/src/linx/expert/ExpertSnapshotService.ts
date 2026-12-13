@@ -1,14 +1,23 @@
 // @effect-diagnostics nodeBuiltinImport:off - snapshot ids and hashes use node:crypto directly.
+// @effect-diagnostics globalJsonInEffect:off - stored content is parsed under Effect.try.
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import type * as SqlError from "effect/sql/SqlError";
-import type { LinxExpertSummary } from "@t3tools/contracts";
+import {
+  LinxSkillRef,
+  type LinxExpertConfiguration,
+  type LinxExpertSummary,
+} from "@t3tools/contracts";
+
+import { canonicalExpertV2Json, normalizeExpertV2Configuration } from "./ExpertV2Fingerprint.ts";
 
 import {
+  LinxSkillInputError,
   LinxSnapshotConflictError,
   LinxSnapshotIntegrityError,
   LinxStorageError,
@@ -40,6 +49,8 @@ export interface LinxExpertSnapshotContent {
   readonly skillSelection: ReadonlyArray<LinxSnapshotSkillSelection>;
   readonly mcpGrants: ReadonlyArray<LinxSnapshotMcpGrant>;
   readonly connectionRevisions: Readonly<Record<string, number>>;
+  readonly assemblyHash?: string;
+  readonly skillRoots?: ReadonlyArray<LinxSkillRef>;
 }
 
 export interface LinxCreateExpertSnapshotInput extends LinxExpertSnapshotContent {
@@ -47,12 +58,32 @@ export interface LinxCreateExpertSnapshotInput extends LinxExpertSnapshotContent
   readonly revision: number;
 }
 
-export interface LinxExpertSnapshot extends LinxExpertSnapshotContent {
+interface SnapshotMetadata {
   readonly snapshotId: string;
   readonly expertId: string;
   readonly revision: number;
   readonly contentHash: string;
   readonly createdAt: string;
+}
+
+interface LegacyExpertSnapshot extends LinxExpertSnapshotContent, SnapshotMetadata {
+  readonly schemaVersion: 1;
+}
+
+export interface LinxExpertSnapshotV2 extends LinxExpertSnapshotContent, SnapshotMetadata {
+  readonly schemaVersion: 2;
+  readonly configuration: LinxExpertConfiguration;
+  readonly assemblyHash: string;
+  readonly skillRoots: ReadonlyArray<LinxSkillRef>;
+}
+
+export type LinxExpertSnapshot = LegacyExpertSnapshot | LinxExpertSnapshotV2;
+
+interface CreateExpertSnapshotV2Input {
+  readonly expertId: string;
+  readonly revision: number;
+  readonly configuration: LinxExpertConfiguration;
+  readonly assemblyHash: string;
 }
 
 const sha256 = (value: string | Uint8Array): string =>
@@ -84,6 +115,8 @@ const normalizedContent = (input: LinxExpertSnapshotContent): LinxExpertSnapshot
       tools: [...grant.tools].sort(),
     }))
     .sort((left, right) => left.connectionId.localeCompare(right.connectionId)),
+  ...(input.assemblyHash === undefined ? {} : { assemblyHash: input.assemblyHash }),
+  ...(input.skillRoots === undefined ? {} : { skillRoots: input.skillRoots }),
   connectionRevisions: Object.fromEntries(
     Object.entries(input.connectionRevisions).sort(([left], [right]) => left.localeCompare(right)),
   ),
@@ -99,6 +132,7 @@ interface SnapshotRow {
   readonly snapshot_id: string;
   readonly expert_id: string;
   readonly revision: number;
+  readonly schema_version: number;
   readonly content_json: string;
   readonly content_hash: string;
   readonly created_at: string;
@@ -106,8 +140,7 @@ interface SnapshotRow {
   readonly icon_json?: string | null;
 }
 
-const toSnapshot = (row: SnapshotRow): LinxExpertSnapshot => ({
-  ...(JSON.parse(row.content_json) as LinxExpertSnapshotContent),
+const metadata = (row: SnapshotRow): SnapshotMetadata => ({
   snapshotId: row.snapshot_id,
   expertId: row.expert_id,
   revision: row.revision,
@@ -115,10 +148,63 @@ const toSnapshot = (row: SnapshotRow): LinxExpertSnapshot => ({
   createdAt: row.created_at,
 });
 
+const isAssemblyHash = Schema.is(LinxSkillRef.fields.contentHash);
+
+const v2Content = (config: LinxExpertConfiguration, assemblyHash: string): string => {
+  if (!isAssemblyHash(assemblyHash)) throw new Error("The Skill assembly hash is invalid.");
+  return canonicalExpertV2Json([config, assemblyHash]);
+};
+
+const v2Hash = (contentJson: string): string => sha256(`linx-expert/2\0${contentJson}`);
+
 const verifiedSnapshot = (row: SnapshotRow) =>
-  sha256(row.content_json) === row.content_hash
-    ? Effect.succeed(toSnapshot(row))
-    : Effect.fail(new LinxSnapshotIntegrityError({ snapshotId: row.snapshot_id }));
+  Effect.try({
+    try: (): LinxExpertSnapshot => {
+      if (row.schema_version === 1 && sha256(row.content_json) === row.content_hash) {
+        return {
+          ...(JSON.parse(row.content_json) as LinxExpertSnapshotContent),
+          ...metadata(row),
+          schemaVersion: 1,
+        };
+      }
+      if (
+        row.schema_version !== 2 ||
+        !Number.isSafeInteger(row.revision) ||
+        row.revision < 1 ||
+        !row.expert_id.isWellFormed() ||
+        v2Hash(row.content_json) !== row.content_hash ||
+        snapshotIdFor(row.expert_id, row.revision, row.content_hash) !== row.snapshot_id
+      ) {
+        throw new Error("The Expert Snapshot identity or content hash is invalid.");
+      }
+      const parsed: unknown = JSON.parse(row.content_json);
+      if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[1] !== "string") {
+        throw new Error(
+          "The Expert Snapshot content must be a configuration and assembly hash pair.",
+        );
+      }
+      const assemblyHash = parsed[1];
+      const configuration = normalizeExpertV2Configuration(parsed[0]);
+      if (v2Content(configuration, assemblyHash) !== row.content_json) {
+        throw new Error("The Expert Snapshot content is not canonical.");
+      }
+      return {
+        ...metadata(row),
+        schemaVersion: 2,
+        configuration,
+        persona: configuration.persona,
+        references: configuration.references,
+        skillSelection: [],
+        assemblyHash,
+        skillRoots: configuration.skillRoots,
+        mcpGrants: configuration.mcpGrants,
+        connectionRevisions: Object.fromEntries(
+          configuration.mcpGrants.map(({ connectionId, revision }) => [connectionId, revision]),
+        ),
+      };
+    },
+    catch: () => new LinxSnapshotIntegrityError({ snapshotId: row.snapshot_id }),
+  });
 
 export class ExpertSnapshotService extends Context.Service<
   ExpertSnapshotService,
@@ -127,7 +213,21 @@ export class ExpertSnapshotService extends Context.Service<
       input: LinxCreateExpertSnapshotInput,
     ) => Effect.Effect<
       LinxExpertSnapshot,
-      LinxSnapshotConflictError | LinxSnapshotIntegrityError | LinxStorageError | SqlError.SqlError
+      | LinxSkillInputError
+      | LinxSnapshotConflictError
+      | LinxSnapshotIntegrityError
+      | LinxStorageError
+      | SqlError.SqlError
+    >;
+    readonly createV2: (
+      input: CreateExpertSnapshotV2Input,
+    ) => Effect.Effect<
+      LinxExpertSnapshotV2,
+      | LinxSkillInputError
+      | LinxSnapshotConflictError
+      | LinxSnapshotIntegrityError
+      | LinxStorageError
+      | SqlError.SqlError
     >;
     readonly getById: (
       snapshotId: string,
@@ -142,7 +242,10 @@ export class ExpertSnapshotService extends Context.Service<
       LinxExpertSnapshot | null,
       LinxSnapshotIntegrityError | LinxStorageError | SqlError.SqlError
     >;
-    readonly listLatest: () => Effect.Effect<
+    /** Legacy launcher selector. Full v2 definitions are listed by the management service. */
+    readonly listLatest: (
+      includeV2?: boolean,
+    ) => Effect.Effect<
       ReadonlyArray<LinxExpertSummary>,
       LinxSnapshotIntegrityError | SqlError.SqlError
     >;
@@ -156,22 +259,28 @@ export const layer = Layer.effect(
 
     const selectByRevision = (expertId: string, revision: number) =>
       sql<SnapshotRow>`
-        SELECT snapshot_id, expert_id, revision, content_json, content_hash, created_at
+        SELECT snapshot_id, expert_id, revision, schema_version, content_json, content_hash, created_at
         FROM expert_snapshots
         WHERE expert_id = ${expertId} AND revision = ${revision}
       `;
 
-    const create = Effect.fn("ExpertSnapshotService.create")(function* (
-      input: LinxCreateExpertSnapshotInput,
+    const persistSnapshot = Effect.fn("ExpertSnapshotService.persistSnapshot")(function* (
+      input: { expertId: string; revision: number },
+      contentJson: string,
+      contentHash: string,
+      schemaVersion: 1 | 2,
+      hasLegacyAssembly: boolean,
     ) {
-      const contentJson = canonicalSnapshotContent(input);
-      const contentHash = sha256(contentJson);
       const snapshotId = snapshotIdFor(input.expertId, input.revision, contentHash);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
 
       const existing = yield* selectByRevision(input.expertId, input.revision);
       if (existing[0] !== undefined) {
-        if (existing[0].content_hash !== contentHash) {
+        if (
+          existing[0].content_hash !== contentHash ||
+          existing[0].schema_version !== schemaVersion ||
+          (schemaVersion === 2 && existing[0].content_json !== contentJson)
+        ) {
           return yield* new LinxSnapshotConflictError({
             expertId: input.expertId,
             revision: input.revision,
@@ -182,16 +291,25 @@ export const layer = Layer.effect(
 
       const inserted = yield* sql`
         INSERT INTO expert_snapshots
-          (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
-        VALUES
-          (${snapshotId}, ${input.expertId}, ${input.revision}, ${contentJson}, ${contentHash}, ${createdAt})
+          (snapshot_id, expert_id, revision, schema_version, content_json, content_hash, created_at)
+        SELECT ${snapshotId}, ${input.expertId}, ${input.revision}, ${schemaVersion},
+               ${contentJson}, ${contentHash}, ${createdAt}
+        WHERE ${schemaVersion} = 2 OR (
+          NOT EXISTS (
+            SELECT 1 FROM expert_snapshots WHERE expert_id = ${input.expertId} AND schema_version = 2
+          )
+          AND (${hasLegacyAssembly ? 1 : 0} = 1 OR NOT EXISTS (
+            SELECT 1 FROM expert_revisions
+            WHERE expert_id = ${input.expertId} AND assembly_hash IS NOT NULL
+          ))
+        )
         ON CONFLICT DO NOTHING
-        RETURNING snapshot_id, expert_id, revision, content_json, content_hash, created_at
+        RETURNING snapshot_id, expert_id, revision, schema_version, content_json, content_hash, created_at
       `.pipe(
         Effect.map((rows) => rows as unknown as ReadonlyArray<SnapshotRow>),
         Effect.orElseSucceed(() => [] as ReadonlyArray<SnapshotRow>),
       );
-      if (inserted[0] !== undefined) return toSnapshot(inserted[0]);
+      if (inserted[0] !== undefined) return yield* verifiedSnapshot(inserted[0]);
 
       const raced = yield* selectByRevision(input.expertId, input.revision);
       const row = raced[0];
@@ -202,7 +320,11 @@ export const layer = Layer.effect(
           category: "insert-failed",
         });
       }
-      if (row.content_hash !== contentHash) {
+      if (
+        row.content_hash !== contentHash ||
+        row.schema_version !== schemaVersion ||
+        (schemaVersion === 2 && row.content_json !== contentJson)
+      ) {
         return yield* new LinxSnapshotConflictError({
           expertId: input.expertId,
           revision: input.revision,
@@ -211,9 +333,63 @@ export const layer = Layer.effect(
       return yield* verifiedSnapshot(row);
     });
 
+    const create = Effect.fn("ExpertSnapshotService.create")(function* (
+      input: LinxCreateExpertSnapshotInput,
+    ) {
+      const contentJson = canonicalSnapshotContent(input);
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const [v2] = yield* sql`
+          SELECT 1 FROM expert_snapshots
+          WHERE expert_id = ${input.expertId} AND schema_version = 2 LIMIT 1
+        `;
+          if (v2 !== undefined) {
+            return yield* new LinxSkillInputError({
+              location: "expert schemaVersion",
+              reason: "Use Expert v2 publication for this identity",
+            });
+          }
+          return yield* persistSnapshot(
+            input,
+            contentJson,
+            sha256(contentJson),
+            1,
+            input.assemblyHash !== undefined,
+          );
+        }),
+      );
+    });
+
+    const createV2 = Effect.fn("ExpertSnapshotService.createV2")(function* (
+      input: CreateExpertSnapshotV2Input,
+    ) {
+      const contentJson = yield* Effect.try({
+        try: () => {
+          if (
+            !Number.isSafeInteger(input.revision) ||
+            input.revision < 1 ||
+            !input.expertId.isWellFormed()
+          ) {
+            throw new Error("Invalid Expert Snapshot identity.");
+          }
+          return v2Content(normalizeExpertV2Configuration(input.configuration), input.assemblyHash);
+        },
+        catch: () =>
+          new LinxSkillInputError({
+            location: "expert configuration",
+            reason: "Invalid Expert v2 Snapshot identity, configuration, or assembly hash.",
+          }),
+      });
+      const snapshot = yield* persistSnapshot(input, contentJson, v2Hash(contentJson), 2, false);
+      if (snapshot.schemaVersion !== 2) {
+        return yield* new LinxSnapshotIntegrityError({ snapshotId: snapshot.snapshotId });
+      }
+      return snapshot;
+    });
+
     const getById = Effect.fn("ExpertSnapshotService.getById")(function* (snapshotId: string) {
       const rows = yield* sql<SnapshotRow>`
-        SELECT snapshot_id, expert_id, revision, content_json, content_hash, created_at
+        SELECT snapshot_id, expert_id, revision, schema_version, content_json, content_hash, created_at
         FROM expert_snapshots
         WHERE snapshot_id = ${snapshotId}
       `;
@@ -231,10 +407,10 @@ export const layer = Layer.effect(
       return yield* verifiedSnapshot(row);
     });
 
-    const listLatest = Effect.fn("ExpertSnapshotService.listLatest")(function* () {
+    const listLatest = Effect.fn("ExpertSnapshotService.listLatest")(function* (includeV2 = false) {
       const rows = yield* sql<SnapshotRow>`
         SELECT snapshot.snapshot_id, snapshot.expert_id, snapshot.revision,
-               snapshot.content_json, snapshot.content_hash, snapshot.created_at,
+               snapshot.schema_version, snapshot.content_json, snapshot.content_hash, snapshot.created_at,
                COALESCE(definition.title, snapshot.expert_id) AS title,
                definition.icon_json
         FROM expert_snapshots AS snapshot
@@ -245,18 +421,35 @@ export const layer = Layer.effect(
         ) ON snapshot.expert_id = expert AND snapshot.revision = latest
         LEFT JOIN expert_definitions AS definition ON definition.expert_id = snapshot.expert_id
         WHERE definition.archived_at IS NULL
+          AND ((${includeV2 ? 1 : 0} = 1 AND snapshot.schema_version = 2
+            AND EXISTS (
+              SELECT 1 FROM expert_revisions AS published
+              WHERE published.expert_id = definition.expert_id
+                AND published.revision = definition.current_revision
+                AND published.snapshot_id = snapshot.snapshot_id
+            )) OR (NOT EXISTS (
+            SELECT 1 FROM expert_revisions AS revision
+            JOIN expert_snapshots AS current ON current.snapshot_id = revision.snapshot_id
+            WHERE revision.expert_id = definition.expert_id
+              AND revision.revision = definition.current_revision
+              AND current.schema_version = 2
+          )))
         ORDER BY snapshot.expert_id
       `;
       const summaries: LinxExpertSummary[] = [];
       for (const row of rows) {
-        const { expertId, snapshotId, revision, contentHash, persona } =
-          yield* verifiedSnapshot(row);
+        const snapshot = yield* verifiedSnapshot(row);
+        const { expertId, snapshotId, revision, contentHash, persona } = snapshot;
         summaries.push({
           expertId,
-          title: row.title ?? expertId,
+          title:
+            snapshot.schemaVersion === 2 ? snapshot.configuration.title : (row.title ?? expertId),
           snapshotId,
           revision,
           contentHash,
+          ...(snapshot.schemaVersion === 2
+            ? { schemaVersion: 2 as const, preferredModel: snapshot.configuration.preferredModel }
+            : {}),
           personaPreview: persona.slice(0, 160),
           icon: parseStoredIcon(row.icon_json ?? null),
         });
@@ -264,6 +457,6 @@ export const layer = Layer.effect(
       return summaries;
     });
 
-    return ExpertSnapshotService.of({ create, getById, getByRevision, listLatest });
+    return ExpertSnapshotService.of({ create, createV2, getById, getByRevision, listLatest });
   }),
 );

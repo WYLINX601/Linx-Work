@@ -86,6 +86,26 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Suite v2 session contract. The object is complete or absent; an unknown version or a
+   * partial object never falls back to the legacy execution flag.
+   */
+  linxSuiteSession: Schema.optionalKey(
+    Schema.Struct({
+      version: Schema.Number,
+      manage: Schema.optionalKey(Schema.Boolean),
+      projectLaunch: Schema.optionalKey(Schema.Boolean),
+      scratchLaunch: Schema.optionalKey(Schema.Boolean),
+      history: Schema.optionalKey(Schema.Boolean),
+      review: Schema.optionalKey(Schema.Boolean),
+      replay: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  /** Legacy v1 Lead / old-client execution switch. New session code does not read it. */
+  linxSuiteExecution: Schema.optionalKey(Schema.Boolean),
+  linxStudioV2: Schema.optionalKey(Schema.Boolean),
+  linxSuiteDraftReview: Schema.optionalKey(Schema.Boolean),
+  linxSuiteStudio: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */
   accessTokenRenewal: Schema.optionalKey(Schema.Boolean),
   attachmentUploads: Schema.optionalKey(Schema.Boolean),

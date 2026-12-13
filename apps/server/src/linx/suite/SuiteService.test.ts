@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
-import { layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
+import { layer as linxSqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import { SuiteService, layer as suiteLayer } from "./SuiteService.ts";
 
@@ -19,7 +19,9 @@ const snapshot = (expertId: string) => ({
   connectionRevisions: {},
 });
 
-const withServices = <A, E>(run: () => Effect.Effect<A, E, SuiteService | ExpertSnapshotService>) =>
+const withServices = <A, E>(
+  run: () => Effect.Effect<A, E, SuiteService | ExpertSnapshotService | LinxSqlClient>,
+) =>
   Effect.gen(function* () {
     yield* runLinxMigrations;
     return yield* run();
@@ -158,4 +160,49 @@ it.effect("rejects a writable suite that would share the parent checkout", () =>
       assert.deepEqual(yield* suites.list(), []);
     }),
   ),
+);
+
+it.effect(
+  "rejects legacy writes and launch for a versioned Suite head while retaining the frozen v1 lineage",
+  () =>
+    withServices(() =>
+      Effect.gen(function* () {
+        const snapshots = yield* ExpertSnapshotService;
+        const suites = yield* SuiteService;
+        const sql = yield* LinxSqlClient;
+        yield* snapshots.create(snapshot("lead-versioned"));
+        yield* snapshots.create(snapshot("member-versioned"));
+        const input = {
+          name: "Legacy suite",
+          leadExpertId: "lead-versioned",
+          leadExpertRevision: 1,
+          members: [{ memberKey: "member", expertId: "member-versioned", revision: 1 }],
+          policy: { maxActiveDelegations: 1 },
+        };
+        const definition = yield* suites.save(input);
+        const frozen = yield* suites.freeze(definition.suiteId);
+        yield* sql`UPDATE suite_definitions SET schema_version = 2 WHERE suite_id = ${definition.suiteId}`;
+        assert.equal(
+          (yield* Effect.flip(
+            suites.save({
+              ...input,
+              suiteId: definition.suiteId,
+              expectedRevision: 1,
+              icon: { kind: "emoji", emoji: "🧩" },
+            }),
+          ))._tag,
+          "LinxVersionIncompatibleError",
+        );
+        assert.equal(
+          (yield* Effect.flip(suites.archive(definition.suiteId, 1)))._tag,
+          "LinxVersionIncompatibleError",
+        );
+        assert.equal(
+          (yield* Effect.flip(suites.freeze(definition.suiteId, 1)))._tag,
+          "LinxVersionIncompatibleError",
+        );
+        assert.deepEqual(yield* suites.getSnapshot(frozen.suiteSnapshotId), frozen);
+        assert.deepEqual(yield* suites.list(), []);
+      }),
+    ),
 );

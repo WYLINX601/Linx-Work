@@ -1,3 +1,12 @@
+import { suiteV2ThreadRole } from "../../linx/suite/SuiteThreadRole.ts";
+import { suiteContextTools, suiteV2ReferenceTools } from "../../linx/expert/ExpertToolkit.ts";
+import { expertNativeToolCapability } from "../../linx/expert/ExpertNativeTools.ts";
+import {
+  expertCodexArgs,
+  isolationFailure,
+  prepareExpertCodex,
+  supportsCodexExpert,
+} from "../../provider/CodexExpertRuntime.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -1660,6 +1669,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly threadId: ThreadId;
     readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+    readonly expertCwd?: string;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
@@ -1729,8 +1739,10 @@ function codexThreadRuntimeParams(input: {
   readonly disabledMcpServers?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly expertCwd?: string | undefined;
   readonly suiteProfile?: string | undefined;
 }): {
+  readonly developerInstructions?: string;
   readonly cwd?: string;
   readonly model?: string;
   readonly config: Readonly<Record<string, Schema.Json>>;
@@ -1744,6 +1756,17 @@ function codexThreadRuntimeParams(input: {
           tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
           http_headers: { Authorization: mcpSession.authorizationHeader },
         };
+  if (input.expertCwd && input.runtimePolicy?.standaloneExpertInstructions && t3Server) {
+    return {
+      cwd: input.expertCwd,
+      developerInstructions: input.runtimePolicy.standaloneExpertInstructions,
+      ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
+      config: {
+        "mcp_servers.t3-code": { ...t3Server, required: true },
+        mcp_optional_startup_grace_ms: 10_000,
+      },
+    };
+  }
   return {
     ...(input.runtimePolicy?.cwd == null ? {} : { cwd: input.runtimePolicy.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
@@ -2057,9 +2080,13 @@ export const layerAppServerClientFactory: Layer.Layer<
         };
         const command = yield* makeCodexAppServerSpawnCommand({
           command: input.settings.binaryPath || "codex",
-          args: codexAppServerArgs(
-            resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
-          ),
+          ...(input.expertCwd === undefined ? {} : { cwd: input.expertCwd, extendEnv: false }),
+          args:
+            input.expertCwd === undefined
+              ? codexAppServerArgs(
+                  resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+                )
+              : [...codexAppServerArgs(input.settings.launchArgs), ...expertCodexArgs],
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
@@ -2083,7 +2110,7 @@ export const layerAppServerClientFactory: Layer.Layer<
           providerSessionId: input.providerSessionId,
         });
         const clientOptions: CodexClient.CodexAppServerClientOptions =
-          protocolLogger === undefined
+          input.expertCwd !== undefined || protocolLogger === undefined
             ? {}
             : {
                 logIncoming: true,
@@ -2150,6 +2177,9 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     instanceId,
     settings,
     environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
+    expertLoginHome: config.launchArgs.trim()
+      ? undefined
+      : (homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath),
     clientFactory,
     digest,
     fileSystem,
@@ -2162,6 +2192,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
 });
 
 export interface CodexAdapterV2Options {
+  readonly expertLoginHome?: string | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -2222,13 +2253,53 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const instructions = input.runtimePolicy.standaloneExpertInstructions;
+        if (
+          input.runtimePolicy.isolatedReplayInputSha256 !== undefined ||
+          instructions?.trim() === ""
+        ) {
+          return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver: CODEX_PROVIDER,
+            providerSessionId: input.providerSessionId,
+            cause: isolationFailure(),
+          });
+        }
+        const expert =
+          instructions === undefined
+            ? undefined
+            : yield* prepareExpertCodex(
+                resolvedRuntime,
+                serverConfig.stateDir,
+                input.threadId,
+                adapterOptions.instanceId,
+                fileSystem,
+                digest,
+                adapterOptions.expertLoginHome
+                  ? {
+                      home: adapterOptions.expertLoginHome,
+                      config: adapterOptions.settings,
+                      environment: adapterOptions.environment,
+                    }
+                  : undefined,
+              ).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterOpenSessionError({
+                      driver: CODEX_PROVIDER,
+                      providerSessionId: input.providerSessionId,
+                      cause,
+                    }),
+                ),
+              );
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
-          environment: resolvedRuntime?.environment ?? adapterOptions.environment,
+          ...(expert ? { expertCwd: expert.cwd } : {}),
+          settings: expert?.settings ?? resolvedRuntime?.config ?? adapterOptions.settings,
+          environment:
+            expert?.environment ?? resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
         const additionalContextByThread = yield* Ref.make(
@@ -2323,6 +2394,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
               );
             const version = userAgent && /\/(\S+)/u.exec(userAgent)?.[1];
+            if (
+              expert &&
+              !supportsCodexExpert(
+                yield* HostProcess.Platform,
+                yield* HostProcess.Architecture,
+                version,
+              )
+            ) {
+              return yield* isolationFailure();
+            }
             const advisory =
               version && adapterOptions.compatibility
                 ? yield* adapterOptions.compatibility(version)
@@ -2341,7 +2422,55 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
         );
         // A failed open is discarded, so the next turn spawns the updated binary.
-        if (adapterOptions.compatibility !== undefined) yield* ensureInitialized;
+        if (adapterOptions.compatibility !== undefined || expert) yield* ensureInitialized;
+        let activeLogin: string | undefined;
+        const verifyExpert = Effect.fn("CodexAdapterV2.verifyExpert")(function* (
+          threadId: ThreadId | null,
+          policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
+        ) {
+          if (policy?.isolatedReplayInputSha256 !== undefined) return yield* isolationFailure();
+          if (!expert && policy?.standaloneExpertInstructions === undefined) return;
+          const session = yield* readMcpSession(threadId);
+          if (
+            !expert ||
+            threadId !== input.threadId ||
+            policy?.standaloneExpertInstructions !== instructions ||
+            session?.threadId !== input.threadId ||
+            session.providerInstanceId !== adapterOptions.instanceId ||
+            !session.authorizationHeader ||
+            !session.endpoint
+          )
+            return yield* isolationFailure();
+          yield* expert.verify;
+          if (expert.readLogin) {
+            const login = yield* expert.readLogin;
+            if (activeLogin !== login.accessToken) {
+              const result = yield* client
+                .request("account/login/start", login)
+                .pipe(
+                  withAppServerDeadline("account/login/start"),
+                  Effect.mapError(isolationFailure),
+                  Effect.withTracerEnabled(false),
+                );
+              if (result.type !== "chatgptAuthTokens") return yield* isolationFailure();
+              activeLogin = login.accessToken;
+            }
+          }
+          const { config } = yield* client
+            .request("config/read", { cwd: expert.cwd, includeLayers: false })
+            .pipe(withAppServerDeadline("config/read"));
+          if (Object.keys(config.mcp_servers ?? {}).length > 0) return yield* isolationFailure();
+          const catalog = yield* client
+            .request("skills/list", { cwds: [expert.cwd], forceReload: true })
+            .pipe(withAppServerDeadline("skills/list"));
+          if (
+            catalog.data.length !== 1 ||
+            catalog.data.some((row) => row.errors.length || row.skills.length)
+          ) {
+            return yield* isolationFailure();
+          }
+          return session;
+        });
         // Failing the event stream makes the session manager release this app-server.
         // Queue.fail lets readers take items already buffered before they see the failure.
         // Buffered events drain before the session manager drops this runtime; refuse work meanwhile.
@@ -4131,6 +4260,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           >,
         ) {
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
+          if (expert && turnInput.message.attachments.length > 0) return yield* isolationFailure();
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: codexSkillMentionText(turnInput.message.text),
             attachments: turnInput.message.attachments,
@@ -6548,6 +6678,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerRequest("mcpServer/elicitation/request", (payload) =>
           Effect.gen(function* () {
+            if (expert && payload.serverName !== "t3-code") return { action: "cancel" } as const;
             const acceptance = toMcpElicitationResponse(payload, "accept");
             if (acceptance.action !== "accept") {
               yield* Effect.logWarning("Cancelled an unsupported MCP elicitation.", {
@@ -6572,7 +6703,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               } satisfies CodexSchema.McpServerElicitationRequestResponse;
             }
 
-            if (context.input.runtimePolicy.runtimeMode === "full-access") {
+            if (!expert && context.input.runtimePolicy.runtimeMode === "full-access") {
               return acceptance;
             }
 
@@ -8040,6 +8171,35 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>,
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
+            yield* verifyExpert(turnInput.threadId, turnInput.runtimePolicy);
+            if (expert) {
+              if (codexInput.some((item) => item.type !== "text")) return yield* isolationFailure();
+              const status = yield* client
+                .request("mcpServerStatus/list", {
+                  threadId,
+                  detail: "toolsAndAuthOnly",
+                })
+                .pipe(withAppServerDeadline("mcpServerStatus/list"));
+              const server = status.data[0];
+              if (
+                status.nextCursor ||
+                status.data.length !== 1 ||
+                server?.name !== "t3-code" ||
+                !Object.hasOwn(server.tools, "linx_expert_context") ||
+                !Object.hasOwn(server.tools, "linx_skill_read") ||
+                Object.keys(server.tools).some(
+                  (name) =>
+                    !Object.hasOwn(suiteContextTools, name) &&
+                    !(
+                      suiteV2ThreadRole(input.threadId) !== undefined &&
+                      Object.hasOwn(suiteV2ReferenceTools, name)
+                    ) &&
+                    expertNativeToolCapability(name) === undefined,
+                )
+              ) {
+                return yield* isolationFailure();
+              }
+            }
             if (turnInput.runtimePolicy.suiteIsolation === true) {
               const verified = suiteNativePolicies.get(threadId);
               if (
@@ -8058,31 +8218,58 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
-            const configuredReasoningSummary = yield* client
-              .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
-              .pipe(
-                Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
-                Effect.catch(() =>
-                  Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
-                ),
-                withAppServerDeadline("config/read"),
-              );
+            const configuredReasoningSummary = expert
+              ? undefined
+              : yield* client
+                  .request("config/read", {
+                    cwd: turnInput.runtimePolicy.cwd,
+                    includeLayers: false,
+                  })
+                  .pipe(
+                    Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
+                    Effect.catch(() =>
+                      Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
+                    ),
+                    withAppServerDeadline("config/read"),
+                  );
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
               codexInput,
-              runtimePolicy: turnInput.runtimePolicy,
+              runtimePolicy: expert
+                ? {
+                    ...turnInput.runtimePolicy,
+                    cwd: expert.cwd,
+                    workspace: undefined,
+                    runtimeMode: "approval-required",
+                    sandboxPolicy: { type: "readOnly", networkAccess: false },
+                    // Keep filesystem and permission escalation disabled. T3 owns MCP decisions.
+                    approvalPolicy: {
+                      granular: {
+                        mcp_elicitations: true,
+                        request_permissions: false,
+                        rules: false,
+                        sandbox_approval: false,
+                        skill_approval: false,
+                      },
+                    },
+                  }
+                : turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
-              hasT3Mcp: mcpSession !== undefined,
+              hasT3Mcp: !expert && mcpSession !== undefined,
               agentFeedback: turnInput.agentFeedback ?? "off",
               browserToolsAvailable:
+                !expert &&
                 turnInput.runtimePolicy.suiteIsolation !== true &&
                 (mcpSession?.browserToolsAvailable ?? true),
               deviceToolsAvailable:
+                !expert &&
                 turnInput.runtimePolicy.suiteIsolation !== true &&
                 (mcpSession?.capabilities?.has("device") ?? false),
               omitServiceTier: adapterOptions.resolveRuntime !== undefined,
-              ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
+              ...(expert || turnInput.appContext === undefined
+                ? {}
+                : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
             yield* Ref.update(pendingRootTurns, (current) => {
@@ -8480,7 +8667,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               Effect.andThen(
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
-                  threadInput.runtimePolicy.suiteIsolation === true
+                  expert || threadInput.runtimePolicy.suiteIsolation === true
                     ? Effect.succeed([])
                     : readStdioMcpServers(threadInput.runtimePolicy.cwd),
                   readSuiteMcpServers(threadInput.runtimePolicy),
@@ -8488,6 +8675,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ),
               Effect.flatMap(([mcpSession, stdioMcpServers, disabledMcpServers]) =>
                 Effect.gen(function* () {
+                  const verifiedSession = yield* verifyExpert(
+                    threadInput.threadId,
+                    threadInput.runtimePolicy,
+                  );
                   const suiteProfile =
                     threadInput.runtimePolicy.suiteIsolation === true
                       ? `linx-suite-${yield* randomUuidV4}`
@@ -8495,12 +8686,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   const params = {
                     ...codexThreadRuntimeParams({
                       threadId: threadInput.threadId,
-                      mcpSession,
+                      mcpSession: verifiedSession ?? mcpSession,
                       stdioMcpServers,
                       disabledMcpServers,
                       modelSelection: threadInput.modelSelection,
                       runtimePolicy: threadInput.runtimePolicy,
                       suiteProfile,
+                      expertCwd: expert?.cwd,
                     }),
                     // Codex identifies delegated children as subagents in MCP tool calls.
                     ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
@@ -8557,13 +8749,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const suiteProfile =
                 suitePolicy === undefined ? undefined : `linx-suite-${yield* randomUuidV4}`;
               if (suiteProfile !== undefined) suiteNativePolicies.delete(nativeThreadId);
+              const verifiedSession = yield* verifyExpert(appThreadId, threadInput.runtimePolicy);
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
                   threadId: appThreadId,
-                  mcpSession: yield* readMcpSession(appThreadId),
+                  expertCwd: expert?.cwd,
+                  mcpSession: verifiedSession ?? (yield* readMcpSession(appThreadId)),
                   stdioMcpServers:
-                    threadInput.runtimePolicy?.suiteIsolation === true
+                    expert || threadInput.runtimePolicy?.suiteIsolation === true
                       ? []
                       : yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   disabledMcpServers: yield* readSuiteMcpServers(threadInput.runtimePolicy),
@@ -8696,12 +8890,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           startTurn: (turnInput) => {
             const continuation =
               turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
-            const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
+            const goalCommand =
+              !expert && !continuation ? parseGoalCommand(turnInput.message) : null;
             if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
             return Effect.gen(function* () {
               yield* rejectIfRetired;
               if (
+                !expert &&
                 !continuation &&
                 nativeThreadId != null &&
                 goalsPausedForWake.has(nativeThreadId) &&
@@ -8756,6 +8952,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
 
               yield* applyServiceTier(threadId, turnInput.modelSelection);
+              if (expert)
+                return yield* toProtocolError(
+                  "Steering is unavailable in isolated Expert sessions.",
+                );
               const codexInput = yield* toCodexInput(turnInput);
               // turn/steer takes no additionalContext, so notes the thread has not been sent go
               // as quoted user input, the way restoreAdditionalContext resends them.
@@ -9398,7 +9598,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 }),
             ),
           ),
-          mcpApps,
+          ...(expert ? {} : { mcpApps }),
           mcpSignIn: {
             start: Effect.fn("CodexAdapterV2.mcpSignIn.start")(
               function* ({ providerThread, server }) {
@@ -9579,6 +9779,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
               // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
+                if (expert) return yield* isolationFailure();
                 yield* resumeNativeThread(threadId, {
                   excludeTurns: true,
                   ...codexThreadRuntimeParams({
@@ -9623,6 +9824,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ),
           forkThread: Effect.fn("CodexAdapterV2.forkThread")(
             function* (threadInput) {
+              if (expert || threadInput.runtimePolicy?.standaloneExpertInstructions !== undefined)
+                return yield* isolationFailure();
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
               const fork = client.request("thread/fork", {

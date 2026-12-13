@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Pi extensions run outside Effect; these tests exercise their native filesystem boundary.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
@@ -7,7 +8,15 @@ import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
-import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_T3_MCP_EXTENSION_SOURCE,
+  PI_T3_SERVICE_TIER_COMMAND,
+  T3_PI_INPUT_EVIDENCE_ENV,
+  T3_PI_INPUT_EVIDENCE_STATUS,
+  T3_PI_INPUT_SEAL_STATUS,
+  T3_PI_REPLAY_DIGEST_ENV,
+  T3_PI_STANDALONE_EXPERT_ENV,
+} from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
 type RequestHook = (
@@ -52,6 +61,145 @@ async function loadHooks(
   });
   return handlers;
 }
+
+it("reports the final provider request digest and native cutoff without sending prompt contents to T3", async () => {
+  const { handlers } = await loadMcpBridge({
+    environment: {
+      [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+      [T3_PI_INPUT_EVIDENCE_ENV]: "1",
+    },
+  });
+  const cacheWarming = handlers.get("cache_warming_decision") as unknown as () => unknown;
+  assert.deepEqual(cacheWarming(), { action: "stop" });
+  const beforeRequest = handlers.get("before_provider_request") as unknown as (
+    event: { payload: object },
+    context: {
+      model: { provider: string };
+      sessionManager: {
+        getSessionId(): string;
+        getLeafId(): string;
+        getBranch(): ReadonlyArray<{ id: string }>;
+      };
+      ui: { setStatus(key: string, value: string): void };
+    },
+  ) => object | undefined;
+  const evidence: string[] = [];
+  const payload = { max_tokens: 40_000, messages: ["private source message"] };
+  const replacement = beforeRequest(
+    { payload },
+    {
+      model: { provider: "openrouter" },
+      sessionManager: {
+        getSessionId: () => "pi-session",
+        getLeafId: () => "end",
+        getBranch: () => [{ id: "root" }, { id: "end" }],
+      },
+      ui: {
+        setStatus: (key, value) => {
+          assert.equal(key, T3_PI_INPUT_EVIDENCE_STATUS);
+          evidence.push(value);
+        },
+      },
+    },
+  );
+  assert.deepEqual(replacement, { ...payload, max_tokens: 32_768 });
+  assert.lengthOf(evidence, 1);
+  assert.notInclude(evidence[0]!, payload.messages[0]!);
+  assert.deepEqual(JSON.parse(evidence[0]!), {
+    nativeSessionId: "pi-session",
+    cutoffEntryId: "end",
+    ancestorEntryIds: ["root", "end"],
+    inputSha256: NodeCrypto.createHash("sha256")
+      .update("linx-pi-provider-input/1\0")
+      .update(JSON.stringify(replacement))
+      .digest("hex"),
+  });
+});
+
+it("seals only a single plain user invocation at the native branch cutoff", async () => {
+  const { handlers } = await loadMcpBridge({
+    environment: {
+      [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+      [T3_PI_INPUT_EVIDENCE_ENV]: "1",
+    },
+  });
+  const text = "private source text";
+  const payload = {
+    messages: [
+      { role: "system", content: "identity" },
+      { role: "user", content: text },
+    ],
+  };
+  const leaf = {
+    id: "leaf",
+    type: "message",
+    message: { role: "user", content: [{ type: "text", text }] },
+  };
+  const branch = [leaf];
+  const statuses = new Map<string, string>();
+  const ctx = {
+    model: { provider: "fixture" },
+    sessionManager: {
+      getSessionId: () => "session",
+      getLeafId: () => "leaf",
+      getBranch: () => branch,
+    },
+    ui: { setStatus: (key: string, value: string) => statuses.set(key, value) },
+  };
+  const hook = (name: string) =>
+    handlers.get(name) as unknown as (event: unknown, context: typeof ctx) => void;
+  const finish = () => hook("agent_end")({}, ctx);
+  const request = () => hook("before_provider_request")({ payload }, ctx);
+  hook("agent_start")({}, ctx);
+  request();
+  finish();
+  const seal = statuses.get(T3_PI_INPUT_SEAL_STATUS);
+  assert.isString(seal);
+  assert.notInclude(seal!, text);
+  assert.equal(
+    JSON.parse(seal!).singleUserTextSha256,
+    NodeCrypto.createHash("sha256").update(text).digest("hex"),
+  );
+  statuses.clear();
+  hook("agent_start")({}, ctx);
+  request();
+  request();
+  finish();
+  assert.isFalse(statuses.has(T3_PI_INPUT_SEAL_STATUS));
+  hook("agent_start")({}, ctx);
+  branch.unshift({ ...leaf, id: "old", message: { role: "assistant", content: [] } });
+  request();
+  finish();
+  assert.isFalse(statuses.has(T3_PI_INPUT_SEAL_STATUS));
+});
+
+it("stops the replay process before a changed or repeated provider request and blocks tool execution", async () => {
+  const payload = { model: "fixture", messages: [{ role: "user", content: "approved" }] };
+  const hash = NodeCrypto.createHash("sha256")
+    .update("linx-pi-provider-input/1\0")
+    .update(JSON.stringify(payload))
+    .digest("hex");
+  const isolated = async () => {
+    const { handlers } = await loadMcpBridge({
+      environment: { [T3_PI_STANDALONE_EXPERT_ENV]: "1", [T3_PI_REPLAY_DIGEST_ENV]: hash },
+    });
+    const before = handlers.get("before_provider_request") as unknown as RequestHook;
+    const call = handlers.get("tool_call") as unknown as (
+      event: { toolName: string },
+      context: unknown,
+    ) => Promise<{ block: boolean }>;
+    return {
+      send: (input: unknown) => before({ payload: input }, { model: { provider: "fixture" } }),
+      call,
+    };
+  };
+  const matching = await isolated();
+  assert.isUndefined(matching.send(payload));
+  assert.throws(() => matching.send(payload), "Pi exited with code 75");
+  const changed = await isolated();
+  assert.throws(() => changed.send({ ...payload, model: "other" }), "Pi exited with code 75");
+  assert.isTrue((await changed.call({ toolName: "read" }, {})).block);
+});
 
 describe("Pi orchestration prompt section", () => {
   it.each([

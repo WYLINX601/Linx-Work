@@ -22,6 +22,7 @@ import {
   layer as suiteDelegationLayer,
 } from "./suite/SuiteDelegationService.ts";
 import { SuiteService, layer as suiteLayer } from "./suite/SuiteService.ts";
+import { SuiteV2Service, layer as suiteV2Layer } from "./suite/SuiteV2Service.ts";
 import {
   layer as threadBindingLayer,
   ThreadBindingRepository,
@@ -35,6 +36,7 @@ export const layerWithSecrets = (
   | ThreadBindingRepository
   | SkillPackageService
   | SuiteService
+  | SuiteV2Service
   | SuiteDelegationService
   | McpConnectionService
   | ExternalMcpClient
@@ -60,6 +62,7 @@ export const layerWithSecrets = (
         threadBindingLayer,
         skills,
         suites,
+        suiteV2Layer.pipe(Layer.provide(expertSnapshotLayer)),
         suiteDelegations,
         mcpConnectionLayer.pipe(
           Layer.provideMerge(externalMcpLayer),

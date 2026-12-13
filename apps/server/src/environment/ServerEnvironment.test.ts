@@ -14,6 +14,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { SuiteSessionAdmission } from "../linx/suite/SuiteSessionAdmission.ts";
 import {
   PUBLISH_AGENT_ACTIVITY_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
@@ -26,6 +27,14 @@ const layerServerEnvironment = (baseDir: string) =>
   ServerEnvironment.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+    Layer.provideMerge(
+      SuiteSessionAdmission.layerOf({
+        projectLaunch: true,
+        scratchLaunch: true,
+        replay: false,
+        source: "test",
+      }),
+    ),
   );
 
 const layerEmptySecretStore = Layer.succeed(
@@ -312,6 +321,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
       expect(first.orchestrationProtocolVersion).toBe(ORCHESTRATION_PROTOCOL_VERSION);
       expect(second.capabilities.repositoryIdentity).toBe(true);
       expect(second.capabilities.connectionProbe).toBe(true);
+      expect(second.capabilities.linxSuiteSession).toEqual({
+        version: 1,
+        manage: true,
+        projectLaunch: true,
+        scratchLaunch: true,
+        history: true,
+        review: true,
+        replay: false,
+      });
       expect(second.capabilities.attachmentUploads).toBe(true);
       expect(second.capabilities.fileAttachments).toEqual({ maxUploadBytes: 50 * 1024 * 1024 });
       expect(second.capabilities.pullRequests).toBe(true);
@@ -324,6 +342,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
       expect(second.capabilities.serverResolvedCommandContext).toBe(true);
       expect(second.capabilities.projectProviderInstanceOverrides).toBe(true);
       expect(second.capabilities.agentActivityPublishing).toBe(false);
+    }),
+  );
+
+  it.effect("keeps Suite execution closed when no admission record is present", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-server-environment-unadmitted-",
+      });
+      const descriptor = yield* Effect.gen(function* () {
+        const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+        return yield* serverEnvironment.getDescriptor;
+      }).pipe(
+        Effect.provide(
+          ServerEnvironment.layer.pipe(
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+          ),
+        ),
+      );
+
+      expect(descriptor.capabilities.linxSuiteSession).toEqual({
+        version: 1,
+        manage: true,
+        projectLaunch: false,
+        scratchLaunch: false,
+        history: true,
+        review: true,
+        replay: false,
+      });
+    }),
+  );
+
+  it.effect("derives development Suite admission from the dev server URL", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-server-environment-admission-",
+      });
+      const config = yield* makeServerConfig(baseDir);
+      const read = (devUrl: URL | undefined) =>
+        Effect.gen(function* () {
+          const admission = yield* SuiteSessionAdmission;
+          return admission.snapshot;
+        }).pipe(
+          Effect.provide(
+            SuiteSessionAdmission.layer.pipe(
+              Layer.provide(ServerConfig.layer({ ...config, devUrl })),
+            ),
+          ),
+        );
+
+      expect(yield* read(new URL("http://localhost:7438"))).toEqual({
+        projectLaunch: true,
+        scratchLaunch: false,
+        replay: false,
+        source: "development",
+      });
+      expect(yield* read(undefined)).toEqual({
+        projectLaunch: false,
+        scratchLaunch: false,
+        replay: false,
+        source: "none",
+      });
     }),
   );
 

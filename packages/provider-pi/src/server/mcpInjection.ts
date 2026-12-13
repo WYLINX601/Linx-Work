@@ -10,7 +10,21 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_STANDALONE_EXPERT_ENV,
 } from "./mcpExtensionSource.ts";
+
+const PI_STANDALONE_EXPERT_VERSION = "1.5.2";
+export function supportsPiExpert(
+  platform: string,
+  arch: string,
+  version: string | undefined | null,
+  isolatedReplay = false,
+) {
+  return (
+    (platform === "darwin" && arch === "arm64" && version === PI_STANDALONE_EXPERT_VERSION) ||
+    (!isolatedReplay && platform === "linux" && arch === "x64" && version === "1.10.0")
+  );
+}
 
 const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
   "--continue",
@@ -258,6 +272,7 @@ export function buildPiRpcLaunch(input: {
   readonly shortLived?: boolean;
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
+  readonly standaloneExpertPromptPath?: string | undefined;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 }): {
   readonly args: ReadonlyArray<string>;
@@ -297,6 +312,44 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
+  delete environment[T3_PI_STANDALONE_EXPERT_ENV];
+
+  if (input.standaloneExpertPromptPath !== undefined) {
+    if (input.extensionPath === undefined || input.mcpSession === undefined) {
+      throw new Error("Standalone Experts require the authenticated Pi MCP bridge.");
+    }
+    return {
+      args: [
+        "--mode",
+        "rpc",
+        ...(input.sessionPath === undefined ? [] : ["--session", input.sessionPath]),
+        "--no-skills",
+        "--no-extensions",
+        "--no-context-files",
+        "--no-approve",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-mcp",
+        "--no-builtin-tools",
+        "--system-prompt",
+        input.standaloneExpertPromptPath,
+        "--append-system-prompt",
+        "",
+        "--extension",
+        input.extensionPath,
+      ],
+      env: {
+        ...environment,
+        [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+        [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath,
+        [T3_PI_RUNTIME_MODE_ENV]: "approval-required",
+        [T3_MCP_URL_ENV]: input.mcpSession.endpoint,
+        [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
+          input.mcpSession.authorizationHeader,
+        ),
+      },
+    };
+  }
 
   return {
     args,

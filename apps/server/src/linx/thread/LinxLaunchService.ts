@@ -12,13 +12,20 @@ import {
   type LinxLaunchThreadInput,
   type LinxLaunchThreadResult,
   MessageId,
+  ModelSelection,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 
 import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
-import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import {
+  SkillPackageService,
+  frozenSkillIsolationMessage,
+  frozenSkillPreparationMessage,
+} from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
+import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
 import { ThreadLauncher } from "./ThreadLauncher.ts";
 
 const sha256 = (value: string): string =>
@@ -64,6 +71,13 @@ const failure = (code: LinxFailure["code"], message: string, threadId?: string):
 const retryable = (code: LinxFailure["code"]): boolean =>
   code === "provider_unavailable" || code === "launch_failed";
 
+const decodeStoredModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+
+interface LaunchPrincipal {
+  readonly environmentId: string;
+  readonly actor: string;
+}
+
 const isFailureCode = Schema.is(LinxFailureCode);
 const terminalFailure = (code: LinxFailure["code"], threadId: string) =>
   failure(code, "The thread launch was rejected.", threadId);
@@ -73,6 +87,7 @@ export class LinxLaunchService extends Context.Service<
   {
     readonly launch: (
       input: LinxLaunchThreadInput,
+      principal?: LaunchPrincipal,
     ) => Effect.Effect<LinxLaunchThreadResult, LinxFailure>;
   }
 >()("t3/linx/thread/LinxLaunchService") {}
@@ -86,7 +101,10 @@ export const layer = Layer.effect(
     const bindings = yield* ThreadBindingRepository;
     const launcher = yield* ThreadLauncher;
 
-    const launch = Effect.fn("LinxLaunchService.launch")(function* (input: LinxLaunchThreadInput) {
+    const launch = Effect.fn("LinxLaunchService.launch")(function* (
+      input: LinxLaunchThreadInput,
+      principal?: LaunchPrincipal,
+    ) {
       const snapshot = yield* snapshots
         .getById(input.snapshotId)
         .pipe(
@@ -108,27 +126,143 @@ export const layer = Layer.effect(
             failure("snapshot_missing", "The selected expert is archived or no longer exists."),
           ),
         );
-      const assembly = yield* skills
-        .resolveAssembly(snapshot.skillSelection)
-        .pipe(
-          Effect.mapError((error) =>
-            error._tag === "LinxDependencyMissingError"
-              ? failure(
-                  "dependency_missing",
-                  "A skill selected by the expert snapshot is missing or its hash changed.",
-                )
-              : failure("launch_failed", "The expert skill assembly could not be resolved."),
-          ),
-        );
-
-      const commandId = commandIdFor(input.clientRequestId);
-      const threadId = commandId;
+      const authority = snapshot.schemaVersion === 2 ? principal : undefined;
+      if (snapshot.schemaVersion === 2) {
+        if (
+          authority === undefined ||
+          launcher.assertProjectAccess === undefined ||
+          launcher.resolveExpertModel === undefined
+        ) {
+          return yield* Effect.fail(
+            failure("forbidden", "An authenticated Expert launch context is required."),
+          );
+        }
+        yield* launcher.assertProjectAccess(input);
+      }
+      const idempotencyKey =
+        authority === undefined
+          ? input.clientRequestId
+          : `expert-v2:${sha256(stableJson([authority.environmentId, authority.actor, input.clientRequestId]))}`;
+      const commandId = commandIdFor(idempotencyKey);
+      const threadId = authority === undefined ? commandId : standaloneExpertThreadId(commandId);
       const messageId = commandId;
       const requestHash = requestHashFor(input);
+      let lockedModel: ModelSelection | undefined;
+
+      if (snapshot.assemblyHash !== undefined) {
+        const previous = yield* bindings
+          .getOutbox(idempotencyKey)
+          .pipe(
+            Effect.mapError(() =>
+              failure("launch_failed", "The launch receipt could not be read.", threadId),
+            ),
+          );
+        if (previous !== null && previous.requestHash !== requestHash) {
+          return yield* Effect.fail(
+            failure(
+              "idempotency_conflict",
+              "This client request id was already used with a different payload.",
+              threadId,
+            ),
+          );
+        }
+        if (previous?.state === "sent") {
+          const binding = yield* bindings
+            .getBinding(threadId)
+            .pipe(
+              Effect.mapError(() =>
+                failure("launch_failed", "The launch identity could not be read.", threadId),
+              ),
+            );
+          if (
+            binding?.snapshotId !== snapshot.snapshotId ||
+            binding.projectId !== input.projectId
+          ) {
+            return yield* Effect.fail(
+              failure("binding_missing", "The launch receipt has no matching binding.", threadId),
+            );
+          }
+          return {
+            threadId: ThreadId.make(threadId),
+            snapshotId: snapshot.snapshotId,
+            resumed: true,
+          };
+        }
+        if (previous?.launchModelJson != null) {
+          const locked = decodeStoredModel(previous.launchModelJson);
+          if (locked._tag === "None")
+            return yield* Effect.fail(
+              failure("launch_failed", "The stored Expert model selection is invalid."),
+            );
+          lockedModel = locked.value;
+        }
+        if (previous?.state === "failed") {
+          return yield* Effect.fail(
+            terminalFailure(
+              isFailureCode(previous.lastError) ? previous.lastError : "launch_failed",
+              threadId,
+            ),
+          );
+        }
+      }
+      const preferred =
+        snapshot.schemaVersion === 2 && snapshot.configuration.preferredModel !== null
+          ? {
+              ...snapshot.configuration.preferredModel,
+              instanceId: ProviderInstanceId.make(snapshot.configuration.preferredModel.instanceId),
+            }
+          : null;
+      const modelSelection =
+        snapshot.schemaVersion === 2 && launcher.resolveExpertModel !== undefined
+          ? yield* launcher.resolveExpertModel(
+              lockedModel === undefined ? input : { ...input, modelSelection: lockedModel },
+              preferred,
+            )
+          : input.modelSelection;
+      if (modelSelection === undefined) {
+        return yield* Effect.fail(
+          failure("invalid_request", "This legacy Expert launch requires an explicit model."),
+        );
+      }
+      const resolvedInput = { ...input, modelSelection };
+      const launchModelJson = authority === undefined ? undefined : stableJson(modelSelection);
+
+      const assembly = yield* Effect.gen(function* () {
+        if (snapshot.assemblyHash === undefined) {
+          const legacy = yield* skills.resolveAssembly(snapshot.skillSelection);
+          return { ...legacy, access: undefined };
+        }
+        const environment = yield* launcher.isolatedSkillEnvironment(
+          resolvedInput,
+          snapshot.schemaVersion === 2,
+        );
+        if (snapshot.schemaVersion === 2 && environment?.expertPolicyEnforced !== true) {
+          return yield* Effect.fail(
+            failure("incompatible", "This harness cannot enforce the standalone Expert policy."),
+          );
+        }
+        const frozen = yield* skills.prepareFrozenRuntime(snapshot.assemblyHash, environment);
+        if (frozen === null || (snapshot.schemaVersion === 2 && frozen.access.mode !== "toolkit")) {
+          return yield* Effect.fail(failure("incompatible", frozenSkillIsolationMessage));
+        }
+        return frozen;
+      }).pipe(
+        Effect.mapError((error) => {
+          if (!("_tag" in error)) return error;
+          if (
+            error._tag === "LinxDependencyMissingError" ||
+            error._tag === "LinxSkillIntegrityError"
+          ) {
+            return failure("dependency_missing", frozenSkillPreparationMessage(error));
+          }
+          return failure("launch_failed", frozenSkillPreparationMessage(error));
+        }),
+      );
 
       const bound = yield* bindings
         .bindAndEnqueue({
-          idempotencyKey: input.clientRequestId,
+          idempotencyKey,
+          ...(launchModelJson === undefined ? {} : { launchModelJson }),
           kind: "launch",
           requestHash,
           commandId,
@@ -163,6 +297,15 @@ export const layer = Layer.effect(
           ),
         );
       }
+      if (launchModelJson !== undefined && bound.outbox.launchModelJson !== launchModelJson) {
+        return yield* Effect.fail(
+          failure(
+            "launch_failed",
+            "The selected model changed during launch. Retry using the same request id.",
+            threadId,
+          ),
+        );
+      }
       const recordError = Effect.mapError(() =>
         failure("launch_failed", "The launch outcome could not be persisted.", threadId),
       );
@@ -172,25 +315,38 @@ export const layer = Layer.effect(
           commandId,
           threadId,
           messageId: MessageId.make(messageId),
-          input,
+          input: resolvedInput,
+          ...(assembly.access === undefined ? {} : { skillAccess: assembly.access }),
         })
         .pipe(Effect.result);
 
       if (outcome._tag === "Failure") {
         const launchFailure = outcome.failure;
         if (retryable(launchFailure.code)) {
-          yield* bindings.markPending(input.clientRequestId, launchFailure.code).pipe(recordError);
+          yield* bindings.markPending(idempotencyKey, launchFailure.code).pipe(recordError);
           return yield* Effect.fail(launchFailure);
         }
-        yield* bindings.markFailed(input.clientRequestId, launchFailure.code).pipe(recordError);
+        yield* bindings.markFailed(idempotencyKey, launchFailure.code).pipe(recordError);
         return yield* Effect.fail(terminalFailure(launchFailure.code, threadId));
       }
 
+      if (assembly.access !== undefined && outcome.success.runId === null) {
+        yield* bindings.markPending(idempotencyKey, "launch_failed").pipe(recordError);
+        return yield* Effect.fail(
+          failure(
+            "launch_failed",
+            "The frozen Skill launch did not return a run identity.",
+            threadId,
+          ),
+        );
+      }
+
       yield* bindings
-        .markSent(input.clientRequestId, outcome.success.runId, {
+        .markSent(idempotencyKey, outcome.success.runId, {
           snapshotId: snapshot.snapshotId,
           assemblyJson: assembly.assemblyJson,
           assemblyHash: assembly.assemblyHash,
+          ...(authority === undefined ? {} : { environmentId: authority.environmentId }),
         })
         .pipe(recordError);
       return {

@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeUtil from "node:util";
 
 import * as Context from "effect/Context";
@@ -14,10 +15,12 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { LinxSecretStoreError } from "../persistence/Errors.ts";
 
 const KEYCHAIN_SERVICE = "com.linx.work.mcp";
+const KEYRING_REF_PREFIX = `keyring:${KEYCHAIN_SERVICE}:`;
 const KEYCHAIN_REF_PREFIX = `keychain:${KEYCHAIN_SERVICE}:`;
 const SECURITY_BINARY = "/usr/bin/security";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+const requireExternal = NodeModule.createRequire(import.meta.url);
 
 export class SecretStore extends Context.Service<
   SecretStore,
@@ -140,6 +143,70 @@ const keychainLayer = Layer.effect(
   }),
 );
 
+type KeyringEntry = Pick<
+  import("@napi-rs/keyring").AsyncEntry,
+  "setSecret" | "deleteCredential"
+> & {
+  // The Linux native binding also returns number arrays and null for missing entries.
+  getSecret(signal: AbortSignal): Promise<Uint8Array | number[] | null | undefined>;
+};
+
+export function systemKeyringLayer(entryFor: (account: string) => KeyringEntry) {
+  const accountFromKeyringRef = (reference: string) => {
+    if (!reference.startsWith(KEYRING_REF_PREFIX)) return null;
+    const account = reference.slice(KEYRING_REF_PREFIX.length);
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(account)
+      ? account
+      : null;
+  };
+  const failure = (operation: "put" | "resolve" | "remove") =>
+    new LinxSecretStoreError({ operation, category: "system-keyring" });
+
+  return Layer.succeed(SecretStore, {
+    put: Effect.fn("SecretStore.keyring.put")(function* (value: string) {
+      const account = NodeCrypto.randomUUID();
+      yield* Effect.tryPromise({
+        try: (signal) => entryFor(account).setSecret(Buffer.from(value, "utf8"), signal),
+        catch: () => failure("put"),
+      });
+      return KEYRING_REF_PREFIX + account;
+    }),
+    resolve: Effect.fn("SecretStore.keyring.resolve")(function* (reference: string) {
+      const account = accountFromKeyringRef(reference);
+      if (account === null) return null;
+      return yield* Effect.tryPromise({
+        try: async (signal) => {
+          const bytes = await entryFor(account).getSecret(signal);
+          if (bytes == null) return null;
+          if (
+            Array.isArray(bytes) &&
+            bytes.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)
+          ) {
+            throw failure("resolve");
+          }
+          return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+            Array.isArray(bytes) ? Uint8Array.from(bytes) : bytes,
+          );
+        },
+        catch: () => failure("resolve"),
+      });
+    }),
+    remove: Effect.fn("SecretStore.keyring.remove")(function* (reference: string) {
+      const account = accountFromKeyringRef(reference);
+      if (account === null) return;
+      yield* Effect.tryPromise({
+        try: (signal) => entryFor(account).deleteCredential(signal),
+        catch: () => failure("remove"),
+      });
+    }),
+  });
+}
+
+const nativeKeyring = systemKeyringLayer((account) => {
+  const { AsyncEntry } = requireExternal("@napi-rs/keyring") as typeof import("@napi-rs/keyring");
+  return new AsyncEntry(KEYCHAIN_SERVICE, account);
+});
+
 const unsupportedLayer = Layer.effect(
   SecretStore,
   Effect.gen(function* () {
@@ -159,10 +226,13 @@ const unsupportedLayer = Layer.effect(
   }),
 );
 
-export const layer =
-  HostProcess.Platform.defaultValue() === "darwin" && NodeFS.existsSync(SECURITY_BINARY)
-    ? keychainLayer
-    : unsupportedLayer;
+export const layer = Layer.unwrap(
+  Effect.map(HostProcess.Platform, (platform) => {
+    if (platform === "darwin" && NodeFS.existsSync(SECURITY_BINARY)) return keychainLayer;
+    if (platform === "linux" || platform === "win32") return nativeKeyring;
+    return unsupportedLayer;
+  }),
+);
 
 /** Test-only backend; values stay in this process and are never persisted. */
 export const layerMemory = Layer.effect(

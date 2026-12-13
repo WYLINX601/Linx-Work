@@ -6,6 +6,7 @@ import {
   authScopeRequiredResponse,
   AssetCreateUrlInput,
   AuthAccessReadScope,
+  AuthAccessWriteScope,
   ServerSettingsPatch,
   ProviderInstanceMutation,
   requiredScopesForServerSettingsPatch,
@@ -72,10 +73,21 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxExpertsListDefinitions]: AuthOrchestrationReadScope,
   [WS_METHODS.linxExpertsGetDefinition]: AuthOrchestrationReadScope,
   [WS_METHODS.linxExpertsSave]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPreviewSkills]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPublishSkills]: AuthProvidersManageScope,
   [WS_METHODS.linxExpertsArchive]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPublishV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsGetV2]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxExpertsGetRevisionV2]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxExpertsArchiveV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPreviewRoleImport]: AuthProvidersManageScope,
+  [WS_METHODS.linxExpertsPinReference]: AuthProvidersManageScope,
   [WS_METHODS.linxAvatarsUpload]: AuthProvidersManageScope,
+  [WS_METHODS.linxSkillsPreview]: AuthProvidersManageScope,
   [WS_METHODS.linxSkillsImport]: AuthProvidersManageScope,
   [WS_METHODS.linxSkillsList]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSkillsSearch]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSkillsGetByRef]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSkillsGet]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSkillsArchive]: AuthProvidersManageScope,
   [WS_METHODS.linxConnectionsList]: AuthOrchestrationReadScope,
@@ -89,8 +101,21 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesArchive]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesGetBinding]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesGetContextState]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxExpertPreviewModels]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesWorkspaceCatalog]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesPublishV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxSuitesGetRevisionV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxSuitesListV2]: AuthProvidersManageScope,
+  [WS_METHODS.linxSuitesGetProjectRegistry]: AuthAccessWriteScope,
+  [WS_METHODS.linxSuitesSetProjectRegistry]: AuthAccessWriteScope,
+  [WS_METHODS.linxSuitesReviewDraft]: AuthOrchestrationOperateScope,
+  [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthOrchestrationOperateScope,
+  [WS_METHODS.linxSuitesGetProjectIndex]: AuthFilesystemReadScope,
+  [WS_METHODS.linxSuitesPublishArtifact]: AuthFilesystemWriteScope,
   [WS_METHODS.linxThreadsLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxThreadsGetBinding]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxThreadsAuditRun]: AuthOrchestrationReadScope,
   [WS_METHODS.linxWorkspaceImportAttachment]: AuthFilesystemWriteScope,
   [WS_METHODS.projectsMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverProbe]: AuthOrchestrationReadScope,
@@ -341,6 +366,15 @@ const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
+  if (
+    method === WS_METHODS.linxSuitesConfirmDecisionOwner ||
+    method === WS_METHODS.linxSuitesReviewDraft
+  ) {
+    return [AuthOrchestrationOperateScope];
+  }
+  if (method === WS_METHODS.linxSuitesPublishArtifact) {
+    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];
+  }
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }
@@ -391,14 +425,22 @@ const requiredScopesForRpcCall = (
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
+  authorizeResource?: (
+    method: string,
+    payload: unknown,
+  ) => Effect.Effect<void, EnvironmentAuthorizationError>,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    const authorized =
+      authorizeResource === undefined
+        ? effect
+        : Effect.andThen(authorizeResource(rpc._tag, payload), effect);
     return onAuthorized === undefined
-      ? effect
-      : Effect.tap(effect, () => onAuthorized(rpc._tag, payload));
+      ? authorized
+      : Effect.tap(authorized, () => onAuthorized(rpc._tag, payload));
   });
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */

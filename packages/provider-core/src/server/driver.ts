@@ -39,6 +39,10 @@ export type ProviderWorkspaceSnapshot = ServerProvider &
   };
 
 export interface ProviderInstance {
+  /** Credentials are brokered independently of the user's CLI profile. */
+  readonly managedExpertProfile?: true;
+  /** Re-check the selected CLI's authentication without exposing it in snapshots. */
+  readonly expertAuthAvailable?: Effect.Effect<boolean>;
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
   readonly continuationIdentity: ProviderContinuationIdentity;
