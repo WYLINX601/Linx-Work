@@ -21,7 +21,7 @@ export interface SuiteV2DelegationPermit {
   readonly modelSelection: ModelSelection;
   readonly workspaceStrategy: Extract<
     OrchestrationV2ThreadLaunchWorkspaceStrategy,
-    { type: "root" | "worktree" }
+    { type: "root" | "worktree" | "existing_worktree" }
   >;
 }
 
@@ -36,6 +36,9 @@ export function matchesSuiteV2DelegationWorkspace(
 ): boolean {
   if (actual?.type !== expected.type || actual.branch !== expected.branch) return false;
   if (expected.type === "root") return true;
+  if (expected.type === "existing_worktree") {
+    return actual.type === "existing_worktree" && actual.worktreePath === expected.worktreePath;
+  }
   if (actual.type !== "worktree") return false;
   return (
     actual.baseRef === expected.baseRef &&

@@ -164,6 +164,43 @@ it.effect("previews a canonical v2 hash and publishes the verified bytes by exac
   );
 });
 
+it.effect(
+  "reports unreadable frozen entries only after verifying even oversized attachments",
+  () => {
+    const dir = makeTempDir("linx-skill-entry-");
+    const root = NodePath.join(dir, "skill");
+    writePackage(root, {
+      manifest: { entry: "GUIDE.md" },
+      files: { "GUIDE.md": "a\0b", "z.bin": "x".repeat(262145) },
+    });
+    return withService(dir, () =>
+      Effect.gen(function* () {
+        const skills = yield* SkillPackageService;
+        const sql = yield* LinxSqlClient;
+        const { importedRef } = yield* skills.importDirectory(root);
+        assert.isDefined(importedRef);
+        const assembly = yield* skills.resolveV2Assembly([importedRef]);
+        yield* freezeExpertAssembly(sql, assembly);
+        const prepare = skills.prepareFrozenRuntime(assembly.assemblyHash, {
+          nativeSkillDiscoveryDisabled: true,
+          authenticatedTextToolkit: true,
+        });
+        assert.propertyVal(yield* Effect.flip(prepare), "category", "not-text");
+        const [row] = yield* sql<{
+          manifest_json: string;
+        }>`SELECT manifest_json FROM skill_package_revisions`;
+        const files = JSON.parse(row!.manifest_json).files as Array<{
+          path: string;
+          resourcePath: string;
+        }>;
+        const resource = files.find((file) => file.path === "z.bin")!.resourcePath;
+        NodeFS.writeFileSync(NodePath.join(dir, "resources", resource), "y".repeat(262145));
+        assert.equal((yield* Effect.flip(prepare))._tag, "LinxSkillIntegrityError");
+      }),
+    );
+  },
+);
+
 it.effect("admits only a verified projection or an equivalent authenticated text Toolkit", () => {
   const dir = NodeFS.realpathSync(makeTempDir("linx-skill-runtime-"));
   const worktree = NodePath.join(dir, "worktree");
@@ -175,7 +212,12 @@ it.effect("admits only a verified projection or an equivalent authenticated text
     {
       name: "with-binary",
       entry: "GUIDE.md",
-      files: { "assets/image.bin": new Uint8Array([0, 255]) },
+      files: {
+        "assets/image.bin": new Uint8Array([0, 255]),
+        "assets/invalid": new Uint8Array([255]),
+        "assets/nul": "A\0B",
+        "assets/large": "x".repeat(262145),
+      },
     },
     { name: "with-script", entry: "SKILL.md", files: { "scripts/task.sh": "echo hi" } },
   ] as const;
@@ -201,16 +243,24 @@ it.effect("admits only a verified projection or an equivalent authenticated text
           nativeSkillDiscoveryDisabled: true,
           authenticatedTextToolkit: true,
         });
+        const v2Host = {
+          nativeSkillDiscoveryDisabled: true,
+          expertPolicyEnforced: true,
+          fileDiscovery: { ...projection, authorizedScriptExecution: true },
+        } as const;
+        assert.isNull(yield* skills.prepareFrozenRuntime(hash, v2Host));
+        assert.deepEqual(
+          (yield* skills.prepareFrozenRuntime(hash, {
+            ...v2Host,
+            authenticatedTextToolkit: true,
+          }))?.access,
+          { mode: "toolkit" },
+        );
         const both = yield* skills.prepareFrozenRuntime(hash, {
           fileDiscovery: projection,
           nativeSkillDiscoveryDisabled: true,
           authenticatedTextToolkit: true,
         });
-        if (name === "with-binary" || name === "with-script") {
-          assert.isNull(textToolkit);
-          assert.isNull(both);
-          continue;
-        }
         assert.deepEqual(textToolkit?.access, { mode: "toolkit" });
         assert.equal(textToolkit?.assemblyHash, hash);
         if (

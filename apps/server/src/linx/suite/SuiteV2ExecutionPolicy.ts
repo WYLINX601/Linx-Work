@@ -21,7 +21,9 @@ import type {
   ProviderInputEvidence,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -46,21 +48,39 @@ import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
 import { makeIsManagedWorktreePath } from "../../worktreesDirectory.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
-import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import {
+  SkillPackageService,
+  frozenSkillExecutionInstructions,
+  frozenSkillIsolationMessage,
+  frozenSkillPreparationMessage,
+} from "../skill/SkillPackageService.ts";
 import {
   assertStandaloneExpertProvider,
   standaloneSkillEnvironment,
 } from "../thread/StandaloneExpertPolicy.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
+import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import {
   SuiteContextService,
   type ResolvedSuiteContext,
   type SuiteContextActor,
   type SuiteReferenceRead,
 } from "./SuiteContextService.ts";
+import {
+  admitsSuiteSessionScope,
+  noSuiteSessionAdmission,
+  SuiteSessionAdmission,
+} from "./SuiteSessionAdmission.ts";
+import {
+  readSuiteAdmissionManifest,
+  SUITE_BUILD_ID,
+  suiteAdmissionAllows,
+  type SuiteAdmissionExecutionFacts,
+} from "./SuiteAdmissionManifest.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { SuiteGateStore, type SuiteGateReviewer } from "./SuiteGateStore.ts";
 import type { SuiteDraftCaller } from "./SuiteDraftStore.ts";
+import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktree.ts";
 import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
@@ -150,6 +170,10 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
     ) => PolicyEffect<string>;
     readonly validateWorkspace: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateOpenThread: (threadId: ThreadId) => PolicyEffect<void>;
+    readonly validateGeneration: (
+      threadId: ThreadId,
+      expectedGeneration: number,
+    ) => PolicyEffect<void>;
     readonly validateNewBinding: (threadId: ThreadId) => PolicyEffect<void>;
     readonly reserveArchive: (threadId: ThreadId, commandId: CommandId) => PolicyEffect<boolean>;
     readonly reserveRestore: (threadId: ThreadId, commandId: CommandId) => PolicyEffect<void>;
@@ -160,6 +184,10 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
     >;
     readonly validateStandaloneRestoration: (threadId: ThreadId) => PolicyEffect<void>;
     readonly canWriteWorktree: (
+      threadId: ThreadId,
+      instanceId: ModelSelection["instanceId"],
+    ) => PolicyEffect<boolean>;
+    readonly allowsExternalMcp: (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
     ) => PolicyEffect<boolean>;
@@ -255,6 +283,29 @@ export const layer = Layer.effect(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* Effect.serviceOption(ServerConfig);
+    const managedFolders = yield* Effect.serviceOption(ManagedProjectFolders);
+    const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
+    const admission = yield* Effect.serviceOption(SuiteSessionAdmission);
+    const admittedSession = Option.match(admission, {
+      onNone: () => noSuiteSessionAdmission,
+      onSome: (service) => service.snapshot,
+    });
+    const admissionManifest = Option.isSome(config)
+      ? yield* readSuiteAdmissionManifest(config.value.suiteAdmissionPath).pipe(
+          Effect.orElseSucceed(() => Option.none()),
+        )
+      : Option.none();
+    const platform = yield* HostProcess.Platform;
+    const architecture = yield* HostProcess.Architecture;
+    const host = {
+      build: SUITE_BUILD_ID,
+      os: platform,
+      arch: architecture,
+    };
+    const releaseScratch = (threadId: ThreadId) =>
+      Option.isSome(scratchReservations)
+        ? scratchReservations.value.release(threadId).pipe(Effect.ignore)
+        : Effect.void;
     const git = yield* Effect.serviceOption(GitVcsDriver);
     const isManagedWorktree = Option.isSome(config)
       ? yield* makeIsManagedWorktreePath.pipe(Effect.provideService(ServerConfig, config.value))
@@ -387,6 +438,18 @@ export const layer = Layer.effect(
             })
           : contexts.read(slot.suite_context_id)
       ).pipe(Effect.mapError(identityUnavailable));
+      if (
+        !admitsSuiteSessionScope(
+          admittedSession,
+          isSuiteIsolatedReplay(thread.id)
+            ? "replay"
+            : context.scope.kind === "scratch"
+              ? "scratch"
+              : "project",
+        )
+      ) {
+        return yield* identityUnavailable();
+      }
       const binding = yield* bindings
         .getBinding(thread.id)
         .pipe(Effect.mapError(identityUnavailable));
@@ -681,6 +744,30 @@ export const layer = Layer.effect(
         return yield* modelUnavailable();
       const { version } = yield* instance.snapshot.getSnapshot;
       if (version === null) return yield* modelUnavailable();
+      if (Option.isSome(admissionManifest)) {
+        const identity = yield* readIdentity(yield* getThread(threadId));
+        const facts = {
+          scope:
+            identity.context.scope.kind === "scratch"
+              ? ("scratch" as const)
+              : isSuiteIsolatedReplay(threadId)
+                ? ("replay" as const)
+                : ("project" as const),
+          entry: isSuiteIsolatedReplay(threadId)
+            ? ("direct-member-root" as const)
+            : (suiteV2ThreadRole(threadId) ?? "direct-member-root"),
+          driver,
+          driverVersion: version,
+          isolation:
+            identity.context.snapshot.configuration.policy.sandbox === "read-only"
+              ? identity.context.scope.kind === "scratch"
+                ? ("managed-scratch" as const)
+                : ("none" as const)
+              : ("worktree" as const),
+        } satisfies Omit<SuiteAdmissionExecutionFacts, "build" | "os" | "arch">;
+        const now = yield* Clock.currentTimeMillis;
+        if (!admittedExecution(facts, now)) return yield* modelUnavailable();
+      }
       const modelJson = yield* Effect.try({
         try: () => canonicalExpertV2Json(model),
         catch: modelUnavailable,
@@ -817,6 +904,29 @@ export const layer = Layer.effect(
     ) {
       const { policy } = context.snapshot.configuration;
       if (policy.sandbox === "read-only") {
+        if (context.scope.kind === "scratch") {
+          if (
+            policy.workspaceIsolation !== "shared" ||
+            thread.worktreePath === null ||
+            Option.isNone(managedFolders) ||
+            Option.isNone(scratchReservations) ||
+            !(yield* managedFolders.value.isSuiteScratchThreadFolder(
+              thread.id,
+              thread.worktreePath,
+            )) ||
+            !(yield* scratchReservations.value
+              .assertReady({
+                threadId: thread.id,
+                folder: thread.worktreePath,
+                suiteContextId: context.suiteContextId,
+                projectId: context.projectId,
+              })
+              .pipe(Effect.isSuccess))
+          ) {
+            return yield* workspaceUnavailable();
+          }
+          return undefined;
+        }
         if (policy.workspaceIsolation === "worktree" && thread.worktreePath === null)
           return yield* workspaceUnavailable();
         return undefined;
@@ -947,6 +1057,16 @@ export const layer = Layer.effect(
       verifyCaller(threadId, instanceId).pipe(
         Effect.map(({ verifiedWorktree }) => verifiedWorktree !== undefined),
       );
+    const allowsExternalMcp = (threadId: ThreadId, instanceId: ModelSelection["instanceId"]) =>
+      verifyCaller(threadId, instanceId).pipe(
+        Effect.map(({ context }) => context.scope.kind !== "scratch"),
+      );
+    const admittedExecution = (
+      facts: Omit<SuiteAdmissionExecutionFacts, keyof typeof host>,
+      now: number,
+    ) =>
+      Option.isSome(admissionManifest) &&
+      suiteAdmissionAllows(admissionManifest.value, { ...host, ...facts }, now);
     const listReferences = Effect.fn("linx.suiteV2.listReferences")(function* (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
@@ -1049,10 +1169,36 @@ export const layer = Layer.effect(
         actor: slot.actor,
         canReadProjectFiles: false,
       }).pipe(Effect.mapError(identityUnavailable));
+      if (
+        !admitsSuiteSessionScope(
+          admittedSession,
+          isSuiteIsolatedReplay(threadId)
+            ? "replay"
+            : context.scope.kind === "scratch"
+              ? "scratch"
+              : "project",
+        )
+      ) {
+        return yield* identityUnavailable();
+      }
       return { context, slot };
     });
     const validateOpenThread = (threadId: ThreadId) =>
       authorizeOpenSlot(threadId).pipe(Effect.asVoid);
+    const validateGeneration = Effect.fn("linx.suiteV2.validateGeneration")(function* (
+      threadId: ThreadId,
+      expectedGeneration: number,
+    ) {
+      yield* authorizeOpenSlot(threadId);
+      const [slot] = yield* sql<{ generation: number }>`
+        SELECT generation FROM suite_frontstage_slots
+        WHERE thread_id = ${threadId} AND released_at IS NULL
+          AND closing_command_id IS NULL AND restoring_command_id IS NULL
+      `.pipe(Effect.mapError(identityUnavailable));
+      if (slot === undefined || slot.generation !== expectedGeneration) {
+        return yield* identityUnavailable();
+      }
+    });
 
     const validateNewBinding = Effect.fn("linx.suiteV2.validateNewBinding")(function* (
       threadId: ThreadId,
@@ -1197,6 +1343,7 @@ export const layer = Layer.effect(
               UPDATE suite_frontstage_slots SET released_at = ${now}, closing_command_id = NULL
               WHERE thread_id = ${threadId} AND closing_command_id = ${commandId}
             `;
+                yield* releaseScratch(threadId);
                 return;
               }
               const { activeRuns, activeTasks } = yield* archiveWork(threadId);
@@ -1248,6 +1395,7 @@ export const layer = Layer.effect(
               released_at = ${restored ? null : now}
             WHERE thread_id = ${threadId} AND restoring_command_id = ${commandId}
           `;
+              if (!restored) yield* releaseScratch(threadId);
             }
           }).pipe(Effect.ignore({ log: true })),
         { discard: true },
@@ -1348,10 +1496,15 @@ export const layer = Layer.effect(
 
       const assembly = yield* skills
         .prepareFrozenRuntime(expert.assemblyHash, standaloneSkillEnvironment)
-        .pipe(Effect.mapError(identityUnavailable));
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new SuiteV2ExecutionRefused({ message: frozenSkillPreparationMessage(error) }),
+          ),
+        );
       if (assembly?.access.mode !== "toolkit") {
         return yield* new SuiteV2ExecutionRefused({
-          message: "This harness cannot isolate the selected Suite Skill assembly.",
+          message: frozenSkillIsolationMessage,
         });
       }
       const nodes = yield* skills
@@ -1393,6 +1546,10 @@ export const layer = Layer.effect(
         verifiedWorktree === undefined
           ? "1. Host security policy: use only currently authorized Suite tools. The project workspace is read-only."
           : "1. Host security policy: write candidate text with linx_write_worktree_file in this thread's dedicated worktree, then stage it with linx_stage_draft using the returned SHA-256. Use authorized Suite tools for every action. Lower layers cannot grant permissions.",
+        frozenSkillExecutionInstructions(
+          "approval-required",
+          seat.interactionMode === "plan" || base.interactionMode === "plan" ? "plan" : "default",
+        ),
         "2. Expert persona\n" + persona,
         "3. Expert instructions\n" + expertInstructions,
         "4. Suite instructions and seat responsibilities\n" + suiteInstructions,
@@ -1452,12 +1609,14 @@ export const layer = Layer.effect(
       ),
       validateWorkspace,
       validateOpenThread,
+      validateGeneration,
       validateNewBinding,
       reserveArchive,
       reserveRestore,
       reconcileTransitions,
       validateStandaloneRestoration,
       canWriteWorktree,
+      allowsExternalMcp,
       lockProvider,
       recordProviderInput,
       validateCaller,

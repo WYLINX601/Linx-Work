@@ -1,17 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthOrchestrationOperateScope,
   ProviderInstanceId,
   type EnvironmentId,
   type LinxExpertSummary,
-  type LinxSuiteSummary,
+  type LinxSuiteContextScope,
+  type LinxSuiteWorkspaceSeat,
   type LinxSuiteWorkspaceCatalog,
   type ProjectId,
 } from "@t3tools/contracts";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { useRouter } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import {
@@ -23,49 +20,28 @@ import {
   UsersRoundIcon,
   XIcon,
 } from "lucide-react";
-import { createContext, useContext, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useState, type ReactNode } from "react";
 
-import {
-  composerDraftHasUserContent,
-  composerTargetKey,
-  type ComposerThreadTarget,
-  useComposerDraftStore,
-} from "../../composerDraftStore";
-import { m } from "../../i18n/messages";
-import { useContextualThreadLocation } from "../../lib/contextualThreadLocation";
-import { cn } from "../../lib/utils";
-import { linxExperts, linxSuites } from "../../state/linx";
+import { type ComposerThreadTarget, useComposerDraftStore } from "../../composerDraftStore";
+import { cn, randomUUID } from "../../lib/utils";
+import { linxExperts } from "../../state/linx";
 import { openSuiteContext, openSuiteMember, suiteWorkspaceCatalog } from "../../state/linxSuite";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
 import { readIdentityTitle } from "../linx/linxIdentityName";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerControl } from "./ComposerControl";
 import { composerFloatingLayerProps } from "./composerEventScope";
-import { pendingDraftWork } from "./pendingDraftWork";
-import { countPreparingComposerImages } from "./preparingComposerImages";
 
-export interface RoleShortcut {
-  readonly prompt: string;
-  readonly before: string;
-}
-
-export const RoleShortcutContext = createContext<RefObject<RoleShortcut | null> | null>(null);
-
-type RoleView = "root" | "experts" | "suites" | "teams" | "seats";
+type RoleView = "root" | "experts" | "suites" | "seats";
 type SuiteWorkspaceChoice =
   | { readonly kind: "new"; readonly workspace: LinxSuiteWorkspaceCatalog["suites"][number] }
   | {
       readonly kind: "existing";
       readonly workspace: LinxSuiteWorkspaceCatalog["contexts"][number];
     };
-
-function hasPendingDraftAttachments(key: string): boolean {
-  return pendingDraftWork.has(key) || countPreparingComposerImages(key) > 0;
-}
 
 /**
  * The composer's single Expert/Suite entry point. Engine identifiers, revisions, and snapshot
@@ -74,33 +50,44 @@ function hasPendingDraftAttachments(key: string): boolean {
 export function LinxRolePicker({
   environmentId,
   draftTarget,
-  suiteProjectId,
+  suiteScope,
+  suiteUnavailableReason,
+  suiteNextSession = false,
+  onSelected,
 }: {
   readonly environmentId: EnvironmentId;
   readonly draftTarget: ComposerThreadTarget;
-  readonly suiteProjectId?: ProjectId | undefined;
+  readonly suiteUnavailableReason?: string | undefined;
+  readonly suiteNextSession?: boolean;
+  readonly onSelected?: () => void;
+  readonly suiteScope?:
+    | {
+        readonly projectId: ProjectId;
+        readonly scope: LinxSuiteContextScope;
+      }
+    | undefined;
 }) {
   const gt = useGT();
   const router = useRouter();
-  const threadLocation = useContextualThreadLocation();
   const [open, setOpen] = useState(false);
-  const shortcutRequest = useContext(RoleShortcutContext);
-  const shortcut = useRef<RoleShortcut | null>(null);
   const [view, setView] = useState<RoleView>("root");
   const [query, setQuery] = useState("");
   const [workspaceChoice, setWorkspaceChoice] = useState<SuiteWorkspaceChoice | null>(null);
-  const [seatOpening, setSeatOpening] = useState(false);
-  const [seatOpenError, setSeatOpenError] = useState<string | null>(null);
-  const opening = useRef(false);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOpenContext = useAtomValue(openSuiteContext.permissionAtom(environmentId));
   const canOpenMember = useAtomValue(openSuiteMember.permissionAtom(environmentId));
-  const runOpenContext = useAtomCommand(openSuiteContext, { reportFailure: false });
-  const runOpenMember = useAtomCommand(openSuiteMember, { reportFailure: false });
+  const suiteProjectId = suiteScope?.projectId;
+  const suiteContextScope = suiteScope?.scope ?? { kind: "project" as const };
   const canPickSuiteSeat = suiteProjectId !== undefined && canOpenContext && canOpenMember;
   const workspaceCatalog = useEnvironmentQuery(
-    canPickSuiteSeat && suiteProjectId !== undefined && (view === "teams" || view === "seats")
-      ? suiteWorkspaceCatalog({ environmentId, input: { projectId: suiteProjectId } })
+    canPickSuiteSeat && suiteProjectId !== undefined && (view === "suites" || view === "seats")
+      ? suiteWorkspaceCatalog({
+          environmentId,
+          input: {
+            projectId: suiteProjectId,
+            ...(suiteNextSession ? { sessionProtocol: 1 as const, scope: suiteContextScope } : {}),
+          },
+        })
       : null,
   );
   const expertChoice = useComposerDraftStore(
@@ -114,39 +101,23 @@ export function LinxRolePicker({
       ? linxExperts({ environmentId, input: { includeV2: true } })
       : null,
   );
-  const suites = useEnvironmentQuery(
-    canOperate && view === "suites" ? linxSuites({ environmentId, input: {} }) : null,
-  );
   if (!canOperate) return null;
 
   const selectedExpert = expertChoice?.environmentId === environmentId ? expertChoice.expert : null;
-  const selectedSuite = suiteChoice?.environmentId === environmentId ? suiteChoice.suite : null;
+  const selectedSuite = suiteChoice ?? null;
   const selectedName =
     (selectedExpert === null || selectedExpert === undefined
       ? null
       : (readIdentityTitle(selectedExpert.title, selectedExpert.expertId) ??
         gt("Untitled Expert"))) ??
-    selectedSuite?.name ??
-    null;
-  const selectedIcon = selectedExpert?.icon ?? selectedSuite?.icon ?? null;
+    (selectedSuite ? selectedSuite.name + " · " + selectedSuite.seat.title : null);
+  const selectedIcon = selectedExpert?.icon ?? null;
 
   const close = () => {
     setOpen(false);
     setView("root");
     setQuery("");
     setWorkspaceChoice(null);
-    setSeatOpenError(null);
-  };
-
-  const withoutShortcut = (text: string) => {
-    const request = shortcut.current;
-    return request?.prompt === text ? request.before : text;
-  };
-  const consumeShortcut = () => {
-    const store = useComposerDraftStore.getState();
-    const text = store.getComposerDraft(draftTarget)?.prompt;
-    if (text && shortcut.current?.prompt === text)
-      store.setPrompt(draftTarget, withoutShortcut(text));
   };
 
   const selectExpert = (expert: LinxExpertSummary) => {
@@ -154,9 +125,9 @@ export function LinxRolePicker({
     // retried under the same client request id.
     if (selectedExpert?.snapshotId === expert.snapshotId) {
       close();
+      onSelected?.();
       return;
     }
-    consumeShortcut();
     const { personaPreview: _preview, ...stored } = expert;
     const store = useComposerDraftStore.getState();
     if (expert.preferredModel && !store.getComposerDraft(draftTarget)?.modelSelectionExplicit) {
@@ -172,21 +143,57 @@ export function LinxRolePicker({
     store.setLinxLaunch(draftTarget, { environmentId, expert: stored, attempt: null });
     store.setLinxSuiteLaunch(draftTarget, null);
     close();
+    onSelected?.();
   };
 
-  const selectSuite = (suite: LinxSuiteSummary) => {
-    if (
-      selectedSuite?.suiteId === suite.suiteId &&
-      selectedSuite.currentRevision === suite.currentRevision
-    ) {
-      close();
-      return;
-    }
+  const selectSeat = (seat: LinxSuiteWorkspaceSeat) => {
+    if (!workspaceChoice || !suiteScope) return;
+    const { workspace } = workspaceChoice;
     const store = useComposerDraftStore.getState();
-    consumeShortcut();
-    store.setLinxSuiteLaunch(draftTarget, { environmentId, suite, attempt: null });
+    const prior = selectedSuite?.suiteId === workspace.suiteId ? selectedSuite : null;
+    const target =
+      workspaceChoice.kind === "existing"
+        ? { kind: "existing" as const, suiteContextId: workspaceChoice.workspace.suiteContextId }
+        : prior?.target.kind === "new" &&
+            prior.target.revision === workspaceChoice.workspace.revision
+          ? prior.target
+          : {
+              kind: "new" as const,
+              revision: workspaceChoice.workspace.revision,
+              requestId: randomUUID(),
+            };
+    const sameSelection =
+      prior?.seat.memberKey === seat.memberKey &&
+      (prior.target === target ||
+        (prior.target.kind === "existing" &&
+          target.kind === "existing" &&
+          prior.target.suiteContextId === target.suiteContextId) ||
+        (prior.target.kind === "new" &&
+          target.kind === "new" &&
+          prior.target.revision === target.revision &&
+          prior.target.requestId === target.requestId));
     store.setLinxLaunch(draftTarget, null);
+    store.setLinxSuiteLaunch(draftTarget, {
+      environmentId,
+      projectId: suiteScope.projectId,
+      scope: suiteScope.scope,
+      ...(suiteNextSession ? { sessionProtocol: 1 as const } : {}),
+      suiteId: workspace.suiteId,
+      name: workspace.name,
+      seat,
+      target,
+      attempt: sameSelection && prior !== null ? prior.attempt : null,
+      ...(sameSelection && prior !== null
+        ? {
+            memberRequestId: prior.memberRequestId,
+            memberThreadId: prior.memberThreadId,
+            memberGeneration: prior.memberGeneration,
+            stage: prior.stage,
+          }
+        : {}),
+    });
     close();
+    onSelected?.();
   };
 
   const clearSelection = () => {
@@ -196,137 +203,16 @@ export function LinxRolePicker({
   };
 
   const chooseWorkspace = (choice: SuiteWorkspaceChoice) => {
+    setQuery("");
     setWorkspaceChoice(choice);
-    setSeatOpenError(null);
     setView("seats");
-  };
-
-  const openSeat = async (memberKey: string) => {
-    if (opening.current || suiteProjectId === undefined || workspaceChoice === null) return;
-    const store = useComposerDraftStore.getState();
-    const source = store.getComposerDraft(draftTarget);
-    const draftKey = composerTargetKey(draftTarget);
-    if (hasPendingDraftAttachments(draftKey)) {
-      setSeatOpenError(gt("Wait for attachments to finish preparing before opening a Suite seat."));
-      return;
-    }
-    if (source && composerDraftHasUserContent({ ...source, prompt: "" })) {
-      setSeatOpenError(gt("Remove attachments and linked context before opening a Suite seat."));
-      return;
-    }
-    const explicitModel =
-      source?.modelSelectionExplicit && source.activeProvider !== null
-        ? source.modelSelectionByProvider[source.activeProvider]
-        : undefined;
-    const sourceThread = store.getDraftThread(draftTarget);
-    const sourceProjectKey = sourceThread?.logicalProjectKey;
-    const sourceHref = router.state.location.href;
-    const openError = gt("Could not open this Suite seat.");
-    opening.current = true;
-    setSeatOpening(true);
-    setSeatOpenError(null);
-    try {
-      let suiteContextId: string;
-      if (workspaceChoice.kind === "existing") {
-        suiteContextId = workspaceChoice.workspace.suiteContextId;
-      } else {
-        const { suiteId, revision } = workspaceChoice.workspace;
-        // The same draft and Suite revision resume the same Context after a lost response.
-        const clientRequestId = `composer:${JSON.stringify([
-          draftKey,
-          suiteProjectId,
-          suiteId,
-          revision,
-        ])}`;
-        const context = await runOpenContext({
-          environmentId,
-          input: {
-            suiteId,
-            revision,
-            projectId: suiteProjectId,
-            scope: { kind: "project" },
-            clientRequestId,
-          },
-        });
-        if (context._tag === "Failure") {
-          setSeatOpenError(errorDisplayMessage(squashAtomCommandFailure(context), m) ?? openError);
-          return;
-        }
-        suiteContextId = context.value.suiteContextId;
-      }
-      // This claims an empty seat. The unsent draft never enters the launch RPC.
-      const member = await runOpenMember({
-        environmentId,
-        input: {
-          suiteContextId,
-          memberKey,
-          ...(explicitModel === undefined ? {} : { modelSelection: explicitModel }),
-        },
-      });
-      if (member._tag === "Failure") {
-        setSeatOpenError(errorDisplayMessage(squashAtomCommandFailure(member), m) ?? openError);
-        return;
-      }
-      if (member.value.memberKey !== memberKey) {
-        setSeatOpenError(openError);
-        return;
-      }
-      const currentDraftThread = useComposerDraftStore.getState().getDraftThread(draftTarget);
-      if (
-        router.state.location.href !== sourceHref ||
-        (sourceThread !== null &&
-          (currentDraftThread?.environmentId !== environmentId ||
-            currentDraftThread.projectId !== suiteProjectId))
-      ) {
-        return;
-      }
-      const threadRef = scopeThreadRef(environmentId, member.value.threadId);
-      const route = threadLocation({ kind: "server", threadRef }, sourceProjectKey);
-      const targetPathname = router.buildLocation(route).pathname;
-      await router.navigate(route);
-      if (router.state.location.pathname !== targetPathname) {
-        setSeatOpenError(openError);
-        return;
-      }
-      const latestStore = useComposerDraftStore.getState();
-      const latestSource = latestStore.getComposerDraft(draftTarget);
-      const latestExplicitModel =
-        latestSource?.modelSelectionExplicit && latestSource.activeProvider !== null
-          ? latestSource.modelSelectionByProvider[latestSource.activeProvider]
-          : undefined;
-      // An existing seat can ignore the proposed model. Preserve the draft when
-      // its selection was not applied or changed while the request was in flight.
-      const keepSourceModel =
-        latestExplicitModel !== undefined &&
-        (member.value.reused ||
-          explicitModel === undefined ||
-          !modelSelectionsEqual(latestExplicitModel, explicitModel));
-      if (
-        !keepSourceModel &&
-        !hasPendingDraftAttachments(draftKey) &&
-        !hasPendingDraftAttachments(composerTargetKey(threadRef)) &&
-        (!latestSource || !composerDraftHasUserContent({ ...latestSource, prompt: "" })) &&
-        !composerDraftHasUserContent(latestStore.getComposerDraft(threadRef))
-      ) {
-        const transferred = withoutShortcut(latestSource?.prompt ?? "");
-        if (transferred) latestStore.setPrompt(threadRef, transferred);
-        latestStore.clearDraftThread(draftTarget);
-      }
-      close();
-    } catch {
-      setSeatOpenError(openError);
-    } finally {
-      opening.current = false;
-      setSeatOpening(false);
-    }
   };
 
   const stepBack = () => {
     setQuery("");
-    setSeatOpenError(null);
     if (view === "seats") {
       setWorkspaceChoice(null);
-      setView("teams");
+      setView("suites");
     } else {
       setView("root");
     }
@@ -338,28 +224,34 @@ export function LinxRolePicker({
   const expertOptions = (experts.data ?? []).filter(
     (expert) => !normalizedQuery || expert.title.toLocaleLowerCase().includes(normalizedQuery),
   );
-  const suiteOptions = (suites.data ?? []).filter(
-    (suite) =>
-      !suite.archived &&
-      (!normalizedQuery || suite.name.toLocaleLowerCase().includes(normalizedQuery)),
-  );
-  const workspaces: SuiteWorkspaceChoice[] = [
-    ...(workspaceCatalog.data?.contexts ?? [])
-      .filter((workspace) => workspace.status === "open" && workspace.seats.length > 0)
-      .map((workspace) => ({ kind: "existing" as const, workspace })),
-    ...(workspaceCatalog.data?.suites ?? []).map((workspace) => ({
-      kind: "new" as const,
-      workspace,
-    })),
-  ];
+  const inherited =
+    selectedSuite?.target.kind === "existing" ? selectedSuite.target.suiteContextId : null;
+  const workspaces: SuiteWorkspaceChoice[] = inherited
+    ? (workspaceCatalog.data?.contexts ?? [])
+        .filter(
+          (c) =>
+            c.suiteContextId === inherited &&
+            c.status === "open" &&
+            c.suiteId === selectedSuite?.suiteId,
+        )
+        .map((workspace) => ({
+          kind: "existing",
+          workspace: {
+            ...workspace,
+            name:
+              workspaceCatalog.data?.suites.find((s) => s.suiteId === workspace.suiteId)?.name ??
+              selectedSuite?.name ??
+              workspace.name,
+          },
+        }))
+    : (workspaceCatalog.data?.suites ?? []).map((workspace) => ({ kind: "new", workspace }));
   const workspaceOptions = workspaces.filter(
     ({ workspace }) =>
       !normalizedQuery || workspace.name.toLocaleLowerCase().includes(normalizedQuery),
   );
   const showSearch =
     (view === "experts" && (experts.data?.length ?? 0) > 6) ||
-    (view === "suites" && (suites.data?.length ?? 0) > 6) ||
-    (view === "teams" && workspaces.length > 6);
+    (view === "suites" && workspaces.length > 6);
 
   const trigger =
     selectedName !== null ? (
@@ -423,9 +315,7 @@ export function LinxRolePicker({
     <Popover
       open={open}
       onOpenChange={(next) => {
-        if (opening.current) return;
         if (next) {
-          shortcut.current = shortcutRequest?.current ?? null;
           setOpen(true);
         } else close();
       }}
@@ -438,7 +328,7 @@ export function LinxRolePicker({
         className="w-60"
         {...composerFloatingLayerProps}
         onKeyDown={(event) => {
-          if (view === "root" || opening.current) return;
+          if (view === "root") return;
           const editing =
             event.target instanceof HTMLElement &&
             (event.target.tagName === "INPUT" ||
@@ -464,18 +354,19 @@ export function LinxRolePicker({
             <RoleEntry
               icon={<UsersRoundIcon className="size-4" strokeWidth={1.75} />}
               label={gt("Suites")}
+              disabledReason={
+                suiteProjectId === undefined
+                  ? (suiteUnavailableReason ??
+                    gt("Suites require a project. Choose one to start a team."))
+                  : !canPickSuiteSeat
+                    ? gt("You do not have permission to open Suite members.")
+                    : undefined
+              }
               onClick={() => {
                 setView("suites");
                 setQuery("");
               }}
             />
-            {canPickSuiteSeat ? (
-              <RoleEntry
-                icon={<UsersRoundIcon className="size-4" strokeWidth={1.75} />}
-                label={gt("Suite teams")}
-                onClick={() => setView("teams")}
-              />
-            ) : null}
             {selectedName !== null ? (
               <button
                 type="button"
@@ -496,7 +387,6 @@ export function LinxRolePicker({
                 type="button"
                 aria-label={gt("Back")}
                 className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                disabled={seatOpening}
                 onClick={stepBack}
               >
                 <ArrowLeftIcon className="size-3.5" />
@@ -504,11 +394,9 @@ export function LinxRolePicker({
               <span className="text-xs font-medium text-foreground">
                 {view === "experts"
                   ? gt("Experts")
-                  : view === "suites"
-                    ? gt("Suites")
-                    : view === "seats"
-                      ? workspaceChoice?.workspace.name
-                      : gt("Suite teams")}
+                  : view === "seats"
+                    ? workspaceChoice?.workspace.name
+                    : gt("Suites")}
               </span>
             </div>
             {showSearch ? (
@@ -580,112 +468,50 @@ export function LinxRolePicker({
                   {workspaceChoice?.workspace.seats.map((seat) => (
                     <RoleRow
                       key={seat.memberKey}
-                      selected={false}
-                      disabled={seatOpening}
+                      selected={
+                        selectedSuite?.seat.memberKey === seat.memberKey &&
+                        selectedSuite.suiteId === workspaceChoice.workspace.suiteId
+                      }
                       avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
                       label={seat.title}
                       detail={
                         seat.roleType === "coordinator" ? gt("Coordinator") : gt("Specialist")
                       }
-                      onClick={() => void openSeat(seat.memberKey)}
+                      onClick={() => selectSeat(seat)}
                     />
                   ))}
-                  {seatOpening ? (
-                    <p className="px-2 py-2 text-xs text-muted-foreground" role="status">
-                      {gt("Opening Suite seat…")}
-                    </p>
-                  ) : null}
-                  {seatOpenError ? (
-                    <p className="p-2 text-xs text-destructive" role="alert">
-                      {seatOpenError}
-                    </p>
-                  ) : null}
                 </>
-              ) : view === "teams" ? (
-                workspaceCatalog.error ? (
-                  <RoleHint>{gt("Suites could not be loaded.")}</RoleHint>
-                ) : workspaceCatalog.isPending ? (
-                  <RoleHint>{gt("Loading Suites…")}</RoleHint>
-                ) : workspaceOptions.length === 0 ? (
-                  normalizedQuery.length > 0 ? (
-                    <RoleHint>{gt("No matching suites.")}</RoleHint>
-                  ) : (
-                    <RoleEmpty
-                      message={gt("No Suites yet")}
-                      actionLabel={gt("Create in AI Studio")}
-                      onAction={() => {
-                        close();
-                        void router.navigate({
-                          to: "/studio/suites",
-                          search: { environment: environmentId },
-                        });
-                      }}
-                    />
-                  )
-                ) : (
-                  workspaceOptions.map((choice) => (
-                    <RoleRow
-                      key={
-                        choice.kind === "new"
-                          ? choice.workspace.suiteId
-                          : choice.workspace.suiteContextId
-                      }
-                      selected={false}
-                      avatar={<UsersRoundIcon className="size-4 shrink-0" strokeWidth={1.75} />}
-                      label={choice.workspace.name}
-                      detail={choice.kind === "new" ? gt("New workspace") : gt("Open workspace")}
-                      onClick={() => chooseWorkspace(choice)}
-                    />
-                  ))
-                )
-              ) : suites.error ? (
-                <RoleEmpty
-                  message={gt("Suites could not be loaded.")}
-                  actionLabel={gt("Create in AI Studio")}
-                  onAction={() => {
-                    close();
-                    void router.navigate({
-                      to: "/studio/suites",
-                      search: { environment: environmentId },
-                    });
-                  }}
-                />
-              ) : suites.isPending ? (
+              ) : workspaceCatalog.error ? (
+                <RoleHint>{gt("Suites could not be loaded.")}</RoleHint>
+              ) : workspaceCatalog.isPending ? (
                 <RoleHint>{gt("Loading Suites…")}</RoleHint>
-              ) : normalizedQuery.length > 0 &&
-                suiteOptions.length === 0 &&
-                (suites.data?.length ?? 0) > 0 ? (
-                <RoleHint>{gt("No matching suites.")}</RoleHint>
-              ) : suiteOptions.length === 0 ? (
-                <RoleEmpty
-                  message={gt("No Suites yet")}
-                  actionLabel={gt("Create in AI Studio")}
-                  onAction={() => {
-                    close();
-                    void router.navigate({
-                      to: "/studio/suites",
-                      search: { environment: environmentId },
-                    });
-                  }}
-                />
+              ) : workspaceOptions.length === 0 ? (
+                inherited ? (
+                  <RoleHint>{gt("Could not open this Suite seat.")}</RoleHint>
+                ) : normalizedQuery ? (
+                  <RoleHint>{gt("No matching suites.")}</RoleHint>
+                ) : (
+                  <RoleEmpty
+                    message={gt("No Suites yet")}
+                    actionLabel={gt("Create in AI Studio")}
+                    onAction={() => {
+                      close();
+                      void router.navigate({
+                        to: "/studio/suites",
+                        search: { environment: environmentId },
+                      });
+                    }}
+                  />
+                )
               ) : (
-                suiteOptions.map((suite) => (
+                workspaceOptions.map((choice) => (
                   <RoleRow
-                    key={suite.suiteId}
-                    selected={selectedSuite?.suiteId === suite.suiteId}
-                    avatar={
-                      <LinxIdentityAvatar
-                        environmentId={environmentId}
-                        icon={suite.icon ?? null}
-                        name={suite.name}
-                        entityId={suite.suiteId}
-                        kind="suite"
-                        size="sm"
-                      />
-                    }
-                    label={suite.name}
-                    detail={gt("{count} members", { count: suite.memberCount })}
-                    onClick={() => selectSuite(suite)}
+                    key={choice.workspace.suiteId}
+                    selected={choice.workspace.suiteId === selectedSuite?.suiteId}
+                    avatar={<UsersRoundIcon className="size-4 shrink-0" strokeWidth={1.75} />}
+                    label={choice.workspace.name}
+                    detail={gt("{count} members", { count: choice.workspace.seats.length })}
+                    onClick={() => chooseWorkspace(choice)}
                   />
                 ))
               )}
@@ -698,10 +524,12 @@ export function LinxRolePicker({
 }
 
 function RoleEntry({
+  disabledReason,
   icon,
   label,
   onClick,
 }: {
+  readonly disabledReason?: string | undefined;
   readonly icon: ReactNode;
   readonly label: string;
   readonly onClick: () => void;
@@ -709,11 +537,19 @@ function RoleEntry({
   return (
     <button
       type="button"
+      disabled={Boolean(disabledReason)}
+      aria-description={disabledReason}
+      aria-label={label}
       onClick={onClick}
-      className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent"
+      className="disabled:opacity-60 disabled:cursor-not-allowed flex min-h-8 py-1.5 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-sm outline-none hover:bg-accent focus-visible:bg-accent"
     >
       <span className="text-muted-foreground">{icon}</span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <span className="min-w-0 flex-1">
+        {label}
+        {disabledReason && (
+          <span className="block text-xs text-muted-foreground">{disabledReason}</span>
+        )}
+      </span>
       <ChevronRightIcon className="size-3.5 text-muted-foreground" />
     </button>
   );

@@ -65,6 +65,7 @@ export function ComposerControlsBar(props: {
   composerControlsHidden: boolean;
   restingHiddenBlockCount: number;
   iconOnlyBlockCount: number;
+  expertCatalog?: boolean;
   showProviderUnavailable: boolean;
   providerSetupInstanceId: ProviderInstanceId | undefined;
   onOpenProviderSetup: ChatComposerProps["onOpenProviderSetup"];
@@ -110,6 +111,7 @@ export function ComposerControlsBar(props: {
     composerControlsHidden,
     restingHiddenBlockCount: measuredHiddenBlockCount,
     iconOnlyBlockCount,
+    expertCatalog,
     showProviderUnavailable,
     providerSetupInstanceId,
     onOpenProviderSetup,
@@ -250,6 +252,7 @@ export function ComposerControlsBar(props: {
       onOpenProviderSetup={onOpenProviderSetup}
     />
   );
+  if (expertCatalog && showProviderUnavailable) return null;
   return showProviderUnavailable ? (
     <ComposerControl
       type="button"

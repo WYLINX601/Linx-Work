@@ -23,9 +23,10 @@ import {
   PastedTextAttachmentSource,
   type PreviewAnnotationPayload,
   type LinxExpertSummary,
-  type LinxLaunchSuiteInput,
+  LinxSuiteContextScope,
+  LinxSuiteWorkspaceSeat,
+  MessageId,
   type LinxLaunchThreadInput,
-  type LinxSuiteSummary,
   RuntimeMode,
   ThreadContextRecord,
   EnvironmentContextRecord,
@@ -348,7 +349,35 @@ const PersistedTerminalContextDraft = Schema.Struct({
 });
 type PersistedTerminalContextDraft = typeof PersistedTerminalContextDraft.Type;
 
+const SuiteDraftLaunch = Schema.Struct({
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  scope: Schema.optionalKey(LinxSuiteContextScope),
+  sessionProtocol: Schema.optionalKey(Schema.Literal(1)),
+  suiteId: Schema.String,
+  name: Schema.String,
+  seat: LinxSuiteWorkspaceSeat,
+  target: Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("new"),
+      revision: Schema.Number,
+      requestId: Schema.String,
+    }),
+    Schema.Struct({ kind: Schema.Literal("existing"), suiteContextId: Schema.String }),
+  ]),
+  memberRequestId: Schema.optionalKey(Schema.String),
+  memberThreadId: Schema.optionalKey(ThreadId),
+  memberGeneration: Schema.optionalKey(Schema.Number),
+  stage: Schema.optionalKey(Schema.Literals(["context", "member", "turn"])),
+  attempt: Schema.NullOr(
+    Schema.Struct({ messageId: MessageId, createdAt: Schema.String, text: Schema.String }),
+  ),
+});
+export type LinxSuiteDraftLaunch = typeof SuiteDraftLaunch.Type;
+const isSuiteDraftLaunch = Schema.is(SuiteDraftLaunch);
+
 const PersistedComposerThreadDraftState = Schema.Struct({
+  linxSuiteLaunch: Schema.optionalKey(SuiteDraftLaunch),
   prompt: Schema.String,
   attachments: Schema.Array(PersistedComposerImageAttachment),
   files: Schema.optionalKey(Schema.Array(PersistedComposerDraftFileAttachment)),
@@ -480,12 +509,6 @@ export interface LinxDraftLaunch {
   readonly environmentId: EnvironmentId;
   readonly expert: Omit<LinxExpertSummary, "personaPreview">;
   readonly attempt: LinxLaunchThreadInput | null;
-}
-
-export interface LinxSuiteDraftLaunch {
-  readonly environmentId: EnvironmentId;
-  readonly suite: LinxSuiteSummary;
-  readonly attempt: LinxLaunchSuiteInput | null;
 }
 
 export interface ComposerThreadDraftState {
@@ -2345,6 +2368,7 @@ function normalizePersistedDraftsByThreadId(
     const hasModelData =
       Object.keys(modelSelectionByProvider).length > 0 || activeProvider !== null;
     if (
+      !isSuiteDraftLaunch(draftCandidate.linxSuiteLaunch) &&
       promptCandidate.length === 0 &&
       attachments.length === 0 &&
       files.length === 0 &&
@@ -2374,6 +2398,9 @@ function normalizePersistedDraftsByThreadId(
                 : threadKeyOrId;
             })();
     nextDraftsByThreadKey[normalizedThreadKey] = {
+      ...(isSuiteDraftLaunch(draftCandidate.linxSuiteLaunch)
+        ? { linxSuiteLaunch: draftCandidate.linxSuiteLaunch }
+        : {}),
       prompt,
       attachments,
       ...(files.length > 0 ? { files } : {}),
@@ -2438,7 +2465,9 @@ function stripLegacyModelSeedsFromEmptyDraftSessions(
         modelSelectionExplicit: _modelSelectionExplicit,
         ...retained
       } = draft;
-      return retained.runtimeMode || retained.interactionMode ? [[threadKey, retained]] : [];
+      return retained.linxSuiteLaunch || retained.runtimeMode || retained.interactionMode
+        ? [[threadKey, retained]]
+        : [];
     }),
   );
 }
@@ -2486,6 +2515,7 @@ export function partializeComposerDraftStoreState(
     const hasModelData =
       Object.keys(draft.modelSelectionByProvider).length > 0 || draft.activeProvider !== null;
     if (
+      !draft.linxSuiteLaunch &&
       draft.prompt.length === 0 &&
       draft.persistedAttachments.length === 0 &&
       draft.files.length === 0 &&
@@ -2503,6 +2533,7 @@ export function partializeComposerDraftStoreState(
       continue;
     }
     const persistedDraft: DeepMutable<PersistedComposerThreadDraftState> = {
+      ...(draft.linxSuiteLaunch ? { linxSuiteLaunch: draft.linxSuiteLaunch } : {}),
       prompt: draft.prompt,
       attachments: draft.persistedAttachments,
       ...(draft.files.length > 0
@@ -2859,6 +2890,7 @@ function toHydratedThreadDraft(
     threadContexts: persistedDraft.threadContexts?.map((record) => ({ ...record })) ?? [],
     environmentContexts: persistedDraft.environmentContexts?.map((record) => ({ ...record })) ?? [],
     replyTo: persistedDraft.replyTo ?? null,
+    ...(persistedDraft.linxSuiteLaunch ? { linxSuiteLaunch: persistedDraft.linxSuiteLaunch } : {}),
     modelSelectionByProvider,
     activeProvider,
     ...(persistedDraft.modelSelectionExplicit ? { modelSelectionExplicit: true } : {}),

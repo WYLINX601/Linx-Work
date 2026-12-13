@@ -27,6 +27,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -96,8 +97,13 @@ import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrid
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as LinxServices from "./linx/LinxServices.ts";
+import * as SuiteSessionAdmission from "./linx/suite/SuiteSessionAdmission.ts";
 import * as SuiteV2ExecutionPolicy from "./linx/suite/SuiteV2ExecutionPolicy.ts";
 import * as LinxMcpServices from "./linx/LinxMcpServices.ts";
+import {
+  ensureSuiteSessionFormat,
+  SuiteSessionFormatError,
+} from "./linx/persistence/SuiteSessionFormat.ts";
 import * as SuiteDelegationRecovery from "./linx/suite/SuiteDelegationRecovery.ts";
 import * as CommandReceiptStore from "./orchestration-v2/CommandReceiptStore.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
@@ -592,7 +598,10 @@ const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
   Layer.provide(T3ProjectFileLoader.layer),
 );
 
-const layerServerEnvironment = ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer));
+const layerServerEnvironment = ServerEnvironment.layer.pipe(
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provideMerge(SuiteSessionAdmission.SuiteSessionAdmission.layer),
+);
 
 const layerAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(layerPersistence),
@@ -657,6 +666,7 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
       Layer.provide(GitVcsDriver.layer),
       Layer.provide(LinxServices.layerSuiteContext.pipe(Layer.provide(ProjectionStoreV2.layer))),
       Layer.provide(LinxServices.layerSuiteGate),
+      Layer.provideMerge(LinxServices.layerSuiteScratchReservations),
       Layer.provide(LinxMcpServices.layer),
       Layer.provide(ProjectionStoreV2.layer),
     ),
@@ -908,6 +918,8 @@ const layerCommandReadiness = HttpRouter.middleware(
   { global: true },
 );
 
+const isSuiteSessionFormatError = Schema.is(SuiteSessionFormatError);
+
 const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
     HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
@@ -996,6 +1008,17 @@ const layerMakeServer = Layer.unwrap(
     const config = yield* ServerConfig.ServerConfig;
     // Before anything opens the database: one server per T3 home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    yield* Effect.try({
+      try: () => ensureSuiteSessionFormat(config),
+      catch: (cause) =>
+        isSuiteSessionFormatError(cause)
+          ? cause
+          : new SuiteSessionFormatError({
+              stateDir: config.stateDir,
+              reason: "marker",
+              cause,
+            }),
+    });
     const activation = yield* Deferred.make<void>();
     const awaitActivation = Deferred.await(activation);
     const layerSuiteRecovery = Layer.effectDiscard(
@@ -1458,11 +1481,7 @@ const layerMakeServer = Layer.unwrap(
         ),
       ),
       Layer.provideMerge(layerRuntimeServices),
-      Layer.provideMerge(
-        McpSessionRegistry.layer.pipe(
-          Layer.provide(ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer))),
-        ),
-      ),
+      Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(Layer.provide(ManagedPolicy.layer)),

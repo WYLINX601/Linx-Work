@@ -404,7 +404,11 @@ export const layer = Layer.effect(
             row.producer_actor === caller.actor.actor && row.producer_thread_id === access.threadId
           );
         }
-        if (!caller.actor.canReadProjectFiles) return false;
+        if (
+          !caller.actor.canReadProjectFiles &&
+          !(context.scope.kind === "scratch" && access.kind === "review" && access.canReviewProject)
+        )
+          return false;
         if (access.kind === "handoff") {
           return (
             row.producer_actor === caller.actor.actor &&

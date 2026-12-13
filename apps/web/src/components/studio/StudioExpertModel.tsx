@@ -1,6 +1,15 @@
 import type { EnvironmentId, LinxExpertConfiguration, LinxSuiteV2Seat } from "@t3tools/contracts";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { Button } from "../ui/button";
 import { useGT } from "gt-react";
 
+import {
+  expertBlock,
+  ExpertModelAvailability,
+  useExpertText,
+  type BlockedEngine,
+} from "../ExpertModelAvailability";
 import { useEnvironmentProviders } from "../../state/environments";
 
 type Selection = NonNullable<LinxSuiteV2Seat["modelSelection"]>;
@@ -8,86 +17,107 @@ type Selection = NonNullable<LinxSuiteV2Seat["modelSelection"]>;
 export function StudioExpertModel({
   environmentId,
   coordinatorSeat = false,
+  specialistSeat = false,
   value,
   disabled,
   onChange,
 }: {
   readonly environmentId: EnvironmentId;
   readonly coordinatorSeat?: boolean;
+  readonly specialistSeat?: boolean;
   readonly value: LinxExpertConfiguration["preferredModel"];
   readonly disabled?: boolean;
   readonly onChange: (selection: Selection | null) => void;
 }) {
   const gt = useGT();
   const providers = useEnvironmentProviders().get(environmentId) ?? [];
-  const choices = providers.flatMap((provider) => {
-    if (provider.linxExpertReady !== true || (coordinatorSeat && provider.driver !== "pi"))
-      return [];
-    const { instanceId, displayName } = provider;
-    const instance =
-      displayName && displayName !== instanceId
-        ? displayName + " (" + instanceId + ")"
-        : instanceId;
-    return provider.models
-      .filter((model) => model.slug !== "default")
-      .map(({ slug, name, aliases }) => ({
-        key: JSON.stringify([instanceId, slug]),
-        label: instance + " · " + (name === slug ? name : name + " (" + slug + ")"),
-        selection: { instanceId, model: slug },
-        aliases,
-      }));
-  });
+  const { text } = useExpertText();
+  const blocked: BlockedEngine[] = [];
+  const entries = deriveProviderInstanceEntries(
+    providers.filter((provider) => {
+      const block = expertBlock(
+        provider,
+        coordinatorSeat ? "coordinator-root" : specialistSeat ? "direct-member-root" : "standalone",
+      );
+      if (block) blocked.push({ provider, block });
+      return !block;
+    }),
+  );
+  const options = new Map(
+    entries.map((entry) => [
+      entry.instanceId,
+      entry.models.filter((model) => model.slug !== "default"),
+    ]),
+  );
+  const savedInstance = entries.find((entry) => entry.instanceId === value?.instanceId)?.instanceId;
+  const matching = savedInstance ? (options.get(savedInstance) ?? []) : [];
+  const aliases = matching.filter((model) => value && model.aliases?.includes(value.model));
   const current =
-    value === null
-      ? undefined
-      : choices.find(
-          ({ selection, aliases }) =>
-            selection.instanceId === value.instanceId &&
-            (selection.model === value.model || aliases?.includes(value.model)),
-        );
+    matching.find((model) => model.slug === value?.model) ??
+    (aliases.length === 1 ? aliases[0] : undefined);
+  const active = current ? savedInstance : entries[0]?.instanceId;
+  const empty = !active;
   const unavailable = value !== null && !current;
+  const placeholder = unavailable ? value.instanceId + " · " + value.model : gt("No preset");
 
   return (
     <div className="min-w-0 space-y-1.5">
-      <label className="block min-w-0 space-y-1.5">
-        <span className="block text-xs font-medium text-muted-foreground">
-          {gt("Execution model")}
-        </span>
-        <select
-          className="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-inset focus:ring-ring disabled:opacity-60"
-          disabled={disabled || (choices.length === 0 && !value)}
-          value={current?.key ?? (unavailable ? "unavailable" : "")}
-          onChange={(event) => {
-            const key = event.currentTarget.value;
-            if (!key) onChange(null);
-            else {
-              const next = choices.find((entry) => entry.key === key);
-              if (next) onChange(next.selection);
-            }
-          }}
-        >
-          <option value="">{gt("No preset")}</option>
-          {unavailable ? (
-            <option value="unavailable" disabled>
-              {value.instanceId} · {value.model}
-            </option>
-          ) : null}
-          {choices.map(({ key, label }) => (
-            <option key={key} value={key}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {choices.length === 0 || unavailable ? (
-        <p className="text-xs text-muted-foreground" role="status">
-          {choices.length === 0
-            ? coordinatorSeat
-              ? gt("No available Pi Agent instance.")
-              : gt("No compatible Expert engine is available.")
-            : gt("The saved model is unavailable. Choose a replacement or clear the preset.")}
+      <span className="block text-xs font-medium text-muted-foreground">
+        {gt("Execution model")}
+      </span>
+      <div className="flex min-w-0 items-center gap-2">
+        {active ? (
+          <ProviderModelPicker
+            environmentId={environmentId}
+            activeInstanceId={active}
+            model={current?.slug ?? ""}
+            lockedProvider={null}
+            instanceEntries={entries}
+            modelOptionsByInstance={options}
+            disabled={!!disabled}
+            popupAlign="start"
+            triggerAriaLabel={gt("Execution model")}
+            triggerClassName="h-8 w-full max-w-none border border-input bg-background px-2 text-sm sm:max-w-none"
+            {...(!current ? { triggerLabel: placeholder } : {})}
+            onInstanceModelChange={(instanceId, model) => {
+              if (!disabled && options.get(instanceId)?.some((item) => item.slug === model))
+                onChange({ instanceId, model });
+            }}
+          />
+        ) : (
+          <Button
+            type="button"
+            disabled
+            variant="outline"
+            aria-label={gt("Execution model")}
+            className="min-w-0 flex-1 justify-start"
+          >
+            <span className="truncate">{placeholder}</span>
+          </Button>
+        )}
+        {value && (
+          <Button
+            type="button"
+            disabled={!!disabled}
+            variant="ghost"
+            size="sm"
+            onClick={() => onChange(null)}
+          >
+            {text("Clear preset", "清除预设")}
+          </Button>
+        )}
+      </div>
+      {unavailable && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {gt("The saved model is unavailable. Choose a replacement or clear the preset.")}
         </p>
-      ) : null}
+      )}
+      <ExpertModelAvailability environmentId={environmentId} blocked={blocked} empty={empty} />
+      {!empty && (
+        <p className="text-xs text-muted-foreground">
+          {text("Project access is checked before running.", "运行前将检查项目权限。")}
+        </p>
+      )}
     </div>
   );
 }

@@ -113,6 +113,9 @@ export function ExpertClosurePreviewModal({
           <DialogDescription>
             {gt("Review the exact skill versions and dependencies before publishing this expert.")}
           </DialogDescription>
+          <p className="text-sm text-muted-foreground">
+            {gt("Selected skills may run commands under the current session's permissions.")}
+          </p>
         </DialogHeader>
         <DialogPanel>
           {error !== null ? (

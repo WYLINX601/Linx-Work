@@ -7,7 +7,7 @@ import {
   type LinxSuiteV2Revision,
 } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
@@ -207,6 +207,7 @@ it("keeps published configurations readable without exposing writes", async () =
 it("restricts only the coordinator to Pi and clears an unavailable preset without fallback", async () => {
   const provider = (driver: string, ready = true): ServerProvider => ({
     instanceId: ProviderInstanceId.make(driver + "-instance"),
+    displayName: driver + " engine",
     driver: ProviderDriverKind.make(driver),
     enabled: true,
     installed: true,
@@ -219,7 +220,7 @@ it("restricts only the coordinator to Pi and clears an unavailable preset withou
     linxExpertReady: ready,
     models: ["default", "fixture"].map((slug) => ({
       slug,
-      name: slug,
+      name: driver + " " + slug,
       isCustom: false,
       capabilities: null,
     })),
@@ -241,17 +242,21 @@ it("restricts only the coordinator to Pi and clears an unavailable preset withou
         onChanged={() => {}}
       />,
     );
-    const picks = screen.getByRole("combobox", { name: "Execution model", exact: true });
+    const picks = screen.getByRole("button", { name: "Execution model", exact: true });
     const lead = picks.nth(0),
       member = picks.nth(1);
     expect(lead.element().textContent).toContain("saved-model");
-    expect(lead.element().textContent).toContain("pi-instance");
-    expect(lead.element().textContent).not.toContain("codex-instance");
-    expect(member.element().textContent).toContain("codex-instance");
-    expect(member.element().textContent).not.toContain("claudeAgent-instance");
-    expect(member.element().textContent).not.toContain("default");
-    await userEvent.selectOptions(lead, "");
-    await userEvent.selectOptions(member, JSON.stringify(["codex-instance", "fixture"]));
+    await lead.click();
+    await expect.element(page.getByRole("option", { name: /pi fixture/ })).toBeVisible();
+    expect(page.getByRole("button", { name: "codex engine" }).elements()).toHaveLength(0);
+    await userEvent.keyboard("{Escape}");
+    await screen.getByRole("button", { name: "Clear preset" }).click();
+    expect(lead.element().textContent).toContain("No preset");
+    await member.click();
+    await page.getByRole("button", { name: /codex engine/ }).click();
+    expect(page.getByRole("button", { name: "claudeAgent engine" }).elements()).toHaveLength(0);
+    expect(page.getByRole("option", { name: /codex default/ }).elements()).toHaveLength(0);
+    await page.getByRole("option", { name: /codex fixture/ }).click();
     await userEvent.click(screen.getByRole("button", { name: "Publish revision" }));
     await vi.waitFor(() => expect(fixture.command).toHaveBeenCalledOnce());
     const sent = fixture.command.mock.calls[0]?.[0].input.configuration;

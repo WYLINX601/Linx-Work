@@ -2110,7 +2110,7 @@ export const layerAppServerClientFactory: Layer.Layer<
           providerSessionId: input.providerSessionId,
         });
         const clientOptions: CodexClient.CodexAppServerClientOptions =
-          protocolLogger === undefined
+          input.expertCwd !== undefined || protocolLogger === undefined
             ? {}
             : {
                 logIncoming: true,
@@ -2177,6 +2177,9 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     instanceId,
     settings,
     environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
+    expertLoginHome: config.launchArgs.trim()
+      ? undefined
+      : (homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath),
     clientFactory,
     digest,
     fileSystem,
@@ -2189,6 +2192,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
 });
 
 export interface CodexAdapterV2Options {
+  readonly expertLoginHome?: string | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
@@ -2270,6 +2274,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 adapterOptions.instanceId,
                 fileSystem,
                 digest,
+                adapterOptions.expertLoginHome
+                  ? {
+                      home: adapterOptions.expertLoginHome,
+                      config: adapterOptions.settings,
+                      environment: adapterOptions.environment,
+                    }
+                  : undefined,
               ).pipe(
                 Effect.mapError(
                   (cause) =>
@@ -2412,6 +2423,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
         // A failed open is discarded, so the next turn spawns the updated binary.
         if (adapterOptions.compatibility !== undefined || expert) yield* ensureInitialized;
+        let activeLogin: string | undefined;
         const verifyExpert = Effect.fn("CodexAdapterV2.verifyExpert")(function* (
           threadId: ThreadId | null,
           policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
@@ -2430,6 +2442,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           )
             return yield* isolationFailure();
           yield* expert.verify;
+          if (expert.readLogin) {
+            const login = yield* expert.readLogin;
+            if (activeLogin !== login.accessToken) {
+              const result = yield* client
+                .request("account/login/start", login)
+                .pipe(
+                  withAppServerDeadline("account/login/start"),
+                  Effect.mapError(isolationFailure),
+                  Effect.withTracerEnabled(false),
+                );
+              if (result.type !== "chatgptAuthTokens") return yield* isolationFailure();
+              activeLogin = login.accessToken;
+            }
+          }
           const { config } = yield* client
             .request("config/read", { cwd: expert.cwd, includeLayers: false })
             .pipe(withAppServerDeadline("config/read"));

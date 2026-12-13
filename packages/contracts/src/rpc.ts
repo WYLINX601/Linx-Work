@@ -1,3 +1,4 @@
+import { ModelSelection } from "./modelSelection.ts";
 import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
@@ -85,6 +86,7 @@ import {
   LinxSuiteContextState,
   LinxSuiteContextStateInput,
   LinxSuiteWorkspaceCatalog,
+  LinxSuiteWorkspaceCatalogInput,
   LinxOpenSuiteMemberInput,
   LinxConfirmSuiteDecisionInput,
   LinxSuiteDecisionConfirmation,
@@ -858,6 +860,7 @@ export const WS_METHODS = {
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
   linxSuitesCloseContext: "linx.suites.closeSuiteContext",
   linxSuitesGetContextState: "linx.suites.getSuiteContextState",
+  linxExpertPreviewModels: "linx.expert.previewModels",
   linxSuitesWorkspaceCatalog: "linx.suites.workspaceCatalog",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
   linxSuitesReviewDraft: "linx.suites.reviewDraft",
@@ -2816,8 +2819,61 @@ export const LinxWsRpcGroup = RpcGroup.make(
     success: LinxSuiteContextState,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxExpertPreviewModels, {
+    payload: {
+      projectId: ProjectId,
+      sessionProtocol: Schema.optionalKey(Schema.Literal(1)),
+      scope: Schema.optionalKey(
+        Schema.Union([
+          Schema.Struct({ kind: Schema.Literal("project") }),
+          Schema.Struct({
+            kind: Schema.Literal("initiative"),
+            initiativeId: TrimmedNonEmptyString,
+          }),
+          Schema.Struct({
+            kind: Schema.Literal("task"),
+            taskId: TrimmedNonEmptyString,
+            initiativeId: Schema.optionalKey(TrimmedNonEmptyString),
+          }),
+          Schema.Struct({ kind: Schema.Literal("scratch") }),
+        ]),
+      ),
+      target: Schema.Union([
+        Schema.Struct({ kind: Schema.Literal("thread"), threadId: ThreadId }),
+        Schema.Struct({ kind: Schema.Literal("expert"), snapshotId: TrimmedNonEmptyString }),
+        Schema.Struct({
+          kind: Schema.Literal("existing"),
+          suiteContextId: TrimmedNonEmptyString,
+          memberKey: TrimmedNonEmptyString,
+        }),
+        Schema.Struct({
+          kind: Schema.Literal("new"),
+          suiteId: TrimmedNonEmptyString,
+          revision: NonNegativeInt,
+          memberKey: TrimmedNonEmptyString,
+        }),
+      ]),
+      explicit: Schema.optionalKey(ModelSelection),
+      candidates: Schema.Array(
+        Schema.Struct({ revision: Schema.String, selection: ModelSelection }),
+      ).check(Schema.isMaxLength(512)),
+    },
+    success: Schema.Struct({
+      frozenSkills: LinxThreadBinding.fields.frozenSkills,
+      source: Schema.Literals(["explicit", "seat", "context", "expert", "none"]),
+      selected: Schema.NullOr(ModelSelection),
+      results: Schema.Array(
+        Schema.Struct({
+          revision: Schema.String,
+          selection: ModelSelection,
+          allowed: Schema.Boolean,
+        }),
+      ),
+    }),
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesWorkspaceCatalog, {
-    payload: { projectId: ProjectId },
+    payload: LinxSuiteWorkspaceCatalogInput,
     success: LinxSuiteWorkspaceCatalog,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),

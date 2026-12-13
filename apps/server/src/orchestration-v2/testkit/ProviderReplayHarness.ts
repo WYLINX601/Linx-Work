@@ -152,6 +152,7 @@ export function makeReplayServerConfig(
       stateDir,
       dbPath: path.join(stateDir, "state.sqlite"),
       linxDbPath: path.join(stateDir, "linx.sqlite"),
+      suiteAdmissionPath: path.join(baseDir, "suite-admission.json"),
       linxResourceDir,
       keybindingsConfigPath: path.join(stateDir, "keybindings.json"),
       settingsPath: path.join(stateDir, "settings.json"),

@@ -60,7 +60,7 @@ it.effect(
         entry: string,
         body: string,
         dependencies: ReadonlyArray<object> = [],
-        files: Readonly<Record<string, string>> = {},
+        files: Readonly<Record<string, string | Uint8Array>> = {},
       ) {
         const root = NodeFS.mkdtempSync(NodePath.join(NodePath.dirname(config.linxDbPath), name));
         NodeFS.writeFileSync(
@@ -68,6 +68,7 @@ it.effect(
           JSON.stringify({ name, version: "1.0.0", entry, dependencies }),
         );
         for (const [path, text] of Object.entries({ [entry]: body, ...files })) {
+          NodeFS.mkdirSync(NodePath.dirname(NodePath.join(root, path)), { recursive: true });
           NodeFS.writeFileSync(NodePath.join(root, path), text);
         }
         const { importedRef } = yield* skills.importDirectory(root);
@@ -77,6 +78,10 @@ it.effect(
       });
       const dependency = yield* importSkill("helper", "helper.md", "Frozen helper.", [], {
         helper: "\uFEFFFrozen extra.",
+        "scripts/task.py": "print(1)",
+        "bad.bin": new Uint8Array([255]),
+        "nul.bin": "a\0b",
+        "large.txt": "x".repeat(262145),
       });
       const root = yield* importSkill("root-skill", "SKILL.md", "Root skill.", [dependency]);
       const outsider = yield* importSkill("other", "SKILL.md", "Another thread's skill.");
@@ -275,6 +280,20 @@ it.effect(
         path: "helper.md",
         content: "Frozen helper.",
       });
+      expect(
+        (yield* read("child-a", dependency.packageId, "scripts/task.py")).result?.structuredContent,
+      ).toMatchObject({ content: "print(1)" });
+      for (const [path, reason] of [
+        ["missing.txt", "not in"],
+        ["bad.bin", "UTF-8"],
+        ["nul.bin", "UTF-8"],
+        ["large.txt", "262144"],
+      ] as const) {
+        const response = yield* read("child-a", dependency.packageId, path);
+        expect(response.result?.isError).toBe(true);
+        expect(JSON.stringify(response.result)).toContain(reason);
+        expect(JSON.stringify(response.result)).not.toContain(path);
+      }
       expect((yield* read("child-a", dependency.packageId, "../helper.md")).result?.isError).toBe(
         true,
       );
@@ -316,7 +335,9 @@ it.effect(
         NodeFS.symlinkSync(replacement, resource);
       }
       expect((yield* search("child-a", "helper")).result?.isError).toBe(true);
-      expect((yield* read("child-a", dependency.packageId)).result?.isError).toBe(true);
+      const damaged = yield* read("child-a", dependency.packageId);
+      expect(damaged.result?.isError).toBe(true);
+      expect(JSON.stringify(damaged.result)).toContain("integrity");
       NodeFS.unlinkSync(resource);
       NodeFS.renameSync(replacement, resource);
 

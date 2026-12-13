@@ -1,4 +1,4 @@
-import { assertStandaloneExpertProvider } from "../linx/thread/ExpertEngine.ts";
+import { projectExpertEligibility } from "../linx/thread/ExpertEngine.ts";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -541,7 +541,7 @@ export const layer = Layer.effect(
         ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
       );
     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
-      bootProviders.map(({ linxExpertReady: _ignored, ...provider }) =>
+      bootProviders.map(({ linxExpertReady: _ignored, expertEligibility: _cached, ...provider }) =>
         classifyCompatibility(provider, initialManifest),
       ),
     );
@@ -575,6 +575,8 @@ export const layer = Layer.effect(
       const {
         workspaceSnapshots: _workspaceSnapshots,
         workspaceRescannedAt: _workspaceRescannedAt,
+        linxExpertReady: _ready,
+        expertEligibility: _eligibility,
         ...machineProvider
       } = provider;
       yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
@@ -614,26 +616,11 @@ export const layer = Layer.effect(
         (provider) =>
           Effect.gen(function* () {
             const updated = yield* applyProviderUpdateState(provider);
-            const model = updated.models.find((m) => m.slug !== "default");
-            const { linxExpertReady: _stale, ...clean } = updated;
-            if (
-              !model ||
-              !updated.enabled ||
-              !updated.installed ||
-              updated.auth.status !== "authenticated" ||
-              updated.modelsRetained ||
-              updated.availability === "unavailable"
-            )
-              return clean;
-            const live = yield* assertStandaloneExpertProvider(instanceRegistry, {
-              instanceId: updated.instanceId,
-              model: model.slug,
-            }).pipe(Effect.option);
-            return Option.isSome(live) &&
-              live.value.provider.driver === updated.driver &&
-              live.value.provider.version === updated.version
-              ? { ...clean, linxExpertReady: true }
-              : clean;
+            const { linxExpertReady: _old, expertEligibility: _stale, ...clean } = updated;
+            return yield* projectExpertEligibility(
+              instanceRegistry,
+              classifyCompatibility(clean, manifest),
+            );
           }),
         {
           concurrency: "unbounded",
@@ -668,6 +655,10 @@ export const layer = Layer.effect(
                 classified.status === "disabled"
               ) {
                 const { linxExpertReady: _stale, ...clean } = classified;
+                if (clean.expertEligibility?.byEntry.standalone.state === "ready") {
+                  const { expertEligibility: _invalid, ...unavailable } = clean;
+                  return unavailable;
+                }
                 return clean;
               }
               return classified;

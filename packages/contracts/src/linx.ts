@@ -719,6 +719,20 @@ export const LinxSuiteWorkScope = Schema.Union([
 ]);
 export type LinxSuiteWorkScope = typeof LinxSuiteWorkScope.Type;
 
+/**
+ * A Suite Context may target an existing project work scope or the environment's managed
+ * Scratch container. Scratch keeps the real `projectId`, but never carries project file rights.
+ */
+export const LinxSuiteContextScope = Schema.Union([
+  LinxSuiteWorkScope,
+  Schema.Struct({ kind: Schema.Literal("scratch") }),
+]);
+export type LinxSuiteContextScope = typeof LinxSuiteContextScope.Type;
+
+/** Version of the new Suite session request contract. It never grants access by itself. */
+export const LinxSuiteSessionProtocol = Schema.Literal(1);
+export type LinxSuiteSessionProtocol = typeof LinxSuiteSessionProtocol.Type;
+
 const suiteReaders = Schema.NullOr(
   Schema.Array(LinxExpertV2Identifier).check(
     uniqueBy((actor: string) => actor, "Reader identities must be unique."),
@@ -833,7 +847,8 @@ export const LinxOpenSuiteContextInput = Schema.Struct({
   suiteId: LinxExpertV2Identifier,
   revision: LinxExpertV2Revision,
   projectId: ProjectId,
-  scope: LinxSuiteWorkScope,
+  scope: LinxSuiteContextScope,
+  sessionProtocol: Schema.optionalKey(LinxSuiteSessionProtocol),
   clientRequestId: LinxExpertV2Identifier,
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
 });
@@ -905,6 +920,13 @@ export const LinxSuiteWorkspaceCatalog = Schema.Struct({
   ),
 });
 export type LinxSuiteWorkspaceCatalog = typeof LinxSuiteWorkspaceCatalog.Type;
+
+export const LinxSuiteWorkspaceCatalogInput = Schema.Struct({
+  projectId: ProjectId,
+  scope: Schema.optionalKey(LinxSuiteContextScope),
+  sessionProtocol: Schema.optionalKey(LinxSuiteSessionProtocol),
+});
+export type LinxSuiteWorkspaceCatalogInput = typeof LinxSuiteWorkspaceCatalogInput.Type;
 
 export const LinxSuiteDecisionTarget = Schema.Struct({
   documentPath: LinxSuiteProjectRelativePath,
@@ -1006,6 +1028,9 @@ export type LinxSuiteProjectIndex = typeof LinxSuiteProjectIndex.Type;
 export const LinxOpenSuiteMemberInput = Schema.Struct({
   suiteContextId: LinxExpertV2Identifier,
   memberKey: LinxExpertV2Identifier,
+  sessionProtocol: Schema.optionalKey(LinxSuiteSessionProtocol),
+  clientRequestId: Schema.optionalKey(LinxExpertV2Identifier),
+  expectedGeneration: Schema.optionalKey(LinxExpertV2Revision),
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
   initialMessage: Schema.optionalKey(
     Schema.Struct({

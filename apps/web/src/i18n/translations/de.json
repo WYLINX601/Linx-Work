@@ -12367,6 +12367,7 @@
   "032b77d816585f36": "Select imported skill packages to freeze into this expert's snapshot.",
   "422bb266c1c23c25": "Manage skills",
   "ca748b0b131329a1": "No skill packages imported yet.",
+  "a2bceee273629b99": "Ausgewählte Skills können Befehle mit den Berechtigungen der aktuellen Sitzung ausführen.",
   "745600d05a494bc4": "MCP tools",
   "6b49c0056122f4aa": "Grant specific approved tools from configured MCP connections.",
   "057a6775cb53ee09": "Manage connections",
@@ -13281,5 +13282,8 @@
   "466034197567e7fc": "Starting replay…",
   "512a221ec761afb3": "Replay in a read-only thread",
   "5f4143bbd6a5ebb1": "Historical replay · Read-only",
-  "ee36320b75504d2b": "Source run"
+  "ee36320b75504d2b": "Source run",
+  "8ed3467007234bf1": "Für Suites muss das Projekt Teamarbeitsbereiche unterstützen.",
+  "44245624c92ece2b": "Du darfst keine Unterhaltungen mit Suite-Mitgliedern öffnen.",
+  "08b5fb87707409c4": "Für dieses Mitglied gibt es bereits einen Entwurf. Öffne die Unterhaltung über die Seitenleiste."
 }

@@ -70,6 +70,7 @@ import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import * as SuiteV2ExecutionPolicy from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const threadId = ThreadId.make("thread-mcp-test");
@@ -121,6 +122,49 @@ const layerPullRequestsTest = McpHttpServer.layerPullRequestsToolkit.pipe(
       NodeCrypto.layer,
     ),
   ),
+);
+
+it.effect("hides external MCP tools from Scratch Suite callers", () =>
+  Effect.gen(function* () {
+    let externalMcp = false;
+    const context = yield* Layer.build(
+      Layer.mock(SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy)({
+        allowsExternalMcp: () => Effect.succeed(externalMcp),
+        validateCaller: () => Effect.void,
+        canWriteWorktree: () => Effect.succeed(false),
+      }),
+    );
+    const policy = Context.get(context, SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy);
+    const allowed = (threadId: ThreadId, name: string) =>
+      McpHttpServer.suiteToolAllowed(name, true).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          environmentId,
+          requestNamespace: `namespace-${threadId}`,
+          thread: {
+            threadId,
+            providerSessionId: `session-${threadId}`,
+            providerInstanceId: ProviderInstanceId.make("pi"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"] as const),
+          issuedAt: 1,
+        }),
+        Effect.provideService(SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy, policy),
+      );
+    for (const threadId of [
+      ThreadId.make("linx:suite:v2:member:scratch"),
+      ThreadId.make("linx:suite:v2:coordinator:scratch"),
+    ]) {
+      expect(yield* allowed(threadId, "linx_mcp_list_tools")).toBe(false);
+      expect(yield* allowed(threadId, "linx_mcp_call")).toBe(false);
+      expect(yield* allowed(threadId, "linx_read_context_ref")).toBe(true);
+    }
+
+    externalMcp = true;
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:member:project"), "linx_mcp_list_tools"),
+    ).toBe(true);
+  }),
 );
 
 const snapshotResult = {

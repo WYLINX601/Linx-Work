@@ -1,9 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { suiteWorkspaceCatalogs } from "../state/linxSuite";
-import {
-  SuiteWorkspaceCreateMenu,
-  SuiteWorkspaceSidebarGroup,
-} from "./suite/SuiteWorkspaceSidebarGroup";
+import { resolveSuiteSessionCapabilities } from "../lib/linxSuiteSession";
+import { SuiteWorkspaceSidebarGroup } from "./suite/SuiteWorkspaceSidebarGroup";
 import { mergeSuiteWorkspaceRows, suiteWorkspaceThreadKeys } from "./suite/suiteWorkspaceRows";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { m } from "../i18n/messages";
@@ -181,7 +179,7 @@ import {
   resolveThreadRouteTarget,
 } from "../threadRoutes";
 import type { SidebarThreadSummary } from "../types";
-import { cn } from "~/lib/utils";
+import { cn, newDraftId, newThreadId } from "~/lib/utils";
 import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
 import { ProjectRowActions } from "./ProjectComboboxRow";
 import {
@@ -1264,18 +1262,32 @@ export default function Sidebar({
   const suiteCatalogs = useAtomValue(
     suiteWorkspaceCatalogs(
       JSON.stringify(
-        (scopedProjectKeys === null ? scopeGroups : scopedProjectGroups)
-          .flatMap((group) => group.memberProjectRefs)
-          .filter(
-            ({ environmentId }) =>
-              serverConfigs.get(environmentId)?.environment.capabilities.linxSuiteExecution ===
-              true,
-          ),
+        (scopedProjectKeys === null ? scopeGroups : scopedProjectGroups).flatMap((group) =>
+          group.memberProjectRefs.flatMap((ref) => {
+            const session = resolveSuiteSessionCapabilities(
+              serverConfigs.get(ref.environmentId)?.environment.capabilities,
+            );
+            if (!session.history) return [];
+            if (group.isScratch && !session.scratchLaunch) return [];
+            return [
+              {
+                ...ref,
+                nextSession: !session.legacy,
+                ...(group.isScratch ? { scratch: true } : {}),
+              },
+            ];
+          }),
+        ),
       ),
     ),
   );
-  const suiteWorkspaces = suiteCatalogs.flatMap(({ environmentId, projectId, catalog }) =>
-    catalog.contexts.map((context) => ({ environmentId, projectId, context })),
+  const suiteWorkspaces = suiteCatalogs.flatMap(({ environmentId, projectId, scratch, catalog }) =>
+    catalog.contexts.map((context) => ({
+      environmentId,
+      projectId,
+      ...(scratch ? { scope: { kind: "scratch" as const } } : {}),
+      context,
+    })),
   );
   const suiteThreadKeys = suiteWorkspaceThreadKeys(suiteWorkspaces);
   const closedSuiteWorkspaces = suiteWorkspaces.filter(
@@ -3505,16 +3517,6 @@ export default function Sidebar({
                 activeSearchResultIndex={activeSearchResultIndex}
                 onClearSearch={clearThreadSearch}
               />
-              {scopedProjectRefs.length === 1 &&
-                suiteCatalogs.map(({ environmentId, projectId, catalog }) => (
-                  <SuiteWorkspaceCreateMenu
-                    key={`${environmentId}:${projectId}`}
-                    environmentId={environmentId}
-                    projectId={projectId}
-                    suites={catalog.suites}
-                    onNavigate={navigateToThread}
-                  />
-                ))}
             </div>
           </SidebarGroup>
         }
@@ -3876,6 +3878,42 @@ export default function Sidebar({
                                   workspace={row.workspace}
                                   activeThreadKey={routeThreadKey}
                                   threadByKey={threadByKey}
+                                  onDraft={(seat) => {
+                                    const { environmentId, projectId, context } = row.workspace;
+                                    const id = newDraftId();
+                                    const store = useComposerDraftStore.getState();
+                                    store.setProjectDraftThreadId(
+                                      scopeProjectRef(environmentId, projectId),
+                                      id,
+                                      { threadId: newThreadId(), envMode: "local" },
+                                    );
+                                    store.setLinxSuiteLaunch(id, {
+                                      environmentId,
+                                      projectId,
+                                      ...(row.workspace.scope === undefined
+                                        ? {}
+                                        : { scope: row.workspace.scope }),
+                                      sessionProtocol: 1,
+                                      suiteId: context.suiteId,
+                                      name:
+                                        suiteCatalogs
+                                          .find(
+                                            (c) =>
+                                              c.environmentId === environmentId &&
+                                              c.projectId === projectId,
+                                          )
+                                          ?.catalog.suites.find(
+                                            (s) => s.suiteId === context.suiteId,
+                                          )?.name ?? context.name,
+                                      seat,
+                                      target: {
+                                        kind: "existing",
+                                        suiteContextId: context.suiteContextId,
+                                      },
+                                      attempt: null,
+                                    });
+                                    navigateToDraft(id);
+                                  }}
                                   onNavigate={navigateToThread}
                                 />
                               ),

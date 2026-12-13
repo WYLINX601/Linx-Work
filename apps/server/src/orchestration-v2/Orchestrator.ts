@@ -16676,10 +16676,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "queue.resume" ||
         command.type === "queued-run.start" ||
         command.type === "queued-run.edit" ||
-        command.type === "delegated_task.request"
+        command.type === "delegated_task.request" ||
+        command.type === "message.dispatch"
       ) {
         if (Option.isNone(suiteV2Policy)) return yield* suiteRefusal();
         yield* suiteV2Policy.value.validateOpenThread(threadId).pipe(mapDispatchError(command));
+        if (command.type === "message.dispatch" && command.suiteExpectedGeneration !== undefined) {
+          yield* suiteV2Policy.value
+            .validateGeneration(threadId, command.suiteExpectedGeneration)
+            .pipe(mapDispatchError(command));
+        }
       }
       if (command.type === "thread.unarchive" && suiteV2Role === "delegated-child") {
         return yield* suiteRefusal();

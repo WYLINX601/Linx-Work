@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { serverEnvironment } from "../../state/server";
+import { resolveSuiteSessionCapabilities } from "../../lib/linxSuiteSession";
 import { SuiteDraftReview } from "./SuiteDraftReview";
 import { AuthOrchestrationReadScope, type ScopedThreadRef } from "@t3tools/contracts";
 import { useGT } from "gt-react";
@@ -32,9 +33,9 @@ export function LinxThreadBindingBadge({
   readonly compact?: boolean;
 }) {
   const gt = useGT();
-  const reviewEnabled =
-    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
-      .linxSuiteDraftReview === true;
+  const reviewEnabled = resolveSuiteSessionCapabilities(
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities,
+  ).review;
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
   const query = useEnvironmentQuery(
     canRead ? linxThreadBinding({ environmentId, input: { threadId } }) : null,

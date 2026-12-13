@@ -749,7 +749,10 @@ export const layer = Layer.effect(
               if (expertNativeToolCapability(tool) === undefined) {
                 return yield* new LinxSkillInputError({
                   location: "expert nativeTools",
-                  reason: "The selected host tool cannot be confined to the Expert thread",
+                  reason:
+                    tool === "skill-script"
+                      ? "Frozen Skill script grants were removed. Refresh Studio before publishing"
+                      : "The selected host tool cannot be confined to the Expert thread",
                 });
               }
             }

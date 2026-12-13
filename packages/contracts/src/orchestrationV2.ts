@@ -3608,6 +3608,8 @@ export const OrchestrationV2Command = Schema.Union([
     freshContext: Schema.optional(Schema.Boolean),
     /** Asks the run for a result as data matching this JSON Schema. Never steers. */
     outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
+    /** A Suite first-turn guard. The matching active frontstage generation must still exist. */
+    suiteExpectedGeneration: Schema.optional(NonNegativeInt),
     commandId: CommandId,
     threadId: ThreadId,
     messageId: MessageId,

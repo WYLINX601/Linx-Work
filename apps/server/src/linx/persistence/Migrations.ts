@@ -28,6 +28,8 @@ import Migration023 from "./Migrations/023_SuiteProjectIndexRefresh.ts";
 import Migration024 from "./Migrations/024_SuiteContextLifecycle.ts";
 import Migration025 from "./Migrations/025_SuiteRecovery.ts";
 import Migration028 from "./Migrations/028_ExpertDriver.ts";
+import Migration029 from "./Migrations/029_SuiteSession.ts";
+import Migration030 from "./Migrations/030_SuiteScratchReclaim.ts";
 import Migration027 from "./Migrations/027_SuiteIsolatedReplay.ts";
 import Migration026 from "./Migrations/026_SuiteProviderInputEvidence.ts";
 import { LinxSqlClient } from "./LinxSqlite.ts";
@@ -61,6 +63,8 @@ const migrations = Migrator.fromRecord({
   "026_SuiteProviderInputEvidence": Migration026,
   "027_SuiteIsolatedReplay": Migration027,
   "028_ExpertDriver": Migration028,
+  "029_SuiteSession": Migration029,
+  "030_SuiteScratchReclaim": Migration030,
 });
 
 const run = Migrator.make({});

@@ -11,7 +11,7 @@ import {
   ThreadId,
   WS_METHODS,
   type LinxAuditRunInput,
-  type LinxLaunchSuiteInput,
+  type ModelSelection,
   type LinxLaunchThreadInput,
   type LinxOpenSuiteContextInput,
   type LinxOpenSuiteMemberInput,
@@ -157,13 +157,55 @@ it.each(["coordinator-root", "direct-member-root", "delegated-child"] as const)(
   },
 );
 
-it.each([1, 2] as const)(
-  "keeps the v%i Expert launch request on retry and returns to native launch when deselected",
-  async (version) => {
+it.each([
+  { version: 1, blocked: false },
+  { version: 2, blocked: false },
+  { version: 2, blocked: true },
+] as const)(
+  "handles v$version Expert launch and draft recovery (blocked: $blocked)",
+  async ({ version, blocked }) => {
     await page.viewport(1280, 800);
+    const ready = { state: "ready" } as const;
+    const restricted = { state: "blocked", reason: "ROLE_RESTRICTED" } as const;
+    const v1 = {
+      version: 1 as const,
+      revision: CODEX_PROVIDER.checkedAt,
+      byEntry: {
+        standalone: blocked
+          ? { state: "blocked" as const, reason: "MANAGED_PROFILE_REQUIRED" as const }
+          : ready,
+        "direct-member-root": ready,
+        "delegated-child": ready,
+        "coordinator-root": restricted,
+        "isolated-replay": restricted,
+      },
+    };
     using _environment = installFakeEnvironment([], {
-      providers: [{ ...CODEX_PROVIDER, linxExpertReady: true }],
+      linxSuiteExecution: true,
+      providers: [
+        {
+          ...CODEX_PROVIDER,
+          linxExpertReady: true,
+          ...(version === 2 ? { expertEligibility: v1 } : {}),
+        },
+      ],
     });
+    const preview = vi.fn(
+      (input: { candidates: readonly { selection: ModelSelection; revision: string }[] }) =>
+        Effect.succeed({
+          selected: { instanceId: "codex", model: "gpt-5.4" },
+          source: "expert",
+          frozenSkills: [
+            {
+              packageId: "skill_review",
+              name: "frozen-review",
+              description: "Review only this scope",
+            },
+          ],
+          results: input.candidates.map((candidate) => ({ ...candidate, allowed: true })),
+        }),
+    );
+    using _preview = answerRpc(WS_METHODS.linxExpertPreviewModels, preview);
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -231,12 +273,30 @@ it.each([1, 2] as const)(
       { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4-mini" },
     ]);
     await userEvent.click(editor);
+    await cdp().send("Input.insertText", { text: "/" });
+    await expect.element(page.getByRole("option", { name: /\/model/i })).toBeVisible();
+    await userEvent.keyboard("{Escape}{Backspace}");
     await cdp().send("Input.insertText", { text: "@" });
+    await vi.waitFor(() => expect(store.getComposerDraft(draftId)?.prompt).toBe("@"));
+    await expect.element(page.getByRole("button", { name: "Experts" })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}{Backspace}");
+    await picker.click();
     await page.getByRole("button", { name: "Experts" }).click();
     await page.getByRole("button", { name: "Reviewer" }).click();
     await vi.waitFor(() => expect(picker.element().textContent).toContain("Reviewer"));
     expect(picker.element().closest("[data-chat-role-picker]")).not.toBeNull();
     await userEvent.click(editor);
+    if (version === 2 && !blocked) {
+      await expect.element(page.getByText(/Unavailable providers/)).not.toBeInTheDocument();
+      await cdp().send("Input.insertText", { text: "/froz" });
+      await expect.element(page.getByText("Review only this scope")).toBeVisible();
+      await userEvent.keyboard("{Enter}");
+      await vi.waitFor(() =>
+        expect(store.getComposerDraft(draftId)?.prompt).toBe("$frozen-review "),
+      );
+      await userEvent.keyboard("{Meta>}a{/Meta}{Backspace}");
+      await vi.waitFor(() => expect(store.getComposerDraft(draftId)?.prompt ?? "").toBe(""));
+    }
     const threadMention = "@thread";
     await cdp().send("Input.insertText", { text: threadMention });
     await expect.element(page.getByRole("listbox")).not.toBeInTheDocument();
@@ -247,7 +307,20 @@ it.each([1, 2] as const)(
     await userEvent.click(editor);
     await cdp().send("Input.insertText", { text: "Review the frozen input" });
     await userEvent.keyboard("{Enter}");
+    if (blocked) {
+      await expect.element(page.getByText(/A managed Codex account is required/)).toBeVisible();
+      expect(document.querySelector("[data-chat-provider-unavailable]")).toBeNull();
+      expect(store.getComposerDraft(draftId)?.prompt).toBe("Review the frozen input");
+      expect(expertCalls).toHaveLength(0);
+      expect(preview).not.toHaveBeenCalled();
+      expect(nativeLaunch).not.toHaveBeenCalled();
+      return;
+    }
     await expect.element(page.getByText("Expert launcher is unavailable.")).toBeVisible();
+    if (version === 2)
+      expect(preview).toHaveBeenCalledWith(
+        expect.objectContaining({ target: { kind: "expert", snapshotId: "snap-frozen-reviewer" } }),
+      );
     expect(expertCalls).toHaveLength(1);
     expect(expertCalls[0]?.modelSelection === undefined).toBe(version === 2);
     expect(expertCalls[0]).toMatchObject({
@@ -280,7 +353,10 @@ it.each([1, 2] as const)(
 
 it("gates attachments for a Suite and keeps its launch idempotent across reselection", async () => {
   await page.viewport(1280, 800);
-  using _environment = installFakeEnvironment([]);
+  using _environment = installFakeEnvironment([], {
+    linxSuiteExecution: true,
+    providers: [{ ...CODEX_PROVIDER, linxExpertReady: true }],
+  });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -291,25 +367,28 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
     threadId: ThreadId.make("reserved-linx-suite-draft"),
   });
   using _draft = { [Symbol.dispose]: () => store.clearDraftThread(draftId) };
-  using _suites = answerRpc(WS_METHODS.linxSuitesList, () =>
-    Effect.succeed([
-      {
-        suiteId: "suite-review",
-        name: "Review team",
-        currentRevision: 2,
-        leadExpertId: "reviewer",
-        memberCount: 2,
-        archived: false,
-        updatedAt: "2026-11-26T00:00:00.000Z",
-        icon: null,
-      },
-    ]),
+  using _catalog = answerRpc(WS_METHODS.linxSuitesWorkspaceCatalog, () =>
+    Effect.succeed({
+      enabled: true,
+      contexts: [],
+      suites: [
+        {
+          suiteId: "suite-review",
+          name: "Review team",
+          revision: 2,
+          seats: [{ memberKey: "reviewer", title: "Reviewer", roleType: "specialist" }],
+        },
+      ],
+    }),
   );
-  const suiteCalls: LinxLaunchSuiteInput[] = [];
-  using _suiteLaunch = answerRpc(WS_METHODS.linxSuitesLaunch, (input: LinxLaunchSuiteInput) => {
-    suiteCalls.push(input);
-    return Effect.fail({ code: "launch_failed", message: "Suite launcher is unavailable." });
-  });
+  const suiteCalls: LinxOpenSuiteContextInput[] = [];
+  using _suiteLaunch = answerRpc(
+    WS_METHODS.linxSuitesOpenContext,
+    (input: LinxOpenSuiteContextInput) => {
+      suiteCalls.push(input);
+      return Effect.fail({ code: "launch_failed", message: "Suite launcher is unavailable." });
+    },
+  );
   const nativeLaunch = vi.fn(() => Effect.never);
   using _nativeLaunch = answerRpc(ORCHESTRATION_V2_WS_METHODS.launchThread, nativeLaunch);
   const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
@@ -322,8 +401,15 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
   await userEvent.click(editor);
   await cdp().send("Input.insertText", { text: "Review with " });
   await cdp().send("Input.insertText", { text: "/" });
+  await expect.element(page.getByRole("option", { name: /\/model/i })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Suites" })).not.toBeInTheDocument();
+  await userEvent.keyboard("{Escape}{Backspace}");
+  await picker.click();
   await page.getByRole("button", { name: /Suites/ }).click();
   await page.getByRole("button", { name: /Review team \d+ members/ }).click();
+  await page.getByRole("button", { name: /Reviewer Specialist/ }).click();
+
+  expect(suiteCalls).toHaveLength(0);
   await expect.element(picker).toBeVisible();
   await expect.element(attach).toBeVisible();
   await expect.element(attach).toBeDisabled();
@@ -336,12 +422,15 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
   expect(suiteCalls[0]).toMatchObject({
     clientRequestId: expect.any(String),
     suiteId: "suite-review",
-    initialMessage: { text: "Review with the team" },
+    revision: 2,
+    projectId: PROJECT_ID,
   });
 
   await picker.click();
   await page.getByRole("button", { name: /Suites/ }).click();
   await page.getByRole("button", { name: /Review team \d+ members/ }).click();
+  await page.getByRole("button", { name: /Reviewer Specialist/ }).click();
+
   await userEvent.click(editor);
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(suiteCalls).toHaveLength(2));
@@ -352,127 +441,158 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
   await expect.element(attach).toBeEnabled();
 });
 
-it("opens the chosen Suite specialist from a capability-enabled draft without sending its text", async () => {
-  await page.viewport(1280, 800);
-  const specialist = threadWithHistory("direct-suite-researcher", 0);
-  using _environment = installFakeEnvironment([specialist], { linxSuiteExecution: true });
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
-  const draftId = DraftId.make("draft-linx-v2-suite-seat");
-  const store = useComposerDraftStore.getState();
-  const memberRef = scopeThreadRef(ENVIRONMENT_ID, specialist.id);
-  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId);
-  using _draft = {
-    [Symbol.dispose]: () => {
-      store.clearDraftThread(draftId);
-      store.clearDraftThread(memberRef);
-    },
-  };
-  const suiteContextId = "research-context";
-  using _catalog = answerRpc(WS_METHODS.linxSuitesWorkspaceCatalog, () =>
-    Effect.succeed({
-      enabled: true,
-      suites: [
-        {
-          suiteId: "research-team",
-          revision: 3,
-          name: "Artifact research team",
-          seats: [
-            { memberKey: "lead", title: "Team lead", roleType: "coordinator" },
-            { memberKey: "researcher", title: "Artifact researcher", roleType: "specialist" },
-          ],
-        },
-      ],
-      contexts: [],
-    }),
-  );
-  const openContext = vi.fn((_input: LinxOpenSuiteContextInput) =>
-    Effect.succeed({
-      suiteContextId,
-      suiteSnapshotId: "research-snapshot",
-      contextRevision: 1,
-      references: [],
-    }),
-  );
-  const openMember = vi.fn((_input: LinxOpenSuiteMemberInput) =>
-    Effect.succeed({
-      threadId: specialist.id,
-      memberKey: "researcher",
-      generation: 1,
-      reused: false,
-    }),
-  );
-  using _openContext = answerRpc(WS_METHODS.linxSuitesOpenContext, openContext);
-  using _openMember = answerRpc(WS_METHODS.linxSuitesOpenMember, openMember);
-  using _binding = answerRpc(WS_METHODS.linxThreadsGetBinding, () =>
-    Effect.succeed({
-      threadId: specialist.id,
-      frozenSkills: [
-        {
-          packageId: "skill_123456789012345678901234",
-          name: "frozen-review",
-          category: "professional",
-          description: "Review only this scope",
-        },
-      ],
-      snapshotId: "frozen-researcher",
-      expertId: "researcher",
-      revision: 1,
-      projectId: PROJECT_ID,
-      contentHash: "a".repeat(64),
-      suite: {
-        name: "Artifact research team",
-        revision: 3,
-        role: "member",
-        suiteContextId,
-        entryKind: "direct-member-root",
-        lockedProviderInstanceId: null,
+it.each(["new", "existing", "conflict"] as const)(
+  "defers Suite dispatch until send (%s workspace)",
+  async (mode) => {
+    await page.viewport(1280, 800);
+    const specialist = threadWithHistory("direct-suite-researcher", 0);
+    using _environment = installFakeEnvironment([specialist], {
+      acceptCommands: true,
+      linxSuiteExecution: true,
+      providers: [{ ...CODEX_PROVIDER, linxExpertReady: true }],
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const draftId = DraftId.make("draft-linx-v2-suite-seat");
+    const store = useComposerDraftStore.getState();
+    const memberRef = scopeThreadRef(ENVIRONMENT_ID, specialist.id);
+    store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId);
+    using _draft = {
+      [Symbol.dispose]: () => {
+        store.clearDraftThread(draftId);
+        store.clearDraftThread(memberRef);
       },
-      createdAt: "2026-11-26T00:00:00.000Z",
-    }),
-  );
-  using _context = answerRpc(WS_METHODS.linxSuitesGetContextState, () =>
-    Effect.succeed({ suiteContextId, status: "open", pendingRuns: 0, pendingDelegations: 0 }),
-  );
-  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
-  const text = "Keep this research prompt unsent";
-  const editor = page.getByTestId("composer-editor");
-  await userEvent.click(editor);
-  await cdp().send("Input.insertText", { text });
-  await page.getByRole("button", { name: /choose an Expert or Suite/i }).click();
-  await page.getByRole("button", { name: "Suite teams" }).click();
-  await page.getByRole("button", { name: "Artifact research team New workspace" }).click();
-  expect(openMember).not.toHaveBeenCalled();
-  await page.getByRole("button", { name: "Artifact researcher Specialist" }).click();
-  await vi.waitFor(() => {
-    expect(router.state.location.pathname).toBe(`/${ENVIRONMENT_ID}/${specialist.id}`);
-  });
-  await expect.element(editor).toHaveTextContent(text);
-  expect(openContext).toHaveBeenCalledExactlyOnceWith({
-    suiteId: "research-team",
-    revision: 3,
-    projectId: PROJECT_ID,
-    scope: { kind: "project" },
-    clientRequestId: expect.any(String),
-  });
-  expect(openMember).toHaveBeenCalledExactlyOnceWith({ suiteContextId, memberKey: "researcher" });
-  expect(dispatchedCommands().filter(({ type }) => type === "message.dispatch")).toEqual([]);
-  expect(store.getComposerDraft(memberRef)?.prompt).toBe(text);
-  await userEvent.click(editor);
-  await userEvent.keyboard("{End}");
-  await cdp().send("Input.insertText", { text: " $fro" });
-  await expect.element(page.getByText(/Review only this scope/)).toBeVisible();
-  await userEvent.keyboard("{Enter}");
-  await vi.waitFor(() =>
-    expect(store.getComposerDraft(memberRef)?.prompt).toBe(text + " $frozen-review "),
-  );
-  expect(dispatchedCommands().filter(({ type }) => type === "message.dispatch")).toEqual([]);
-  expect(store.getComposerDraft(draftId)).toBeNull();
-});
+    };
+    const suiteContextId = "research-context";
+    if (mode !== "new") {
+      store.setLinxSuiteLaunch(draftId, {
+        environmentId: ENVIRONMENT_ID,
+        projectId: PROJECT_ID,
+        suiteId: "research-team",
+        name: "Artifact research team",
+        target: { kind: "existing", suiteContextId },
+        seat: { memberKey: "researcher", title: "Artifact researcher", roleType: "specialist" },
+        attempt: null,
+      });
+    }
+    if (mode === "conflict") store.setPrompt(memberRef, "Existing unsent text");
+    using _catalog = answerRpc(WS_METHODS.linxSuitesWorkspaceCatalog, () =>
+      Effect.succeed({
+        enabled: true,
+        suites: [
+          {
+            suiteId: "research-team",
+            revision: 3,
+            name: "Artifact research team",
+            seats: [
+              { memberKey: "lead", title: "Team lead", roleType: "coordinator" },
+              { memberKey: "researcher", title: "Artifact researcher", roleType: "specialist" },
+            ],
+          },
+        ],
+        contexts: [],
+      }),
+    );
+    const openContext = vi.fn((_input: LinxOpenSuiteContextInput) =>
+      Effect.succeed({
+        suiteContextId,
+        suiteSnapshotId: "research-snapshot",
+        contextRevision: 1,
+        references: [],
+      }),
+    );
+    const openMember = vi.fn((_input: LinxOpenSuiteMemberInput) =>
+      Effect.succeed({
+        threadId: specialist.id,
+        memberKey: "researcher",
+        generation: 1,
+        reused: mode !== "new",
+      }),
+    );
+    using _openContext = answerRpc(WS_METHODS.linxSuitesOpenContext, openContext);
+    using _openMember = answerRpc(WS_METHODS.linxSuitesOpenMember, openMember);
+    using _binding = answerRpc(WS_METHODS.linxThreadsGetBinding, () =>
+      Effect.succeed({
+        threadId: specialist.id,
+        frozenSkills: [
+          {
+            packageId: "skill_123456789012345678901234",
+            name: "frozen-review",
+            category: "professional",
+            description: "Review only this scope",
+          },
+        ],
+        snapshotId: "frozen-researcher",
+        expertId: "researcher",
+        revision: 1,
+        projectId: PROJECT_ID,
+        contentHash: "a".repeat(64),
+        suite: {
+          name: "Artifact research team",
+          revision: 3,
+          role: "member",
+          suiteContextId,
+          entryKind: "direct-member-root",
+          lockedProviderInstanceId: null,
+        },
+        createdAt: "2026-11-26T00:00:00.000Z",
+      }),
+    );
+    using _context = answerRpc(WS_METHODS.linxSuitesGetContextState, () =>
+      Effect.succeed({ suiteContextId, status: "open", pendingRuns: 0, pendingDelegations: 0 }),
+    );
+    const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+    await router.load();
+    await using _app = await render(<AppRoot router={router} />, { router: false });
+    const text = "Keep /suite and @example unsent";
+    const editor = page.getByTestId("composer-editor");
+    await userEvent.click(editor);
+    await cdp().send("Input.insertText", { text });
+    if (mode === "new") {
+      await page.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+      await page.getByRole("button", { name: "Suites" }).click();
+      await page.getByRole("button", { name: /Artifact research team/ }).click();
+      expect(openMember).not.toHaveBeenCalled();
+      await page.getByRole("button", { name: "Artifact researcher Specialist" }).click();
+    }
+    expect(openContext).not.toHaveBeenCalled();
+    expect(openMember).not.toHaveBeenCalled();
+    expect(store.getComposerDraft(draftId)?.prompt).toBe(text);
+    expect(store.getComposerDraft(draftId)?.linxSuiteLaunch?.seat.memberKey).toBe("researcher");
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    if (mode === "conflict") {
+      await expect.element(page.getByText(/This member already has a draft/)).toBeVisible();
+      expect(openContext).not.toHaveBeenCalled();
+      expect(store.getComposerDraft(memberRef)?.prompt).toBe("Existing unsent text");
+      expect(store.getComposerDraft(draftId)?.prompt).toBe(text);
+      expect(dispatchedCommands().filter((c) => c.type === "message.dispatch")).toHaveLength(0);
+      return;
+    }
+    await vi.waitFor(() => {
+      expect(router.state.location.pathname).toBe(`/${ENVIRONMENT_ID}/${specialist.id}`);
+    });
+
+    if (mode !== "new") expect(openContext).not.toHaveBeenCalled();
+    else
+      expect(openContext).toHaveBeenCalledExactlyOnceWith({
+        suiteId: "research-team",
+        revision: 3,
+        projectId: PROJECT_ID,
+        scope: { kind: "project" },
+        clientRequestId: expect.any(String),
+      });
+    expect(openMember).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ suiteContextId, memberKey: "researcher" }),
+    );
+    const messages = dispatchedCommands().filter(({ type }) => type === "message.dispatch");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ threadId: specialist.id, text });
+    expect(store.getComposerDraft(draftId)?.prompt ?? "").toBe("");
+  },
+);
 
 it("loads the selected historical Suite Run through the read RPC", async () => {
   using _environment = installFakeEnvironment([], { linxSuiteExecution: true });

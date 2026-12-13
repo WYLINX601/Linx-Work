@@ -42,6 +42,7 @@ import {
 } from "./SuiteContextService.ts";
 import { isSuiteIsolatedReplay, SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteV2LaunchAuthority } from "./SuiteV2LaunchAuthority.ts";
+import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
 
@@ -107,6 +108,7 @@ export const layer = Layer.effect(
     const modelResolver = yield* ThreadLauncher;
     const executionPolicy = yield* SuiteV2ExecutionPolicy;
     const receipts = yield* CommandReceiptStoreV2;
+    const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
     const sessions = yield* SessionStore;
     const environment = yield* ServerEnvironmentIdentity;
     const deliveries = yield* KeyedLock.make<ThreadId>();
@@ -242,7 +244,7 @@ export const layer = Layer.effect(
             native.archivedAt === null &&
             native.deletedAt === null
           ) {
-            if (canSubmit && dedicatedWorktree)
+            if (canSubmit && (dedicatedWorktree || context.scope.kind === "scratch"))
               yield* executionPolicy
                 .validateWorkspace(threadId)
                 .pipe(Effect.mapError(() => identityLost));
@@ -278,6 +280,32 @@ export const layer = Layer.effect(
                 seat.roleType === "coordinator" ? "coordinator-root" : "direct-member-root",
               )
               .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
+            const scratchFolder = yield* Effect.gen(function* () {
+              if (context.scope.kind !== "scratch") return Option.none<string>();
+              if (Option.isNone(scratchReservations)) {
+                return yield* Effect.fail(
+                  failure("incompatible", "The Suite Scratch reservation service is unavailable."),
+                );
+              }
+              const prepared = yield* scratchReservations.value
+                .prepare({
+                  environmentId: context.environmentId,
+                  projectId: context.projectId,
+                  suiteContextId: context.suiteContextId,
+                  actor: actor.actor,
+                  memberKey: seat.memberKey,
+                  threadId,
+                  commandId,
+                  kind: "foreground",
+                })
+                .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
+              return Option.some(prepared.folder);
+            });
+            if (context.scope.kind === "scratch" && Option.isNone(scratchFolder)) {
+              return yield* Effect.fail(
+                failure("incompatible", "The Suite Scratch folder is unavailable."),
+              );
+            }
             yield* launches
               .launch({
                 threadId,
@@ -290,7 +318,9 @@ export const layer = Layer.effect(
                 interactionMode: seat.interactionMode ?? "default",
                 workspaceStrategy: dedicatedWorktree
                   ? suiteWorktreeStrategy(threadId)
-                  : { type: "root" },
+                  : Option.isSome(scratchFolder)
+                    ? { type: "existing_worktree", worktreePath: scratchFolder.value }
+                    : { type: "root" },
                 createdBy: "user",
                 creationSource: "web",
               })
@@ -398,6 +428,11 @@ export const layer = Layer.effect(
     });
 
     const reconcile = Effect.fn("SuiteMember.reconcile")(function* () {
+      if (Option.isSome(scratchReservations)) {
+        yield* scratchReservations.value.reconcile().pipe(Effect.ignore);
+        yield* scratchReservations.value.releaseTerminal().pipe(Effect.ignore);
+        yield* scratchReservations.value.reclaimReleased().pipe(Effect.ignore);
+      }
       const environmentId = yield* environment.getEnvironmentId;
       const pending = yield* sql<RecoverySlot>`
         SELECT slot.*, context.closed_at AS context_closed_at FROM suite_frontstage_slots AS slot
@@ -454,7 +489,95 @@ export const layer = Layer.effect(
       actor: SuiteContextActor | undefined,
     ) {
       if (actor === undefined) return yield* Effect.fail(missing);
+      const nextProtocol = input.sessionProtocol === 1;
+      if (nextProtocol && input.clientRequestId === undefined) {
+        return yield* Effect.fail(
+          failure("invalid_request", "A Suite member request id is required."),
+        );
+      }
+      if (nextProtocol && input.initialMessage !== undefined) {
+        return yield* Effect.fail(
+          failure(
+            "invalid_request",
+            "The initial message must be dispatched through the native thread turn.",
+          ),
+        );
+      }
       const context = yield* contexts.authorizeOpenMember(input.suiteContextId, actor);
+      if (context.scope.kind === "scratch" && !nextProtocol) {
+        return yield* Effect.fail(
+          failure("incompatible", "Scratch Suite members require the new session protocol."),
+        );
+      }
+      const memberRequestHash = digest({
+        suiteContextId: input.suiteContextId,
+        memberKey: input.memberKey,
+        modelSelection: input.modelSelection ?? null,
+        initialMessage: input.initialMessage ?? null,
+      });
+      if (nextProtocol && input.clientRequestId !== undefined) {
+        const [prior] = yield* sql<{
+          request_hash: string;
+          suite_context_id: string;
+          member_key: string;
+          generation: number;
+          thread_id: string;
+        }>`
+          SELECT request_hash, suite_context_id, member_key, generation, thread_id
+          FROM suite_member_open_receipts
+          WHERE environment_id = ${actor.environmentId} AND actor = ${actor.actor}
+            AND client_request_id = ${input.clientRequestId}
+        `.pipe(Effect.mapError(() => storage));
+        if (prior !== undefined) {
+          if (
+            prior.request_hash !== memberRequestHash ||
+            prior.suite_context_id !== input.suiteContextId ||
+            prior.member_key !== input.memberKey
+          ) {
+            return yield* Effect.fail(
+              failure("idempotency_conflict", "The Suite member request key was reused."),
+            );
+          }
+          if (
+            input.expectedGeneration !== undefined &&
+            prior.generation !== input.expectedGeneration
+          ) {
+            return yield* Effect.fail(
+              failure("revision_conflict", "The Suite seat generation changed."),
+            );
+          }
+          const [active] = yield* sql<{ generation: number; thread_id: string }>`
+            SELECT generation, thread_id FROM suite_frontstage_slots
+            WHERE environment_id = ${actor.environmentId}
+              AND suite_context_id = ${input.suiteContextId}
+              AND actor = ${actor.actor} AND member_key = ${input.memberKey}
+              AND released_at IS NULL
+          `.pipe(Effect.mapError(() => storage));
+          if (
+            active === undefined ||
+            active.generation !== prior.generation ||
+            active.thread_id !== prior.thread_id
+          ) {
+            return yield* Effect.fail(
+              failure(
+                "revision_conflict",
+                "The Suite seat is no longer active. Start a new request.",
+              ),
+            );
+          }
+          return {
+            threadId: ThreadId.make(prior.thread_id),
+            memberKey: input.memberKey,
+            generation: prior.generation,
+            reused: true,
+          };
+        }
+        if (input.expectedGeneration !== undefined) {
+          return yield* Effect.fail(
+            failure("revision_conflict", "The Suite seat request expired. Start a new request."),
+          );
+        }
+      }
       const config = context.snapshot.configuration;
       const seat = [config.coordinator, ...config.specialists].find(
         (candidate) => candidate.enabled && candidate.memberKey === input.memberKey,
@@ -497,6 +620,45 @@ export const layer = Layer.effect(
       WHERE environment_id = ${actor.environmentId} AND suite_context_id = ${input.suiteContextId}
         AND actor = ${actor.actor} AND member_key = ${input.memberKey} AND released_at IS NULL
     `;
+      const recordOpenReceipt = Effect.fn("SuiteMember.recordOpenReceipt")(function* (
+        slot: Pick<FrontstageSlot, "generation" | "thread_id">,
+      ) {
+        if (!nextProtocol || input.clientRequestId === undefined) return;
+        const [prior] = yield* sql<{
+          request_hash: string;
+          suite_context_id: string;
+          member_key: string;
+          generation: number;
+          thread_id: string;
+        }>`
+          SELECT request_hash, suite_context_id, member_key, generation, thread_id
+          FROM suite_member_open_receipts
+          WHERE environment_id = ${actor.environmentId} AND actor = ${actor.actor}
+            AND client_request_id = ${input.clientRequestId}
+        `;
+        if (prior !== undefined) {
+          if (
+            prior.request_hash !== memberRequestHash ||
+            prior.suite_context_id !== input.suiteContextId ||
+            prior.member_key !== input.memberKey ||
+            prior.generation !== slot.generation ||
+            prior.thread_id !== slot.thread_id
+          ) {
+            return yield* Effect.fail(
+              failure("idempotency_conflict", "The Suite member request key was reused."),
+            );
+          }
+          return;
+        }
+        yield* sql`
+          INSERT INTO suite_member_open_receipts
+            (environment_id, actor, client_request_id, request_hash, suite_context_id,
+             member_key, generation, thread_id)
+          VALUES (${actor.environmentId}, ${actor.actor}, ${input.clientRequestId},
+            ${memberRequestHash}, ${input.suiteContextId}, ${input.memberKey},
+            ${slot.generation}, ${slot.thread_id})
+        `;
+      });
       const existing = (yield* select.pipe(Effect.mapError(() => storage)))[0];
       if (existing?.closing_command_id != null || existing?.restoring_command_id != null) {
         return yield* Effect.fail(unavailableSlot);
@@ -583,16 +745,16 @@ export const layer = Layer.effect(
               initial_message_text = ${input.initialMessage.text}
             WHERE thread_id = ${prior.thread_id} AND initial_message_key IS NULL
           `;
-                return {
-                  slot: {
-                    ...prior,
-                    initial_message_key: input.initialMessage.clientRequestId,
-                    initial_message_text: input.initialMessage.text,
-                  },
-                  reused: true,
+                const slot = {
+                  ...prior,
+                  initial_message_key: input.initialMessage.clientRequestId,
+                  initial_message_text: input.initialMessage.text,
                 };
+                yield* recordOpenReceipt(slot);
+                return { slot, reused: true, releasedPriorThreadId: null };
               }
-              return { slot: prior, reused: true };
+              yield* recordOpenReceipt(prior);
+              return { slot: prior, reused: true, releasedPriorThreadId: null };
             }
             yield* verifyActive;
             if (selection === undefined) return yield* Effect.fail(storage);
@@ -638,23 +800,29 @@ export const layer = Layer.effect(
         VALUES (${context.suiteContextId}, ${actor.environmentId}, ${actor.actor}, ${seat.memberKey}, ${generation},
           ${threadId}, ${actor.canReadProjectFiles ? 1 : 0}, ${launchModel}, ${messageKey}, ${messageText})
       `;
+            const slot = {
+              generation,
+              thread_id: threadId,
+              launch_model_json: launchModel,
+              initial_message_key: messageKey,
+              initial_message_text: messageText,
+              closing_command_id: null,
+              restoring_command_id: null,
+            };
+            yield* recordOpenReceipt(slot);
             return {
-              slot: {
-                generation,
-                thread_id: threadId,
-                launch_model_json: launchModel,
-                initial_message_key: messageKey,
-                initial_message_text: messageText,
-                closing_command_id: null,
-                restoring_command_id: null,
-              },
+              slot,
               reused: false,
+              releasedPriorThreadId: prior === undefined ? null : ThreadId.make(prior.thread_id),
             };
           }),
         )
         .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
 
-      const { slot, reused } = claim;
+      const { slot, reused, releasedPriorThreadId } = claim;
+      if (releasedPriorThreadId !== null && Option.isSome(scratchReservations)) {
+        yield* scratchReservations.value.release(releasedPriorThreadId).pipe(Effect.ignore);
+      }
       const threadId = ThreadId.make(slot.thread_id);
       const initialText =
         input.initialMessage?.clientRequestId === slot.initial_message_key

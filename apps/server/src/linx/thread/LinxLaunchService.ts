@@ -19,7 +19,11 @@ import {
 
 import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
-import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import {
+  SkillPackageService,
+  frozenSkillIsolationMessage,
+  frozenSkillPreparationMessage,
+} from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
 import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
 import { ThreadLauncher } from "./ThreadLauncher.ts";
@@ -238,13 +242,8 @@ export const layer = Layer.effect(
           );
         }
         const frozen = yield* skills.prepareFrozenRuntime(snapshot.assemblyHash, environment);
-        if (frozen === null) {
-          return yield* Effect.fail(
-            failure(
-              "incompatible",
-              "This harness cannot provide isolated access to the frozen Skills.",
-            ),
-          );
+        if (frozen === null || (snapshot.schemaVersion === 2 && frozen.access.mode !== "toolkit")) {
+          return yield* Effect.fail(failure("incompatible", frozenSkillIsolationMessage));
         }
         return frozen;
       }).pipe(
@@ -254,12 +253,9 @@ export const layer = Layer.effect(
             error._tag === "LinxDependencyMissingError" ||
             error._tag === "LinxSkillIntegrityError"
           ) {
-            return failure(
-              "dependency_missing",
-              "A selected skill package is missing or its hash changed.",
-            );
+            return failure("dependency_missing", frozenSkillPreparationMessage(error));
           }
-          return failure("launch_failed", "The expert skill assembly could not be resolved.");
+          return failure("launch_failed", frozenSkillPreparationMessage(error));
         }),
       );
 

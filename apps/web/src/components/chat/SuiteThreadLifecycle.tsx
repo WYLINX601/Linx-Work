@@ -11,6 +11,7 @@ import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { randomUUID } from "../../lib/utils";
+import { resolveSuiteSessionCapabilities } from "../../lib/linxSuiteSession";
 import { linxRunAudit, replayLinxRun } from "../../state/linx";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -55,8 +56,9 @@ function ReplayAction({
   runId: RunId;
 }) {
   const gt = useGT();
-  const enabled = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
-    .capabilities.linxSuiteExecution;
+  const enabled = resolveSuiteSessionCapabilities(
+    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities,
+  ).replay;
   const allowed = useAtomValue(replayLinxRun.permissionAtom(environmentId));
   const replay = useAtomCommand(replayLinxRun);
   const [clientRequestId] = useState(randomUUID);

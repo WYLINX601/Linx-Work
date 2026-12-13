@@ -1,4 +1,5 @@
-import { RoleShortcutContext, type RoleShortcut } from "./LinxRolePicker";
+import { type BlockedEngine, useExpertText } from "../ExpertModelAvailability";
+import { providerInstanceEntriesFor } from "../../providerInstances";
 import { linxFrozenSkills } from "../../state/linxSuite";
 import { useEnvironmentQuery } from "../../state/query";
 import { copySnapshot } from "./copySnapshot";
@@ -42,6 +43,7 @@ import type {
   RuntimeMode,
   RuntimeRequestId,
   ScopedThreadRef,
+  LinxThreadBinding,
   ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
@@ -381,6 +383,8 @@ export interface ChatComposerProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
   environmentId: EnvironmentId;
   rolePicker?: React.ReactNode;
+  expertCatalog?: readonly BlockedEngine[] | undefined;
+  draftSkills?: LinxThreadBinding["frozenSkills"];
   useFrozenSkills?: boolean;
   canOperateThread: boolean;
   attachmentUploadsCapabilityKnown: boolean;
@@ -1077,11 +1081,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     : suiteModelUnavailable
       ? gt("The selected Suite model is unavailable. Choose an available model from this provider.")
       : getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel, m);
+  const { reason: expertReason } = useExpertText();
   const getSuiteModelDisabledReason = useStableCallback(
     (instanceId: ProviderInstanceId, model: string) =>
-      suiteModelLock && (suiteProviderUnavailable || !suiteOffersModel(model))
-        ? gt("This model is unavailable for the Suite.")
-        : getModelDisabledReason(instanceId, model),
+      props.expertCatalog &&
+      !providerStatuses.some(
+        (p) => p.instanceId === instanceId && p.models.some((m) => m.slug === model),
+      )
+        ? expertReason(
+            props.expertCatalog.find((row) => row.provider.instanceId === instanceId)?.block ??
+              "CONTEXT_RESTRICTED",
+          )
+        : suiteModelLock && (suiteProviderUnavailable || !suiteOffersModel(model))
+          ? gt("This model is unavailable for the Suite.")
+          : getModelDisabledReason(instanceId, model),
   );
   const sendDisabledReason =
     externalSendDisabledReason ??
@@ -1095,15 +1108,22 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const scopedSkills = props.useFrozenSkills || startingLinxThread;
   const frozen = useEnvironmentQuery(
-    props.useFrozenSkills && activeThreadId !== null && prompt.includes("$")
+    props.useFrozenSkills &&
+      activeThreadId !== null &&
+      (prompt.includes("$") || prompt.includes("/"))
       ? linxFrozenSkills({
           environmentId,
           input: { threadId: activeThreadId, includeFrozenSkills: true },
         })
       : null,
   );
+  const scopedCatalog = startingLinxThread
+    ? props.draftSkills
+    : frozen.isSuccess
+      ? frozen.data?.frozenSkills
+      : undefined;
   const selectedProviderSkills = scopedSkills
-    ? (frozen.isSuccess ? (frozen.data?.frozenSkills ?? []) : []).map((skill) => ({
+    ? (scopedCatalog ?? []).map((skill) => ({
         name: skill.name,
         path: skill.packageId,
         enabled: true,
@@ -1142,6 +1162,39 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         entry.instanceId === selectedInstanceId ? selectedModelForPicker : null,
       ),
     );
+  }
+
+  // Never feed disabled rows into default selection, mentions, or the send context.
+  const pickerEntries =
+    props.expertCatalog?.length && !suiteModelLock
+      ? providerInstanceEntriesFor(
+          [
+            ...providerStatuses,
+            ...props.expertCatalog
+              .filter(
+                (row) => !providerStatuses.some((p) => p.instanceId === row.provider.instanceId),
+              )
+              .map((row) => row.provider),
+          ],
+          settings,
+          activeProjectId,
+        )
+      : providerInstanceEntries;
+  const pickerModels = props.expertCatalog
+    ? new Map(modelOptionsByInstance)
+    : modelOptionsByInstance;
+  for (const { provider } of props.expertCatalog ?? []) {
+    const entry = pickerEntries.find((e) => e.instanceId === provider.instanceId);
+    if (!entry) continue;
+    const visible = pickerModels.get(provider.instanceId) ?? [];
+    const disabled = provider.models.filter(
+      (m) => m.slug !== "default" && !visible.some((v) => v.slug === m.slug),
+    );
+    if (disabled.length)
+      pickerModels.set(provider.instanceId, [
+        ...visible,
+        ...disabled.map(({ slug, name, isCustom }) => ({ slug, name, isCustom })),
+      ]);
   }
 
   const selectedModelForPickerWithCustomFallback = (() => {
@@ -1203,11 +1256,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerEditorRef = useRef<ComposerPromptEditorHandle>(null);
   const pasteAsTextShortcutUntilRef = useRef(0);
   const composerFormRef = useRef<HTMLFormElement>(null);
-  const composing = useRef(false);
-  const roleShortcut = useRef<RoleShortcut | null>(null);
-  const rolePicker = props.rolePicker ? (
-    <RoleShortcutContext value={roleShortcut}>{props.rolePicker}</RoleShortcutContext>
-  ) : null;
   const composerAttachInputRef = useRef<HTMLInputElement>(null);
   const composerSurfaceRef = useRef<HTMLDivElement>(null);
   const providerInputRejectedRef = useRef(false);
@@ -1802,36 +1850,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     fromHistory = false,
   ) => {
     if (!scopedSkills) refreshWorkspaceSnapshotOnTyping();
-    let openedRolePicker = false;
-    if (
-      props.rolePicker &&
-      !startingLinxThread &&
-      !fromHistory &&
-      textChanged &&
-      !activePendingUserInput &&
-      !composing.current &&
-      expandedCursor > 0 &&
-      (nextPrompt[expandedCursor - 1] === "@" || nextPrompt[expandedCursor - 1] === "/") &&
-      (expandedCursor === 1 || /\s/u.test(nextPrompt[expandedCursor - 2] ?? "")) &&
-      nextPrompt.slice(0, expandedCursor - 1) + nextPrompt.slice(expandedCursor) ===
-        promptRef.current
-    ) {
-      const picker = Array.from(
-        composerFormRef.current?.querySelectorAll<HTMLButtonElement>(
-          "button[data-chat-role-picker]",
-        ) ?? [],
-      ).find((button) => !button.closest("[inert]") && button.checkVisibility());
-      if (picker) {
-        roleShortcut.current = { prompt: nextPrompt, before: promptRef.current };
-        picker.click();
-        roleShortcut.current = null;
-        openedRolePicker = true;
-      }
-    }
-    const trigger =
-      composing.current || cursorAdjacentToMention || openedRolePicker
-        ? null
-        : detectComposerTrigger(nextPrompt, expandedCursor);
+    const trigger = cursorAdjacentToMention
+      ? null
+      : detectComposerTrigger(nextPrompt, expandedCursor);
     const updateTrigger = textChanged ? setComposerTrigger : followComposerCaret;
     if (activePendingProgress?.activeQuestion && pendingUserInputs.length > 0) {
       if (activePendingProgress.activeQuestion.allowCustomAnswer === false) return;
@@ -2853,6 +2874,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       restingHiddenBlockCount={restingHiddenBlockCount}
       iconOnlyBlockCount={iconOnlyBlockCount}
       showProviderUnavailable={showProviderUnavailable}
+      expertCatalog={!!props.expertCatalog}
       providerSetupInstanceId={providerSetupInstanceId}
       onOpenProviderSetup={onOpenProviderSetup}
       providerCatalogPending={providerCatalogPending}
@@ -2866,15 +2888,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       selectedModelForPickerWithCustomFallback={selectedModelForPickerWithCustomFallback}
       lockedProvider={lockedProvider}
       lockedContinuationGroupKey={lockedContinuationGroupKey}
-      providerInstanceEntries={providerInstanceEntries}
+      providerInstanceEntries={pickerEntries}
       keybindings={keybindings}
-      modelOptionsByInstance={modelOptionsByInstance}
+      modelOptionsByInstance={pickerModels}
       terminalOpen={terminalOpen}
       modelPickerOpen={isComposerModelPickerOpen}
       modelPickerDisabled={modelLocked}
       onModelPickerOpenChange={setIsComposerModelPickerOpen}
       modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
-      getModelDisabledReason={suiteModelLock ? getSuiteModelDisabledReason : getModelDisabledReason}
+      getModelDisabledReason={
+        props.expertCatalog || suiteModelLock ? getSuiteModelDisabledReason : getModelDisabledReason
+      }
     />
   );
   // An open question owns the space above the composer. Only a machine problem,
@@ -3786,13 +3810,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   return (
     <form
       ref={composerFormRef}
-      onCompositionStartCapture={() => {
-        composing.current = true;
-        setComposerTrigger(null);
-      }}
-      onCompositionEndCapture={() => {
-        composing.current = false;
-      }}
       onSubmit={submitComposerStable}
       onKeyDown={(event) => {
         if (
@@ -3934,7 +3951,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
                     />
-                  ) : showProviderUnavailable ? (
+                  ) : showProviderUnavailable && !props.expertCatalog ? (
                     gt("Enable a provider in Settings")
                   ) : (
                     gt("Ask anything...")
@@ -4132,7 +4149,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 )
                           : projectSelectionRequired
                             ? gt("Choose a project above to start a thread")
-                            : showProviderUnavailable
+                            : showProviderUnavailable && !props.expertCatalog
                               ? gt("Enable a provider in Settings to send a message")
                               : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
@@ -4222,7 +4239,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <div className="me-2">{composerAttachButton}</div>
                 ) : null}
                 {props.rolePicker && !dictationTakesFooter ? (
-                  <div className="me-1 flex shrink-0 items-center">{rolePicker}</div>
+                  <div className="me-1 flex shrink-0 items-center">{props.rolePicker}</div>
                 ) : null}
                 <div
                   data-chat-composer-actions="right"
@@ -4346,7 +4363,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       !restingControlsVisible && "invisible",
                     )}
                   >
-                    {rolePicker}
+                    {props.rolePicker}
                     {composerControls}
                   </div>
                 </div>

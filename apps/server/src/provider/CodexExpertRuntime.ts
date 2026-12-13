@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import type { CodexEffectiveRuntime } from "./CodexManagedRuntime.ts";
 import * as Digest from "effect/crypto/Digest";
@@ -6,6 +7,36 @@ import type * as FileSystem from "effect/FileSystem";
 import { SuiteExecutionRefused } from "../linx/suite/SuiteExecutionPolicy.ts";
 
 export { supportsCodexExpert } from "./ExpertHost.ts";
+
+// The CLI owns refresh and logout. Only the short-lived access token crosses
+// stdin to the private app-server. Never link, write or return the CLI profile.
+const decodeLogin = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      auth_mode: Schema.Literal("chatgpt"),
+      tokens: Schema.Struct({
+        access_token: Schema.NonEmptyString,
+        account_id: Schema.NonEmptyString,
+      }),
+    }),
+  ),
+);
+export const readCodexExpertLogin = Effect.fnUntraced(
+  function* (fs: FileSystem.FileSystem, home: string) {
+    const file = home + "/auth.json";
+    const stat = yield* fs.lstat(file);
+    if (stat.type !== "File" || (stat.mode & 0o077) !== 0) return yield* isolationFailure();
+    const source = yield* fs.readFileString(file);
+    const { tokens } = yield* decodeLogin(source);
+    return {
+      type: "chatgptAuthTokens" as const,
+      accessToken: tokens.access_token,
+      chatgptAccountId: tokens.account_id,
+    };
+  },
+  Effect.mapError(() => isolationFailure()),
+  Effect.withTracerEnabled(false),
+);
 
 const isolatedConfig = {
   "skills.bundled.enabled": false,
@@ -47,8 +78,18 @@ export const prepareExpertCodex = Effect.fn("CodexExpertRuntime.prepare")(functi
   instanceId: string,
   fs: FileSystem.FileSystem,
   digest: Digest.Digest["Service"],
+  local?: { home: string; config: CodexEffectiveRuntime["config"]; environment: NodeJS.ProcessEnv },
 ) {
-  if (runtime?.config.setupMode !== "managed") return yield* isolationFailure();
+  const login = !runtime && local ? yield* readCodexExpertLogin(fs, local.home) : undefined;
+  if (login && local) {
+    runtime = {
+      config: { ...local.config, launchArgs: "" },
+      revision: "cli:" + local.home.length + ":" + local.home + login.chatgptAccountId,
+      environment: { PATH: local.environment.PATH },
+    };
+  }
+  if (!runtime || (!login && runtime.config.setupMode !== "managed"))
+    return yield* isolationFailure();
   const key = yield* digest.digestHex(
     Digest.sha256,
     new TextEncoder().encode(
@@ -101,6 +142,15 @@ export const prepareExpertCodex = Effect.fn("CodexExpertRuntime.prepare")(functi
   yield* verify;
   return {
     verify,
+    readLogin:
+      login && local
+        ? readCodexExpertLogin(fs, local.home).pipe(
+            Effect.filterOrFail(
+              (next) => next.chatgptAccountId === login.chatgptAccountId,
+              isolationFailure,
+            ),
+          )
+        : undefined,
     cwd,
     settings: { ...runtime.config, homePath },
     environment: { PATH: runtime.environment.PATH, HOME: root, CODEX_HOME: homePath },

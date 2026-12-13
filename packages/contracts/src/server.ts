@@ -227,7 +227,41 @@ export const ServerProviderUpdateState = Schema.Struct({
 });
 export type ServerProviderUpdateState = typeof ServerProviderUpdateState.Type;
 
+export const ExpertEngineReason = Schema.Literals([
+  "DRIVER_UNSUPPORTED",
+  "ROLE_RESTRICTED",
+  "HOST_RESTRICTED",
+  "DISABLED",
+  "NOT_INSTALLED",
+  "AUTH_REQUIRED",
+  "PROVIDER_UNAVAILABLE",
+  "VERSION_UNSUPPORTED",
+  "MANAGED_PROFILE_REQUIRED",
+  "PROFILE_INVALID",
+  "NO_MODELS",
+  "CHECK_FAILED",
+]);
+export type ExpertEngineReason = typeof ExpertEngineReason.Type;
+const ExpertEngineDecision = Schema.Union([
+  Schema.Struct({ state: Schema.Literal("ready") }),
+  Schema.Struct({ state: Schema.Literal("checking") }),
+  Schema.Struct({ state: Schema.Literal("blocked"), reason: ExpertEngineReason }),
+]);
+export const ExpertEligibility = Schema.Struct({
+  version: Schema.Literal(1),
+  revision: Schema.String,
+  byEntry: Schema.Struct({
+    standalone: ExpertEngineDecision,
+    "direct-member-root": ExpertEngineDecision,
+    "delegated-child": ExpertEngineDecision,
+    "coordinator-root": ExpertEngineDecision,
+    "isolated-replay": ExpertEngineDecision,
+  }),
+});
+export type ExpertEligibility = typeof ExpertEligibility.Type;
+
 export const ServerProvider = Schema.Struct({
+  expertEligibility: Schema.optionalKey(ExpertEligibility),
   linxExpertReady: Schema.optionalKey(Schema.Boolean),
   // Only instanceId is stable enough for provider routing.
   instanceId: ProviderInstanceId,

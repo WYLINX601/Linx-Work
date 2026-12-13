@@ -131,7 +131,7 @@ export const layer = Layer.effect(
 
     const canReview = (context: ResolvedSuiteContext, reviewer: SuiteGateReviewer) =>
       activeReader(context.environmentId, reviewer.actor).pipe(
-        Effect.flatMap((reader) => contexts.canReview(context, reader)),
+        Effect.flatMap((reader) => contexts.canReview(context, reader, reviewer.memberKey)),
         Effect.orElseSucceed(() => false),
       );
 
@@ -139,8 +139,11 @@ export const layer = Layer.effect(
       input: LinxDraftReviewInput,
       actor: SuiteContextActor | undefined,
     ) {
-      if (actor?.canReadProjectFiles !== true) return yield* Effect.fail(unavailable);
+      if (actor === undefined) return yield* Effect.fail(unavailable);
       const context = yield* contexts.authorizeOpenMember(input.suiteContextId, actor);
+      if (context.scope.kind !== "scratch" && actor.canReadProjectFiles !== true) {
+        return yield* Effect.fail(unavailable);
+      }
       const canPublish = yield* contexts.canPublish(context, actor);
       const canConfirm =
         input.decision !== undefined &&

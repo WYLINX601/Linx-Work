@@ -35,19 +35,43 @@ export function verifiedClaudeToolkit(servers: readonly Server[], suite: boolean
   );
 }
 
+/** Forward only a single provider credential and its matching endpoint. */
+export function claudeExpertAuth(env: NodeJS.ProcessEnv) {
+  const endpoint = env.ANTHROPIC_BASE_URL;
+  if (endpoint) {
+    const url = URL.parse(endpoint);
+    if (
+      !url ||
+      url.username ||
+      url.password ||
+      !(
+        url.protocol === "https:" ||
+        (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))
+      )
+    )
+      return;
+  }
+  const keys = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] as const;
+  const active = keys.filter((key) => env[key]?.trim());
+  const key = active[0];
+  if (!key || active.length !== 1 || (endpoint && key === "CLAUDE_CODE_OAUTH_TOKEN")) return;
+  return { [key]: env[key]!, ...(endpoint ? { ANTHROPIC_BASE_URL: endpoint } : {}) };
+}
+
 /** Construct from an allowlist. SDK presets, launch flags and ambient settings can all add tools. */
 export function controlledClaudeOptions(
   base: ClaudeAgentSdkQueryOptions,
   instructions: string,
   home: string,
 ): ClaudeAgentSdkQueryOptions {
+  const auth = claudeExpertAuth(base.env ?? {});
   const server = base.mcpServers?.["t3-code"];
   if (
     !server ||
     server.type !== "http" ||
     !server.headers?.Authorization ||
     !instructions.trim() ||
-    !base.env?.ANTHROPIC_API_KEY
+    !auth
   )
     throw new Error(
       "incompatible: Claude Code requires an isolated API profile and authenticated toolkit.",
@@ -65,10 +89,10 @@ export function controlledClaudeOptions(
       ? { pathToClaudeCodeExecutable: base.pathToClaudeCodeExecutable }
       : {}),
     env: {
-      PATH: base.env.PATH,
+      PATH: base.env?.PATH,
       HOME: home,
       CLAUDE_CONFIG_DIR: home + "/.claude",
-      ANTHROPIC_API_KEY: base.env.ANTHROPIC_API_KEY,
+      ...auth,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       DISABLE_AUTOUPDATER: "1",
       ENABLE_TOOL_SEARCH: "false",

@@ -101,6 +101,47 @@ const v2Configuration = {
 
 const writer = { environmentId: "environment-a", actor: "session-a", canManageExperts: true };
 
+it.effect("rejects skill-script publication while preserving named host grants", () =>
+  withServices(makeTempDir(), () =>
+    Effect.gen(function* () {
+      const definitions = yield* ExpertDefinitionService;
+      const preview = yield* definitions.previewSkills({ skillRoots: [] });
+      const publish = (tool: string) =>
+        definitions.publishV2(
+          {
+            clientRequestId: tool,
+            configuration: {
+              ...v2Configuration,
+              nativeTools: [...v2Configuration.nativeTools, tool],
+            },
+            approvedAssemblyHash: preview.assembly.assemblyHash,
+            icon: null,
+          },
+          writer,
+        );
+      for (const tool of ["shell", "skill-script", "skill-script-extra", "bash"]) {
+        assert.equal((yield* Effect.flip(publish(tool)))._tag, "LinxSkillInputError");
+      }
+      const rejected = yield* Effect.flip(publish("skill-script"));
+      if (rejected._tag !== "LinxSkillInputError") {
+        return assert.fail(`Expected LinxSkillInputError, received ${rejected._tag}`);
+      }
+      assert.equal(rejected.location, "expert nativeTools");
+      assert.include(rejected.reason, "Refresh Studio");
+      const expert = yield* definitions.publishV2(
+        {
+          clientRequestId: "valid-native-tools",
+          configuration: v2Configuration,
+          approvedAssemblyHash: preview.assembly.assemblyHash,
+          icon: null,
+        },
+        writer,
+      );
+      assert.deepEqual(expert.configuration.nativeTools, v2Configuration.nativeTools);
+    }),
+  ),
+);
+
 it.effect(
   "publishes v2 exactly once per actor and returns the original archived or superseded publication",
   () =>

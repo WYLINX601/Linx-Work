@@ -102,14 +102,15 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesGetBinding]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesGetContextState]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxExpertPreviewModels]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesWorkspaceCatalog]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesPublishV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesGetRevisionV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesListV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesGetProjectRegistry]: AuthAccessWriteScope,
   [WS_METHODS.linxSuitesSetProjectRegistry]: AuthAccessWriteScope,
-  [WS_METHODS.linxSuitesReviewDraft]: AuthFilesystemReadScope,
-  [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthFilesystemReadScope,
+  [WS_METHODS.linxSuitesReviewDraft]: AuthOrchestrationOperateScope,
+  [WS_METHODS.linxSuitesConfirmDecisionOwner]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesGetProjectIndex]: AuthFilesystemReadScope,
   [WS_METHODS.linxSuitesPublishArtifact]: AuthFilesystemWriteScope,
   [WS_METHODS.linxThreadsLaunch]: AuthOrchestrationOperateScope,
@@ -369,7 +370,7 @@ const requiredScopesForRpcCall = (
     method === WS_METHODS.linxSuitesConfirmDecisionOwner ||
     method === WS_METHODS.linxSuitesReviewDraft
   ) {
-    return [AuthOrchestrationOperateScope, AuthFilesystemReadScope];
+    return [AuthOrchestrationOperateScope];
   }
   if (method === WS_METHODS.linxSuitesPublishArtifact) {
     return [AuthOrchestrationOperateScope, AuthFilesystemReadScope, AuthFilesystemWriteScope];

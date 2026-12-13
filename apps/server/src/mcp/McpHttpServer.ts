@@ -1598,7 +1598,7 @@ const suiteLeadTools = {
   task_cancel: true,
 };
 
-const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentity = false) {
+export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentity = false) {
   const caller = Option.getOrUndefined(
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
   )?.thread;
@@ -1631,6 +1631,13 @@ const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentit
       return false;
     const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     if (Option.isNone(policy)) return false;
+    if (
+      (name === "linx_mcp_list_tools" || name === "linx_mcp_call") &&
+      !(yield* policy.value
+        .allowsExternalMcp(caller.threadId, caller.providerInstanceId)
+        .pipe(Effect.orElseSucceed(() => false)))
+    )
+      return false;
     if (name === "linx_write_worktree_file") {
       return yield* policy.value
         .canWriteWorktree(caller.threadId, caller.providerInstanceId)

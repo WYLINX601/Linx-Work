@@ -1,5 +1,6 @@
 import {
   LINX_AVATAR_MAX_BYTES,
+  ModelSelection,
   ORCHESTRATION_V2_WS_METHODS,
   LinxWsRpcGroup,
   ProjectId,
@@ -38,7 +39,13 @@ import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
 import { SuiteArtifactService } from "./suite/SuiteArtifactService.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
-import { suiteV2ThreadRole } from "./suite/SuiteV2ExecutionPolicy.ts";
+import {
+  admitsSuiteSessionScope,
+  noSuiteSessionAdmission,
+  SuiteSessionAdmission,
+  type SuiteSessionScope,
+} from "./suite/SuiteSessionAdmission.ts";
+import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "./suite/SuiteV2ExecutionPolicy.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
 import { LinxRunAuditService } from "./thread/LinxRunAuditService.ts";
 import { ThreadBindingRepository } from "./thread/ThreadBindingRepository.ts";
@@ -183,6 +190,8 @@ const mapError = (error: { readonly _tag: string }): LinxFailure => {
   }
 };
 
+const decodePreviewModel = Schema.decodeEffect(ModelSelection);
+
 const mapped = <A, E extends { readonly _tag: string }>(effect: Effect.Effect<A, E>) =>
   effect.pipe(Effect.mapError(mapError));
 
@@ -288,12 +297,24 @@ export const layer = LinxWsRpcGroup.toLayer(
     const suites = yield* SuiteService;
     const suitesV2 = yield* Effect.serviceOption(SuiteV2Service);
     const providers = yield* Effect.serviceOption(ProviderInstanceRegistry);
+    const execution = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     const suiteContexts = yield* Effect.serviceOption(SuiteContextService);
     const suiteMembers = yield* Effect.serviceOption(SuiteMemberService);
     const suiteArtifacts = yield* Effect.serviceOption(SuiteArtifactService);
+    const suiteSessionAdmission = yield* Effect.serviceOption(SuiteSessionAdmission);
+    const admittedSession = Option.match(suiteSessionAdmission, {
+      onNone: () => noSuiteSessionAdmission,
+      onSome: (admission) => admission.snapshot,
+    });
+    const admitsSuiteScope = (scope: SuiteSessionScope) =>
+      admitsSuiteSessionScope(admittedSession, scope);
     const suiteUnavailable = failure("incompatible", "The Suite v2 service is unavailable.");
     const suiteDisabled = failure("unsupported", "Suite execution is disabled on this server.");
-    const suiteExecutionEnabled = yield* suiteLaunchEnabled;
+    const suiteNotAdmitted = failure(
+      "unsupported",
+      "Suite sessions are not admitted for this scope on this server.",
+    );
+    const legacySuiteExecutionEnabled = yield* suiteLaunchEnabled;
     const runAudits = yield* Effect.serviceOption(LinxRunAuditService);
     const auditUnavailable = failure("incompatible", "The Linx run audit service is unavailable.");
     const suiteActor = Effect.map(ExpertRpcActor, (actor) =>
@@ -322,6 +343,25 @@ export const layer = LinxWsRpcGroup.toLayer(
           );
     const launches = yield* LinxLaunchService;
     const assetImports = yield* WorkspaceAssetImport;
+
+    const readFrozenSkills = Effect.fnUntraced(function* (assemblyHash: string) {
+      const refs = yield* mapped(skills.frozenNodes(assemblyHash));
+      const catalog = yield* Effect.forEach(refs, (ref) => mapped(skills.getByRef(ref)));
+      return {
+        frozenSkills: catalog.flatMap((entry) =>
+          entry === null
+            ? []
+            : [
+                {
+                  packageId: entry.ref.packageId,
+                  name: entry.name,
+                  ...(entry.category !== undefined ? { category: entry.category } : {}),
+                  ...(entry.description !== undefined ? { description: entry.description } : {}),
+                },
+              ],
+        ),
+      };
+    });
 
     return LinxWsRpcGroup.of({
       [WS_METHODS.linxExpertsCreateSnapshot]: Effect.fn("LinxRpc.createSnapshot")(
@@ -470,7 +510,6 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesGet]: ({ suiteId }) => mapped(suites.get(suiteId)),
       [WS_METHODS.linxSuitesSave]: (input) => mapped(suites.save(input)),
       [WS_METHODS.linxSuitesPublishV2]: Effect.fn("LinxRpc.publishSuiteV2")(function* (input) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
         return yield* suitesV2.value
           .publish(input, yield* ExpertRpcActor, Option.getOrUndefined(providers)?.getInstance)
@@ -486,7 +525,6 @@ export const layer = LinxWsRpcGroup.toLayer(
         suiteId,
         expectedRevision,
       }) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
         return yield* mapped(
           suitesV2.value.archive(suiteId, expectedRevision, yield* ExpertRpcActor),
@@ -510,22 +548,190 @@ export const layer = LinxWsRpcGroup.toLayer(
           return yield* suiteContexts.value.setProjectRegistry(input, yield* suiteActor);
         },
       ),
+      [WS_METHODS.linxExpertPreviewModels]: Effect.fn("LinxRpc.previewModels")(function* ({
+        projectId,
+        sessionProtocol,
+        scope,
+        target,
+        explicit,
+        candidates,
+      }) {
+        const denied = failure("invalid_request", "This Expert target cannot be verified.");
+        const suiteTargetEnabled = sessionProtocol === 1 || legacySuiteExecutionEnabled;
+        const requestedScope = scope ?? { kind: "project" as const };
+        if (requestedScope.kind === "scratch" && sessionProtocol !== 1)
+          return yield* Effect.fail(denied);
+        if (Option.isNone(execution) || Option.isNone(providers)) return yield* Effect.fail(denied);
+        const policy = execution.value;
+        const registry = providers.value;
+        const actor = yield* suiteActor;
+        let skillCatalogAllowed = actor?.canReadProjectFiles === true;
+        let entry: "standalone" | "direct-member-root" | "coordinator-root" = "standalone";
+        let snapshotId: string | undefined;
+        let seatModel: ModelSelection | undefined;
+        let contextModel: ModelSelection | null = null;
+        if (target.kind === "thread") {
+          const binding = yield* bindings
+            .getBinding(target.threadId)
+            .pipe(Effect.mapError(() => denied));
+          if (!binding || binding.projectId !== projectId) return yield* Effect.fail(denied);
+          if (binding.suiteContextId) {
+            if (!suiteTargetEnabled || Option.isNone(suiteContexts))
+              return yield* Effect.fail(denied);
+            const context = yield* suiteContexts.value
+              .authorizeOpenMember(binding.suiteContextId, actor)
+              .pipe(Effect.mapError(() => denied));
+            if (
+              sessionProtocol === 1 &&
+              !admitsSuiteScope(context.scope.kind === "scratch" ? "scratch" : "project")
+            ) {
+              return yield* Effect.fail(suiteNotAdmitted);
+            }
+          }
+        } else if (target.kind === "expert") {
+          snapshotId = target.snapshotId;
+        } else {
+          if (!suiteTargetEnabled || Option.isNone(suiteContexts) || Option.isNone(suitesV2))
+            return yield* Effect.fail(denied);
+          const contexts = suiteContexts.value;
+          const service = suitesV2.value;
+          const snapshot = yield* Effect.gen(function* () {
+            if (target.kind === "existing") {
+              const context = yield* contexts.authorizeOpenMember(target.suiteContextId, actor);
+              if (context.projectId !== projectId) return yield* Effect.fail(denied);
+              if (
+                sessionProtocol === 1 &&
+                !admitsSuiteScope(context.scope.kind === "scratch" ? "scratch" : "project")
+              ) {
+                return yield* Effect.fail(suiteNotAdmitted);
+              }
+              contextModel = context.modelSelection;
+              skillCatalogAllowed = skillCatalogAllowed || context.scope.kind === "scratch";
+              return context.snapshot;
+            }
+            if (
+              sessionProtocol === 1 &&
+              !admitsSuiteScope(requestedScope.kind === "scratch" ? "scratch" : "project")
+            ) {
+              return yield* Effect.fail(suiteNotAdmitted);
+            }
+            const catalog = yield* contexts.workspaceCatalog(projectId, actor, requestedScope);
+            skillCatalogAllowed = skillCatalogAllowed || requestedScope.kind === "scratch";
+            if (
+              !catalog.suites.some(
+                (s) =>
+                  s.suiteId === target.suiteId &&
+                  s.revision === target.revision &&
+                  s.seats.some((m) => m.memberKey === target.memberKey),
+              )
+            )
+              return yield* Effect.fail(denied);
+            const revision = yield* service.getRevision(target.suiteId, target.revision);
+            if (!revision) return yield* Effect.fail(denied);
+            return {
+              ...revision,
+              resolvedSeats: yield* service.resolveSeats(revision.configuration, true),
+            };
+          }).pipe(Effect.mapError(() => denied));
+          const config = snapshot.configuration;
+          const seat = [config.coordinator, ...config.specialists].find(
+            (s) => s.memberKey === target.memberKey,
+          );
+          snapshotId = snapshot.resolvedSeats.find(
+            (s) => s.memberKey === target.memberKey,
+          )?.snapshotId;
+          if (!seat || !snapshotId) return yield* Effect.fail(denied);
+          yield* service
+            .assertActiveSeat(snapshot.suiteId, seat)
+            .pipe(Effect.mapError(() => denied));
+          entry = seat.roleType === "coordinator" ? "coordinator-root" : "direct-member-root";
+          seatModel = seat.modelSelection;
+        }
+        let assemblyHash: string | undefined;
+        let preferred: ModelSelection | null = null;
+        if (snapshotId) {
+          const snapshot = yield* snapshots.getById(snapshotId).pipe(Effect.mapError(() => denied));
+          if (snapshot?.schemaVersion !== 2) return yield* Effect.fail(denied);
+          assemblyHash = snapshot.assemblyHash;
+          if (snapshot.configuration.preferredModel)
+            preferred = yield* decodePreviewModel(snapshot.configuration.preferredModel).pipe(
+              Effect.mapError(() => denied),
+            );
+        }
+        const source = explicit
+          ? ("explicit" as const)
+          : seatModel
+            ? ("seat" as const)
+            : contextModel
+              ? ("context" as const)
+              : preferred
+                ? ("expert" as const)
+                : ("none" as const);
+        const selected = explicit ?? seatModel ?? contextModel ?? preferred;
+        const results = yield* Effect.forEach(
+          candidates,
+          ({ selection, revision }) =>
+            Effect.gen(function* () {
+              const instance = yield* registry.getInstance(selection.instanceId);
+              if (!instance || (yield* instance.snapshot.getSnapshot).checkedAt !== revision)
+                return { revision, selection, allowed: false };
+              const check =
+                target.kind === "thread"
+                  ? policy.validateSelection(target.threadId, selection)
+                  : policy.validateModel(projectId, selection, entry).pipe(Effect.asVoid);
+              return { revision, selection, allowed: yield* Effect.isSuccess(check) };
+            }),
+          { concurrency: 4 },
+        );
+        const catalog =
+          assemblyHash && skillCatalogAllowed && results.some((r) => r.allowed)
+            ? yield* readFrozenSkills(assemblyHash).pipe(Effect.orElseSucceed(() => ({})))
+            : {};
+        return { source, selected, results, ...catalog };
+      }),
       [WS_METHODS.linxSuitesWorkspaceCatalog]: Effect.fn("LinxRpc.workspaceCatalog")(function* ({
         projectId,
+        scope,
+        sessionProtocol,
       }) {
-        if (!suiteExecutionEnabled) return { enabled: false, suites: [], contexts: [] };
+        const nextProtocol = sessionProtocol === 1;
+        if (!nextProtocol && !legacySuiteExecutionEnabled) {
+          return { enabled: false, suites: [], contexts: [] };
+        }
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
-        return yield* suiteContexts.value.workspaceCatalog(projectId, yield* suiteActor);
+        const resolvedScope = scope ?? { kind: "project" as const };
+        if (resolvedScope.kind === "scratch" && !nextProtocol) {
+          return { enabled: false, suites: [], contexts: [] };
+        }
+        const catalog = yield* suiteContexts.value.workspaceCatalog(
+          projectId,
+          yield* suiteActor,
+          resolvedScope,
+        );
+        if (
+          nextProtocol &&
+          !admitsSuiteScope(resolvedScope.kind === "scratch" ? "scratch" : "project")
+        ) {
+          return { ...catalog, enabled: false, suites: [] };
+        }
+        return catalog;
       }),
       [WS_METHODS.linxSuitesOpenContext]: Effect.fn("LinxRpc.openSuiteContext")(function* (input) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (input.sessionProtocol !== 1 && !legacySuiteExecutionEnabled) {
+          return yield* Effect.fail(suiteDisabled);
+        }
+        if (
+          input.sessionProtocol === 1 &&
+          !admitsSuiteScope(input.scope.kind === "scratch" ? "scratch" : "project")
+        ) {
+          return yield* Effect.fail(suiteNotAdmitted);
+        }
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.open(input, yield* suiteActor);
       }),
       [WS_METHODS.linxSuitesCloseContext]: Effect.fn("LinxRpc.closeSuiteContext")(function* ({
         suiteContextId,
       }) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.close(suiteContextId, yield* suiteActor);
       }),
@@ -541,13 +747,11 @@ export const layer = LinxWsRpcGroup.toLayer(
         );
       }),
       [WS_METHODS.linxSuitesReviewDraft]: Effect.fn("LinxRpc.reviewDraft")(function* (input) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteArtifacts.value.reviewDraft(input, yield* suiteActor);
       }),
       [WS_METHODS.linxSuitesConfirmDecisionOwner]: Effect.fn("LinxRpc.confirmSuiteDecisionOwner")(
         function* (input) {
-          if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
           if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
           return yield* suiteArtifacts.value.confirmDecision(input, yield* suiteActor);
         },
@@ -560,14 +764,27 @@ export const layer = LinxWsRpcGroup.toLayer(
       }),
       [WS_METHODS.linxSuitesPublishArtifact]: Effect.fn("LinxRpc.publishSuiteArtifact")(
         function* (input) {
-          if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
           if (Option.isNone(suiteArtifacts)) return yield* Effect.fail(suiteUnavailable);
           return yield* suiteArtifacts.value.publish(input, yield* suiteActor);
         },
       ),
       [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (input.sessionProtocol !== 1 && !legacySuiteExecutionEnabled) {
+          return yield* Effect.fail(suiteDisabled);
+        }
         if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
+        if (input.sessionProtocol === 1) {
+          if (!admittedSession.projectLaunch && !admittedSession.scratchLaunch) {
+            return yield* Effect.fail(suiteNotAdmitted);
+          }
+          if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
+          const context = yield* suiteContexts.value
+            .read(input.suiteContextId)
+            .pipe(Effect.mapError(() => suiteUnavailable));
+          if (!admitsSuiteScope(context.scope.kind === "scratch" ? "scratch" : "project")) {
+            return yield* Effect.fail(suiteNotAdmitted);
+          }
+        }
         return yield* suiteMembers.value.open(input, yield* suiteActor);
       }),
       [WS_METHODS.linxSuitesArchive]: ({ suiteId, expectedRevision }) =>
@@ -593,7 +810,7 @@ export const layer = LinxWsRpcGroup.toLayer(
         return yield* runAudits.value.audit(input, yield* suiteActor);
       }),
       [WS_METHODS.linxThreadsReplayRun]: Effect.fn("LinxRpc.replayRun")(function* (input) {
-        if (!suiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
+        if (!legacySuiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
         if (Option.isNone(runAudits)) return yield* Effect.fail(auditUnavailable);
         return yield* runAudits.value.replay(input, yield* suiteActor);
       }),
@@ -622,37 +839,17 @@ export const layer = LinxWsRpcGroup.toLayer(
           );
         }
         const actor = yield* suiteActor;
-        const frozenSkills = Effect.fnUntraced(function* () {
-          if (
-            includeFrozenSkills !== true ||
-            actor?.canReadProjectFiles !== true ||
-            snapshot.assemblyHash === undefined
-          )
-            return {};
-          const refs = yield* mapped(skills.frozenNodes(snapshot.assemblyHash));
-          const catalog = yield* Effect.forEach(refs, (ref) => mapped(skills.getByRef(ref)));
-          return {
-            frozenSkills: catalog.flatMap((entry) =>
-              entry === null
-                ? []
-                : [
-                    {
-                      packageId: entry.ref.packageId,
-                      name: entry.name,
-                      ...(entry.category !== undefined ? { category: entry.category } : {}),
-                      ...(entry.description !== undefined
-                        ? { description: entry.description }
-                        : {}),
-                    },
-                  ],
-            ),
-          };
-        });
+        const frozenSkills = () =>
+          includeFrozenSkills === true &&
+          actor?.canReadProjectFiles === true &&
+          snapshot.assemblyHash !== undefined
+            ? readFrozenSkills(snapshot.assemblyHash)
+            : Effect.succeed({});
         if (suiteV2ThreadRole(threadId) !== undefined) {
           if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
           const suite = yield* suiteMembers.value.getBinding(threadId, actor);
           if (includeFrozenSkills) {
-            if (!suiteExecutionEnabled || !suite.suiteContextId || Option.isNone(suiteContexts))
+            if (!suite.suiteContextId || Option.isNone(suiteContexts))
               return yield* Effect.fail(suiteUnavailable);
             yield* suiteContexts.value.authorizeOpenMember(suite.suiteContextId, actor);
           }

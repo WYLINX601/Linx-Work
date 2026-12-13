@@ -1,5 +1,9 @@
 import { assert, it } from "@effect/vitest";
-import { controlledClaudeOptions, verifiedClaudeToolkit } from "./ClaudeExpertRuntime.ts";
+import {
+  claudeExpertAuth,
+  controlledClaudeOptions,
+  verifiedClaudeToolkit,
+} from "./ClaudeExpertRuntime.ts";
 it("uses just the frozen identity, a private profile and authenticated T3 on resume", () => {
   const controlled = controlledClaudeOptions(
     {
@@ -44,4 +48,19 @@ it("denies a foreign MCP server, nested delegation and missing frozen tools", ()
     assert.isFalse(
       verifiedClaudeToolkit([{ ...trusted, tools: [...trusted.tools, { name }] }], false),
     );
+});
+
+it("keeps the configured local gateway and credential together without leaking other settings", () => {
+  const gateway = { ANTHROPIC_AUTH_TOKEN: "fixture", ANTHROPIC_BASE_URL: "http://127.0.0.1:9999" };
+  assert.deepEqual(claudeExpertAuth({ ...gateway, OTHER_KEY: "secret" }), gateway);
+  assert.isUndefined(claudeExpertAuth({ ...gateway, ANTHROPIC_API_KEY: "another" }));
+  assert.isUndefined(
+    claudeExpertAuth({ ...gateway, ANTHROPIC_BASE_URL: "http://insecure.invalid" }),
+  );
+  assert.isUndefined(
+    claudeExpertAuth({
+      CLAUDE_CODE_OAUTH_TOKEN: "fixture",
+      ANTHROPIC_BASE_URL: "https://foreign.invalid",
+    }),
+  );
 });

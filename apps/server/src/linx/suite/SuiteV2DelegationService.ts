@@ -33,6 +33,7 @@ import { SuiteDraftStore, type SuiteDraftReceipt } from "./SuiteDraftStore.ts";
 import { SuiteGateStore } from "./SuiteGateStore.ts";
 import { SuiteV2DelegationAuthority } from "./SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy, type SuiteActiveCaller } from "./SuiteV2ExecutionPolicy.ts";
+import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
 
@@ -129,6 +130,11 @@ export const layer = Layer.effect(
     const drafts = yield* SuiteDraftStore;
     const gates = yield* SuiteGateStore;
     const artifacts = yield* SuiteArtifactService;
+    const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
+    const releaseScratch = (threadId: ThreadId) =>
+      Option.isSome(scratchReservations)
+        ? scratchReservations.value.release(threadId).pipe(Effect.ignore)
+        : Effect.void;
 
     const nativeTask = Effect.fn("SuiteV2Delegation.nativeTask")(function* (row: Reservation) {
       const parentThread = ThreadId.make(row.parent_thread_id);
@@ -164,19 +170,27 @@ export const layer = Layer.effect(
       );
     };
 
-    const failReservation = (row: Reservation, reason: string, neverSubmittedOnly: boolean) =>
-      sql
+    const failReservation = Effect.fn("SuiteV2Delegation.failReservation")(function* (
+      row: Reservation,
+      reason: string,
+      neverSubmittedOnly: boolean,
+    ) {
+      const failed = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             const updated =
               yield* sql`UPDATE suite_v2_delegations SET state = 'failed', recovery_diagnostic = ${reason}
-            WHERE command_id = ${row.command_id} AND state = 'pending'
-              AND (${neverSubmittedOnly ? 1 : 0} = 0 OR native_submission_started = 0)
-            RETURNING command_id`;
-            if (updated.length > 0) yield* bindings.markFailed(row.command_id, reason);
+              WHERE command_id = ${row.command_id} AND state = 'pending'
+                AND (${neverSubmittedOnly ? 1 : 0} = 0 OR native_submission_started = 0)
+              RETURNING command_id`;
+            if (updated.length === 0) return false;
+            yield* bindings.markFailed(row.command_id, reason);
+            return true;
           }),
         )
         .pipe(Effect.mapError(() => storage));
+      if (failed) yield* releaseScratch(ThreadId.make(row.child_thread_id));
+    });
 
     const reconcileReservation = Effect.fn("SuiteV2Delegation.reconcileReservation")(function* (
       row: Reservation,
@@ -365,6 +379,11 @@ export const layer = Layer.effect(
     });
 
     const reconcile = Effect.fn("SuiteV2Delegation.reconcile")(function* (suiteContextId?: string) {
+      if (Option.isSome(scratchReservations)) {
+        yield* scratchReservations.value.reconcile().pipe(Effect.ignore);
+        yield* scratchReservations.value.releaseTerminal().pipe(Effect.ignore);
+        yield* scratchReservations.value.reclaimReleased().pipe(Effect.ignore);
+      }
       const pending = yield* sql<Reservation>`
       SELECT * FROM suite_v2_delegations WHERE state IN ('pending', 'accepted')
         AND (${suiteContextId ?? null} IS NULL OR suite_context_id = ${suiteContextId ?? null})
@@ -374,7 +393,35 @@ export const layer = Layer.effect(
         yield* reconcileReservation(row).pipe(
           Effect.catch(() => markDiagnostic(row, "native_store_unavailable")),
         );
+        if (Option.isSome(scratchReservations)) {
+          const currentRows = yield* sql<Reservation>`
+            SELECT * FROM suite_v2_delegations WHERE command_id = ${row.command_id}
+          `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<Reservation>));
+          const [current] = currentRows;
+          if (
+            current !== undefined &&
+            (current.state === "released" || current.state === "failed")
+          ) {
+            yield* scratchReservations.value
+              .release(ThreadId.make(current.child_thread_id))
+              .pipe(Effect.ignore);
+          }
+        }
       }
+      const terminal = yield* sql<{ child_thread_id: string }>`
+        SELECT delegation.child_thread_id
+        FROM suite_v2_delegations AS delegation
+        JOIN suite_scratch_directory_reservations AS reservation
+          ON reservation.thread_id = delegation.child_thread_id
+        WHERE delegation.state IN ('released', 'failed')
+          AND reservation.state IN ('reserved', 'ready')
+          AND (${suiteContextId ?? null} IS NULL OR delegation.suite_context_id = ${suiteContextId ?? null})
+      `.pipe(Effect.mapError(() => storage));
+      yield* Effect.forEach(
+        terminal,
+        ({ child_thread_id }) => releaseScratch(ThreadId.make(child_thread_id)),
+        { discard: true },
+      );
     });
 
     const delegate = Effect.fn("SuiteV2Delegation.delegate")(function* (
@@ -630,6 +677,36 @@ export const layer = Layer.effect(
         return yield* Effect.fail(blocked);
       }
 
+      const scratchFolder = yield* Effect.gen(function* () {
+        if (context.scope.kind !== "scratch") return Option.none<string>();
+        if (Option.isNone(scratchReservations)) {
+          return yield* Effect.fail(blocked);
+        }
+        const prepared = yield* scratchReservations.value
+          .prepare({
+            environmentId: context.environmentId,
+            projectId: context.projectId,
+            suiteContextId: context.suiteContextId,
+            actor: actor.actor,
+            memberKey: seat.memberKey,
+            threadId: childThreadId,
+            commandId,
+            kind: "delegated",
+            parentThreadId: caller.thread.id,
+            parentRunId,
+          })
+          .pipe(Effect.mapError(() => blocked));
+        return Option.some(prepared.folder);
+      });
+      if (context.scope.kind === "scratch" && Option.isNone(scratchFolder)) {
+        return yield* Effect.fail(blocked);
+      }
+      const workspaceStrategy = dedicatedWorktree
+        ? suiteWorktreeStrategy(childThreadId)
+        : Option.isSome(scratchFolder)
+          ? { type: "existing_worktree" as const, worktreePath: scratchFolder.value }
+          : { type: "root" as const };
+
       // Zero is durable proof that the request never crossed this boundary.
       const submitted = yield* sql`UPDATE suite_v2_delegations SET native_submission_started = 1
         WHERE command_id = ${commandId} AND state = 'pending' AND native_submission_started = 0
@@ -678,9 +755,7 @@ export const layer = Layer.effect(
             projectId: context.projectId,
             environmentId: scope.environmentId,
             modelSelection: model,
-            workspaceStrategy: dedicatedWorktree
-              ? suiteWorktreeStrategy(childThreadId)
-              : { type: "root" },
+            workspaceStrategy,
           }),
           Effect.ignore,
         );
@@ -736,7 +811,9 @@ export const layer = Layer.effect(
       caller: SuiteActiveCaller,
       child: Effect.Success<ReturnType<typeof delivered>>,
     ) {
-      if (!caller.actor.canReadProjectFiles) return yield* Effect.fail(missing);
+      if (!caller.actor.canReadProjectFiles && caller.context.scope.kind !== "scratch") {
+        return yield* Effect.fail(missing);
+      }
       const readRun = { threadId: child.childThreadId, runId: child.childRunId };
       yield* contexts.assertRunReferencesAuthorized(
         caller.context,
@@ -841,7 +918,10 @@ export const layer = Layer.effect(
             return { status, taskId: row.task_id, childThreadId: row.child_thread_id };
           }),
         )
-        .pipe(Effect.mapError((error) => ("code" in error ? error : storage)));
+        .pipe(
+          Effect.mapError((error) => ("code" in error ? error : storage)),
+          Effect.tap((result) => releaseScratch(ThreadId.make(result.childThreadId))),
+        );
     });
 
     return SuiteV2DelegationService.of({ delegate, reconcile, listHandoffDrafts, recordHandoff });

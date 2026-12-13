@@ -374,6 +374,24 @@ describe.each([
     },
   );
 
+  it("does not reuse an empty Suite seat as a new project conversation", async () => {
+    testState.openEmptyDraft("draft-open");
+    const original = testState.draftStore.getComposerDraft.getMockImplementation()!;
+    try {
+      testState.draftStore.getComposerDraft.mockImplementation((draftId) => ({
+        draftId,
+        linxSuiteLaunch: { suiteId: "review" },
+      }));
+      const opened = await useNewThreadHandler()({
+        environmentId: "environment-ssh",
+        projectId: "project-remote",
+      } as never);
+      expect(opened?.draftId).toBe("draft-delayed");
+    } finally {
+      testState.draftStore.getComposerDraft.mockImplementation(original);
+    }
+  });
+
   it("sets the prompt before the draft shows", async () => {
     testState.reset(draft);
     const opened = await useNewThreadHandler()(

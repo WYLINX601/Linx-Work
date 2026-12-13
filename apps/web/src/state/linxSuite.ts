@@ -21,6 +21,13 @@ export function refreshSuiteWorkspaceCatalogs(registry: AtomRegistry.AtomRegistr
   registry.set(workspaceRevision, registry.get(workspaceRevision) + 1);
 }
 
+export const expertModelPreview = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:expert-model-preview",
+  tag: WS_METHODS.linxExpertPreviewModels,
+  staleTimeMs: 0,
+  refreshTrigger: () => workspaceRevision,
+});
+
 export const suiteWorkspaceCatalog = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:suite-workspaces",
   tag: WS_METHODS.linxSuitesWorkspaceCatalog,
@@ -32,13 +39,26 @@ export const suiteWorkspaceCatalog = createEnvironmentRpcQueryAtomFamily(connect
 
 /** One stable subscription per visible project, including Home's multi-environment scope. */
 export const suiteWorkspaceCatalogs = Atom.family((projectRefsJson: string) => {
-  const refs = JSON.parse(projectRefsJson) as readonly ScopedProjectRef[];
+  const refs = JSON.parse(projectRefsJson) as readonly (ScopedProjectRef & {
+    readonly nextSession?: boolean;
+    readonly scratch?: boolean;
+  })[];
   return Atom.make((get) =>
     refs.flatMap((ref) => {
       const result = get(
         suiteWorkspaceCatalog({
           environmentId: ref.environmentId,
-          input: { projectId: ref.projectId },
+          input: {
+            projectId: ref.projectId,
+            ...(ref.nextSession
+              ? {
+                  sessionProtocol: 1 as const,
+                  scope: ref.scratch
+                    ? ({ kind: "scratch" } as const)
+                    : ({ kind: "project" } as const),
+                }
+              : {}),
+          },
         }),
       );
       const catalog = AsyncResult.getOrElse(result, () => null);

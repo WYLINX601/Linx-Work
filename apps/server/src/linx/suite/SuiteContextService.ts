@@ -2,6 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import {
   LinxSuiteWorkScope,
+  LinxSuiteContextScope,
   LinxSuiteProjectRegistry,
   LinxSuiteProjectRelativePath,
   ModelSelection,
@@ -34,6 +35,7 @@ import {
   ThreadManagementService,
 } from "../../orchestration-v2/ThreadManagementService.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
+import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import { WorkspaceFileSystem } from "../../workspace/WorkspaceFileSystem.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
@@ -93,7 +95,7 @@ const decodeRegistry = Schema.decodeUnknownOption(Schema.fromJsonString(LinxSuit
 const decodeRegistryInput = Schema.decodeUnknownOption(LinxSuiteProjectRegistry, {
   onExcessProperty: "error",
 });
-const decodeScope = Schema.decodeUnknownOption(Schema.fromJsonString(LinxSuiteWorkScope));
+const decodeScope = Schema.decodeUnknownOption(Schema.fromJsonString(LinxSuiteContextScope));
 const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(SuiteV2SnapshotContent), {
   onExcessProperty: "error",
@@ -112,7 +114,7 @@ export interface ResolvedSuiteContext {
   readonly ownerActor: string;
   readonly projectId: ProjectId;
   readonly suiteSnapshotId: string;
-  readonly scope: LinxSuiteWorkScope;
+  readonly scope: LinxSuiteContextScope;
   readonly scopeRoot: string;
   readonly workspaceRoot: string | null;
   readonly snapshot: SuiteV2SnapshotContent;
@@ -138,6 +140,7 @@ export class SuiteContextService extends Context.Service<
     readonly workspaceCatalog: (
       projectId: ProjectId,
       actor: SuiteContextActor | undefined,
+      scope?: LinxSuiteContextScope,
     ) => Effect.Effect<LinxSuiteWorkspaceCatalog, LinxFailure>;
     readonly getProjectRegistry: (
       projectId: ProjectId,
@@ -150,6 +153,7 @@ export class SuiteContextService extends Context.Service<
     readonly canReview: (
       context: ResolvedSuiteContext,
       actor: SuiteContextActor,
+      memberKey?: string,
     ) => Effect.Effect<boolean, LinxFailure>;
     readonly canPublish: (
       context: ResolvedSuiteContext,
@@ -250,6 +254,7 @@ export const layer = Layer.effect(
     const sql = yield* LinxSqlClient;
     const suite = yield* SuiteV2Service;
     const projects = yield* ProjectStoreV2;
+    const scratchProjects = yield* Effect.serviceOption(ManagedProjectFolders);
     const projection = yield* Effect.serviceOption(ProjectionStoreV2);
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -357,11 +362,32 @@ export const layer = Layer.effect(
       return { revision, configuration };
     });
 
+    const assertScratchProject = Effect.fn("SuiteContext.assertScratchProject")(function* (
+      projectId: ProjectId,
+    ) {
+      const project = yield* projects.get(projectId).pipe(Effect.mapError(() => unavailable));
+      if (Option.isNone(scratchProjects)) return yield* Effect.fail(unavailable);
+      if (
+        Option.isNone(project) ||
+        project.value.archivedAt !== null ||
+        project.value.deletedAt !== null ||
+        !(yield* scratchProjects.value.isScratchProject(projectId))
+      ) {
+        return yield* Effect.fail(unavailable);
+      }
+    });
+
     const resolveWork = Effect.fn("SuiteContext.resolveWork")(function* (
       projectId: ProjectId,
       scope: LinxSuiteWorkScope,
       actor: SuiteContextActor,
     ) {
+      if (
+        Option.isSome(scratchProjects) &&
+        (yield* scratchProjects.value.isScratchProject(projectId))
+      ) {
+        return yield* Effect.fail(unavailable);
+      }
       const cwd = yield* projectRoot(projectId);
       const registry = yield* readRegistry(actor.environmentId, projectId);
       if (registry !== null && registry.cwd !== cwd) return yield* Effect.fail(unavailable);
@@ -376,6 +402,14 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
     ) {
       if (context.environmentId !== actor.environmentId) return yield* Effect.fail(unavailable);
+      if (context.scope.kind === "scratch") {
+        if (context.ownerActor !== actor.actor) return yield* Effect.fail(unavailable);
+        yield* assertScratchProject(context.projectId);
+        if (context.scopeRoot !== "" || context.workspaceRoot !== null) {
+          return yield* Effect.fail(unavailable);
+        }
+        return { kind: "scratch" } as const;
+      }
       const current = yield* resolveWork(context.projectId, context.scope, actor);
       if (
         (current.work.folder?.root ?? "") !== context.scopeRoot ||
@@ -385,17 +419,34 @@ export const layer = Layer.effect(
       ) {
         return yield* Effect.fail(unavailable);
       }
-      return current;
+      return { kind: "work", ...current } as const;
     });
 
     const canReview = Effect.fn("SuiteContext.canReview")(function* (
       context: ResolvedSuiteContext,
       actor: SuiteContextActor,
+      memberKey?: string,
     ) {
-      const { configuration } = yield* resolveContextWork(context, actor);
+      const resolved = yield* resolveContextWork(context, actor);
+      if (resolved.kind === "scratch") {
+        if (context.ownerActor !== actor.actor || memberKey === undefined) return false;
+        const reviewable = context.snapshot.configuration.gates.some(
+          (gate) => gate.reviewerMemberKey === memberKey,
+        );
+        if (!reviewable) return false;
+        const [slot] = yield* sql<{ valid: number }>`
+          SELECT 1 AS valid FROM suite_frontstage_slots
+          WHERE environment_id = ${actor.environmentId}
+            AND suite_context_id = ${context.suiteContextId}
+            AND actor = ${actor.actor} AND member_key = ${memberKey}
+            AND released_at IS NULL AND closing_command_id IS NULL
+            AND restoring_command_id IS NULL
+        `.pipe(Effect.mapError(() => storageFailure));
+        return slot !== undefined;
+      }
       return (
         actor.canReadProjectFiles &&
-        (configuration?.collaboration?.reviewers.includes(actor.actor) ?? false)
+        (resolved.configuration?.collaboration?.reviewers.includes(actor.actor) ?? false)
       );
     });
 
@@ -403,10 +454,11 @@ export const layer = Layer.effect(
       context: ResolvedSuiteContext,
       actor: SuiteContextActor,
     ) {
-      const { configuration } = yield* resolveContextWork(context, actor);
+      const resolved = yield* resolveContextWork(context, actor);
+      if (resolved.kind === "scratch") return false;
       return (
         actor.canWriteProjectFiles === true &&
-        (configuration?.collaboration?.writers.includes(actor.actor) ?? false)
+        (resolved.configuration?.collaboration?.writers.includes(actor.actor) ?? false)
       );
     });
 
@@ -415,7 +467,9 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       target: LinxSuiteDecisionTarget,
     ) {
-      const { configuration, work } = yield* resolveContextWork(context, actor);
+      const resolved = yield* resolveContextWork(context, actor);
+      if (resolved.kind === "scratch") return false;
+      const { configuration, work } = resolved;
       const document = suiteReferenceGrant(configuration, work, target.documentPath);
       return (
         actor.canReadProjectFiles &&
@@ -655,12 +709,17 @@ export const layer = Layer.effect(
     const workspaceCatalog = Effect.fn("SuiteContext.workspaceCatalog")(function* (
       projectId: ProjectId,
       actor: SuiteContextActor | undefined,
+      scope: LinxSuiteContextScope = { kind: "project" },
     ) {
       if (actor === undefined) return yield* Effect.fail(unavailable);
-      yield* resolveWork(projectId, { kind: "project" }, actor);
+      if (scope.kind === "scratch") yield* assertScratchProject(projectId);
+      else yield* resolveWork(projectId, scope, actor);
       const native = yield* Effect.fromOption(projection, () => storageFailure);
       const mayOpenWorkspace = (configuration: LinxSuiteV2Configuration) =>
-        configuration.policy.sandbox !== "workspace-write" || actor.canWriteProjectFiles;
+        scope.kind === "scratch"
+          ? configuration.policy.sandbox === "read-only" &&
+            configuration.policy.workspaceIsolation === "shared"
+          : configuration.policy.sandbox !== "workspace-write" || actor.canWriteProjectFiles;
       const revisions = yield* suite.listActive().pipe(Effect.mapError(() => storageFailure));
       const suites = yield* Effect.forEach(
         revisions.filter(({ configuration }) => mayOpenWorkspace(configuration)),
@@ -833,7 +892,7 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       memberKey?: string,
     ) {
-      if (!actor.canReadProjectFiles) return null;
+      if (resolved.kind !== "work" || !actor.canReadProjectFiles) return null;
       const seat =
         memberKey === undefined ? undefined : { suiteId: context.snapshot.suiteId, memberKey };
       const grant = suiteReferenceGrant(resolved.configuration, resolved.work, entry.relative_path);
@@ -868,7 +927,10 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
     ) {
       const resolved = yield* resolveContextWork(context, actor);
-      const entries = actor.canReadProjectFiles ? yield* references(context.suiteContextId) : [];
+      const entries =
+        resolved.kind === "work" && actor.canReadProjectFiles
+          ? yield* references(context.suiteContextId)
+          : [];
       const visible = yield* Effect.filter(entries, (entry) =>
         Effect.gen(function* () {
           const target = yield* resolveReadableTarget(resolved, context, entry, actor);
@@ -950,80 +1012,132 @@ export const layer = Layer.effect(
         .getRevision(input.suiteId, input.revision)
         .pipe(Effect.mapError(() => integrity));
       if (revision === null) return yield* Effect.fail(unavailable);
-      const {
-        cwd,
-        configuration,
-        work,
-        revision: registryRevision,
-      } = yield* resolveWork(input.projectId, input.scope, actor);
-      const scopeRoot = work.folder?.root ?? "";
-      const builtin = (key: string, relativePath: string) =>
-        ({
-          key,
-          relativePath,
-          versionPolicy: "pinAtOpen",
-          requiredFor: [],
-        }) as const;
-      const builtins = [
-        builtin("$project", configuration?.projectEntry ?? "PROJECT.md"),
-        builtin("$index", configuration?.projectIndex ?? "index.md"),
-      ];
-      if (work.folder !== undefined) {
-        builtins.push(
-          builtin("$scope-definition", scopeRoot + "/" + work.folder.definition),
-          builtin("$scope-index", scopeRoot + "/" + work.folder.index),
-        );
-      }
-      const builtinKeys = new Set(builtins.map(({ key }) => key));
-      if (revision.configuration.referenceSelectors.some(({ key }) => builtinKeys.has(key))) {
+      const scratch = input.scope.kind === "scratch";
+      if (scratch && input.sessionProtocol !== 1) {
         return yield* Effect.fail(
-          failure("invalid_request", "A reference selector uses a reserved project key."),
+          failure("incompatible", "Scratch Suite sessions require the new session protocol."),
         );
       }
-      const selectors = revision.configuration.referenceSelectors.map((entry) => ({
-        ...entry,
-        relativePath:
-          entry.base === "workScope" && scopeRoot !== ""
-            ? scopeRoot + "/" + entry.relativePath
-            : entry.relativePath,
-      }));
-      const directory = yield* Effect.forEach([...builtins, ...selectors], (entry) =>
-        Effect.gen(function* () {
-          // A caller's own grant does not determine which approved entries get pinned.
-          const sourceGrant = suiteReferenceGrant(configuration, work, entry.relativePath);
-          const outgoing = outgoingSuiteReference(configuration, entry.relativePath);
-          const linked =
-            outgoing?.alias === entry.relativePath && sourceGrant !== undefined
-              ? yield* resolveLinkedSource(input.projectId, cwd, actor.environmentId, outgoing)
-              : null;
-          const target =
-            outgoing === undefined ? { cwd, relativePath: entry.relativePath } : linked;
-          const bytes =
-            sourceGrant === undefined || target === null
-              ? null
-              : yield* readProjectReference(target.cwd, target.relativePath);
-          return {
-            entry,
-            available: bytes !== null,
-            bytes: entry.versionPolicy === "pinAtOpen" ? bytes : null,
-            linkSource: outgoing === undefined ? null : (linked?.binding ?? "null"),
-          };
-        }),
-      );
+      if (scratch) {
+        if (
+          revision.configuration.policy.sandbox !== "read-only" ||
+          revision.configuration.policy.workspaceIsolation !== "shared"
+        ) {
+          return yield* Effect.fail(
+            failure(
+              "incompatible",
+              "Suite sessions without a project require read-only shared isolation.",
+            ),
+          );
+        }
+        yield* assertScratchProject(input.projectId);
+      }
+      let cwd: string | null = null;
+      let scopeRoot = "";
+      let registryRevision = 0;
+      const directory: ReadonlyArray<{
+        readonly entry: {
+          readonly key: string;
+          readonly relativePath: string;
+          readonly versionPolicy: "pinAtOpen" | "follow";
+          readonly requiredFor: ReadonlyArray<string>;
+        };
+        readonly available: boolean;
+        readonly bytes: Uint8Array | null;
+        readonly linkSource: string | null;
+      }> = yield* Effect.gen(function* () {
+        if (input.scope.kind === "scratch") return [];
+        const resolved = yield* resolveWork(input.projectId, input.scope, actor);
+        cwd = resolved.cwd;
+        registryRevision = resolved.revision;
+        const { configuration, work } = resolved;
+        scopeRoot = work.folder?.root ?? "";
+        const builtin = (key: string, relativePath: string) =>
+          ({
+            key,
+            relativePath,
+            versionPolicy: "pinAtOpen",
+            requiredFor: [],
+          }) as const;
+        const builtins = [
+          builtin("$project", configuration?.projectEntry ?? "PROJECT.md"),
+          builtin("$index", configuration?.projectIndex ?? "index.md"),
+        ];
+        if (work.folder !== undefined) {
+          builtins.push(
+            builtin("$scope-definition", scopeRoot + "/" + work.folder.definition),
+            builtin("$scope-index", scopeRoot + "/" + work.folder.index),
+          );
+        }
+        const builtinKeys = new Set(builtins.map(({ key }) => key));
+        if (revision.configuration.referenceSelectors.some(({ key }) => builtinKeys.has(key))) {
+          return yield* Effect.fail(
+            failure("invalid_request", "A reference selector uses a reserved project key."),
+          );
+        }
+        const selectors = revision.configuration.referenceSelectors.map((entry) => ({
+          ...entry,
+          relativePath:
+            entry.base === "workScope" && scopeRoot !== ""
+              ? scopeRoot + "/" + entry.relativePath
+              : entry.relativePath,
+        }));
+        return yield* Effect.forEach([...builtins, ...selectors], (entry) =>
+          Effect.gen(function* () {
+            // A caller's own grant does not determine which approved entries get pinned.
+            const sourceGrant = suiteReferenceGrant(configuration, work, entry.relativePath);
+            const outgoing = outgoingSuiteReference(configuration, entry.relativePath);
+            const linked =
+              outgoing?.alias === entry.relativePath && sourceGrant !== undefined
+                ? yield* resolveLinkedSource(
+                    input.projectId,
+                    resolved.cwd,
+                    actor.environmentId,
+                    outgoing,
+                  )
+                : null;
+            const target =
+              outgoing === undefined
+                ? { cwd: resolved.cwd, relativePath: entry.relativePath }
+                : linked;
+            const bytes =
+              sourceGrant === undefined || target === null
+                ? null
+                : yield* readProjectReference(target.cwd, target.relativePath);
+            return {
+              entry,
+              available: bytes !== null,
+              bytes: entry.versionPolicy === "pinAtOpen" ? bytes : null,
+              linkSource: outgoing === undefined ? null : (linked?.binding ?? "null"),
+            };
+          }),
+        );
+      });
 
       const opened = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             const prior = (yield* requestReceipt)[0];
             if (prior !== undefined) return yield* readReceipt(prior);
-            const current = yield* resolveWork(input.projectId, input.scope, actor);
-            if (current.revision !== registryRevision || current.cwd !== cwd) {
-              return yield* Effect.fail(
-                failure(
-                  "revision_conflict",
-                  "Project access changed while opening the Suite Context.",
+            if (scratch) {
+              yield* assertScratchProject(input.projectId).pipe(
+                Effect.mapError(() =>
+                  failure(
+                    "revision_conflict",
+                    "The No project container changed while opening the Suite Context.",
+                  ),
                 ),
               );
+            } else {
+              const current = yield* resolveWork(input.projectId, input.scope, actor);
+              if (current.revision !== registryRevision || current.cwd !== cwd) {
+                return yield* Effect.fail(
+                  failure(
+                    "revision_conflict",
+                    "Project access changed while opening the Suite Context.",
+                  ),
+                );
+              }
             }
             const resolvedSeats = yield* suite.assertActive(input.suiteId).pipe(
               Effect.andThen(suite.resolveSeats(revision.configuration, true)),
@@ -1099,7 +1213,9 @@ export const layer = Layer.effect(
       documentPath: string,
       memberKey?: string,
     ) {
-      const { configuration, work } = yield* resolveContextWork(context, actor);
+      const resolved = yield* resolveContextWork(context, actor);
+      if (resolved.kind === "scratch") return false;
+      const { configuration, work } = resolved;
       const grant = suiteReferenceGrant(configuration, work, documentPath);
       const seat =
         memberKey === undefined ? undefined : { suiteId: context.snapshot.suiteId, memberKey };
@@ -1118,6 +1234,7 @@ export const layer = Layer.effect(
       memberKey?: string,
       version?: number,
     ) {
+      if (context.scope.kind === "scratch") return null;
       const [row] = yield* sql<{
         version: number;
         sha256: string;
@@ -1156,6 +1273,7 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       memberKey: string,
     ) {
+      if (resolved.kind !== "work") return null;
       if (entry.relative_path === "") {
         const head = yield* publishedHead(context, entry.selector_key, actor, memberKey);
         if (head === null) return null;
@@ -1179,6 +1297,7 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
     ) {
       const resolved = yield* resolveContextWork(context, actor);
+      if (resolved.kind === "scratch") return [];
       const entries = yield* references(context.suiteContextId);
       const visible = yield* Effect.filter(entries, (entry) =>
         Effect.gen(function* () {

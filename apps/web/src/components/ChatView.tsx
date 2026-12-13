@@ -1,4 +1,12 @@
+import { expertModelPreview } from "../state/linxSuite";
+import {
+  expertBlock,
+  ExpertModelAvailability,
+  type BlockedEngine,
+  type ExpertRole,
+} from "./ExpertModelAvailability";
 import { m } from "../i18n/messages";
+import { resolveSuiteSessionCapabilities } from "../lib/linxSuiteSession";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
@@ -83,6 +91,7 @@ import {
   type PreviewAnnotationPayload,
   ProviderInstanceId,
   type ServerProvider,
+  resolveProjectProviderInstanceEnabled,
   type ScopedThreadRef,
   type ThreadId,
   ProviderInteractionMode,
@@ -1096,10 +1105,15 @@ export default function ChatView(props: ChatViewProps) {
   const suiteContextId = linxBinding?.suite?.suiteContextId;
   const suiteThread = activeThreadId?.startsWith("linx:suite:v2:") || suiteEntryKind !== undefined;
   const standaloneExpert = activeThreadId?.startsWith("linx:standalone-expert:") === true;
-  const draftExpert = useComposerDraftStore(
-    (store) => store.getComposerDraft(composerDraftTarget)?.linxLaunch?.expert.schemaVersion === 2,
+  const draftIdentity = useComposerDraftStore(
+    (store) => store.getComposerDraft(composerDraftTarget)?.linxLaunch?.expert,
+  );
+  const draftExpert = draftIdentity?.schemaVersion === 2;
+  const draftSuite = useComposerDraftStore((store) =>
+    isLocalDraftThread ? store.getComposerDraft(composerDraftTarget)?.linxSuiteLaunch : undefined,
   );
   const coordinator =
+    draftSuite?.seat.roleType === "coordinator" ||
     suiteEntryKind === "coordinator-root" ||
     activeThreadId?.startsWith("linx:suite:v2:coordinator:") === true;
   const legacyCoordinator =
@@ -1425,6 +1439,10 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const suiteSession = resolveSuiteSessionCapabilities(serverConfig?.environment.capabilities);
+  const suiteScopeLaunchAllowed = activeProjectIsScratch
+    ? suiteSession.scratchLaunch
+    : suiteSession.projectLaunch;
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -1437,18 +1455,41 @@ export default function ChatView(props: ChatViewProps) {
     (providerEnvironmentId === undefined
       ? undefined
       : providersByEnvironment.get(providerEnvironmentId)) ?? EMPTY_PROVIDERS;
-  const controlledExpert = suiteThread || standaloneExpert || (isLocalDraftThread && draftExpert);
+  const controlledExpert =
+    draftSuite !== undefined ||
+    suiteThread ||
+    standaloneExpert ||
+    (isLocalDraftThread && draftExpert);
   const frozenDriver = linxBinding?.suite?.lockedDriver ?? activeProviderThread?.driver;
-  const providerStatuses = controlledExpert
+  const expertRole: ExpertRole = coordinator
+    ? "coordinator-root"
+    : suiteEntryKind === "isolated-replay"
+      ? "isolated-replay"
+      : modelLocked
+        ? "delegated-child"
+        : suiteThread || draftSuite
+          ? "direct-member-root"
+          : "standalone";
+  const blockedEngines: BlockedEngine[] = [];
+  const catalogProviders = controlledExpert
     ? instanceStatuses
-        .filter(
-          (provider) =>
-            provider.linxExpertReady === true &&
-            (!coordinator || provider.driver === "pi") &&
-            (suiteProviderInstance == null ||
-              (provider.instanceId === suiteProviderInstance &&
-                (!frozenDriver || provider.driver === frozenDriver))),
-        )
+        .filter((provider) => {
+          const block =
+            suiteProviderInstance != null &&
+            (provider.instanceId !== suiteProviderInstance ||
+              (frozenDriver && provider.driver !== frozenDriver))
+              ? "BINDING_LOCKED"
+              : (expertBlock(provider, expertRole) ??
+                (!resolveProjectProviderInstanceEnabled(
+                  settings,
+                  activeProjectRef?.projectId ?? null,
+                  provider.instanceId,
+                )
+                  ? "PROJECT_DISABLED"
+                  : null));
+          if (block) blockedEngines.push({ provider, block });
+          return !block;
+        })
         .map((provider) => ({
           ...provider,
           models: provider.models.filter((m) => m.slug !== "default"),
@@ -1456,13 +1497,107 @@ export default function ChatView(props: ChatViewProps) {
           slashCommands: [],
         }))
     : resolveProvidersForCwd(instanceStatuses, gitCwd);
-  const requestedExpertModel = composerModelSelectionExplicit
+  const target = !controlledExpert
+    ? null
+    : isServerThread && activeThreadId
+      ? { kind: "thread" as const, threadId: activeThreadId }
+      : draftSuite
+        ? draftSuite.target.kind === "existing"
+          ? {
+              kind: "existing" as const,
+              suiteContextId: draftSuite.target.suiteContextId,
+              memberKey: draftSuite.seat.memberKey,
+            }
+          : {
+              kind: "new" as const,
+              suiteId: draftSuite.suiteId,
+              revision: draftSuite.target.revision,
+              memberKey: draftSuite.seat.memberKey,
+            }
+        : draftExpert && draftIdentity
+          ? { kind: "expert" as const, snapshotId: draftIdentity.snapshotId }
+          : null;
+  const explicit = composerModelSelectionExplicit
     ? composerSelectedModelSelection
-    : suiteThread && suiteProviderInstance == null
+    : isServerThread
       ? activeThread?.modelSelection
-      : isLocalDraftThread && draftExpert
-        ? composerSelectedModelSelection
-        : null;
+      : null;
+  const candidates = controlledExpert
+    ? catalogProviders.flatMap((p) =>
+        p.models.map((m) => ({
+          revision: p.expertEligibility?.revision ?? p.checkedAt,
+          selection: {
+            instanceId: p.instanceId,
+            model: m.slug,
+            ...(explicit?.instanceId === p.instanceId &&
+            (m.slug === explicit.model || m.aliases?.includes(explicit.model)) &&
+            explicit.options
+              ? { options: explicit.options }
+              : {}),
+          },
+        })),
+      )
+    : [];
+  const needsPreview = !!(controlledExpert && catalogProviders.some((p) => p.expertEligibility));
+  const previewAtom =
+    needsPreview && target && activeProjectRef && canReadLinxBinding
+      ? expertModelPreview({
+          environmentId,
+          input: {
+            target,
+            projectId: activeProjectRef.projectId,
+            ...(suiteSession.legacy
+              ? {}
+              : {
+                  sessionProtocol: 1 as const,
+                  scope:
+                    draftSuite?.scope ??
+                    (activeProjectIsScratch
+                      ? { kind: "scratch" as const }
+                      : { kind: "project" as const }),
+                }),
+            candidates,
+            ...(explicit ? { explicit } : {}),
+          },
+        })
+      : null;
+  const preview = useEnvironmentQuery(previewAtom);
+  const verified =
+    preview.isSuccess &&
+    !preview.isPending &&
+    preview.data?.results.length === candidates.length &&
+    preview.data.results.every((r, i) => {
+      const item = candidates[i];
+      return (
+        item &&
+        r.revision === item.revision &&
+        r.selection.instanceId === item.selection.instanceId &&
+        r.selection.model === item.selection.model
+      );
+    });
+  const previewBlocked = needsPreview && !verified;
+  const providerStatuses =
+    needsPreview && verified
+      ? catalogProviders.flatMap((provider) => {
+          const allowed = new Set(
+            preview.data?.results
+              .filter((r) => r.allowed && r.selection.instanceId === provider.instanceId)
+              .map((r) => r.selection.model),
+          );
+          const models = provider.models.filter((m) => allowed.has(m.slug));
+          const denied = provider.models.filter((m) => !allowed.has(m.slug));
+          if (denied.length)
+            blockedEngines.push({
+              provider: { ...provider, models: denied },
+              block: "CONTEXT_RESTRICTED",
+            });
+          return models.length ? [{ ...provider, models }] : [];
+        })
+      : catalogProviders;
+  const requestedExpertModel =
+    explicit ??
+    preview.data?.selected ??
+    (isLocalDraftThread && draftExpert ? composerSelectedModelSelection : null);
   const requestedModelMissing =
     controlledExpert &&
     requestedExpertModel != null &&
@@ -1475,20 +1610,41 @@ export default function ChatView(props: ChatViewProps) {
             m.aliases?.includes(requestedExpertModel.model),
         ),
     );
-  const engineIssue = legacyCoordinator
-    ? gt("This coordinator is read-only. Archive it and open a new Pi Agent coordinator.")
-    : controlledExpert && providerStatuses.length === 0
-      ? coordinator
-        ? gt("No available Pi Agent instance.")
-        : gt("No compatible Expert engine. Check installation, sign-in and project permissions.")
-      : requestedModelMissing
-        ? gt("The selected Expert model is unavailable. Choose a compatible model before sending.")
-        : null;
+  const suiteDraftUnavailable =
+    draftSuite &&
+    (draftSuite.environmentId !== environmentId ||
+      draftSuite.projectId !== activeProjectRef?.projectId ||
+      (draftSuite.scope?.kind === "scratch") !== activeProjectIsScratch ||
+      !suiteScopeLaunchAllowed);
+  const engineIssue = suiteDraftUnavailable
+    ? gt("Could not open this Suite seat.")
+    : legacyCoordinator
+      ? gt("This coordinator is read-only. Archive it and open a new Pi Agent coordinator.")
+      : previewBlocked
+        ? preview.isPending
+          ? gt("Checking model access…")
+          : gt("Model access could not be verified.")
+        : controlledExpert && providerStatuses.length === 0
+          ? coordinator
+            ? gt("No available Pi Agent instance.")
+            : gt(
+                "No compatible Expert engine. Check installation, sign-in and project permissions.",
+              )
+          : requestedModelMissing
+            ? gt(
+                "The selected Expert model is unavailable. Choose a compatible model before sending.",
+              )
+            : null;
   const composerModelSelectionApplies = draftModelSelectionApplies(
     { modelSelectionExplicit: composerModelSelectionExplicit },
     threadHasStarted(activeThread),
   );
-  const selectedProviderByThreadId = composerModelSelectionApplies ? composerActiveProvider : null;
+  const selectedProviderByThreadId =
+    controlledExpert && preview.data?.selected
+      ? preview.data.selected.instanceId
+      : composerModelSelectionApplies
+        ? composerActiveProvider
+        : null;
   const threadProvider =
     activeThread?.modelSelection.instanceId ??
     activeProjectDefaultModelSelection?.instanceId ??
@@ -4023,7 +4179,7 @@ export default function ChatView(props: ChatViewProps) {
                     {suiteContextId !== undefined &&
                     activeThreadId !== null &&
                     !suiteReadOnly &&
-                    serverConfig?.environment.capabilities.linxSuiteDraftReview === true ? (
+                    suiteSession.review ? (
                       <SuiteDraftReview
                         key={activeThreadKey}
                         environmentId={environmentId}
@@ -4063,9 +4219,35 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
-                            {engineIssue ? (
+                            {controlledExpert &&
+                            !legacyCoordinator &&
+                            !suiteDraftUnavailable &&
+                            providerStatuses.length === 0 ? (
+                              <div className="px-3 py-1">
+                                <ExpertModelAvailability
+                                  environmentId={environmentId}
+                                  blocked={blockedEngines}
+                                  empty
+                                  showModels
+                                  locked={suiteProviderInstance != null}
+                                />
+                              </div>
+                            ) : null}
+                            {engineIssue &&
+                            (legacyCoordinator ||
+                              suiteDraftUnavailable ||
+                              providerStatuses.length > 0) ? (
                               <p role="status" className="px-3 py-1 text-xs text-muted-foreground">
                                 {engineIssue}
+                                {previewBlocked && previewAtom && !preview.isPending && (
+                                  <button
+                                    type="button"
+                                    className="ms-2 underline"
+                                    onClick={() => preview.refresh()}
+                                  >
+                                    {gt("Retry")}
+                                  </button>
+                                )}
                               </p>
                             ) : null}
                             {!composerMounted ? null : (
@@ -4073,6 +4255,12 @@ export default function ChatView(props: ChatViewProps) {
                                 canOperateThread={canOperateThread && !suiteReadOnly}
                                 reportedModelSelection={reportedModelSelection}
                                 suiteModelLock={suiteModelLock}
+                                expertCatalog={controlledExpert ? blockedEngines : undefined}
+                                draftSkills={
+                                  verified && !isServerThread
+                                    ? preview.data?.frozenSkills
+                                    : undefined
+                                }
                                 useFrozenSkills={
                                   suiteThread ||
                                   linxBinding !== null ||
@@ -4090,13 +4278,34 @@ export default function ChatView(props: ChatViewProps) {
                                 rolePicker={
                                   isLocalDraftThread ? (
                                     <LinxRolePicker
-                                      key={`${composerDraftTargetKey}:${environmentId}:${activeProjectRef?.projectId ?? ""}:${serverConfig?.environment.capabilities.linxSuiteExecution === true}`}
+                                      onSelected={scheduleComposerFocusStable}
+                                      key={`${composerDraftTargetKey}:${environmentId}:${activeProjectRef?.projectId ?? ""}:${suiteScopeLaunchAllowed}`}
                                       environmentId={environmentId}
                                       draftTarget={composerDraftTarget}
-                                      suiteProjectId={
-                                        serverConfig?.environment.capabilities
-                                          .linxSuiteExecution === true && !activeProjectIsScratch
-                                          ? activeProjectRef?.projectId
+                                      suiteNextSession={!suiteSession.legacy}
+                                      suiteUnavailableReason={
+                                        serverConfig === null
+                                          ? gt("Checking Suite availability…")
+                                          : activeProjectRef === undefined
+                                            ? gt("Select a project to use Suites.")
+                                            : activeProjectIsScratch && !suiteSession.scratchLaunch
+                                              ? gt(
+                                                  "Suites in No project are not available yet. Choose a project.",
+                                                )
+                                              : !suiteSession.projectLaunch
+                                                ? gt(
+                                                    "This environment does not support Suite sessions.",
+                                                  )
+                                                : undefined
+                                      }
+                                      suiteScope={
+                                        suiteScopeLaunchAllowed && activeProjectRef
+                                          ? {
+                                              projectId: activeProjectRef.projectId,
+                                              scope: activeProjectIsScratch
+                                                ? { kind: "scratch" }
+                                                : { kind: "project" },
+                                            }
                                           : undefined
                                       }
                                     />
@@ -4194,6 +4403,7 @@ export default function ChatView(props: ChatViewProps) {
                                 providerStatuses={providerStatuses as ServerProvider[]}
                                 providerCatalogKnown={serverConfig !== null}
                                 activeProjectDefaultModelSelection={
+                                  (controlledExpert ? preview.data?.selected : null) ??
                                   activeProjectDefaultModelSelection
                                 }
                                 activeThreadModelSelection={activeThread?.modelSelection}

@@ -15,6 +15,7 @@ import { PlusIcon, SearchIcon, UsersRoundIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { m } from "../../i18n/messages";
+import { resolveSuiteSessionCapabilities } from "../../lib/linxSuiteSession";
 import {
   archiveSuite,
   linxExpertDefinitions,
@@ -51,9 +52,9 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const capabilities = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
     .capabilities;
+  const suiteSession = resolveSuiteSessionCapabilities(capabilities);
   const [edition, setEdition] = useState<"v2" | "legacy" | null>(null);
-  const suiteExecutionEnabled = capabilities?.linxSuiteExecution === true;
-  if (!suiteExecutionEnabled || capabilities?.linxSuiteStudio !== true || !canManage) {
+  if (!suiteSession.manage || capabilities?.linxSuiteStudio !== true || !canManage) {
     return <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />;
   }
 
@@ -79,11 +80,7 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
         </Button>
       </div>
       {showV2 ? (
-        <StudioSuiteV2Page
-          key={environmentId}
-          environmentId={environmentId}
-          canWrite={suiteExecutionEnabled}
-        />
+        <StudioSuiteV2Page key={environmentId} environmentId={environmentId} canWrite={canManage} />
       ) : (
         <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />
       )}

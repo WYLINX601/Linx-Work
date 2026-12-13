@@ -7,7 +7,12 @@ import * as Schema from "effect/Schema";
 
 import type { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
-import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import {
+  SkillPackageService,
+  frozenSkillExecutionInstructions,
+  frozenSkillIsolationMessage,
+  frozenSkillPreparationMessage,
+} from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
 
 const prefix = "linx:standalone-expert:";
@@ -54,8 +59,13 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
     if (snapshot?.schemaVersion !== 2) return yield* unavailable();
     const assembly = yield* skills
       .prepareFrozenRuntime(snapshot.assemblyHash, standaloneSkillEnvironment)
-      .pipe(Effect.mapError(unavailable));
-    if (assembly?.access.mode !== "toolkit") return yield* unavailable();
+      .pipe(
+        Effect.mapError(
+          (error) => new StandaloneExpertRefused({ message: frozenSkillPreparationMessage(error) }),
+        ),
+      );
+    if (assembly?.access.mode !== "toolkit")
+      return yield* new StandaloneExpertRefused({ message: frozenSkillIsolationMessage });
     const nodes = yield* skills
       .frozenNodes(snapshot.assemblyHash)
       .pipe(Effect.mapError(unavailable));
@@ -79,6 +89,7 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
     }).pipe(Effect.mapError(unavailable));
     const standaloneExpertInstructions = [
       "Follow this Expert's role, persona and instructions. Use the pinned references and frozen Skills through the authenticated tools listed for this thread.",
+      frozenSkillExecutionInstructions(base.runtimeMode, base.interactionMode),
       frozenIdentity,
     ].join("\n\n");
     return { ...base, standaloneExpertInstructions } satisfies ProviderAdapterV2RuntimePolicy;

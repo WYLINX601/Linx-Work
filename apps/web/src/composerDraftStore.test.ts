@@ -871,6 +871,28 @@ describe("composerDraftStore project draft thread mapping", () => {
     resetComposerDraftStore();
   });
 
+  it("retains a frozen Suite seat through reload without needing prompt text", () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    const launch = {
+      environmentId: TEST_ENVIRONMENT_ID,
+      projectId,
+      suiteId: "suite",
+      name: "Review team",
+      seat: { memberKey: "lead", roleType: "coordinator", title: "Coordinator" },
+      target: { kind: "existing", suiteContextId: "workspace-a" },
+      attempt: null,
+    } as const;
+    store.setLinxSuiteLaunch(draftId, launch);
+    const merge = useComposerDraftStore.persist.getOptions().merge!;
+    const restored = merge(
+      JSON.parse(
+        JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+      ),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(restored.draftsByThreadKey[draftId]?.linxSuiteLaunch).toEqual(launch);
+  });
   it("clears composer data for one environment without touching another", () => {
     const store = useComposerDraftStore.getState();
     const localThreadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);

@@ -1,4 +1,5 @@
 import {
+  claudeExpertAuth,
   controlledClaudeOptions,
   verifyClaudeExpertBinary,
   verifiedClaudeToolkit,
@@ -6269,7 +6270,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     [
                       adapterOptions.instanceId,
                       input.threadId,
-                      adapterOptions.environment.ANTHROPIC_API_KEY,
+                      ...Object.entries(claudeExpertAuth(adapterOptions.environment) ?? {}).flat(),
                     ]
                       .map((v) => v?.length + ":" + v)
                       .join(""),
@@ -6285,10 +6286,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         if (frozen !== undefined) {
           if (
             !frozen.trim() ||
-            !adapterOptions.environment.ANTHROPIC_API_KEY ||
+            !claudeExpertAuth(adapterOptions.environment) ||
             adapterOptions.settings.launchArgs.trim() ||
-            input.runtimePolicy.isolatedReplayInputSha256 !== undefined ||
-            adapterOptions.environment.ANTHROPIC_BASE_URL
+            input.runtimePolicy.isolatedReplayInputSha256 !== undefined
           )
             return yield* incompatible();
         }
@@ -13839,11 +13839,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             .pipe(Effect.orElseSucceed(() => turnInput.runtimePolicy.cwd));
           // Read right before opening so an update during startup counts too.
           const openQueryRuntime = readProgram.pipe(
-            Effect.tap(() =>
+            Effect.tap((executable) =>
               Effect.gen(function* () {
                 if (frozen === undefined) return;
                 yield* verifyProfile(false);
-                const executable = effectiveOptions.pathToClaudeCodeExecutable;
                 if (
                   !executable ||
                   !path.isAbsolute(executable) ||
@@ -13861,7 +13860,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 .open({
                   threadId: turnInput.threadId,
                   providerSessionId: input.providerSessionId,
-                  options: effectiveOptions,
+                  options:
+                    frozen === undefined
+                      ? effectiveOptions
+                      : { ...effectiveOptions, pathToClaudeCodeExecutable: program! },
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: reportStartupPhase,
                 })

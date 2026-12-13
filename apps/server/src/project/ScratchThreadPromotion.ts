@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import { threadHasUnfinishedWork } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { suiteV2ThreadRole } from "../linx/suite/SuiteThreadRole.ts";
 import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
 import * as ProjectService from "./ProjectService.ts";
 
@@ -97,6 +98,11 @@ const make = Effect.gen(function* () {
       if (yield* managedFolders.isScratchProject(candidate.projectId)) {
         moveSet.set(candidate.id, candidate);
       }
+    }
+    if ([...moveSet.values()].some((candidate) => suiteV2ThreadRole(candidate.id) !== undefined)) {
+      return yield* new ScratchThreadPromotionError({
+        reason: "Suite threads cannot be moved into a regular project.",
+      });
     }
 
     for (const candidate of moveSet.values()) {

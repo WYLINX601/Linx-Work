@@ -232,11 +232,19 @@ const readSkill = Effect.fn("linx.skillRead")(function* (input: {
       ...(input.path === undefined ? {} : { relativePath: input.path }),
     })
     .pipe(
-      Effect.mapError((error) =>
-        error._tag === "LinxDependencyMissingError"
-          ? invalid("The skill file is missing or does not belong to the frozen package.")
-          : invalid("The skill file could not be read."),
-      ),
+      Effect.mapError((error) => {
+        if (error._tag === "LinxDependencyMissingError") {
+          if (error.category === "file-not-in-package")
+            return invalid("The skill file is not in the selected package.");
+          if (error.category === "not-text")
+            return invalid("Skill text must be UTF-8 without NUL bytes.");
+          if (error.category === "file-too-large-to-read")
+            return invalid("The skill file exceeds the 262144-byte text limit.");
+        }
+        if (error._tag === "SqlError" || error._tag === "LinxStorageError")
+          return invalid("The skill file could not be read.");
+        return invalid("The selected skill file failed integrity verification.");
+      }),
     );
   return {
     packageId: choice.packageId,

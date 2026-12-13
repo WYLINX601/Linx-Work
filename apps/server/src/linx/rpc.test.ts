@@ -1,3 +1,4 @@
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthFilesystemReadScope,
@@ -10,6 +11,7 @@ import {
   LinxSkillPackageDetail,
   LinxWsRpcGroup,
   ProjectId,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   WS_METHODS,
@@ -40,10 +42,14 @@ import * as LinxResourceStore from "./persistence/LinxResourceStore.ts";
 import * as LinxSqlite from "./persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "./persistence/Migrations.ts";
 import * as LinxRpc from "./rpc.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
 import * as SkillPackageService from "./skill/SkillPackageService.ts";
+import { SuiteArtifactService } from "./suite/SuiteArtifactService.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
+import { SuiteSessionAdmission } from "./suite/SuiteSessionAdmission.ts";
 import { SuiteService } from "./suite/SuiteService.ts";
 import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
 import { LinxLaunchService } from "./thread/LinxLaunchService.ts";
@@ -81,6 +87,19 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       skills,
       resources,
       expertSnapshots,
+      Layer.mock(ProviderInstanceRegistry)({
+        getInstance: () =>
+          Effect.succeed({
+            snapshot: { getSnapshot: Effect.succeed({ checkedAt: "v1" }) },
+          } as unknown as ProviderInstance),
+      }),
+      Layer.mock(SuiteV2ExecutionPolicy)({
+        validateModel: (_project, _selection, entry) =>
+          Effect.sync(() => {
+            assert.equal(entry, "standalone");
+            return "codex";
+          }),
+      }),
       Layer.mock(McpConnectionService)({}),
       Layer.mock(SuiteLaunchService)({}),
       Layer.mock(SuiteService)({}),
@@ -197,6 +216,33 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       };
       const v2 = yield* client[WS_METHODS.linxExpertsPublishV2](publishV2);
       assert.deepEqual(yield* client[WS_METHODS.linxExpertsPublishV2](publishV2), v2);
+      const selection = { instanceId: ProviderInstanceId.make("codex"), model: "test" };
+      const requestPreview = {
+        projectId: ProjectId.make("fixture-project"),
+        target: { kind: "expert" as const, snapshotId: v2.snapshotId },
+        explicit: selection,
+        candidates: [
+          { selection, revision: "v1" },
+          { selection, revision: "stale" },
+        ],
+      };
+      const previewResult = yield* client[WS_METHODS.linxExpertPreviewModels](requestPreview);
+      assert.deepEqual(
+        previewResult.frozenSkills?.map((s) => [s.packageId, s.name]),
+        [[wire.importedRef.packageId, "reviewer"]],
+      );
+      assert.deepEqual(previewResult.selected, selection);
+      assert.equal(previewResult.source, "explicit");
+      assert.deepEqual(
+        previewResult.results.map((r) => r.allowed),
+        [true, false],
+      );
+      yield* Effect.flip(
+        client[WS_METHODS.linxExpertPreviewModels]({
+          ...requestPreview,
+          target: { kind: "expert", snapshotId: "absent" },
+        }),
+      );
       const legacyList = yield* client[WS_METHODS.linxExpertsList]({});
       assert.isFalse(legacyList.some((summary) => summary.expertId === v2.expertId));
       const picker = yield* client[WS_METHODS.linxExpertsList]({ includeV2: true });
@@ -266,6 +312,7 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
         environmentId: "rpc-test-environment",
         actor: "rpc-test-session",
         canManageExperts: true,
+        canReadProjectFiles: true,
       }),
       Effect.provide(
         Layer.merge(
@@ -381,6 +428,15 @@ it.effect.each([false, true])(
       let memberOpenings = 0;
       let closes = 0;
       let replayAttempts = 0;
+      let confirmations = 0;
+      let publications = 0;
+      const confirmation = { confirmationId: "fixture-confirmation" } as const;
+      const publishedArtifact = {
+        refId: "fixture-ref",
+        version: "1",
+        sha256: "a".repeat(64),
+        contextRevision: 1,
+      } as const;
       const services = Layer.mergeAll(
         Layer.mock(ExpertDefinitionService)({}),
         Layer.mock(ExpertSnapshotService)({}),
@@ -393,6 +449,36 @@ it.effect.each([false, true])(
         Layer.mock(McpConnectionService)({}),
         Layer.mock(LinxLaunchService)({}),
         Layer.mock(WorkspaceAssetImport)({}),
+        Layer.mock(SuiteArtifactService)({
+          confirmDecision: (input, authority) =>
+            Effect.sync(() => {
+              assert.deepEqual(input, {
+                ...payload,
+                draftId: "fixture-draft",
+                clientRequestId: "off-request",
+                target: { documentPath: "decision.md", factScope: "scope" },
+              });
+              assert.deepEqual(authority, actor);
+              confirmations++;
+              return confirmation;
+            }),
+          publish: (input, authority) =>
+            Effect.sync(() => {
+              assert.deepEqual(input, {
+                ...payload,
+                draftId: "fixture-draft",
+                clientRequestId: "off-request",
+                refId: "fixture-ref",
+                expectedContextRevision: 1,
+                gateReceiptIds: [],
+                readers: null,
+                target: { kind: "artifact" },
+              });
+              assert.deepEqual(authority, actor);
+              publications++;
+              return publishedArtifact;
+            }),
+        }),
         Layer.mock(LinxRunAuditService)({
           audit: (input, authority) =>
             Effect.sync(() => {
@@ -500,15 +586,15 @@ it.effect.each([false, true])(
             ),
           );
           const draft = { ...payload, draftId: "fixture-draft", clientRequestId: "off-request" };
-          const confirmation = yield* Effect.flip(
-            writer[WS_METHODS.linxSuitesConfirmDecisionOwner]({
+          assert.deepEqual(
+            yield* writer[WS_METHODS.linxSuitesConfirmDecisionOwner]({
               ...draft,
               target: { documentPath: "decision.md", factScope: "scope" },
             }),
+            confirmation,
           );
-          assert.propertyVal(confirmation, "code", "unsupported");
-          const publication = yield* Effect.flip(
-            writer[WS_METHODS.linxSuitesPublishArtifact]({
+          assert.deepEqual(
+            yield* writer[WS_METHODS.linxSuitesPublishArtifact]({
               ...draft,
               refId: "fixture-ref",
               expectedContextRevision: 1,
@@ -516,10 +602,9 @@ it.effect.each([false, true])(
               readers: null,
               target: { kind: "artifact" },
             }),
+            publishedArtifact,
           );
-          assert.propertyVal(publication, "code", "unsupported");
-          const disabled = yield* Effect.flip(operator[WS_METHODS.linxSuitesCloseContext](payload));
-          assert.propertyVal(disabled, "code", "unsupported");
+          assert.deepEqual(yield* operator[WS_METHODS.linxSuitesCloseContext](payload), status);
           const replayDisabled = yield* Effect.flip(operator[WS_METHODS.linxThreadsReplayRun](run));
           assert.propertyVal(replayDisabled, "code", "unsupported");
           const openDisabled = yield* Effect.flip(operator[WS_METHODS.linxSuitesOpenContext](open));
@@ -531,8 +616,10 @@ it.effect.each([false, true])(
         }
         assert.equal(openings, enabled ? 1 : 0);
         assert.equal(memberOpenings, enabled ? 1 : 0);
-        assert.equal(closes, enabled ? 1 : 0);
+        assert.equal(closes, 1);
         assert.equal(replayAttempts, enabled ? 1 : 0);
+        assert.equal(confirmations, enabled ? 0 : 1);
+        assert.equal(publications, enabled ? 0 : 1);
       }).pipe(
         Effect.provideService(LinxRpc.ExpertRpcActor, actor),
         Effect.provide(
@@ -549,6 +636,290 @@ it.effect.each([false, true])(
         ),
       );
     }),
+);
+
+it.effect(
+  "serves the versioned Suite session project and Scratch paths without the legacy switch",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("suite-session-project");
+      const actor = {
+        environmentId: "rpc-test-environment",
+        actor: "rpc-test-session",
+        canManageExperts: false,
+        canReadProjectFiles: false,
+      };
+      const contextId = "suite-session-context";
+      const opened = {
+        suiteContextId: contextId,
+        suiteSnapshotId: "suite-session-snapshot",
+        contextRevision: 1,
+        references: [],
+      } as const;
+      const catalog = {
+        enabled: true,
+        suites: [],
+        contexts: [],
+      } satisfies LinxSuiteWorkspaceCatalog;
+      let catalogCalls = 0;
+      let contextCalls = 0;
+      let memberCalls = 0;
+      const services = Layer.mergeAll(
+        Layer.mock(ExpertDefinitionService)({}),
+        Layer.mock(ExpertSnapshotService)({}),
+        Layer.mock(ThreadBindingRepository)({}),
+        Layer.mock(LinxResourceStore.LinxResourceStore)({}),
+        Layer.mock(SkillPackageService.SkillPackageService)({}),
+        Layer.mock(SuiteService)({}),
+        Layer.mock(SuiteLaunchService)({}),
+        Layer.mock(McpConnectionService)({}),
+        Layer.mock(LinxLaunchService)({}),
+        Layer.mock(WorkspaceAssetImport)({}),
+        SuiteSessionAdmission.layerOf({
+          projectLaunch: true,
+          scratchLaunch: true,
+          replay: false,
+          source: "test",
+        }),
+        Layer.mock(SuiteContextService)({
+          workspaceCatalog: (id, authority, scope) =>
+            Effect.sync(() => {
+              assert.equal(id, projectId);
+              assert.deepEqual(authority, actor);
+              assert.isTrue(scope?.kind === "project" || scope?.kind === "scratch");
+              catalogCalls++;
+              return catalog;
+            }),
+          open: (input, authority) =>
+            Effect.sync(() => {
+              assert.equal(input.sessionProtocol, 1);
+              assert.isTrue(input.scope.kind === "project" || input.scope.kind === "scratch");
+              assert.deepEqual(authority, actor);
+              contextCalls++;
+              return opened;
+            }),
+          read: () =>
+            Effect.succeed({
+              scope: { kind: "project" },
+            } as never),
+        }),
+        Layer.mock(SuiteMemberService)({
+          open: (input, authority) =>
+            Effect.sync(() => {
+              assert.equal(input.sessionProtocol, 1);
+              assert.deepEqual(authority, actor);
+              memberCalls++;
+              return {
+                threadId: ThreadId.make("suite-session-thread"),
+                memberKey: input.memberKey,
+                generation: 1,
+                reused: false,
+              };
+            }),
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const operator = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+          Effect.provide(
+            RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
+          ),
+        );
+        assert.deepEqual(
+          yield* operator[WS_METHODS.linxSuitesWorkspaceCatalog]({
+            projectId,
+            sessionProtocol: 1,
+            scope: { kind: "project" },
+          }),
+          catalog,
+        );
+        assert.deepEqual(
+          yield* operator[WS_METHODS.linxSuitesOpenContext]({
+            suiteId: "suite-session-team",
+            revision: 1,
+            projectId,
+            scope: { kind: "project" },
+            sessionProtocol: 1,
+            clientRequestId: "suite-session-open",
+          }),
+          opened,
+        );
+        assert.deepEqual(
+          yield* operator[WS_METHODS.linxSuitesOpenMember]({
+            suiteContextId: contextId,
+            memberKey: "lead",
+            sessionProtocol: 1,
+            clientRequestId: "suite-session-member",
+          }),
+          {
+            threadId: ThreadId.make("suite-session-thread"),
+            memberKey: "lead",
+            generation: 1,
+            reused: false,
+          },
+        );
+        assert.deepEqual(
+          yield* operator[WS_METHODS.linxSuitesWorkspaceCatalog]({
+            projectId,
+            sessionProtocol: 1,
+            scope: { kind: "scratch" },
+          }),
+          catalog,
+        );
+        assert.deepEqual(
+          yield* operator[WS_METHODS.linxSuitesOpenContext]({
+            suiteId: "suite-session-team",
+            revision: 1,
+            projectId,
+            scope: { kind: "scratch" },
+            sessionProtocol: 1,
+            clientRequestId: "suite-session-scratch",
+          }),
+          opened,
+        );
+        assert.equal(catalogCalls, 2);
+        assert.equal(contextCalls, 2);
+        assert.equal(memberCalls, 1);
+      }).pipe(
+        Effect.provideService(LinxRpc.ExpertRpcActor, actor),
+        Effect.provide(
+          LinxRpc.layer.pipe(
+            Layer.provide(
+              Layer.merge(
+                services,
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({ env: { LINX_ENABLE_SUITE_EXECUTION: "false" } }),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
+);
+
+it.effect("fails closed for versioned Suite launches without an admission record", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("suite-unadmitted-project");
+    const actor = {
+      environmentId: "rpc-test-environment",
+      actor: "rpc-test-session",
+      canManageExperts: false,
+      canReadProjectFiles: false,
+    };
+    const catalog = {
+      enabled: true,
+      suites: [],
+      contexts: [],
+    } satisfies LinxSuiteWorkspaceCatalog;
+    let catalogCalls = 0;
+    let contextCalls = 0;
+    let memberCalls = 0;
+    const services = Layer.mergeAll(
+      Layer.mock(ExpertDefinitionService)({}),
+      Layer.mock(ExpertSnapshotService)({}),
+      Layer.mock(ThreadBindingRepository)({}),
+      Layer.mock(LinxResourceStore.LinxResourceStore)({}),
+      Layer.mock(SkillPackageService.SkillPackageService)({}),
+      Layer.mock(SuiteService)({}),
+      Layer.mock(SuiteLaunchService)({}),
+      Layer.mock(McpConnectionService)({}),
+      Layer.mock(LinxLaunchService)({}),
+      Layer.mock(WorkspaceAssetImport)({}),
+      Layer.mock(SuiteContextService)({
+        workspaceCatalog: () =>
+          Effect.sync(() => {
+            catalogCalls++;
+            return catalog;
+          }),
+        open: () =>
+          Effect.sync(() => {
+            contextCalls++;
+            return {
+              suiteContextId: "unadmitted-context",
+              suiteSnapshotId: "unadmitted-snapshot",
+              contextRevision: 1,
+              references: [],
+            };
+          }),
+      }),
+      Layer.mock(SuiteMemberService)({
+        open: () =>
+          Effect.sync(() => {
+            memberCalls++;
+            return {
+              threadId: ThreadId.make("unadmitted-thread"),
+              memberKey: "lead",
+              generation: 1,
+              reused: false,
+            };
+          }),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const operator = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+        Effect.provide(
+          RpcAuthorization.layer([AuthOrchestrationReadScope, AuthOrchestrationOperateScope]),
+        ),
+      );
+      assert.deepEqual(
+        yield* operator[WS_METHODS.linxSuitesWorkspaceCatalog]({
+          projectId,
+          sessionProtocol: 1,
+          scope: { kind: "project" },
+        }),
+        { enabled: false, suites: [], contexts: [] },
+      );
+      for (const result of [
+        yield* Effect.flip(
+          operator[WS_METHODS.linxSuitesOpenContext]({
+            suiteId: "unadmitted-team",
+            revision: 1,
+            projectId,
+            scope: { kind: "project" },
+            sessionProtocol: 1,
+            clientRequestId: "unadmitted-open",
+          }),
+        ),
+        yield* Effect.flip(
+          operator[WS_METHODS.linxSuitesOpenContext]({
+            suiteId: "unadmitted-team",
+            revision: 1,
+            projectId,
+            scope: { kind: "scratch" },
+            sessionProtocol: 1,
+            clientRequestId: "unadmitted-scratch-open",
+          }),
+        ),
+        yield* Effect.flip(
+          operator[WS_METHODS.linxSuitesOpenMember]({
+            suiteContextId: "unadmitted-context",
+            memberKey: "lead",
+            sessionProtocol: 1,
+            clientRequestId: "unadmitted-member",
+          }),
+        ),
+      ]) {
+        assert.propertyVal(result, "code", "unsupported");
+      }
+      assert.equal(catalogCalls, 1);
+      assert.equal(contextCalls, 0);
+      assert.equal(memberCalls, 0);
+    }).pipe(
+      Effect.provideService(LinxRpc.ExpertRpcActor, actor),
+      Effect.provide(
+        LinxRpc.layer.pipe(
+          Layer.provide(
+            Layer.merge(
+              services,
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { LINX_ENABLE_SUITE_EXECUTION: "false" } }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }),
 );
 
 it.effect.each([

@@ -8,7 +8,16 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
-import type { LinxFailure, LinxLaunchThreadInput } from "@t3tools/contracts";
+import {
+  type LinxFailure,
+  type LinxLaunchThreadInput,
+  type OrchestrationV2AppThread,
+  ThreadId,
+} from "@t3tools/contracts";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
+import { resolveStandaloneExpertPolicy } from "./StandaloneExpertPolicy.ts";
 
 import {
   ExpertDefinitionService,
@@ -429,7 +438,27 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
     const definitions = yield* ExpertDefinitionService;
     const launches = yield* LinxLaunchService;
     const sql = yield* LinxSqlClient;
-    const { assembly } = yield* definitions.previewSkills({ skillRoots: [] });
+    const source = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-script-"));
+    const skills = yield* SkillPackageService;
+    NodeFS.mkdirSync(NodePath.join(source, "scripts"));
+    NodeFS.writeFileSync(
+      NodePath.join(source, "linx-skill.json"),
+      JSON.stringify({
+        name: "scripted",
+        version: "1.0.0",
+        entry: "SKILL.md",
+      }),
+    );
+    NodeFS.writeFileSync(NodePath.join(source, "SKILL.md"), "Frozen instructions");
+    NodeFS.writeFileSync(NodePath.join(source, "scripts", "plan.py"), "print(42)");
+    const { importedRef } = yield* skills
+      .importDirectory(source)
+      .pipe(
+        Effect.ensuring(Effect.sync(() => NodeFS.rmSync(source, { recursive: true, force: true }))),
+      );
+    assert.isDefined(importedRef);
+    const skillRoots = [importedRef];
+    const { assembly } = yield* definitions.previewSkills({ skillRoots });
     const expert = yield* definitions.publishV2(
       {
         clientRequestId: "publish",
@@ -441,7 +470,7 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
           persona: "Coordinate.",
           instructions: "Outline first.",
           roleSource: null,
-          skillRoots: [],
+          skillRoots,
           references: [],
           nativeTools: [],
           mcpGrants: [],
@@ -462,6 +491,50 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
     );
     const first = yield* launches.launch(request, principal);
     const replay = yield* launches.launch(request, principal);
+    const thread = {
+      id: ThreadId.make(first.threadId),
+      projectId: request.projectId,
+      lineage: { relationshipToParent: null },
+    } as OrchestrationV2AppThread;
+    const provider = {
+      driverKind: "codex",
+      enabled: true,
+      managedExpertProfile: true,
+      snapshot: {
+        getSnapshot: Effect.succeed({
+          instanceId: explicit.instanceId,
+          driver: "codex",
+          version: "0.177.3",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          status: "ready",
+        }),
+      },
+    } as unknown as ProviderInstance;
+    const registry = yield* ProviderInstanceRegistry.pipe(
+      Effect.provide(
+        Layer.mock(ProviderInstanceRegistry)({ getInstance: () => Effect.succeed(provider) }),
+      ),
+    );
+    const resume = (current: OrchestrationV2AppThread) =>
+      resolveStandaloneExpertPolicy(registry, current, explicit, {
+        cwd: "/project",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Architecture, "arm64"),
+      );
+    const next = yield* resume(thread);
+    assert.include(next.standaloneExpertInstructions, "scripted");
+    assert.include(next.standaloneExpertInstructions, "full-access runtime policy");
+    assert.notInclude(next.standaloneExpertInstructions, "cannot execute");
+    assert.equal(
+      (yield* Effect.flip(resume({ ...thread, projectId: "elsewhere" as typeof thread.projectId })))
+        ._tag,
+      "StandaloneExpertRefused",
+    );
     assert.equal(replay.threadId, first.threadId);
     assert.isTrue(replay.resumed);
     assert.equal(calls, 1);

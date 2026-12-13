@@ -25,6 +25,7 @@ import {
   SuiteResourceRetention,
   layer as suiteResourceRetentionLayer,
 } from "./suite/SuiteResourceRetention.ts";
+import { layer as suiteScratchReservationsLayer } from "./suite/SuiteScratchReservations.ts";
 import { layer as auditLayer } from "./thread/LinxRunAuditService.ts";
 import { layer as launchLayer } from "./thread/LinxLaunchService.ts";
 
@@ -38,6 +39,9 @@ export const layer = Layer.mergeAll(definitions, launch, suiteLaunch).pipe(
 
 export const layerSuiteContext = suiteContextLayer.pipe(Layer.provide(storageLayer));
 export const layerSuiteGate = suiteGateLayer.pipe(Layer.provide(storageLayer));
+export const layerSuiteScratchReservations = suiteScratchReservationsLayer.pipe(
+  Layer.provide(storageLayer),
+);
 const suiteProjectIndexRefresh = Layer.effectDiscard(
   Effect.gen(function* () {
     const index = yield* SuiteProjectIndexRefresh;
@@ -118,6 +122,7 @@ const sweepSuiteResources = Layer.effectDiscard(
 
 export const layerProduction = Layer.mergeAll(
   layer,
+  layerSuiteScratchReservations,
   reconcileClosedContexts,
   sweepSuiteResources,
   suiteDelegation.pipe(

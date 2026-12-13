@@ -3,6 +3,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type {
   EnvironmentId,
+  LinxSuiteContextScope,
   LinxSuiteWorkspaceCatalog,
   ProjectId,
   ScopedThreadRef,
@@ -15,104 +16,24 @@ import {
   PlusIcon,
   UsersRoundIcon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useState } from "react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
-import { cn, randomUUID } from "../../lib/utils";
+import { cn } from "../../lib/utils";
 import {
   closeSuiteContext,
-  openSuiteContext,
   openSuiteMember,
   previewSuiteContextClose,
 } from "../../state/linxSuite";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
-import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 
 export interface SidebarSuiteWorkspace {
   readonly environmentId: EnvironmentId;
   readonly projectId: ProjectId;
+  readonly scope?: LinxSuiteContextScope;
   readonly context: LinxSuiteWorkspaceCatalog["contexts"][number];
-}
-
-export function SuiteWorkspaceCreateMenu({
-  environmentId,
-  projectId,
-  suites,
-  onNavigate,
-}: {
-  readonly environmentId: EnvironmentId;
-  readonly projectId: ProjectId;
-  readonly suites: LinxSuiteWorkspaceCatalog["suites"];
-  readonly onNavigate: (ref: ScopedThreadRef) => unknown;
-}) {
-  const gt = useGT();
-  const canOpenContext = useAtomValue(openSuiteContext.permissionAtom(environmentId));
-  const canOpenMember = useAtomValue(openSuiteMember.permissionAtom(environmentId));
-  const openContext = useAtomCommand(openSuiteContext);
-  const openMember = useAtomCommand(openSuiteMember);
-  const [busy, setBusy] = useState(false);
-  const pendingRequests = useRef(new Map<string, string>());
-  const create = async (suite: LinxSuiteWorkspaceCatalog["suites"][number], memberKey: string) => {
-    const key = JSON.stringify([suite.suiteId, suite.revision]);
-    const clientRequestId = pendingRequests.current.get(key) ?? randomUUID();
-    pendingRequests.current.set(key, clientRequestId);
-    setBusy(true);
-    const context = await openContext({
-      environmentId,
-      input: {
-        suiteId: suite.suiteId,
-        revision: suite.revision,
-        projectId,
-        scope: { kind: "project" },
-        clientRequestId,
-      },
-    });
-    if (context._tag === "Success") {
-      const member = await openMember({
-        environmentId,
-        input: {
-          suiteContextId: context.value.suiteContextId,
-          memberKey,
-        },
-      });
-      if (member._tag === "Success") {
-        pendingRequests.current.delete(key);
-        onNavigate(scopeThreadRef(environmentId, member.value.threadId));
-      }
-    }
-    setBusy(false);
-  };
-  if (suites.length === 0) return null;
-  return (
-    <Menu>
-      <MenuTrigger
-        render={
-          <Button variant="ghost" size="sm" disabled={busy || !canOpenContext || !canOpenMember} />
-        }
-      >
-        <UsersRoundIcon />
-        <T>New team workspace</T>
-      </MenuTrigger>
-      <MenuPopup align="start" aria-label={gt("Choose a team member")}>
-        {suites.map((suite) => (
-          <MenuGroup key={suite.suiteId}>
-            <MenuGroupLabel>{suite.name}</MenuGroupLabel>
-            {suite.seats.map((seat) => (
-              <MenuItem key={seat.memberKey} onClick={() => void create(suite, seat.memberKey)}>
-                <span className="min-w-0 flex-1 truncate">{seat.title}</span>
-                {seat.roleType === "coordinator" && (
-                  <span className="text-xs text-muted-foreground">
-                    <T>Coordinator</T>
-                  </span>
-                )}
-              </MenuItem>
-            ))}
-          </MenuGroup>
-        ))}
-      </MenuPopup>
-    </Menu>
-  );
 }
 
 export function SuiteWorkspaceSidebarGroup({
@@ -120,7 +41,9 @@ export function SuiteWorkspaceSidebarGroup({
   activeThreadKey,
   threadByKey,
   onNavigate,
+  onDraft,
 }: {
+  readonly onDraft?: (seat: LinxSuiteWorkspaceCatalog["contexts"][number]["seats"][number]) => void;
   readonly workspace: SidebarSuiteWorkspace;
   readonly activeThreadKey: string | null;
   readonly threadByKey: ReadonlyMap<string, EnvironmentThreadShell>;
@@ -132,21 +55,8 @@ export function SuiteWorkspaceSidebarGroup({
   const [busy, setBusy] = useState(false);
   const canOpen = useAtomValue(openSuiteMember.permissionAtom(environmentId));
   const canClose = useAtomValue(closeSuiteContext.permissionAtom(environmentId));
-  const openMember = useAtomCommand(openSuiteMember);
   const closeContext = useAtomCommand(closeSuiteContext);
   const previewClose = useAtomCommand(previewSuiteContextClose);
-  const open = async (memberKey: string) => {
-    setBusy(true);
-    const result = await openMember({
-      environmentId,
-      input: { suiteContextId: context.suiteContextId, memberKey },
-    });
-    if (result._tag === "Success") {
-      setCollapsed(false);
-      onNavigate(scopeThreadRef(environmentId, result.value.threadId));
-    }
-    setBusy(false);
-  };
   const close = async () => {
     setBusy(true);
     const target = { environmentId, input: { suiteContextId: context.suiteContextId } };
@@ -200,7 +110,7 @@ export function SuiteWorkspaceSidebarGroup({
                       <Button
                         size="icon-xs"
                         variant="ghost-muted"
-                        disabled={busy || !canOpen}
+                        disabled={busy || !canOpen || !onDraft}
                         aria-label={gt("Open team member")}
                       />
                     }
@@ -209,7 +119,7 @@ export function SuiteWorkspaceSidebarGroup({
                   </MenuTrigger>
                   <MenuPopup align="end">
                     {context.seats.map((seat) => (
-                      <MenuItem key={seat.memberKey} onClick={() => void open(seat.memberKey)}>
+                      <MenuItem key={seat.memberKey} onClick={() => onDraft?.(seat)}>
                         <span className="min-w-0 flex-1 truncate">{seat.title}</span>
                         {seat.roleType === "coordinator" && (
                           <span className="text-xs text-muted-foreground">

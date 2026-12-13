@@ -82,6 +82,7 @@ interface ExpertEditorForm {
   readonly roleType: LinxExpertConfiguration["roleType"];
   readonly preferredModel: LinxExpertConfiguration["preferredModel"];
   readonly skills: ReadonlyArray<SkillChoice>;
+  readonly nativeTools: LinxExpertConfiguration["nativeTools"];
   readonly grants: ReadonlyArray<GrantChoice>;
   readonly icon: LinxIdentityIcon | null;
 }
@@ -94,6 +95,7 @@ const EMPTY_FORM: ExpertEditorForm = {
   roleType: "specialist",
   preferredModel: null,
   skills: [],
+  nativeTools: [],
   grants: [],
   icon: null,
 };
@@ -220,6 +222,8 @@ export function StudioExpertsPage({
             skills:
               loadedV2?.configuration.skillRoots ??
               (v2Mode ? (loaded.skillRoots ?? loaded.skillSelection) : loaded.skillSelection),
+            nativeTools:
+              loadedV2?.configuration.nativeTools.filter((tool) => tool !== "skill-script") ?? [],
             grants: loadedV2?.configuration.mcpGrants ?? loaded.mcpGrants,
             icon: loadedV2?.icon ?? loaded.icon ?? null,
           };
@@ -295,8 +299,8 @@ export function StudioExpertsPage({
         ...(loadedV2?.configuration ?? {
           roleSource: null,
           references: [],
-          nativeTools: [],
         }),
+        nativeTools: form.nativeTools,
         title: form.title.trim(),
         persona: form.persona,
         description: form.description,

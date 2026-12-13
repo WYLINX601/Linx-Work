@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { prepareExpertCodex } from "./CodexExpertRuntime.ts";
 
+const localSettings = Schema.decodeSync(CodexSettings)({});
 const managedSettings = Schema.decodeSync(CodexSettings)({ setupMode: "managed" });
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -77,5 +78,42 @@ it.effect("rejects hooks and instruction overrides introduced between managed tu
       assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteExecutionRefused");
       assert.equal((yield* Effect.flip(prepare(name)))._tag, "SuiteExecutionRefused");
     }
+  }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
+it.effect("reuses CLI access only in memory, checks rotation, logout and account changes", () =>
+  Effect.gen(function* () {
+    const { fs, dir, digest } = yield* fixture;
+    const local = {
+      home: dir,
+      config: localSettings,
+      environment: { PATH: "/bin", OPENAI_BASE_URL: "foreign" },
+    };
+    const write = (id: string, token: string) =>
+      fs.writeFileString(
+        dir + "/auth.json",
+        '{"auth_mode":"chatgpt","tokens":{"access_token":"' +
+          token +
+          '","account_id":"' +
+          id +
+          '","refresh_token":"private"}}',
+        { mode: 0o600 },
+      );
+    yield* write("one", "first");
+    const profile = yield* prepareExpertCodex(undefined, dir, "thread", "codex", fs, digest, local);
+    assert.isDefined(profile.readLogin);
+    assert.deepEqual(yield* profile.readLogin!, {
+      type: "chatgptAuthTokens",
+      chatgptAccountId: "one",
+      accessToken: "first",
+    });
+    assert.deepEqual(yield* fs.readDirectory(profile.settings.homePath), []);
+    assert.equal(profile.settings.launchArgs, "");
+    yield* write("one", "second");
+    assert.equal((yield* profile.readLogin!).accessToken, "second");
+    yield* write("two", "third");
+    assert.isTrue(yield* Effect.isFailure(profile.readLogin!));
+    yield* fs.remove(dir + "/auth.json");
+    assert.isTrue(yield* Effect.isFailure(profile.readLogin!));
   }).pipe(Effect.scoped, Effect.provide(services)),
 );

@@ -208,6 +208,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
       <StudioExpertModel
         environmentId={environmentId}
         coordinatorSeat={seat.roleType === "coordinator"}
+        specialistSeat={seat.roleType === "specialist"}
         value={seat.modelSelection ?? null}
         onChange={(selection) => {
           const next: { -readonly [K in keyof T]: T[K] } = { ...seat };

@@ -12312,6 +12312,7 @@
   "032b77d816585f36": "Select imported skill packages to freeze into this expert's snapshot.",
   "422bb266c1c23c25": "Manage skills",
   "ca748b0b131329a1": "No skill packages imported yet.",
+  "a2bceee273629b99": "선택한 스킬은 현재 세션의 권한으로 명령을 실행할 수 있습니다.",
   "745600d05a494bc4": "MCP tools",
   "6b49c0056122f4aa": "Grant specific approved tools from configured MCP connections.",
   "057a6775cb53ee09": "Manage connections",
@@ -13218,5 +13219,8 @@
   "466034197567e7fc": "Starting replay…",
   "512a221ec761afb3": "Replay in a read-only thread",
   "5f4143bbd6a5ebb1": "Historical replay · Read-only",
-  "ee36320b75504d2b": "Source run"
+  "ee36320b75504d2b": "Source run",
+  "8ed3467007234bf1": "팀 작업 공간이 활성화된 프로젝트에서만 스위트를 사용할 수 있습니다.",
+  "44245624c92ece2b": "스위트 멤버와의 대화를 열 권한이 없습니다.",
+  "08b5fb87707409c4": "이 멤버와의 대화에 초안이 있습니다. 사이드바에서 대화를 여세요."
 }
