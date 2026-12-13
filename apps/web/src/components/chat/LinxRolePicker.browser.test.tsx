@@ -139,7 +139,7 @@ it("drills into Experts and Suites without exposing versions, ids, or hashes", a
     expect(document.body.textContent).not.toContain("suite-fixed");
     expect(document.body.textContent).not.toContain("v4");
     expect(document.body.textContent).not.toContain("New workspace");
-    expect(document.body.textContent).not.toContain("Existing research");
+    expect(document.body.textContent).toContain("Existing research");
     await screen.getByRole("button", { name: /Research team/ }).click();
     await screen.getByRole("button", { name: /Researcher/ }).click();
     await vi.waitFor(() => {
@@ -321,17 +321,7 @@ it.each(["new", "existing"] as const)(
     store.setPrompt(draftTarget, "Keep @notes /suite");
     store.setPrompt(memberRef, "Do not overwrite");
     const model = { instanceId: ProviderInstanceId.make("codex"), model: "review" };
-    store.setModelSelection(draftTarget, model, { replaceOptions: true });
-    if (kind === "existing")
-      store.setLinxSuiteLaunch(draftTarget, {
-        environmentId,
-        projectId,
-        suiteId: "v2-team",
-        name: "Existing research",
-        seat: roster[0],
-        target: { kind: "existing", suiteContextId: "existing-context" },
-        attempt: null,
-      });
+    store.setModelSelection(draftTarget, model, { replaceOptions: true, explicit: true });
     await using screen = await render(
       <LinxRolePicker
         environmentId={environmentId}
@@ -341,7 +331,9 @@ it.each(["new", "existing"] as const)(
     );
     await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
     await screen.getByRole("button", { name: "Suites" }).click();
-    await screen.getByRole("button", { name: /Research team/ }).click();
+    await screen
+      .getByRole("button", { name: kind === "new" ? /Research team/ : /Existing research/ })
+      .click();
     await screen.getByRole("button", { name: /Researcher/ }).click();
     const draft = store.getComposerDraft(draftTarget);
     expect(draft?.linxSuiteLaunch).toMatchObject({
@@ -381,4 +373,40 @@ it("disables Suites without a supported project", async () => {
   );
   await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
   await expect.element(screen.getByRole("button", { name: "Suites" })).toBeDisabled();
+});
+
+it("starts a Workflow on its coordinator and isolates subsequent member requests", async () => {
+  using _draft = setupSuiteSeats();
+  const store = useComposerDraftStore.getState();
+  await using screen = await render(
+    <LinxRolePicker
+      environmentId={environmentId}
+      draftTarget={draftTarget}
+      suiteScope={{ projectId, scope: { kind: "project" } }}
+      suiteNextSession
+    />,
+  );
+  const choose = async (name: RegExp) => {
+    await screen.getByRole("button", { name: /choose an Expert or Suite/i }).click();
+    await screen.getByRole("button", { name: "Suites" }).click();
+    await screen.getByRole("button", { name: /Research team.*members/ }).click();
+    await screen.getByRole("button", { name }).click();
+    return store.getComposerDraft(draftTarget)?.linxSuiteLaunch;
+  };
+  const workflow = await choose(/Review runbook/);
+  expect(workflow).toMatchObject({
+    seat: roster[0],
+    workflowId: "review",
+    target: { kind: "new" },
+  });
+  expect((await choose(/Review runbook.*Read-only runbook/))?.target).not.toEqual(workflow?.target);
+  const member = await choose(/Researcher/);
+  expect(member?.workflowId).toBeUndefined();
+  expect(member?.target).not.toEqual(workflow?.target);
+  expect(member?.seat).toEqual(roster[1]);
+  const lead = await choose(/Research lead/);
+  expect(lead?.workflowId).toBeUndefined();
+  expect(lead?.target).not.toEqual(member?.target);
+  expect(fixture.openContext).not.toHaveBeenCalled();
+  expect(fixture.openMember).not.toHaveBeenCalled();
 });

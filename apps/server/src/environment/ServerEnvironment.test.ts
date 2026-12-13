@@ -327,6 +327,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         projectLaunch: true,
         scratchLaunch: true,
         history: true,
+        delegations: true,
         replay: false,
       });
       expect(second.capabilities.attachmentUploads).toBe(true);
@@ -368,12 +369,13 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         projectLaunch: false,
         scratchLaunch: false,
         history: true,
+        delegations: true,
         replay: false,
       });
     }),
   );
 
-  it.effect("derives development Suite admission from the dev server URL", () =>
+  it.effect("keeps unmeasured Suite combinations closed even with a dev URL", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const baseDir = yield* fileSystem.makeTempDirectoryScoped({
@@ -393,10 +395,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
         );
 
       expect(yield* read(new URL("http://localhost:7438"))).toEqual({
-        projectLaunch: true,
+        projectLaunch: false,
         scratchLaunch: false,
         replay: false,
-        source: "development",
+        source: "none",
       });
       expect(yield* read(undefined)).toEqual({
         projectLaunch: false,

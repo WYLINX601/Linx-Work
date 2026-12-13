@@ -12,6 +12,7 @@ import { useLocation, useRouter, type AnyRouter } from "@tanstack/react-router";
 
 import { moveWorkspaceFocus, workspaceAreaProps } from "../lib/workspaceFocus";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
+import { StudioWorkspace } from "./studio/StudioWorkspace";
 import { isElectron } from "../env";
 import {
   releaseThreadUndoShortcut,
@@ -446,40 +447,42 @@ function ShellBody({
           sidebarUnavailable={hideSidebar}
         />
       )}
-      <div className="relative flex min-h-0 w-full flex-1">
-        {isMobile ? null : <GlobalNavigationRail />}
-        <Sidebar
-          side="left"
-          collapsible="offcanvas"
-          transientlyHidden={hideSidebar}
-          desktopRail={<SidebarRail onDoubleClick={resetSidebarWidth} />}
-          data-app-sidebar=""
-          {...workspaceAreaProps("sidebar", 0)}
-          role="navigation"
-          aria-label={sidebarLabel}
-          resizable={{
-            maxWidth: sidebarMaximumWidth,
-            minWidth: THREAD_SIDEBAR_MIN_WIDTH,
-            shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
-              nextWidth <= currentWidth ||
-              wrapper.clientWidth - 48 - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-            storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-            onResize: setSidebarWidth,
-          }}
-          style={windowControlsInsetStyle}
-        >
-          <ContextSidebarHost mode={mode} isMobile={isMobile} />
-        </Sidebar>
-        <div
-          data-slot="main-stage"
-          className={cn(
-            "relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background md:border-t md:border-sidebar-border/80",
-            (!open || hideSidebar) && "md:rounded-tl-xl md:border-l",
-          )}
-        >
-          {children}
+      <StudioWorkspace active={mode.kind === "studio"}>
+        <div className="relative flex min-h-0 w-full flex-1">
+          {isMobile ? null : <GlobalNavigationRail />}
+          <Sidebar
+            side="left"
+            collapsible="offcanvas"
+            transientlyHidden={hideSidebar}
+            desktopRail={<SidebarRail onDoubleClick={resetSidebarWidth} />}
+            data-app-sidebar=""
+            {...workspaceAreaProps("sidebar", 0)}
+            role="navigation"
+            aria-label={sidebarLabel}
+            resizable={{
+              maxWidth: sidebarMaximumWidth,
+              minWidth: THREAD_SIDEBAR_MIN_WIDTH,
+              shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
+                nextWidth <= currentWidth ||
+                wrapper.clientWidth - 48 - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
+              storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
+              onResize: setSidebarWidth,
+            }}
+            style={windowControlsInsetStyle}
+          >
+            <ContextSidebarHost mode={mode} isMobile={isMobile} />
+          </Sidebar>
+          <div
+            data-slot="main-stage"
+            className={cn(
+              "relative flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background md:border-t md:border-sidebar-border/80",
+              (!open || hideSidebar) && "md:rounded-tl-xl md:border-l",
+            )}
+          >
+            {children}
+          </div>
         </div>
-      </div>
+      </StudioWorkspace>
     </TitlebarSlotProvider>
   );
 }

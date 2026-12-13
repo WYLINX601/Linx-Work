@@ -10,61 +10,62 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { StudioSuiteV2Editor } from "./StudioSuiteV2Editor";
+import { DirectoryRow, SuiteArchiveTime } from "./StudioDirectory";
+import { useStudioSelection } from "./StudioWorkspace";
 import { StudioIndexItem, StudioMasterDetailLayout, StudioViewHeader } from "./StudioShellChrome";
 
 export function StudioSuiteV2Page({
   canWrite,
+  summaryOnly = false,
   environmentId,
 }: {
   readonly canWrite: boolean;
+  readonly summaryOnly?: boolean;
   readonly environmentId: EnvironmentId;
 }) {
   const gt = useGT();
-  const suites = useEnvironmentQuery(studioSuitesV2({ environmentId, input: {} }));
+  const suites = useEnvironmentQuery(
+    studioSuitesV2({ environmentId, input: summaryOnly ? { summaryOnly } : {} }),
+  );
   const experts = useEnvironmentQuery(linxExpertDefinitions({ environmentId, input: {} }));
   const skills = useEnvironmentQuery(linxSkillCatalog({ environmentId, input: {} }));
   const [search, setSearch] = useState("");
-  const [editingNew, setEditingNew] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selection = useStudioSelection(environmentId, "suite");
+  const editingNew = selection.draftId !== null;
 
   const rows = suites.data ?? [];
   const searchText = search.trim().toLocaleLowerCase();
   const visibleRows = rows.filter(({ name }) => name.toLocaleLowerCase().includes(searchText));
-  const selected = rows.find(({ suiteId }) => suiteId === (selectedId ?? visibleRows[0]?.suiteId));
+  const selected = selection.id
+    ? rows.find(({ suiteId }) => suiteId === selection.id)
+    : rows.find((item) => !item.archived);
   const detail = useEnvironmentQuery(
     selected && !editingNew
       ? studioSuiteRevisionV2({
           environmentId,
-          input: { suiteId: selected.suiteId, revision: selected.currentRevision },
+          input: {
+            suiteId: selected.suiteId,
+            revision: selected.currentRevision,
+            ...(summaryOnly ? { summaryOnly } : {}),
+          },
         })
       : null,
   );
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <StudioViewHeader
-        title={gt("Team suites")}
-        description={gt("Choose Expert revisions, reference requirements, and Skill Workflows.")}
-        actions={
-          canWrite ? (
-            <Button size="sm" onClick={() => setEditingNew(true)}>
-              <PlusIcon className="size-3.5" /> {gt("New suite")}
-            </Button>
-          ) : null
-        }
-      />
+      <StudioViewHeader title={gt("Team suites")} titlebarOnly />
       {canWrite ? null : (
         <p role="status" className="border-b border-border bg-muted/40 px-5 py-2 text-sm">
-          {gt(
-            "Suite v2 execution is disabled on this environment. Published configurations are read-only.",
-          )}
+          {gt("Published configurations are read-only.")}
         </p>
       )}
       <StudioMasterDetailLayout
+        unified
         index={
           <>
-            <div className="border-b border-border/60 p-3">
-              <label className="flex h-8 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
+            <div className="flex items-center gap-2 border-b border-border/60 p-2">
+              <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
                 <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <input
                   aria-label={gt("Search suites")}
@@ -74,6 +75,16 @@ export function StudioSuiteV2Page({
                   className="min-w-0 flex-1 bg-transparent text-xs outline-none"
                 />
               </label>
+              {canWrite ? (
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={gt("New suite")}
+                  onClick={selection.create}
+                >
+                  <PlusIcon />
+                </Button>
+              ) : null}
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-2">
               {suites.isPending ? (
@@ -87,23 +98,25 @@ export function StudioSuiteV2Page({
                 </p>
               ) : null}
               <ul className="space-y-1">
-                {editingNew ? (
-                  <li>
-                    <StudioIndexItem selected draft onClick={() => setEditingNew(true)}>
-                      <span>{gt("New suite")}</span>
-                      <Badge size="sm" variant="secondary">
-                        {gt("Draft")}
-                      </Badge>
-                    </StudioIndexItem>
+                {selection.drafts.map((draftId) => (
+                  <li key={draftId}>
+                    <DirectoryRow
+                      environmentId={environmentId}
+                      draftId={draftId}
+                      target={{ kind: "suite", id: draftId, name: gt("New suite"), revision: 0 }}
+                      selected={selection.draftId === draftId}
+                      open={() => selection.resume(draftId)}
+                      onChanged={() => {}}
+                      canManage={canWrite}
+                    />
                   </li>
-                ) : null}
+                ))}
                 {visibleRows.map((suite) => (
                   <li key={suite.suiteId}>
                     <StudioIndexItem
                       selected={!editingNew && suite.suiteId === selected?.suiteId}
                       onClick={() => {
-                        setEditingNew(false);
-                        setSelectedId(suite.suiteId);
+                        selection.select(suite.suiteId);
                       }}
                     >
                       <span className="min-w-0 flex-1">
@@ -131,26 +144,36 @@ export function StudioSuiteV2Page({
         }
         editor={
           editingNew || (selected && detail.data) ? (
-            <StudioSuiteV2Editor
-              key={
-                editingNew
-                  ? "new"
-                  : `${selected?.suiteId}:${selected?.currentRevision}:${selected?.archived}`
-              }
-              environmentId={environmentId}
-              canWrite={canWrite && (editingNew || selected?.archived !== true)}
-              initial={editingNew ? null : detail.data}
-              experts={experts.data ?? []}
-              expertsError={experts.error}
-              skills={skills.data ?? []}
-              skillsError={skills.error}
-              onCancel={editingNew ? () => setEditingNew(false) : undefined}
-              onChanged={(suiteId) => {
-                setEditingNew(false);
-                setSelectedId(suiteId);
-                suites.refresh();
-              }}
-            />
+            <SuiteArchiveTime.Provider value={editingNew ? undefined : selected?.archivedAt}>
+              <StudioSuiteV2Editor
+                key={editingNew ? selection.draftId : selected?.suiteId}
+                environmentId={environmentId}
+                canWrite={canWrite && (editingNew || selected?.archived !== true)}
+                summaryOnly={summaryOnly}
+                archived={!editingNew && selected?.archived === true}
+                initial={
+                  editingNew || !detail.data
+                    ? null
+                    : { ...detail.data, icon: selected?.icon ?? null }
+                }
+                experts={experts.data ?? []}
+                expertsError={experts.error}
+                skills={skills.data ?? []}
+                skillsError={skills.error}
+                draftId={selection.draftId}
+                focusName={selection.focus}
+                onCreate={selection.create}
+                onCancel={editingNew ? selection.discard : undefined}
+                onLifecycle={() => {
+                  selection.select(null);
+                  suites.refresh();
+                }}
+                onChanged={(suiteId) => {
+                  selection.finish(suiteId);
+                  suites.refresh();
+                }}
+              />
+            </SuiteArchiveTime.Provider>
           ) : selected ? (
             detail.isPending ? (
               <div className="flex flex-1 items-center justify-center">
@@ -161,7 +184,12 @@ export function StudioSuiteV2Page({
                 {detail.error ?? gt("This Suite revision is unavailable.")}
               </p>
             )
-          ) : null
+          ) : (
+            <div className="m-auto space-y-3 text-center">
+              <p>{suites.error ?? gt("No suites yet.")}</p>
+              {canWrite ? <Button onClick={selection.create}>{gt("New suite")}</Button> : null}
+            </div>
+          )
         }
       />
     </div>

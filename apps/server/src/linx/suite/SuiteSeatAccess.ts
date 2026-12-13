@@ -1,0 +1,23 @@
+import type { LinxSuiteV2Configuration, LinxSuiteContextScope } from "@t3tools/contracts";
+
+type Policy = Pick<LinxSuiteV2Configuration["policy"], "sandbox" | "workspaceIsolation">;
+
+export const seatAccess = (
+  policy: Policy,
+  seat: { readonly sandbox?: Policy["sandbox"]; readonly runtimeMode?: string },
+  scope: LinxSuiteContextScope["kind"],
+  canWrite: boolean | undefined,
+) => {
+  const writable = policy.sandbox === "workspace-write";
+  if (
+    policy.workspaceIsolation !== (writable ? "worktree" : "shared") ||
+    (scope === "scratch" && writable) ||
+    (!writable && seat.sandbox === "workspace-write") ||
+    seat.runtimeMode === "auto" ||
+    seat.runtimeMode === "full-access"
+  )
+    return null;
+  if ((seat.sandbox ?? policy.sandbox) === "workspace-write") return canWrite ? "worktree" : null;
+  if (seat.runtimeMode === "auto-accept-edits") return null;
+  return scope === "scratch" ? "managed-scratch" : "root";
+};

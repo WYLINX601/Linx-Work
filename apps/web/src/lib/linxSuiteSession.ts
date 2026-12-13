@@ -69,3 +69,17 @@ export function resolveSuiteSessionCapabilities(
     legacy: true,
   };
 }
+
+import type { LinxSuiteDraftLaunch } from "../composerDraftStore";
+
+/** A context receipt advances a start intent without turning it into a user-selected resume. */
+export function suiteLaunchIntent(launch: LinxSuiteDraftLaunch) {
+  if (launch.workflowId !== undefined) {
+    if (!launch.workflowId.trim() || launch.seat.roleType !== "coordinator") return null;
+    if (launch.target.kind === "existing" && !launch.contextRequestId) return null;
+    return "startWorkflow";
+  }
+  return launch.target.kind === "existing" && !launch.contextRequestId
+    ? "resumeMember"
+    : "startMember";
+}

@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
-  ProviderInstanceId,
   type EnvironmentId,
   type LinxExpertSummary,
   type LinxSuiteContextScope,
@@ -78,10 +77,6 @@ export function LinxRolePicker({
   const [view, setView] = useState<RoleView>("root");
   const [query, setQuery] = useState("");
   const [workspaceChoice, setWorkspaceChoice] = useState<SuiteWorkspaceChoice | null>(null);
-  const [workflowChoice, setWorkflowChoice] = useState<{
-    readonly workflowId: string;
-    readonly title: string;
-  } | null>(null);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOpenContext = useAtomValue(openSuiteContext.permissionAtom(environmentId));
   const canOpenMember = useAtomValue(openSuiteMember.permissionAtom(environmentId));
@@ -119,7 +114,13 @@ export function LinxRolePicker({
       ? null
       : (readIdentityTitle(selectedExpert.title, selectedExpert.expertId) ??
         gt("Untitled Expert"))) ??
-    (selectedSuite ? selectedSuite.name + " · " + selectedSuite.seat.title : null);
+    (selectedSuite
+      ? [
+          selectedSuite.name,
+          selectedSuite.workflowTitle ?? selectedSuite.seat.title,
+          selectedSuite.target.kind === "existing" ? gt("Resume conversation") : gt("New Context"),
+        ].join(" · ")
+      : null);
   const selectedIcon = selectedExpert?.icon ?? null;
 
   const close = () => {
@@ -127,7 +128,6 @@ export function LinxRolePicker({
     setView("root");
     setQuery("");
     setWorkspaceChoice(null);
-    setWorkflowChoice(null);
   };
 
   const selectExpert = (expert: LinxExpertSummary) => {
@@ -140,48 +140,46 @@ export function LinxRolePicker({
     }
     const { personaPreview: _preview, ...stored } = expert;
     const store = useComposerDraftStore.getState();
-    if (expert.preferredModel && !store.getComposerDraft(draftTarget)?.modelSelectionExplicit) {
-      store.setModelSelection(
-        draftTarget,
-        {
-          instanceId: ProviderInstanceId.make(expert.preferredModel.instanceId),
-          model: expert.preferredModel.model,
-        },
-        { replaceOptions: true },
-      );
-    }
     store.setLinxLaunch(draftTarget, { environmentId, expert: stored, attempt: null });
     store.setLinxSuiteLaunch(draftTarget, null);
     close();
     onSelected?.();
   };
 
-  const selectSeat = (seat: LinxSuiteWorkspaceSeat) => {
+  const selectSeat = (seat: LinxSuiteWorkspaceSeat, workflowId?: string) => {
     if (!workspaceChoice || !suiteScope) return;
     const { workspace } = workspaceChoice;
     const store = useComposerDraftStore.getState();
-    const prior = selectedSuite?.suiteId === workspace.suiteId ? selectedSuite : null;
+    // Reselecting the same member retries the draft. Starting a Workflow is always a new intent.
+    if (
+      workflowId === undefined &&
+      selectedSuite &&
+      selectedSuite.workflowId === undefined &&
+      selectedSuite.environmentId === environmentId &&
+      selectedSuite.projectId === suiteScope.projectId &&
+      (selectedSuite.scope?.kind ?? "project") === suiteScope.scope.kind &&
+      (selectedSuite.sessionProtocol === 1) === suiteNextSession &&
+      selectedSuite.suiteId === workspace.suiteId &&
+      selectedSuite.seat.memberKey === seat.memberKey &&
+      (workspaceChoice.kind === "new"
+        ? selectedSuite.target.kind === "new" &&
+          selectedSuite.target.revision === workspaceChoice.workspace.revision
+        : selectedSuite.target.kind === "existing" &&
+          !selectedSuite.contextRequestId &&
+          selectedSuite.target.suiteContextId === workspaceChoice.workspace.suiteContextId)
+    ) {
+      close();
+      onSelected?.();
+      return;
+    }
     const target =
       workspaceChoice.kind === "existing"
         ? { kind: "existing" as const, suiteContextId: workspaceChoice.workspace.suiteContextId }
-        : prior?.target.kind === "new" &&
-            prior.target.revision === workspaceChoice.workspace.revision
-          ? prior.target
-          : {
-              kind: "new" as const,
-              revision: workspaceChoice.workspace.revision,
-              requestId: randomUUID(),
-            };
-    const sameSelection =
-      prior?.seat.memberKey === seat.memberKey &&
-      (prior.target === target ||
-        (prior.target.kind === "existing" &&
-          target.kind === "existing" &&
-          prior.target.suiteContextId === target.suiteContextId) ||
-        (prior.target.kind === "new" &&
-          target.kind === "new" &&
-          prior.target.revision === target.revision &&
-          prior.target.requestId === target.requestId));
+        : {
+            kind: "new" as const,
+            revision: workspaceChoice.workspace.revision,
+            requestId: randomUUID(),
+          };
     store.setLinxLaunch(draftTarget, null);
     store.setLinxSuiteLaunch(draftTarget, {
       environmentId,
@@ -191,17 +189,16 @@ export function LinxRolePicker({
       suiteId: workspace.suiteId,
       name: workspace.name,
       seat,
-      ...(workflowChoice === null ? {} : { workflowId: workflowChoice.workflowId }),
+      ...(workflowId === undefined || workspaceChoice.kind !== "new"
+        ? {}
+        : {
+            workflowId,
+            workflowTitle:
+              workspaceChoice.workspace.workflows.find((w) => w.workflowId === workflowId)?.title ??
+              seat.title,
+          }),
       target,
-      attempt: sameSelection && prior !== null ? prior.attempt : null,
-      ...(sameSelection && prior !== null
-        ? {
-            memberRequestId: prior.memberRequestId,
-            memberThreadId: prior.memberThreadId,
-            memberGeneration: prior.memberGeneration,
-            stage: prior.stage,
-          }
-        : {}),
+      attempt: null,
     });
     close();
     onSelected?.();
@@ -216,7 +213,6 @@ export function LinxRolePicker({
   const chooseWorkspace = (choice: SuiteWorkspaceChoice) => {
     setQuery("");
     setWorkspaceChoice(choice);
-    setWorkflowChoice(null);
     setView("seats");
   };
 
@@ -224,7 +220,6 @@ export function LinxRolePicker({
     setQuery("");
     if (view === "seats") {
       setWorkspaceChoice(null);
-      setWorkflowChoice(null);
       setView("suites");
     } else {
       setView("root");
@@ -237,27 +232,15 @@ export function LinxRolePicker({
   const expertOptions = (experts.data ?? []).filter(
     (expert) => !normalizedQuery || expert.title.toLocaleLowerCase().includes(normalizedQuery),
   );
-  const inherited =
-    selectedSuite?.target.kind === "existing" ? selectedSuite.target.suiteContextId : null;
-  const workspaces: SuiteWorkspaceChoice[] = inherited
-    ? (workspaceCatalog.data?.contexts ?? [])
-        .filter(
-          (c) =>
-            c.suiteContextId === inherited &&
-            c.status === "open" &&
-            c.suiteId === selectedSuite?.suiteId,
-        )
-        .map((workspace) => ({
-          kind: "existing",
-          workspace: {
-            ...workspace,
-            name:
-              workspaceCatalog.data?.suites.find((s) => s.suiteId === workspace.suiteId)?.name ??
-              selectedSuite?.name ??
-              workspace.name,
-          },
-        }))
-    : (workspaceCatalog.data?.suites ?? []).map((workspace) => ({ kind: "new", workspace }));
+  const workspaces: SuiteWorkspaceChoice[] = [
+    ...(workspaceCatalog.data?.suites ?? []).map((workspace) => ({
+      kind: "new" as const,
+      workspace,
+    })),
+    ...(workspaceCatalog.data?.contexts ?? [])
+      .filter((c) => c.status === "open")
+      .map((workspace) => ({ kind: "existing" as const, workspace })),
+  ];
   const workspaceOptions = workspaces.filter(
     ({ workspace }) =>
       !normalizedQuery || workspace.name.toLocaleLowerCase().includes(normalizedQuery),
@@ -480,10 +463,6 @@ export function LinxRolePicker({
                 <SuiteSeatChoices
                   workspace={workspaceChoice?.workspace ?? null}
                   selectedSuite={selectedSuite}
-                  workflowChoice={workflowChoice}
-                  onWorkflow={(workflowId, title) =>
-                    setWorkflowChoice(workflowId === null ? null : { workflowId, title })
-                  }
                   onSeat={selectSeat}
                 />
               ) : workspaceCatalog.error ? (
@@ -491,9 +470,7 @@ export function LinxRolePicker({
               ) : workspaceCatalog.isPending ? (
                 <RoleHint>{gt("Loading Suites…")}</RoleHint>
               ) : workspaceOptions.length === 0 ? (
-                inherited ? (
-                  <RoleHint>{gt("Could not open this Suite seat.")}</RoleHint>
-                ) : normalizedQuery ? (
+                normalizedQuery ? (
                   <RoleHint>{gt("No matching suites.")}</RoleHint>
                 ) : (
                   <RoleEmpty
@@ -511,17 +488,29 @@ export function LinxRolePicker({
               ) : (
                 workspaceOptions.map((choice) => (
                   <RoleRow
-                    key={choice.workspace.suiteId}
-                    selected={choice.workspace.suiteId === selectedSuite?.suiteId}
+                    key={
+                      choice.kind === "new"
+                        ? "new:" + choice.workspace.suiteId
+                        : "existing:" + choice.workspace.suiteContextId
+                    }
+                    selected={
+                      choice.kind === "new"
+                        ? selectedSuite?.target.kind === "new" &&
+                          choice.workspace.suiteId === selectedSuite.suiteId
+                        : selectedSuite?.target.kind === "existing" &&
+                          selectedSuite.target.suiteContextId === choice.workspace.suiteContextId
+                    }
                     avatar={<UsersRoundIcon className="size-4 shrink-0" strokeWidth={1.75} />}
                     label={choice.workspace.name}
                     detail={
-                      "workflows" in choice.workspace && choice.workspace.workflows.length > 0
-                        ? gt("{count} members · {workflows} Workflows", {
-                            count: choice.workspace.seats.length,
-                            workflows: choice.workspace.workflows.length,
-                          })
-                        : gt("{count} members", { count: choice.workspace.seats.length })
+                      choice.kind === "existing"
+                        ? gt("Resume conversation")
+                        : "workflows" in choice.workspace && choice.workspace.workflows.length > 0
+                          ? gt("{count} members · {workflows} Workflows", {
+                              count: choice.workspace.seats.length,
+                              workflows: choice.workspace.workflows.length,
+                            })
+                          : gt("{count} members", { count: choice.workspace.seats.length })
                     }
                     onClick={() => chooseWorkspace(choice)}
                   />
@@ -609,8 +598,6 @@ function RoleHint({ children }: { readonly children: ReactNode }) {
 function SuiteSeatChoices({
   workspace,
   selectedSuite,
-  workflowChoice,
-  onWorkflow,
   onSeat,
 }: {
   readonly workspace:
@@ -618,30 +605,21 @@ function SuiteSeatChoices({
     | LinxSuiteWorkspaceCatalog["contexts"][number]
     | null;
   readonly selectedSuite: LinxSuiteDraftLaunch | null;
-  readonly workflowChoice: { readonly workflowId: string; readonly title: string } | null;
-  readonly onWorkflow: (workflowId: string | null, title: string) => void;
-  readonly onSeat: (seat: LinxSuiteWorkspaceSeat) => void;
+  readonly onSeat: (seat: LinxSuiteWorkspaceSeat, workflowId?: string) => void;
 }) {
   const gt = useGT();
   if (workspace === null) return null;
-  const coordinator = workspace.seats.find(({ roleType }) => roleType === "coordinator");
+  const coordinators = workspace.seats.filter(({ roleType }) => roleType === "coordinator");
+  const coordinator = coordinators.length === 1 ? coordinators[0] : undefined;
   const specialists = workspace.seats.filter(({ roleType }) => roleType === "specialist");
   // The catalog only carries Workflows for Suite definitions, not existing Contexts.
   const workflows = "workflows" in workspace ? workspace.workflows : [];
-  const selectedWorkflowId = selectedSuite?.workflowId ?? workflowChoice?.workflowId ?? null;
+  const selectedWorkflowId = selectedSuite?.workflowId ?? null;
   return (
     <>
       {workflows.length > 0 ? (
         <div className="pb-1">
           <RoleSectionLabel>{gt("Start Workflow")}</RoleSectionLabel>
-          <RoleRow
-            selected={selectedWorkflowId !== null}
-            avatar={<WorkflowIcon className="size-4 shrink-0" strokeWidth={1.75} />}
-            label={gt("Start Workflow")}
-            detail={gt("New Context")}
-            disabled={coordinator === undefined}
-            onClick={() => onWorkflow(workflows[0]!.workflowId, workflows[0]!.title)}
-          />
           {workflows.map((workflow) => (
             <RoleRow
               key={workflow.workflowId}
@@ -649,7 +627,8 @@ function SuiteSeatChoices({
               avatar={<WorkflowIcon className="size-4 shrink-0" strokeWidth={1.75} />}
               label={workflow.title}
               detail={gt("Read-only runbook")}
-              onClick={() => onWorkflow(workflow.workflowId, workflow.title)}
+              disabled={!coordinator}
+              onClick={() => coordinator && onSeat(coordinator, workflow.workflowId)}
             />
           ))}
         </div>
@@ -662,7 +641,7 @@ function SuiteSeatChoices({
           }
           avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
           label={coordinator.title}
-          detail={gt("Coordinator · Specialist")}
+          detail={gt("Coordinator")}
           onClick={() => onSeat(coordinator)}
         />
       ) : null}

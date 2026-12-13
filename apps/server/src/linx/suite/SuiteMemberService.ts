@@ -1,3 +1,5 @@
+import { hasWorkflowConflict } from "./SuiteCoordinatorSelection.ts";
+import { seatAccess } from "./SuiteSeatAccess.ts";
 // @effect-diagnostics nodeBuiltinImport:off - deterministic Suite entry command and thread IDs.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -236,8 +238,14 @@ export const layer = Layer.effect(
           )
             return yield* Effect.fail(identityLost);
 
-          const dedicatedWorktree =
-            context.snapshot.configuration.policy.sandbox === "workspace-write";
+          const access = seatAccess(
+            context.snapshot.configuration.policy,
+            seat,
+            context.scope.kind,
+            actor.canWriteProjectFiles,
+          );
+          if (canSubmit && access === null) return yield* Effect.fail(identityLost);
+          const dedicatedWorktree = access === "worktree";
           let launchReceipt = yield* readReceipt(commandId);
           let native = yield* readShell(threadId);
           if (
@@ -473,9 +481,7 @@ export const layer = Layer.effect(
               slot.context_closed_at === null &&
               slot.released_at === null &&
               slot.closing_command_id === null &&
-              slot.restoring_command_id === null &&
-              (context.snapshot.configuration.policy.sandbox !== "workspace-write" ||
-                actor.canWriteProjectFiles);
+              slot.restoring_command_id === null;
             const { coordinator, specialists } = context.snapshot.configuration;
             const seat = [coordinator, ...specialists].find(
               ({ enabled, memberKey }) => enabled && memberKey === slot.member_key,
@@ -616,23 +622,22 @@ export const layer = Layer.effect(
             failure("dependency_missing", "The Suite or this Expert is unavailable."),
           ),
         );
-      const dedicatedWorktree =
-        config.policy.sandbox === "workspace-write" &&
-        config.policy.workspaceIsolation === "worktree";
-      if (
-        !dedicatedWorktree &&
-        (config.policy.sandbox !== "read-only" || config.policy.workspaceIsolation !== "shared")
-      ) {
+      const access = seatAccess(
+        config.policy,
+        seat,
+        context.scope.kind,
+        actor.canWriteProjectFiles,
+      );
+      if (access === null) {
+        if (
+          (seat.sandbox ?? config.policy.sandbox) === "workspace-write" &&
+          !actor.canWriteProjectFiles
+        )
+          return yield* Effect.fail(
+            failure("forbidden", "Opening a writable Suite seat requires project write access."),
+          );
         return yield* Effect.fail(
-          failure(
-            "incompatible",
-            "The Suite workspace isolation does not match its sandbox policy.",
-          ),
-        );
-      }
-      if (dedicatedWorktree && actor.canWriteProjectFiles !== true) {
-        return yield* Effect.fail(
-          failure("forbidden", "Opening a writable Suite seat requires project write access."),
+          failure("incompatible", "The Suite seat cannot use this workspace."),
         );
       }
 
@@ -745,6 +750,22 @@ export const layer = Layer.effect(
             const liveContext = yield* contexts.authorizeOpenMember(context.suiteContextId, actor);
             if (liveContext.suiteSnapshotId !== context.suiteSnapshotId)
               return yield* Effect.fail(missing);
+            if (
+              seat.roleType === "coordinator" &&
+              (yield* hasWorkflowConflict(
+                sql,
+                context.suiteContextId,
+                seat.memberKey,
+                input.workflowId ?? null,
+              ))
+            ) {
+              return yield* Effect.fail(
+                failure(
+                  "revision_conflict",
+                  "The Coordinator Workflow cannot change within this Suite Context.",
+                ),
+              );
+            }
             const prior = (yield* select)[0];
             if (prior?.closing_command_id != null || prior?.restoring_command_id != null) {
               return yield* Effect.fail(unavailableSlot);

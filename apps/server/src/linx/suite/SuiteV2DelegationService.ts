@@ -1,3 +1,4 @@
+import { seatAccess } from "./SuiteSeatAccess.ts";
 // @effect-diagnostics nodeBuiltinImport:off - persisted native reservation IDs are deterministic.
 import * as NodeCrypto from "node:crypto";
 import {
@@ -59,7 +60,7 @@ const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ 
 const missing = failure("not_found", "The Suite delegation is unavailable.");
 const storage = failure("launch_failed", "The Suite delegation could not be saved or verified.");
 const blocked = failure("dependency_missing", "A required Suite dependency is unavailable.");
-const terminal = new Set(["completed", "failed", "cancelled", "interrupted"]);
+
 const decodeFrozenModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const unverifiable = failure(
   "launch_failed",
@@ -238,6 +239,7 @@ export const layer = Layer.effect(
             LEFT JOIN suite_frontstage_slots s ON s.suite_context_id = c.suite_context_id
               AND s.environment_id = c.environment_id AND s.actor = ${row.actor}
               AND s.thread_id = ${parentId} AND s.released_at IS NULL
+              AND s.closing_command_id IS NULL AND s.restoring_command_id IS NULL
             WHERE c.suite_context_id = ${row.suite_context_id}
               AND c.environment_id = ${row.environment_id}
           `.pipe(Effect.mapError(() => storage));
@@ -290,8 +292,7 @@ export const layer = Layer.effect(
         return;
       }
       const cancelled = task.status === "cancelled" || task.status === "interrupted";
-      const released =
-        terminal.has(task.status) && (!cancelled || task.completionDelivery?.state === "disposed");
+      let released = task.status === "completed";
       let childRunId = binding.runId;
       if (child === null) {
         if (!released || childRunId === null) {
@@ -331,6 +332,14 @@ export const layer = Layer.effect(
         ) {
           yield* markDiagnostic(row, "native_identity_conflict");
           return;
+        }
+        if (cancelled || task.status === "failed") {
+          const delivery = task.completionDelivery?.state;
+          released = cancelled
+            ? delivery === "disposed" &&
+              (initial.status === "interrupted" || initial.status === "cancelled")
+            : initial.status === "failed" &&
+              (delivery === "disposed" || delivery === "delivered" || delivery === "acknowledged");
         }
         childRunId = initial.id;
       }
@@ -420,19 +429,6 @@ export const layer = Layer.effect(
       const generation = caller.frontstageGeneration;
       const { context, actor } = caller;
       const { configuration } = context.snapshot;
-      const dedicatedWorktree =
-        configuration.policy.sandbox === "workspace-write" &&
-        configuration.policy.workspaceIsolation === "worktree";
-      if (
-        dedicatedWorktree
-          ? caller.verifiedWorktree === undefined
-          : configuration.policy.sandbox !== "read-only" ||
-            configuration.policy.workspaceIsolation !== "shared"
-      ) {
-        return yield* Effect.fail(
-          failure("incompatible", "The Suite workspace cannot delegate safely."),
-        );
-      }
       const seat = configuration.specialists.find(
         (member) => member.memberKey === input.memberKey && member.enabled,
       );
@@ -440,6 +436,27 @@ export const layer = Layer.effect(
         (member) => member.memberKey === input.memberKey,
       );
       if (seat === undefined || frozen === undefined) return yield* Effect.fail(missing);
+      const access = seatAccess(
+        configuration.policy,
+        seat,
+        context.scope.kind,
+        actor.canWriteProjectFiles,
+      );
+      const parentAccess = seatAccess(
+        configuration.policy,
+        configuration.coordinator,
+        context.scope.kind,
+        actor.canWriteProjectFiles,
+      );
+      if (
+        access === null ||
+        parentAccess === null ||
+        (parentAccess === "worktree") !== (caller.verifiedWorktree !== undefined)
+      )
+        return yield* Effect.fail(
+          failure("incompatible", "The Suite workspace cannot delegate safely."),
+        );
+      const dedicatedWorktree = access === "worktree";
       const requestHash = digest(input);
       const commandId = CommandId.make(
         IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX +
@@ -666,9 +683,19 @@ export const layer = Layer.effect(
       const submitted = yield* sql`UPDATE suite_v2_delegations SET native_submission_started = 1
         WHERE command_id = ${commandId} AND state = 'pending' AND native_submission_started = 0
           AND recovery_diagnostic IS NULL AND driver_kind = ${driver}
+          AND EXISTS (SELECT 1 FROM suite_frontstage_slots s JOIN suite_contexts c
+            ON c.suite_context_id = s.suite_context_id AND c.environment_id = s.environment_id
+            WHERE c.suite_context_id = ${context.suiteContextId} AND c.closed_at IS NULL
+              AND s.thread_id = ${caller.thread.id} AND s.generation = ${generation}
+              AND s.actor = ${actor.actor} AND s.driver_kind = 'pi' AND s.released_at IS NULL
+              AND s.closing_command_id IS NULL AND s.restoring_command_id IS NULL)
         RETURNING command_id`.pipe(Effect.mapError(() => storage));
       if (submitted.length === 0) {
         const [current] = yield* select.pipe(Effect.mapError(() => storage));
+        if (current !== undefined && maySubmit(current)) {
+          yield* failReservation(current, "dispatch_authorization_lost", true);
+          return yield* Effect.fail(blocked);
+        }
         if (current !== undefined) return yield* replay(current);
         return yield* Effect.fail(storage);
       }

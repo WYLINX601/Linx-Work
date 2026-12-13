@@ -152,7 +152,10 @@ export const LinxSuiteArtifactToolkit = Toolkit.make(
     }),
     failure: OrchestratorMcpFailure,
     failureMode: "return",
-    dependencies: [McpInvocationContext.McpInvocationContext],
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
+      ThreadManagementService.ThreadManagementService,
+    ],
   })
     .annotate(Tool.Readonly, false)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),

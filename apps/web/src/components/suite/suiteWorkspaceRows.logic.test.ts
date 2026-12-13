@@ -83,3 +83,18 @@ describe("Suite workspace sidebar rows", () => {
     ).toEqual(["empty-task", "remote-task", "shared-id"]);
   });
 });
+
+it("keeps reserved children, replays and unresolved Suite IDs out of ordinary rows", () => {
+  const threads = [
+    "linx:suite:v2:child:x",
+    "linx:suite:v2:member:replay:y",
+    "linx:suite:v2:unknown:z",
+    "native-child",
+    "native-child",
+  ].map((id) => ({ ...makeThreadFixture({ id: ThreadId.make(id) }), environmentId }));
+  expect(
+    mergeSuiteWorkspaceRows(threads, [], new Map()).map(
+      (row) => row.kind === "thread" && row.thread.id,
+    ),
+  ).toEqual(["native-child"]);
+});

@@ -17,25 +17,33 @@ import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { BotIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { BotIcon, ChevronRightIcon, PlusIcon, SearchIcon, XIcon } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
+import { DirectoryRow, StudioMenu } from "./StudioDirectory";
+import { useStudioName, useStudioSelection, useStudioValue } from "./StudioWorkspace";
+import {
+  Dialog,
+  DialogPopup,
+  DialogHeader,
+  DialogTitle,
+  DialogPanel,
+  DialogFooter,
+} from "../ui/dialog";
 
 import { StudioExpertModel } from "./StudioExpertModel";
 import { m } from "../../i18n/messages";
 import { randomUUID } from "../../lib/utils";
 import {
-  archiveExpert,
   linxExpertDefinition,
   linxExpertDefinitions,
   linxMcpConnection,
   linxMcpConnections,
   linxSkillPackages,
   refreshLinxIdentityCaches,
-  saveExpert,
 } from "../../state/linx";
 import {
-  archiveExpertV2,
   expertV2Definition,
+  expertRevisionV2,
   previewExpertClosure,
   publishExpertV2,
   updateExpertMetadata,
@@ -60,6 +68,7 @@ import {
   StudioIndexItem,
   StudioMasterDetailLayout,
   StudioPermissionNotice,
+  StudioRevisionTabs,
   StudioSectionCard,
   StudioViewHeader,
 } from "./StudioShellChrome";
@@ -77,6 +86,7 @@ interface GrantChoice {
 }
 
 interface ExpertEditorForm {
+  readonly base?: LinxExpertConfiguration;
   readonly title: string;
   readonly persona: string;
   readonly description: string;
@@ -118,7 +128,14 @@ function getExpertSkillFailure(result: AtomCommandResult<unknown, unknown>) {
   return isExpertSkillFailure(failure) ? failure : undefined;
 }
 
-export function StudioExpertsPage({
+export function StudioExpertsPage(props: {
+  environmentId: EnvironmentId;
+  environmentSearch?: string | undefined;
+}) {
+  const selection = useStudioSelection(props.environmentId, "expert");
+  return <ExpertEditor key={JSON.stringify([selection.id, selection.draftId])} {...props} />;
+}
+function ExpertEditor({
   environmentId,
   environmentSearch,
 }: {
@@ -127,32 +144,33 @@ export function StudioExpertsPage({
 }) {
   const gt = useGT();
   const mf = useMessages();
-  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  const v2Enabled =
-    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
-      .linxStudioV2 === true;
+  const flags = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
+    .capabilities;
+  const v2Enabled = flags?.linxStudioV2 === true;
+  const canManage =
+    useEnvironmentScope(environmentId, AuthProvidersManageScope) &&
+    flags?.studioManagementV2 === true &&
+    v2Enabled;
   const definitions = useEnvironmentQuery(linxExpertDefinitions({ environmentId, input: {} }));
   const skills = useEnvironmentQuery(linxSkillPackages({ environmentId, input: {} }));
   const connections = useEnvironmentQuery(linxMcpConnections({ environmentId, input: {} }));
 
   const [searchQuery, setSearchQuery] = useState("");
   const [showArchived, setShowArchived] = useState(true);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [edit, setEdit] = useState<{
-    readonly key: string;
-    readonly form: ExpertEditorForm;
-  } | null>(null);
-  const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const selection = useStudioSelection(environmentId, "expert");
+  const selectedId = selection.id;
+  const creating = selection.draftId !== null;
+  const [skillFilter, setSkillFilter] = useState("");
+  const [onlySelected, setOnlySelected] = useState(false);
+
+  const { ref: titleRef, focus: focusTitle } = useStudioName(selection.focus);
+
+  const [capabilities, setCapabilities] = useState<ExpertEditorForm | null>(null);
   const [iconDialogOpen, setIconDialogOpen] = useState(false);
   const [upgradeKey, setUpgradeKey] = useState<string | null>(null);
-  const [publication, setPublication] = useState<ExpertPublication | null>(null);
+
   const previewTrigger = useRef<HTMLButtonElement>(null);
 
-  const runSave = useAtomCommand(saveExpert, { reportFailure: false });
-  const runArchive = useAtomCommand(archiveExpert, { reportFailure: false });
-  const runArchiveV2 = useAtomCommand(archiveExpertV2, { reportFailure: false });
   const runPreview = useAtomCommand(previewExpertClosure, { reportFailure: false });
   const runPublish = useAtomCommand(publishExpertV2, { reportFailure: false });
   const runUpdateMetadata = useAtomCommand(updateExpertMetadata, { reportFailure: false });
@@ -175,7 +193,9 @@ export function StudioExpertsPage({
 
   const effectiveSelectedId = creating
     ? null
-    : (selectedId ?? visibleExperts[0]?.expertId ?? experts[0]?.expertId ?? null);
+    : (selectedId ??
+      (v2Enabled ? experts.find((expert) => !expert.archived) : visibleExperts[0])?.expertId ??
+      null);
 
   const detail = useEnvironmentQuery(
     effectiveSelectedId !== null && !creating
@@ -190,12 +210,15 @@ export function StudioExpertsPage({
   );
   const loaded = creating ? null : detail.data;
   const loadedV2 = v2Detail.data;
-  const archived = loaded?.archived ?? false;
+  const archived =
+    experts.find((item) => item.expertId === effectiveSelectedId)?.archived ??
+    loaded?.archived ??
+    false;
   const selectionKey = creating
-    ? "new"
+    ? selection.draftId!
     : loaded === null || loaded === undefined
       ? "empty"
-      : `${loaded.expertId}:${loaded.currentRevision}`;
+      : loaded.expertId;
   const wantsUpgrade = upgradeKey === selectionKey;
   const v2Mode = v2Enabled && (creating || loadedV2 !== null || wantsUpgrade);
   const revisionReady =
@@ -204,54 +227,139 @@ export function StudioExpertsPage({
       (!v2Enabled ||
         (v2Detail.isSuccess &&
           (loadedV2 === null || loadedV2.currentRevision === loaded.currentRevision))));
+  const [pending = null, setPending] = useStudioValue<string | null>(
+    environmentId,
+    `expert:pending:${selectionKey}`,
+  );
+  const [metadataAttempt, rememberMetadata] = useStudioValue<{ payload: string; id: string }>(
+    environmentId,
+    `expert:metadata-request:${selectionKey}`,
+  );
   const canEdit = canManage && !archived && pending === null && revisionReady;
   const canUpgrade = v2Enabled && loaded !== null && loadedV2 === null && v2Detail.isSuccess;
   const upgradeBlocked = canUpgrade && loaded.references.length > 0;
+  const [publication = null, setPublication] = useStudioValue<ExpertPublication | null>(
+    environmentId,
+    `expert:publication:${selectionKey}`,
+  );
   const selectedPublication = publication?.selectionKey === selectionKey ? publication : null;
-  const editorKey = loadedV2 === null ? selectionKey : `${selectionKey}:v2`;
+  const editorKey = `expert:form:${selectionKey}`;
+  const [edit, storeEdit] = useStudioValue<ExpertEditorForm>(environmentId, editorKey);
+  const [baseline, setBaseline] = useStudioValue<{
+    form: ExpertEditorForm;
+    revision: number;
+    metadataRevision: number;
+    configuration?: LinxExpertConfiguration | undefined;
+  }>(environmentId, `expert:baseline:${selectionKey}`);
+  const [error = null, setError] = useStudioValue<string | null>(
+    environmentId,
+    `expert:error:${selectionKey}`,
+  );
+  const [revision = null, setRevision] = useStudioValue<number | null>(
+    environmentId,
+    `expert:history:${selectionKey}`,
+  );
+  const history = revision !== null;
+  const [scrollTop = 0, saveScroll] = useStudioValue<number>(
+    environmentId,
+    `expert:scroll:${selectionKey}:${history}`,
+  );
+  const previous = useEnvironmentQuery(
+    history && revision !== null && loadedV2 && revision < loadedV2.currentRevision
+      ? expertRevisionV2({ environmentId, input: { expertId: loadedV2.expertId, revision } })
+      : null,
+  );
 
-  const form: ExpertEditorForm =
-    edit?.key === editorKey
-      ? edit.form
-      : creating || loaded === null || loaded === undefined
-        ? EMPTY_FORM
-        : {
-            title: loadedV2?.configuration.title ?? loaded.title,
-            persona: loadedV2?.configuration.persona ?? loaded.persona,
-            description: loadedV2?.configuration.description ?? "",
-            instructions: loadedV2?.configuration.instructions ?? "",
-            roleType: loadedV2?.configuration.roleType ?? "specialist",
-            preferredModel: loadedV2?.preferredModel ?? null,
-            skills:
-              loadedV2?.configuration.skillRoots ??
-              (v2Mode ? (loaded.skillRoots ?? loaded.skillSelection) : loaded.skillSelection),
-            nativeTools:
-              loadedV2?.configuration.nativeTools.filter((tool) => tool !== "skill-script") ?? [],
-            grants: loadedV2?.configuration.mcpGrants ?? loaded.mcpGrants,
-            icon: loadedV2?.icon ?? loaded.icon ?? null,
-          };
+  const latest: ExpertEditorForm =
+    creating || loaded === null || loaded === undefined
+      ? EMPTY_FORM
+      : {
+          title: loadedV2?.configuration.title ?? loaded.title,
+          persona: loadedV2?.configuration.persona ?? loaded.persona,
+          description: loadedV2?.configuration.description ?? "",
+          instructions: loadedV2?.configuration.instructions ?? "",
+          roleType: loadedV2?.configuration.roleType ?? "specialist",
+          preferredModel: loadedV2?.preferredModel ?? null,
+          skills:
+            loadedV2?.configuration.skillRoots ??
+            (v2Mode ? (loaded.skillRoots ?? loaded.skillSelection) : loaded.skillSelection),
+          nativeTools:
+            loadedV2?.configuration.nativeTools.filter((tool) => tool !== "skill-script") ?? [],
+          grants: loadedV2?.configuration.mcpGrants ?? loaded.mcpGrants,
+          icon: loadedV2?.icon ?? loaded.icon ?? null,
+        };
 
-  const updateForm = (update: (current: ExpertEditorForm) => ExpertEditorForm) => {
-    setEdit({ key: editorKey, form: update(form) });
+  const original = baseline?.form ?? latest;
+  const setEdit = (next: ExpertEditorForm | undefined) => {
+    setBaseline(
+      next
+        ? (baseline ?? {
+            form: latest,
+            revision: loaded?.currentRevision ?? 0,
+            metadataRevision: loadedV2?.metadataRevision ?? 0,
+            configuration: loadedV2?.configuration,
+          })
+        : undefined,
+    );
+    storeEdit(next);
   };
+  const form = capabilities ?? edit ?? original;
+  const applyForm = (next: ExpertEditorForm) => {
+    setEdit(JSON.stringify(next) === JSON.stringify(original) ? undefined : next);
+    setError(null);
+  };
+  const updateForm = (update: (current: ExpertEditorForm) => ExpertEditorForm) => {
+    if (capabilities) setCapabilities(update(form));
+    else applyForm(update(form));
+  };
+  const manageCapabilities = {
+    onOpen: () => {
+      setOnlySelected(false);
+      setSkillFilter("");
+      setCapabilities(form);
+    },
+    onClose: (apply: boolean) => {
+      if (apply && capabilities && canEdit) applyForm(capabilities);
+      setCapabilities(null);
+    },
+  };
+  const changes = (
+    [
+      ["title", gt("Title")],
+      ["icon", gt("Icon")],
+      ["roleType", gt("Expert role")],
+      ["description", gt("Responsibilities")],
+      ["persona", gt("Persona")],
+      ["instructions", gt("Instructions")],
+      ["preferredModel", gt("Execution model")],
+      ["skills", gt("Skills")],
+      ["grants", gt("MCP tools")],
+      ["nativeTools", gt("Native tools")],
+      ["base", gt("Version history")],
+    ] as const
+  )
+    .filter(([field]) => JSON.stringify(form[field]) !== JSON.stringify(original[field]))
+    .map(([, label]) => label);
+  const diff = selectedPublication?.preview?.diff;
+  const publishable =
+    creating ||
+    wantsUpgrade ||
+    changes.length > 0 ||
+    !!(diff && (diff.added.length || diff.removed.length || diff.changed.length));
 
   const startNew = () => {
     if (pending !== null) return;
-    setCreating(true);
+    selection.create();
     setUpgradeKey(null);
     setPublication(null);
-    setSelectedId(null);
-    setEdit(null);
     setError(null);
   };
 
   const selectExpert = (expertId: string) => {
     if (pending !== null) return;
-    setCreating(false);
     setUpgradeKey(null);
     setPublication(null);
-    setSelectedId(expertId);
-    setEdit(null);
+    selection.select(expertId);
     setError(null);
   };
 
@@ -279,6 +387,17 @@ export function StudioExpertsPage({
     });
   };
 
+  const modelChanged =
+    JSON.stringify(form.preferredModel) !== JSON.stringify(original.preferredModel);
+  const iconChanged = JSON.stringify(form.icon) !== JSON.stringify(original.icon);
+  const metadataOnly =
+    loadedV2 !== null &&
+    (modelChanged || iconChanged) &&
+    changes.length === Number(modelChanged) + Number(iconChanged);
+  const metadata = {
+    ...(modelChanged ? { preferredModel: form.preferredModel } : {}),
+    ...(iconChanged ? { icon: form.icon } : {}),
+  };
   const save = async () => {
     if (!canEdit) return;
     if (form.title.trim().length === 0) {
@@ -298,11 +417,10 @@ export function StudioExpertsPage({
         setError(gt("Enter a persona for the expert."));
         return;
       }
+      const source = form.base ?? baseline?.configuration ?? loadedV2?.configuration;
       const configuration: LinxExpertConfiguration = {
-        ...(loadedV2?.configuration ?? {
-          roleSource: null,
-          references: [],
-        }),
+        roleSource: source?.roleSource ?? null,
+        references: source?.references ?? [],
         nativeTools: form.nativeTools,
         title: form.title.trim(),
         persona: form.persona,
@@ -312,47 +430,46 @@ export function StudioExpertsPage({
         skillRoots: form.skills,
         mcpGrants: form.grants,
       };
-      if (loadedV2 !== null) {
-        const configurationUnchanged =
-          JSON.stringify(configuration) === JSON.stringify(loadedV2.configuration);
-        const iconUnchanged = JSON.stringify(form.icon) === JSON.stringify(loadedV2.icon);
-        const preferredModelChanged =
-          form.preferredModel?.instanceId !== loadedV2.preferredModel?.instanceId ||
-          form.preferredModel?.model !== loadedV2.preferredModel?.model;
-        if (configurationUnchanged && iconUnchanged && preferredModelChanged) {
-          setError(null);
-          setPending("metadata");
-          const metadata = await runUpdateMetadata({
-            environmentId,
-            input: {
-              expertId: loadedV2.expertId,
-              expectedMetadataRevision: loadedV2.metadataRevision,
-              clientRequestId: randomUUID(),
-              preferredModel: form.preferredModel,
-            },
-          });
-          setPending(null);
-          const failure = errorText(metadata);
-          if (failure !== null) {
-            setError(failure);
-            v2Detail.refresh();
-            return;
-          }
-          setEdit(null);
+      const expectedMetadataRevision =
+        baseline?.metadataRevision ?? loadedV2?.metadataRevision ?? 0;
+      if (metadataOnly && loadedV2) {
+        setPending("metadata");
+        const payload = JSON.stringify([loadedV2.expertId, expectedMetadataRevision, metadata]);
+        const id = metadataAttempt?.payload === payload ? metadataAttempt.id : randomUUID();
+        rememberMetadata({ payload, id });
+        const result = await runUpdateMetadata({
+          environmentId,
+          input: {
+            expertId: loadedV2.expertId,
+            expectedMetadataRevision,
+            clientRequestId: id,
+            ...metadata,
+          },
+        });
+        setPending(null);
+        if (result._tag === "Success") {
+          rememberMetadata(undefined);
+          setEdit(undefined);
           refreshLinxIdentityCaches();
-          definitions.refresh();
-          detail.refresh();
-          v2Detail.refresh();
-          return;
-        }
+        } else setError(errorText(result));
+        definitions.refresh();
+        detail.refresh();
+        v2Detail.refresh();
+        return;
       }
       const input = {
         ...(loaded === null
           ? {}
-          : { expertId: loaded.expertId, expectedRevision: loaded.currentRevision }),
+          : {
+              expertId: loaded.expertId,
+              expectedRevision: baseline?.revision ?? loaded.currentRevision,
+            }),
         configuration,
-        preferredModel: form.preferredModel,
-        icon: form.icon,
+        ...(loadedV2 === null
+          ? { preferredModel: form.preferredModel, icon: form.icon }
+          : modelChanged || iconChanged
+            ? { expectedMetadataRevision, ...metadata }
+            : {}),
         clientRequestId: randomUUID(),
       };
       const review: ExpertPublication = {
@@ -386,48 +503,13 @@ export function StudioExpertsPage({
       });
       return;
     }
-
-    setPending("save");
-    setError(null);
-    const content = {
-      title: form.title.trim(),
-      persona: form.persona,
-      references: loaded?.references ?? [],
-      skillSelection: form.skills,
-      mcpGrants: form.grants,
-      icon: form.icon,
-    };
-    const result = await runSave({
-      environmentId,
-      input:
-        loaded === null || loaded === undefined
-          ? content
-          : {
-              ...content,
-              expertId: loaded.expertId,
-              expectedRevision: loaded.currentRevision,
-            },
-    });
-    setPending(null);
-    const failure = errorText(result);
-    if (failure !== null) {
-      setError(failure);
-      return;
-    }
-    setCreating(false);
-    setEdit(null);
-    if (result._tag === "Success") {
-      setSelectedId(result.value.expertId);
-    }
-    refreshLinxIdentityCaches();
-    definitions.refresh();
-    detail.refresh();
   };
 
   const confirmPublication = async () => {
     const review = selectedPublication;
     if (
       !v2Mode ||
+      !publishable ||
       !canEdit ||
       review === null ||
       review.preview === null ||
@@ -442,9 +524,8 @@ export function StudioExpertsPage({
     setPending(null);
     if (result._tag === "Success") {
       setPublication(null);
-      setCreating(false);
-      setEdit(null);
-      setSelectedId(result.value.expertId);
+      setEdit(undefined);
+      selection.finish(result.value.expertId);
       setUpgradeKey(null);
       refreshLinxIdentityCaches();
       definitions.refresh();
@@ -471,55 +552,51 @@ export function StudioExpertsPage({
       resolution: failure?.resolution,
       ...(failure?.resolution === undefined && !revisionChanged ? {} : { preview: null }),
     });
-    if (revisionChanged) {
+    if (revisionChanged || review.input.expectedMetadataRevision !== undefined) {
       detail.refresh();
       v2Detail.refresh();
     }
   };
 
-  const archive = async () => {
-    if (!canEdit || loaded === null) return;
-    setPending("archive");
-    setError(null);
-    const archiveDefinition = loadedV2 === null ? runArchive : runArchiveV2;
-    const result = await archiveDefinition({
-      environmentId,
-      input: { expertId: loaded.expertId, expectedRevision: loaded.currentRevision },
-    });
-    setPending(null);
-    const failure = errorText(result);
-    if (failure !== null) {
-      setError(failure);
-      return;
-    }
-    refreshLinxIdentityCaches();
-    definitions.refresh();
-    detail.refresh();
-    v2Detail.refresh();
-  };
-
   const skillNames = new Map(packages.map(({ packageId, name }) => [packageId, name]));
   const studioSearch = environmentSearch ? { environment: environmentSearch } : {};
   const showEditor = creating || effectiveSelectedId !== null;
+  const cancelEdit = () => {
+    if (creating) {
+      void selection.discard(form.title.trim() || gt("Untitled expert"));
+      return;
+    }
+    setEdit(undefined);
+    setUpgradeKey(null);
+    setError(null);
+  };
+  const filteredPackages = packages.filter(
+    (item) =>
+      item.name.toLocaleLowerCase().includes(skillFilter.trim().toLocaleLowerCase()) &&
+      (!onlySelected || form.skills.some((skill) => skill.packageId === item.packageId)),
+  );
+  const historical =
+    revision === loadedV2?.currentRevision ? loadedV2?.configuration : previous.data?.configuration;
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <StudioViewHeader
         title={gt("Experts")}
-        description={gt(
-          "Experts freeze a persona and skill set into an immutable snapshot. Chats keep the snapshot they started with.",
-        )}
+        titlebarOnly={v2Enabled}
         actions={
-          <Button size="sm" disabled={!canManage || pending !== null} onClick={startNew}>
-            <PlusIcon className="size-3.5" />
-            {gt("New expert")}
-          </Button>
+          v2Enabled ? null : (
+            <Button size="sm" disabled={!canManage || pending !== null} onClick={startNew}>
+              <PlusIcon className="size-3.5" />
+              {gt("New expert")}
+            </Button>
+          )
         }
       />
       <StudioMasterDetailLayout
+        unified={v2Enabled}
         index={
           <>
-            <div className="space-y-2 border-b border-border/60 p-3">
+            <div className="space-y-2 border-b border-border/60 p-2 md:p-3">
               <div className="flex h-8 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
                 <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <input
@@ -530,6 +607,16 @@ export function StudioExpertsPage({
                   onChange={(event) => setSearchQuery(event.target.value)}
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
                 />
+                {v2Enabled && canManage ? (
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={gt("New expert")}
+                    onClick={startNew}
+                  >
+                    <PlusIcon />
+                  </Button>
+                ) : null}
                 {searchQuery ? (
                   <button
                     type="button"
@@ -560,9 +647,32 @@ export function StudioExpertsPage({
                 </div>
               ) : null}
               <ul className="space-y-1">
-                {creating ? (
+                {v2Enabled ? (
+                  selection.drafts.map((draftId) => (
+                    <li key={draftId}>
+                      <DirectoryRow
+                        environmentId={environmentId}
+                        draftId={draftId}
+                        target={{
+                          kind: "expert",
+                          id: draftId,
+                          name: gt("Untitled expert"),
+                          revision: 0,
+                        }}
+                        selected={selection.draftId === draftId}
+                        open={() => selection.resume(draftId)}
+                        onChanged={() => {}}
+                        canManage={canManage}
+                      />
+                    </li>
+                  ))
+                ) : creating ? (
                   <li className="list-none">
-                    <StudioIndexItem selected draft onClick={startNew}>
+                    <StudioIndexItem
+                      selected
+                      draft
+                      onClick={() => selection.resume(selection.draftId!)}
+                    >
                       <LinxIdentityAvatar
                         environmentId={environmentId}
                         icon={form.icon}
@@ -650,8 +760,31 @@ export function StudioExpertsPage({
             </div>
           ) : (
             <>
-              <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-6 py-5">
-                <div className="mx-auto w-full max-w-3xl space-y-5">
+              <div
+                key={JSON.stringify([selectionKey, history])}
+                ref={(node) => {
+                  if (node && node.scrollTop !== scrollTop) node.scrollTop = scrollTop;
+                }}
+                onScroll={(event) => saveScroll(event.currentTarget.scrollTop)}
+                className="@container scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+              >
+                <div className="mx-auto w-full max-w-6xl space-y-5">
+                  {baseline &&
+                  loadedV2 &&
+                  (baseline.revision !== loadedV2.currentRevision ||
+                    ((modelChanged || iconChanged) &&
+                      baseline.metadataRevision !== loadedV2.metadataRevision)) ? (
+                    <details role="alert" className="text-sm text-destructive">
+                      <summary>
+                        {gt(
+                          "The expert changed. Close the preview and reload the current revision.",
+                        )}
+                      </summary>
+                      <pre className="whitespace-pre-wrap">
+                        {JSON.stringify({ current: latest, draft: form }, null, 2)}
+                      </pre>
+                    </details>
+                  ) : null}
                   {!canManage ? <StudioPermissionNotice /> : null}
                   {!creating && !revisionReady ? (
                     <div
@@ -678,66 +811,87 @@ export function StudioExpertsPage({
                       {gt("Migrate this expert’s legacy references before upgrading.")}
                     </p>
                   ) : null}
-                  <StudioSectionCard
-                    title={creating ? gt("New expert") : (loaded?.title ?? gt("Expert editor"))}
-                    description={
-                      archived
-                        ? gt("This expert is archived. Existing chats keep their snapshot.")
-                        : gt("Saving appends a new immutable revision; saved chats do not move.")
-                    }
-                    headerRight={
-                      loaded ? (
-                        <Badge size="sm" variant={archived ? "secondary" : "outline"}>
-                          <T>
-                            v<Var>{loaded.currentRevision}</Var>
-                          </T>
-                        </Badge>
-                      ) : null
-                    }
-                  >
-                    <div className="flex items-start gap-3">
-                      <LinxIdentityIconButton
-                        environmentId={environmentId}
-                        icon={form.icon}
-                        name={form.title}
-                        entityId={loaded?.expertId}
-                        kind="expert"
-                        disabled={!canEdit}
-                        onClick={() => setIconDialogOpen(true)}
-                      />
-                      <label className="block min-w-0 flex-1 space-y-1.5">
-                        <span className="text-xs font-medium text-muted-foreground">
-                          {gt("Title")}
-                        </span>
-                        <Input
-                          value={form.title}
-                          disabled={!canEdit}
-                          onChange={(event) =>
-                            updateForm((current) => ({ ...current, title: event.target.value }))
-                          }
-                        />
-                      </label>
-                    </div>
-                    <label className="block space-y-1.5">
-                      <span className="text-xs font-medium text-muted-foreground">
-                        {gt("Persona")}
-                      </span>
-                      <Textarea
-                        rows={8}
-                        value={form.persona}
-                        disabled={!canEdit}
-                        onChange={(event) =>
-                          updateForm((current) => ({ ...current, persona: event.target.value }))
-                        }
-                      />
-                    </label>
-                    {v2Mode ? (
-                      <>
-                        <label className="block space-y-1.5">
-                          <span className="text-xs font-medium text-muted-foreground">
-                            {gt("Description")}
+                  {v2Mode ? (
+                    <>
+                      <section className="relative grid rounded-xl border border-border bg-card text-card-foreground @[660px]:grid-cols-[38%_1fr]">
+                        <div className="flex min-w-0 items-start gap-3 p-4 pe-12 @[660px]:pe-4">
+                          <LinxIdentityIconButton
+                            cameraBadge
+                            environmentId={environmentId}
+                            icon={form.icon}
+                            name={form.title}
+                            entityId={loaded?.expertId}
+                            kind="expert"
+                            disabled={!canEdit}
+                            onClick={() => setIconDialogOpen(true)}
+                          />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <textarea
+                              ref={titleRef}
+                              aria-label={gt("Title")}
+                              rows={1}
+                              placeholder={gt("Untitled expert")}
+                              value={form.title}
+                              disabled={!canEdit}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                                  event.preventDefault();
+                                  event.currentTarget.blur();
+                                }
+                              }}
+                              onChange={(event) =>
+                                updateForm((current) => ({
+                                  ...current,
+                                  title: event.target.value.replace(/[\r\n]+/g, " "),
+                                }))
+                              }
+                              className="block w-full resize-none rounded-md bg-transparent px-1 text-base leading-snug font-semibold outline-none [field-sizing:content] hover:bg-muted/40 focus:bg-muted/50 focus:ring-1 focus:ring-inset focus:ring-ring"
+                            />
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                              <Select
+                                value={form.roleType}
+                                disabled={!canEdit}
+                                onValueChange={(roleType) => {
+                                  if (roleType === "specialist" || roleType === "coordinator")
+                                    updateForm((current) => ({ ...current, roleType }));
+                                }}
+                              >
+                                <SelectTrigger
+                                  variant="ghost"
+                                  size="compact"
+                                  aria-label={gt("Expert role")}
+                                >
+                                  <SelectValue>
+                                    {form.roleType === "specialist"
+                                      ? gt("Specialist")
+                                      : gt("Coordinator")}
+                                  </SelectValue>
+                                </SelectTrigger>
+                                <SelectContent
+                                  alignItemWithTrigger={false}
+                                  matchTriggerWidth={false}
+                                >
+                                  <SelectItem value="specialist">{gt("Specialist")}</SelectItem>
+                                  <SelectItem value="coordinator">{gt("Coordinator")}</SelectItem>
+                                </SelectContent>
+                              </Select>
+                              {loaded ? <span>{`v${loaded.currentRevision}`}</span> : null}
+                              {archived
+                                ? gt("Archived")
+                                : creating || edit
+                                  ? gt("Draft")
+                                  : gt("Published")}
+                            </div>
+                          </div>
+                        </div>
+                        <label className="min-w-0 border-t border-border p-4 @[660px]:border-s @[660px]:border-t-0">
+                          <span className="block pe-9 text-xs font-medium">
+                            {gt("Responsibilities")}
                           </span>
-                          <Input
+                          <textarea
+                            rows={3}
+                            aria-label={gt("Description")}
+                            placeholder={gt("Describe what this expert is responsible for.")}
                             value={form.description}
                             disabled={!canEdit}
                             onChange={(event) =>
@@ -746,266 +900,468 @@ export function StudioExpertsPage({
                                 description: event.target.value,
                               }))
                             }
+                            className="mt-1 block max-h-60 min-h-16 w-full resize-none rounded-md bg-transparent py-1 text-sm leading-relaxed outline-none [field-sizing:content] hover:bg-muted/40 focus:bg-muted/50 focus:ring-1 focus:ring-inset focus:ring-ring"
                           />
                         </label>
-                        <div className="space-y-1.5">
-                          <span className="text-xs font-medium text-muted-foreground">
-                            {gt("Role")}
-                          </span>
-                          <Select
-                            value={form.roleType}
-                            disabled={!canEdit}
-                            onValueChange={(roleType) => {
-                              if (roleType === "specialist" || roleType === "coordinator")
-                                updateForm((current) => ({ ...current, roleType }));
-                            }}
-                          >
-                            <SelectTrigger aria-label={gt("Expert role")}>
-                              <SelectValue>
-                                {form.roleType === "specialist"
-                                  ? gt("Specialist")
-                                  : gt("Coordinator")}
-                              </SelectValue>
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="specialist">{gt("Specialist")}</SelectItem>
-                              <SelectItem value="coordinator">{gt("Coordinator")}</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                        <StudioExpertModel
+                        {canManage ? (
+                          <div className="absolute end-2 top-2">
+                            <StudioMenu
+                              environmentId={environmentId}
+                              target={{
+                                kind: "expert",
+                                id: loaded?.expertId ?? "",
+                                revision: loaded?.currentRevision ?? 0,
+                                name: form.title || gt("New expert"),
+                                archived,
+                                archivedAt: loadedV2?.archivedAt,
+                              }}
+                              disabled={pending !== null || !revisionReady}
+                              onCreate={startNew}
+                              onEdit={focusTitle}
+                              onDiscard={creating ? cancelEdit : undefined}
+                              onChanged={() => {
+                                definitions.refresh();
+                                detail.refresh();
+                                v2Detail.refresh();
+                                selection.select(null);
+                              }}
+                            />
+                          </div>
+                        ) : null}
+                      </section>
+                      {archived ? (
+                        <p className="text-sm text-muted-foreground">
+                          {gt("This expert is archived. Existing chats keep their snapshot.")}
+                        </p>
+                      ) : null}
+                      <StudioRevisionTabs
+                        current={loadedV2?.currentRevision}
+                        revision={history ? revision : null}
+                        onChange={(next) => {
+                          setRevision(next);
+                        }}
+                      />
+                      {history && loadedV2 ? (
+                        <StudioSectionCard title={gt("Version history")}>
+                          {historical ? (
+                            <>
+                              <h3 className="font-semibold">{historical.title}</h3>
+                              <p className="text-sm">{historical.description}</p>
+                              <p className="whitespace-pre-wrap text-sm">{historical.persona}</p>
+                              <p className="whitespace-pre-wrap text-sm">
+                                {historical.instructions}
+                              </p>
+                              <p className="text-sm">
+                                {historical.skillRoots
+                                  .map(
+                                    (skill) =>
+                                      `${skillNames.get(skill.packageId) ?? skill.packageId} v${skill.revision}`,
+                                  )
+                                  .join(", ")}
+                              </p>
+                              {revision !== loadedV2.currentRevision ? (
+                                <Button
+                                  disabled={!canEdit}
+                                  onClick={() => {
+                                    setEdit({
+                                      ...form,
+                                      title: historical.title,
+                                      description: historical.description,
+                                      roleType: historical.roleType,
+                                      persona: historical.persona,
+                                      instructions: historical.instructions,
+                                      preferredModel: form.preferredModel,
+                                      skills: historical.skillRoots,
+                                      grants: historical.mcpGrants,
+                                      nativeTools: historical.nativeTools.filter(
+                                        (tool) => tool !== "skill-script",
+                                      ),
+                                      base: historical,
+                                    });
+                                    setRevision(null);
+                                  }}
+                                >
+                                  {gt("Load as draft")}
+                                </Button>
+                              ) : null}
+                            </>
+                          ) : previous.isPending ? (
+                            <Spinner />
+                          ) : (
+                            <p role="status">
+                              {previous.error ?? gt("This revision is unavailable.")}
+                            </p>
+                          )}
+                        </StudioSectionCard>
+                      ) : null}
+                    </>
+                  ) : (
+                    <StudioSectionCard
+                      title={creating ? gt("New expert") : (loaded?.title ?? gt("Expert editor"))}
+                      description={
+                        archived
+                          ? gt("This expert is archived. Existing chats keep their snapshot.")
+                          : gt("Saving appends a new immutable revision; saved chats do not move.")
+                      }
+                      headerRight={
+                        loaded ? (
+                          <Badge size="sm" variant={archived ? "secondary" : "outline"}>
+                            <T>
+                              v<Var>{loaded.currentRevision}</Var>
+                            </T>
+                          </Badge>
+                        ) : null
+                      }
+                    >
+                      <div className="flex items-start gap-3">
+                        <LinxIdentityIconButton
                           environmentId={environmentId}
-                          value={form.preferredModel}
+                          icon={form.icon}
+                          name={form.title}
+                          entityId={loaded?.expertId}
+                          kind="expert"
                           disabled={!canEdit}
-                          onChange={(preferredModel) =>
-                            updateForm((current) => ({ ...current, preferredModel }))
-                          }
+                          onClick={() => setIconDialogOpen(true)}
                         />
-                        <label className="block space-y-1.5">
+                        <label className="block min-w-0 flex-1 space-y-1.5">
                           <span className="text-xs font-medium text-muted-foreground">
-                            {gt("Instructions")}
+                            {gt("Title")}
                           </span>
-                          <Textarea
-                            rows={5}
-                            value={form.instructions}
+                          <Input
+                            value={form.title}
                             disabled={!canEdit}
                             onChange={(event) =>
-                              updateForm((current) => ({
-                                ...current,
-                                instructions: event.target.value,
-                              }))
+                              updateForm((current) => ({ ...current, title: event.target.value }))
                             }
                           />
                         </label>
-                      </>
-                    ) : null}
-                  </StudioSectionCard>
+                      </div>
+                      <label className="block space-y-1.5">
+                        <span className="text-xs font-medium text-muted-foreground">
+                          {gt("Persona")}
+                        </span>
+                        <Textarea
+                          rows={8}
+                          value={form.persona}
+                          disabled={!canEdit}
+                          onChange={(event) =>
+                            updateForm((current) => ({ ...current, persona: event.target.value }))
+                          }
+                        />
+                      </label>
+                    </StudioSectionCard>
+                  )}
 
-                  <StudioSectionCard
-                    title={gt("Skills")}
-                    description={gt(
-                      "Select imported skill packages to freeze into this expert's snapshot.",
-                    )}
-                    headerRight={
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        render={<Link to="/studio/skills" search={studioSearch} />}
-                      >
-                        {gt("Manage skills")}
-                      </Button>
-                    }
-                  >
-                    {packages.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">
-                        {gt("No skill packages imported yet.")}
-                      </p>
-                    ) : (
-                      <ul className="space-y-2">
-                        {packages.map((installed) => {
-                          const selected = form.skills.find(
-                            (skill) => skill.packageId === installed.packageId,
-                          );
-                          return (
-                            <li
-                              key={installed.packageId}
-                              className="flex items-center gap-2.5 text-sm"
-                            >
-                              <Checkbox
-                                aria-label={installed.name}
-                                checked={selected !== undefined}
-                                disabled={
-                                  !canEdit || (installed.archived && selected === undefined)
-                                }
-                                onCheckedChange={(checked) =>
-                                  toggleSkill(installed.packageId, checked === true)
+                  {!history ? (
+                    <div
+                      className={
+                        v2Mode
+                          ? "grid items-start gap-6 @[700px]:grid-cols-[1.1fr_1fr]"
+                          : "space-y-5"
+                      }
+                    >
+                      {v2Mode ? (
+                        <div className="min-w-0 space-y-3">
+                          <h2 className="text-sm font-semibold">
+                            {gt("Persona and instructions")}
+                          </h2>
+                          <div className="divide-y divide-border rounded-xl border border-border bg-card">
+                            {(["persona", "instructions"] as const).map((field) => (
+                              <ExpertText
+                                key={field}
+                                title={field === "persona" ? gt("Persona") : gt("Instructions")}
+                                value={form[field]}
+                                disabled={!canEdit}
+                                onSave={(value) =>
+                                  updateForm((current) => ({ ...current, [field]: value }))
                                 }
                               />
-                              <span className="min-w-0 flex-1 truncate">
-                                <span className="font-medium">{installed.name}</span>
-                                <span className="ml-2 font-mono text-xs text-muted-foreground">
-                                  <T>
-                                    v<Var>{installed.currentRevision}</Var> ·{" "}
-                                    <Var>{installed.contentHash.slice(0, 8)}</Var>
-                                  </T>
-                                </span>
-                              </span>
-                              {selected !== undefined &&
-                              selected.revision !== installed.currentRevision ? (
-                                <span className="shrink-0 text-xs text-muted-foreground">
-                                  <T>
-                                    frozen at v<Var>{selected.revision}</Var>
-                                  </T>
-                                </span>
-                              ) : null}
-                              {installed.archived ? (
-                                <Badge size="sm" variant="secondary">
-                                  {gt("Archived")}
-                                </Badge>
-                              ) : null}
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </StudioSectionCard>
-
-                  <StudioSectionCard
-                    title={gt("MCP tools")}
-                    description={gt(
-                      "Grant specific approved tools from configured MCP connections.",
-                    )}
-                    headerRight={
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        render={<Link to="/studio/mcp" search={studioSearch} />}
-                      >
-                        {gt("Manage connections")}
-                      </Button>
-                    }
-                  >
-                    {mcpConnections.length === 0 ? (
-                      <p className="text-sm text-muted-foreground">
-                        {gt("No MCP connections yet. Add one in MCP connections to grant tools.")}
-                      </p>
-                    ) : (
-                      <ul className="space-y-3">
-                        {mcpConnections.map((connection) => (
-                          <StudioMcpGrantPicker
-                            key={connection.connectionId}
-                            environmentId={environmentId}
-                            connection={connection}
-                            grant={form.grants.find(
-                              (grant) => grant.connectionId === connection.connectionId,
-                            )}
-                            disabled={!canEdit}
-                            onChange={(next) =>
-                              updateForm((current) => ({
-                                ...current,
-                                grants:
-                                  next === null
-                                    ? current.grants.filter(
-                                        (grant) => grant.connectionId !== connection.connectionId,
-                                      )
-                                    : [
-                                        ...current.grants.filter(
-                                          (grant) => grant.connectionId !== connection.connectionId,
-                                        ),
-                                        next,
-                                      ],
-                              }))
-                            }
-                          />
-                        ))}
-                      </ul>
-                    )}
-                  </StudioSectionCard>
-                </div>
-              </div>
-
-              <div
-                data-studio-actions=""
-                className="shrink-0 border-t border-border/60 bg-background/95 px-6 py-3 backdrop-blur-sm"
-              >
-                <div className="mx-auto flex w-full max-w-3xl flex-wrap items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    {!creating && loaded !== null && loaded !== undefined && !archived ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={!canManage || pending !== null}
-                        onClick={() => void archive()}
-                      >
-                        {gt("Archive expert")}
-                      </Button>
-                    ) : null}
-                    {error !== null ? (
-                      <p role="alert" className="text-xs text-destructive">
-                        {error}
-                      </p>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {pending !== null ? <Spinner /> : null}
-                    {creating || edit !== null ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={pending !== null}
-                        onClick={() => {
-                          setCreating(false);
-                          setEdit(null);
-                          setUpgradeKey(null);
-                          setError(null);
-                        }}
-                      >
-                        {gt("Cancel")}
-                      </Button>
-                    ) : null}
-                    {canUpgrade && !upgradeBlocked && !wantsUpgrade ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={!canEdit}
-                        onClick={() => {
-                          setUpgradeKey(selectionKey);
-                          const storedRoots = loaded.skillRoots;
-                          if (storedRoots !== undefined && form.skills === loaded.skillSelection) {
-                            updateForm((current) => ({ ...current, skills: storedRoots }));
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+                      <div className="min-w-0 space-y-3">
+                        {v2Mode ? (
+                          <h2 className="text-sm font-semibold">{gt("Model and capabilities")}</h2>
+                        ) : null}
+                        <div
+                          className={
+                            v2Mode
+                              ? "divide-y divide-border rounded-xl border border-border bg-card"
+                              : "space-y-5"
                           }
-                        }}
-                      >
-                        {gt("Upgrade to v2")}
-                      </Button>
-                    ) : null}
-                    <Button
-                      ref={previewTrigger}
-                      size="sm"
-                      disabled={!canEdit}
-                      onClick={() => void save()}
-                    >
-                      {v2Mode
-                        ? gt("Preview and publish")
-                        : creating
-                          ? gt("Create expert")
-                          : gt("Save revision")}
-                    </Button>
-                  </div>
+                        >
+                          {v2Mode ? (
+                            <div className="px-4 py-2.5">
+                              <StudioExpertModel
+                                environmentId={environmentId}
+                                value={form.preferredModel}
+                                disabled={!canEdit}
+                                onChange={(preferredModel) =>
+                                  updateForm((current) => ({ ...current, preferredModel }))
+                                }
+                              />
+                            </div>
+                          ) : null}
+
+                          <CapabilityPanel
+                            {...manageCapabilities}
+                            compact={v2Mode}
+                            summary={
+                              <span className="mt-2 flex flex-wrap gap-1">
+                                {form.skills.slice(0, 5).map((skill) => (
+                                  <span
+                                    key={skill.packageId}
+                                    className="max-w-full truncate rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs"
+                                  >
+                                    {skillNames.get(skill.packageId) ?? skill.packageId}
+                                  </span>
+                                ))}
+                                {form.skills.length > 5 ? `+${form.skills.length - 5}` : null}
+                              </span>
+                            }
+                            count={form.skills.length}
+                            total={packages.length}
+                            title={gt("Skills")}
+                            description={gt(
+                              "Select imported skill packages to freeze into this expert's snapshot.",
+                            )}
+                            headerRight={
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                render={<Link to="/studio/skills" search={studioSearch} />}
+                              >
+                                {gt("Manage skills")}
+                              </Button>
+                            }
+                          >
+                            {v2Mode ? (
+                              <div className="flex flex-wrap items-center gap-3">
+                                <Input
+                                  aria-label={gt("Search skills")}
+                                  placeholder={gt("Search skills")}
+                                  value={skillFilter}
+                                  onChange={(event) => setSkillFilter(event.target.value)}
+                                />
+                                <label className="flex items-center gap-2 text-sm">
+                                  <Checkbox
+                                    checked={onlySelected}
+                                    onCheckedChange={(checked) => setOnlySelected(checked === true)}
+                                  />
+                                  {gt("Selected only")}
+                                </label>
+                              </div>
+                            ) : null}
+                            {packages.length === 0 ? (
+                              <p className="text-sm text-muted-foreground">
+                                {gt("No skill packages imported yet.")}
+                              </p>
+                            ) : (
+                              <ul className="space-y-2">
+                                {filteredPackages.length === 0 ? (
+                                  <li className="text-sm text-muted-foreground">
+                                    {gt("No matches")}
+                                  </li>
+                                ) : null}
+                                {filteredPackages.map((installed) => {
+                                  const selected = form.skills.find(
+                                    (skill) => skill.packageId === installed.packageId,
+                                  );
+                                  return (
+                                    <li
+                                      key={installed.packageId}
+                                      className="flex items-center gap-2.5 text-sm"
+                                    >
+                                      <Checkbox
+                                        aria-label={installed.name}
+                                        checked={selected !== undefined}
+                                        disabled={
+                                          !canEdit || (installed.archived && selected === undefined)
+                                        }
+                                        onCheckedChange={(checked) =>
+                                          toggleSkill(installed.packageId, checked === true)
+                                        }
+                                      />
+                                      <span className="min-w-0 flex-1 truncate">
+                                        <span className="font-medium">{installed.name}</span>
+                                        <span className="ml-2 font-mono text-xs text-muted-foreground">
+                                          <T>
+                                            v<Var>{installed.currentRevision}</Var> ·{" "}
+                                            <Var>{installed.contentHash.slice(0, 8)}</Var>
+                                          </T>
+                                        </span>
+                                      </span>
+                                      {selected !== undefined &&
+                                      selected.revision !== installed.currentRevision ? (
+                                        <span className="shrink-0 text-xs text-muted-foreground">
+                                          <T>
+                                            frozen at v<Var>{selected.revision}</Var>
+                                          </T>
+                                        </span>
+                                      ) : null}
+                                      {installed.archived ? (
+                                        <Badge size="sm" variant="secondary">
+                                          {gt("Archived")}
+                                        </Badge>
+                                      ) : null}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                          </CapabilityPanel>
+
+                          <CapabilityPanel
+                            {...manageCapabilities}
+                            compact={v2Mode}
+                            count={form.grants.reduce((sum, grant) => sum + grant.tools.length, 0)}
+                            summary={
+                              <span className="mt-1 block text-xs text-muted-foreground">
+                                {mcpConnections.length === 0
+                                  ? gt("No MCP connections yet")
+                                  : gt("Manage tool grants")}
+                              </span>
+                            }
+                            title={gt("MCP tools")}
+                            description={gt(
+                              "Grant specific approved tools from configured MCP connections.",
+                            )}
+                            headerRight={
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                render={<Link to="/studio/mcp" search={studioSearch} />}
+                              >
+                                {gt("Manage connections")}
+                              </Button>
+                            }
+                          >
+                            {mcpConnections.length === 0 ? (
+                              <p className="text-sm text-muted-foreground">
+                                {gt(
+                                  "No MCP connections yet. Add one in MCP connections to grant tools.",
+                                )}
+                              </p>
+                            ) : (
+                              <ul className="space-y-3">
+                                {mcpConnections.map((connection) => (
+                                  <StudioMcpGrantPicker
+                                    key={connection.connectionId}
+                                    environmentId={environmentId}
+                                    connection={connection}
+                                    grant={form.grants.find(
+                                      (grant) => grant.connectionId === connection.connectionId,
+                                    )}
+                                    disabled={!canEdit}
+                                    onChange={(next) =>
+                                      updateForm((current) => ({
+                                        ...current,
+                                        grants:
+                                          next === null
+                                            ? current.grants.filter(
+                                                (grant) =>
+                                                  grant.connectionId !== connection.connectionId,
+                                              )
+                                            : [
+                                                ...current.grants.filter(
+                                                  (grant) =>
+                                                    grant.connectionId !== connection.connectionId,
+                                                ),
+                                                next,
+                                              ],
+                                      }))
+                                    }
+                                  />
+                                ))}
+                              </ul>
+                            )}
+                          </CapabilityPanel>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </div>
+
+              {canManage && !history && !archived ? (
+                <div
+                  data-studio-actions=""
+                  className="shrink-0 border-t border-border/60 bg-background/95 px-6 py-3 backdrop-blur-sm"
+                >
+                  <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      {error !== null ? (
+                        <p role="alert" className="text-xs text-destructive">
+                          {error}
+                        </p>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {pending !== null ? <Spinner /> : null}
+                      {creating || edit !== undefined ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={pending !== null}
+                          onClick={cancelEdit}
+                        >
+                          {gt("Cancel")}
+                        </Button>
+                      ) : null}
+                      {canUpgrade && !upgradeBlocked && !wantsUpgrade ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!canEdit}
+                          onClick={() => {
+                            setUpgradeKey(selectionKey);
+                            const storedRoots = loaded.skillRoots;
+                            if (
+                              storedRoots !== undefined &&
+                              form.skills === loaded.skillSelection
+                            ) {
+                              updateForm((current) => ({ ...current, skills: storedRoots }));
+                            }
+                          }}
+                        >
+                          {gt("Upgrade to v2")}
+                        </Button>
+                      ) : null}
+                      <Button
+                        ref={previewTrigger}
+                        size="sm"
+                        disabled={!canEdit || !publishable || !v2Mode}
+                        onClick={() => void save()}
+                      >
+                        {v2Mode
+                          ? metadataOnly
+                            ? gt("Apply")
+                            : gt("Publish")
+                          : creating
+                            ? gt("Create expert")
+                            : gt("Save revision")}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </>
           )
         }
       />
       {selectedPublication !== null && v2Enabled ? (
         <ExpertClosurePreviewModal
+          title={selectedPublication.input.configuration.title}
+          changes={changes}
+          revision={loadedV2?.currentRevision}
           preview={selectedPublication.preview}
           requestId={selectedPublication.input.clientRequestId}
           nameFor={(packageId) => skillNames.get(packageId) ?? packageId}
           busy={pending !== null}
           canPublish={
             canEdit &&
+            publishable &&
             selectedPublication.preview !== null &&
             selectedPublication.preview.baseRevision ===
               (selectedPublication.input.expectedRevision ?? null)
@@ -1028,6 +1384,186 @@ export function StudioExpertsPage({
         onSelect={(icon) => updateForm((current) => ({ ...current, icon }))}
       />
     </div>
+  );
+}
+
+function ExpertSettingRow({
+  title,
+  action,
+  onClick,
+  children,
+}: {
+  title: ReactNode;
+  action: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="block w-full cursor-pointer p-4 text-start first:rounded-t-xl last:rounded-b-xl hover:bg-muted/40"
+    >
+      <span className="flex items-center justify-between gap-3">
+        <span className="flex min-w-0 flex-wrap items-center gap-2 text-sm font-medium">
+          {title}
+        </span>
+        <span className="flex shrink-0 items-center gap-1 text-xs">
+          {action}
+          <ChevronRightIcon className="size-3.5 text-muted-foreground" />
+        </span>
+      </span>
+      {children}
+    </button>
+  );
+}
+
+function ExpertText({
+  title,
+  value,
+  disabled,
+  onSave,
+}: {
+  title: string;
+  value: string;
+  disabled: boolean;
+  onSave: (text: string) => void;
+}) {
+  const gt = useGT();
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <>
+      <ExpertSettingRow
+        title={title}
+        action={disabled ? gt("View") : gt("Edit")}
+        onClick={() => setDraft(value)}
+      >
+        <span className="mt-1.5 line-clamp-4 text-xs leading-relaxed break-words text-muted-foreground">
+          {value || gt("Not set")}
+        </span>
+      </ExpertSettingRow>
+      <Dialog
+        open={draft !== null}
+        onOpenChange={(open) => {
+          if (!open) setDraft(null);
+        }}
+      >
+        <DialogPopup>
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <Textarea
+              aria-label={title}
+              rows={14}
+              readOnly={disabled}
+              value={draft ?? ""}
+              onChange={(event) => setDraft(event.target.value)}
+            />
+          </DialogPanel>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDraft(null)}>
+              {gt("Cancel")}
+            </Button>
+            {!disabled ? (
+              <Button
+                onClick={() => {
+                  if (draft !== null) onSave(draft);
+                  setDraft(null);
+                }}
+              >
+                {gt("Apply")}
+              </Button>
+            ) : null}
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    </>
+  );
+}
+
+function CapabilityPanel({
+  compact,
+  count,
+  total,
+  summary,
+  onOpen,
+  onClose,
+  ...props
+}: {
+  compact: boolean;
+  count: number;
+  total?: number;
+  summary: ReactNode;
+  title: string;
+  description: string;
+  headerRight: ReactNode;
+  children: ReactNode;
+  onOpen: () => void;
+  onClose: (apply: boolean) => void;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  if (!compact) return <StudioSectionCard {...props} />;
+  return (
+    <>
+      <ExpertSettingRow
+        title={
+          <>
+            {props.title}
+            <Badge size="sm" variant="secondary">
+              {total === undefined ? count : `${count} / ${total}`}
+            </Badge>
+          </>
+        }
+        action={gt("Manage")}
+        onClick={() => {
+          onOpen();
+          setOpen(true);
+        }}
+      >
+        {summary}
+      </ExpertSettingRow>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          setOpen(next);
+          if (!next) onClose(false);
+        }}
+      >
+        <DialogPopup>
+          <DialogHeader>
+            <DialogTitle>{props.title}</DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="space-y-4">
+              <p className="text-sm text-muted-foreground">{props.description}</p>
+              {props.children}
+            </div>
+          </DialogPanel>
+          <DialogFooter>
+            {props.headerRight}
+            <Button
+              variant="ghost"
+              onClick={() => {
+                onClose(false);
+                setOpen(false);
+              }}
+            >
+              {gt("Cancel")}
+            </Button>
+            <Button
+              onClick={() => {
+                onClose(true);
+                setOpen(false);
+              }}
+            >
+              {gt("Apply")}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
+    </>
   );
 }
 

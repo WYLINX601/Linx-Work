@@ -1009,6 +1009,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     settings,
     activeProjectId,
     threadRef: composerDraftTarget,
+    launchingExpert:
+      startingLinxThread &&
+      (composerDraft.linxSuiteLaunch !== undefined ||
+        composerDraft.linxLaunch?.expert.schemaVersion === 2),
     threadModelSelection: activeThreadModelSelection,
     projectModelSelection: activeProjectDefaultModelSelection,
     modelLocked,

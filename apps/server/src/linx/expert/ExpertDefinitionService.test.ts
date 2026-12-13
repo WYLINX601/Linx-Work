@@ -194,6 +194,7 @@ it.effect(
           expertId: first.expertId,
           expectedRevision: 1,
           clientRequestId: "update",
+          expectedMetadataRevision: first.metadataRevision,
           icon: null,
           configuration: { ...changed.configuration, roleType: "coordinator" as const },
         };
@@ -374,6 +375,7 @@ it.effect(
           expertId: published.expertId,
           expectedRevision: published.currentRevision,
           clientRequestId: "update-after-abort",
+          expectedMetadataRevision: published.metadataRevision,
           approvedAssemblyHash: preview.assembly.assemblyHash,
           configuration,
           icon: { kind: "emoji", emoji: "✨" } as const,
@@ -1027,6 +1029,15 @@ it.effect("updates only Definition metadata without adding an Expert revision", 
       } as const;
       const updated = yield* definitions.updateMetadata(request, writer);
       assert.equal(updated.metadataRevision, published.metadataRevision + 1);
+      const unchanged = yield* definitions.updateMetadata(
+        {
+          ...request,
+          expectedMetadataRevision: updated.metadataRevision,
+          clientRequestId: "same-preference",
+        },
+        writer,
+      );
+      assert.deepEqual(unchanged, updated);
       assert.equal(updated.currentRevision, published.currentRevision);
       assert.equal(updated.contentHash, published.contentHash);
       assert.equal(updated.snapshotId, published.snapshotId);
@@ -1065,4 +1076,94 @@ it.effect("updates only Definition metadata without adding an Expert revision", 
       assert.equal(reused._tag, "LinxIdempotencyConflictError");
     }),
   ),
+);
+
+it.effect(
+  "checks the client metadata baseline only for mixed writes and restores the exact archive",
+  () =>
+    withServices(makeTempDir(), () =>
+      Effect.gen(function* () {
+        const service = yield* ExpertDefinitionService;
+        const preview = yield* service.previewSkills({ skillRoots: [] });
+        const initial = {
+          configuration: v2Configuration,
+          approvedAssemblyHash: preview.assembly.assemblyHash,
+          clientRequestId: "initial",
+        };
+        const first = yield* service.publishV2(initial, writer);
+        const expertId = first.expertId;
+        const changed = yield* service.updateMetadata(
+          {
+            expertId,
+            clientRequestId: "model",
+            expectedMetadataRevision: first.metadataRevision,
+            preferredModel: { instanceId: "codex", model: "m" },
+          },
+          writer,
+        );
+        const edit = {
+          ...initial,
+          expertId,
+          expectedRevision: first.currentRevision,
+          clientRequestId: "edit",
+          configuration: { ...v2Configuration, title: "new title" },
+        };
+        assert.equal(
+          (yield* Effect.flip(service.publishV2({ ...edit, preferredModel: null }, writer)))._tag,
+          "LinxSkillInputError",
+        );
+        const mixed = {
+          ...edit,
+          preferredModel: null,
+          expectedMetadataRevision: first.metadataRevision,
+        };
+        assert.equal(
+          (yield* Effect.flip(service.publishV2(mixed, writer)))._tag,
+          "LinxRevisionConflictError",
+        );
+        assert.deepEqual(yield* service.getV2(expertId), changed);
+        const saved = yield* service.publishV2(edit, writer);
+        assert.deepEqual(saved.preferredModel, changed.preferredModel);
+        assert.equal(saved.metadataRevision, changed.metadataRevision);
+        const fresh = {
+          ...mixed,
+          expectedRevision: saved.currentRevision,
+          expectedMetadataRevision: changed.metadataRevision,
+          clientRequestId: "both",
+          configuration: { ...v2Configuration, title: "another" },
+        };
+        const both = yield* service.publishV2(fresh, writer);
+        assert.equal(both.metadataRevision, changed.metadataRevision + 1);
+        assert.deepEqual(yield* service.publishV2(fresh, writer), both);
+        assert.equal(
+          (yield* Effect.flip(
+            service.publishV2(
+              { ...fresh, expectedMetadataRevision: first.metadataRevision },
+              writer,
+            ),
+          ))._tag,
+          "LinxIdempotencyConflictError",
+        );
+        const archived = yield* service.archiveV2(expertId, both.currentRevision, writer);
+        assert.isString(archived.archivedAt);
+        const restore = { archived: false, expectedArchivedAt: archived.archivedAt! };
+        assert.equal(
+          (yield* Effect.flip(
+            service.archiveV2(expertId, both.currentRevision, writer, {
+              ...restore,
+              expectedArchivedAt: "stale",
+            }),
+          ))._tag,
+          "LinxRevisionConflictError",
+        );
+        assert.deepEqual(
+          yield* service.archiveV2(expertId, both.currentRevision, writer, restore),
+          both,
+        );
+        assert.deepEqual(
+          yield* service.archiveV2(expertId, both.currentRevision, writer, restore),
+          both,
+        );
+      }),
+    ),
 );

@@ -6,7 +6,7 @@ import {
   type ExpertRole,
 } from "./ExpertModelAvailability";
 import { m } from "../i18n/messages";
-import { resolveSuiteSessionCapabilities } from "../lib/linxSuiteSession";
+import { suiteLaunchIntent, resolveSuiteSessionCapabilities } from "../lib/linxSuiteSession";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
 import { ChildThreadApprovals } from "./chat/ChildThreadApprovals";
@@ -1593,10 +1593,18 @@ export default function ChatView(props: ChatViewProps) {
           return models.length ? [{ ...provider, models }] : [];
         })
       : catalogProviders;
+  const preference =
+    isLocalDraftThread && draftExpert && !needsPreview ? draftIdentity?.preferredModel : null;
   const requestedExpertModel =
     explicit ??
-    preview.data?.selected ??
-    (isLocalDraftThread && draftExpert ? composerSelectedModelSelection : null);
+    (verified ? preview.data?.selected : null) ??
+    (preference
+      ? { instanceId: ProviderInstanceId.make(preference.instanceId), model: preference.model }
+      : null);
+  const launchModel =
+    controlledExpert && isLocalDraftThread
+      ? (requestedExpertModel ?? activeProjectDefaultModelSelection)
+      : null;
   const requestedModelMissing =
     controlledExpert &&
     requestedExpertModel != null &&
@@ -1611,7 +1619,8 @@ export default function ChatView(props: ChatViewProps) {
     );
   const suiteDraftUnavailable =
     draftSuite &&
-    (draftSuite.environmentId !== environmentId ||
+    (!suiteLaunchIntent(draftSuite) ||
+      draftSuite.environmentId !== environmentId ||
       draftSuite.projectId !== activeProjectRef?.projectId ||
       (draftSuite.scope?.kind === "scratch") !== activeProjectIsScratch ||
       !suiteScopeLaunchAllowed);
@@ -1639,8 +1648,8 @@ export default function ChatView(props: ChatViewProps) {
     threadHasStarted(activeThread),
   );
   const selectedProviderByThreadId =
-    controlledExpert && preview.data?.selected
-      ? preview.data.selected.instanceId
+    controlledExpert && requestedExpertModel
+      ? requestedExpertModel.instanceId
       : composerModelSelectionApplies
         ? composerActiveProvider
         : null;
@@ -4394,7 +4403,9 @@ export default function ChatView(props: ChatViewProps) {
                                   (controlledExpert ? preview.data?.selected : null) ??
                                   activeProjectDefaultModelSelection
                                 }
-                                activeThreadModelSelection={activeThread?.modelSelection}
+                                activeThreadModelSelection={
+                                  launchModel ?? activeThread?.modelSelection
+                                }
                                 activeProjectId={activeProject?.id ?? null}
                                 projectName={activeProject?.title}
                                 compactThreadUnavailable={compactThreadUnavailable}
@@ -4584,6 +4595,11 @@ export default function ChatView(props: ChatViewProps) {
                   isServerThread={isServerThread}
                   {...(draftId ? { draftId } : {})}
                   composerDraftTarget={composerDraftTarget}
+                  suiteParentContextId={
+                    suiteEntryKind === "coordinator-root" || suiteEntryKind === "direct-member-root"
+                      ? suiteContextId
+                      : undefined
+                  }
                   suiteAuditRunIds={
                     suiteContextId === undefined
                       ? undefined

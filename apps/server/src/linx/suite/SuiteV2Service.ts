@@ -3,11 +3,18 @@ import { reservedSuiteReferenceKeys } from "./SuiteProjectRegistry.ts";
 import * as NodeCrypto from "node:crypto";
 
 import {
+  LinxLegacySuiteV2Configuration,
+  type LinxSkillAssembly,
   LinxPublishSuiteV2Input,
+  LinxPreviewSuiteManualsInput,
+  LinxPublishSuiteManualsInput,
+  type LinxSuiteManualsPreview,
+  type LinxSkillCatalogEntry,
   LinxSuiteProjectRelativePath,
   LinxSuiteV2Configuration,
   type LinxSuiteV2Revision,
   type LinxSuiteV2Summary,
+  type LinxArchiveSuiteV2Input,
   type LinxSuiteV2Seat,
   type ProviderDriverKind,
   type ProviderInstanceId,
@@ -33,13 +40,16 @@ import {
   LinxSkillIntegrityError,
   LinxSnapshotIntegrityError,
 } from "../persistence/Errors.ts";
+import {
+  parseStoredIcon,
+  encodeStoredIcon,
+  validateIconForSave,
+} from "../persistence/IdentityIcon.ts";
+import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
-import {
-  mergeSkillClosure,
-  type SkillClosureEdge,
-  type SkillClosureEntry,
-} from "../skill/SkillClosureLimits.ts";
+import { projectFrozenSkills, frozenRefKey } from "./FrozenSkillProjection.ts";
+import { standaloneSkillEnvironment } from "../thread/StandaloneExpertPolicy.ts";
 import { allowsExpertDriver } from "../thread/ExpertEngine.ts";
 import { LinxSuitePolicyError } from "./SuiteService.ts";
 
@@ -86,11 +96,21 @@ type SeatResolutionError =
   | LinxDependencyMissingError;
 
 const schemaOptions = { onExcessProperty: "error" } as const;
+const decodeManualPreview = Schema.decodeEffect(LinxPreviewSuiteManualsInput, schemaOptions);
+const decodeManualPublish = Schema.decodeEffect(LinxPublishSuiteManualsInput, schemaOptions);
 const decodePublish = Schema.decodeUnknownEffect(LinxPublishSuiteV2Input, schemaOptions);
 const decodeConfiguration = Schema.decodeUnknownSync(
-  Schema.fromJsonString(LinxSuiteV2Configuration),
+  Schema.fromJsonString(Schema.Union([LinxSuiteV2Configuration, LinxLegacySuiteV2Configuration])),
   schemaOptions,
 );
+const legacyView = ({
+  gates: _,
+  ...configuration
+}: LinxLegacySuiteV2Configuration): LinxSuiteV2Configuration => ({
+  ...configuration,
+  workflows: [],
+});
+type PublishedWorkflows = Pick<LinxSuiteV2Revision, "suiteId" | "revision" | "configuration">;
 const seatsFor = (configuration: LinxSuiteV2Configuration): ReadonlyArray<LinxSuiteV2Seat> => [
   configuration.coordinator,
   ...configuration.specialists,
@@ -138,7 +158,10 @@ const validateSeatReferences = Effect.fn("SuiteV2Service.validateSeatReferences"
     });
   }
   for (const seat of seats) {
-    if (seat.runtimeMode === "auto" || seat.runtimeMode === "full-access") {
+    if (
+      seat.runtimeMode !== undefined &&
+      !["approval-required", "auto-accept-edits"].includes(seat.runtimeMode)
+    ) {
       return yield* new LinxSuitePolicyError({
         message: `Suite seat ${seat.memberKey} cannot use ${seat.runtimeMode} runtime mode.`,
       });
@@ -181,9 +204,30 @@ const validateWorkflows = Effect.fn("SuiteV2Service.validateWorkflows")(function
   }
 });
 
+type ManualError =
+  | SeatResolutionError
+  | LinxDefinitionArchivedError
+  | LinxDefinitionMissingError
+  | LinxExpertWriteForbiddenError
+  | LinxIdempotencyConflictError
+  | LinxRevisionConflictError
+  | LinxSuitePolicyError
+  | LinxSkillIntegrityError
+  | SqlError.SqlError;
+
 export class SuiteV2Service extends Context.Service<
   SuiteV2Service,
   {
+    readonly previewSuiteManuals: (
+      input: LinxPreviewSuiteManualsInput,
+      actor?: ExpertMutationActor,
+      getInstance?: LookupInstance,
+    ) => Effect.Effect<LinxSuiteManualsPreview, ManualError>;
+    readonly publishSuiteManuals: (
+      input: LinxPublishSuiteManualsInput,
+      actor?: ExpertMutationActor,
+      getInstance?: LookupInstance,
+    ) => Effect.Effect<LinxSuiteV2Revision, ManualError>;
     readonly publish: (
       input: LinxPublishSuiteV2Input,
       actor?: ExpertMutationActor,
@@ -205,6 +249,7 @@ export class SuiteV2Service extends Context.Service<
       suiteId: string,
       expectedRevision: number,
       actor?: ExpertMutationActor,
+      transition?: Partial<LinxArchiveSuiteV2Input>,
     ) => Effect.Effect<
       LinxSuiteV2Revision,
       | LinxDefinitionMissingError
@@ -243,8 +288,8 @@ export class SuiteV2Service extends Context.Service<
       activeOnly: boolean,
     ) => Effect.Effect<ReadonlyArray<LinxSuiteV2ResolvedSeat>, SeatResolutionError>;
     readonly resolveWorkflows: (
-      configuration: LinxSuiteV2Configuration,
-      activeOnly: boolean,
+      published: PublishedWorkflows,
+      expected?: ReadonlyArray<LinxSuiteV2ResolvedWorkflow>,
     ) => Effect.Effect<
       ReadonlyArray<LinxSuiteV2ResolvedWorkflow>,
       LinxDependencyMissingError | LinxSkillIntegrityError | SqlError.SqlError
@@ -258,6 +303,7 @@ export const layer = Layer.effect(
     const sql = yield* LinxSqlClient;
     const snapshots = yield* ExpertSnapshotService;
     const skills = yield* SkillPackageService;
+    const resources = yield* LinxResourceStore;
 
     const selectHead = (suiteId: string) => sql<SuiteHead>`
       SELECT current_revision, schema_version, archived_at
@@ -275,18 +321,20 @@ export const layer = Layer.effect(
       if (row === undefined) return null;
       return yield* Effect.try({
         try: () => {
-          const configuration = decodeConfiguration(row.configuration_json);
+          const stored = decodeConfiguration(row.configuration_json);
           if (
-            canonicalExpertV2Json(configuration) !== row.configuration_json ||
+            canonicalExpertV2Json(stored) !== row.configuration_json ||
             digest("linx-suite-configuration/2", row.configuration_json) !== row.configuration_hash
           ) {
             throw new Error("Invalid Suite revision content.");
           }
+          const configuration = "gates" in stored ? legacyView(stored) : stored;
           return {
             schemaVersion: 2,
             suiteId,
             revision,
             configuration,
+            ...("gates" in stored ? { legacyGates: stored.gates } : {}),
             createdAt: row.created_at,
           } satisfies LinxSuiteV2Revision;
         },
@@ -300,15 +348,18 @@ export const layer = Layer.effect(
         readonly name: string;
         readonly current_revision: number;
         readonly archived_at: string | null;
+        readonly icon_json: string | null;
       }>`
-        SELECT suite_id, name, current_revision, archived_at
+        SELECT suite_id, name, current_revision, archived_at, icon_json
         FROM suite_definitions WHERE schema_version = 2 ORDER BY name, suite_id
       `;
-      return rows.map(({ suite_id, name, current_revision, archived_at }) => ({
+      return rows.map(({ suite_id, name, current_revision, archived_at, icon_json }) => ({
+        ...(icon_json ? { icon: parseStoredIcon(icon_json) } : {}),
         suiteId: suite_id,
         name,
         currentRevision: current_revision,
         archived: archived_at !== null,
+        ...(archived_at ? { archivedAt: archived_at } : {}),
       }));
     });
 
@@ -341,6 +392,7 @@ export const layer = Layer.effect(
       suiteId: string,
       expectedRevision: number,
       actor?: ExpertMutationActor,
+      transition?: Partial<LinxArchiveSuiteV2Input>,
     ) {
       if (actor?.canManageExperts !== true) return yield* new LinxExpertWriteForbiddenError();
       return yield* sql.withTransaction(
@@ -349,7 +401,14 @@ export const layer = Layer.effect(
           if (head?.schema_version !== 2) {
             return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
           }
-          if (head.current_revision !== expectedRevision) {
+          const archived = transition?.archived ?? true;
+          const changing = archived !== (head.archived_at !== null);
+          if (
+            head.current_revision !== expectedRevision ||
+            (changing &&
+              (!archived || transition?.expectedArchivedAt !== undefined) &&
+              transition?.expectedArchivedAt !== head.archived_at)
+          ) {
             return yield* new LinxRevisionConflictError({
               entity: "suite",
               expectedRevision,
@@ -363,8 +422,9 @@ export const layer = Layer.effect(
             });
           }
           const now = DateTime.formatIso(yield* DateTime.now);
-          yield* sql`UPDATE suite_definitions SET archived_at = ${now}, updated_at = ${now}
-          WHERE suite_id = ${suiteId} AND archived_at IS NULL`;
+          if (changing)
+            yield* sql`UPDATE suite_definitions SET archived_at = ${archived ? now : null}, updated_at = ${now}
+          WHERE suite_id = ${suiteId} AND current_revision = ${expectedRevision} AND archived_at IS ${head.archived_at}`;
           return frozen;
         }),
       );
@@ -396,7 +456,7 @@ export const layer = Layer.effect(
       const seats = seatsFor(configuration).filter((seat) => !activeOnly || seat.enabled);
       return yield* Effect.forEach(seats, (seat) =>
         Effect.gen(function* () {
-          if (activeOnly) yield* assertExpertActive(seat);
+          if (seat.enabled) yield* assertExpertActive(seat);
           const snapshot = yield* snapshots.getByRevision(seat.expertId, seat.expertRevision);
           if (snapshot?.schemaVersion !== 2 || snapshot.configuration.roleType !== seat.roleType) {
             return yield* new LinxDependencyMissingError({
@@ -418,11 +478,11 @@ export const layer = Layer.effect(
     });
 
     const resolveWorkflowAssemblies = Effect.fn("SuiteV2Service.resolveWorkflowAssemblies")(
-      function* (configuration: LinxSuiteV2Configuration, activeOnly: boolean) {
+      function* (configuration: LinxSuiteV2Configuration) {
         return yield* Effect.forEach(configuration.workflows, (workflow) =>
           Effect.gen(function* () {
             const installed = yield* skills.getByRef(workflow.skillRef);
-            if (installed === null || (activeOnly && installed.archived)) {
+            if (installed === null || installed.archived) {
               return yield* new LinxDependencyMissingError({
                 entity: "suite workflow",
                 id: workflow.workflowId,
@@ -453,109 +513,83 @@ export const layer = Layer.effect(
     );
 
     const resolveWorkflows = Effect.fn("SuiteV2Service.resolveWorkflows")(function* (
-      configuration: LinxSuiteV2Configuration,
-      activeOnly: boolean,
+      { suiteId, revision, configuration }: PublishedWorkflows,
+      expected?: ReadonlyArray<LinxSuiteV2ResolvedWorkflow>,
     ) {
-      const resolved = yield* resolveWorkflowAssemblies(configuration, activeOnly);
-      return resolved.map(
-        ({ workflowId, packageId, revision, contentHash, assemblyHash }) =>
-          ({
-            workflowId,
-            packageId,
-            revision,
-            contentHash,
-            assemblyHash,
-          }) satisfies LinxSuiteV2ResolvedWorkflow,
-      );
+      const rows = yield* sql<{
+        workflow_id: string;
+        skill_ref_json: string;
+        assembly_hash: string;
+      }>`
+        SELECT workflow_id, skill_ref_json, assembly_hash FROM suite_v2_workflow_assemblies
+        WHERE suite_id = ${suiteId} AND revision = ${revision}
+      `;
+      const missing = () =>
+        new LinxDependencyMissingError({
+          entity: "suite workflow",
+          id: suiteId,
+          category: "skill-assembly-unresolved",
+        });
+      const locks = new Map(rows.map((row) => [row.workflow_id, row]));
+      if (
+        rows.length !== configuration.workflows.length ||
+        (expected && expected.length !== rows.length)
+      )
+        return yield* missing();
+      const resolved: LinxSuiteV2ResolvedWorkflow[] = [];
+      for (const { workflowId, skillRef } of configuration.workflows) {
+        const lock = locks.get(workflowId);
+        if (!lock || lock.skill_ref_json !== canonicalExpertV2Json(skillRef))
+          return yield* missing();
+        locks.delete(workflowId);
+        const entry = { workflowId, ...skillRef, assemblyHash: lock.assembly_hash };
+        if (
+          expected &&
+          canonicalExpertV2Json(expected[resolved.length]) !== canonicalExpertV2Json(entry)
+        )
+          return yield* missing();
+        const assembly = yield* readExpertAssembly(sql, entry.assemblyHash).pipe(
+          Effect.mapError(missing),
+        );
+        if (
+          assembly.roots.length !== 1 ||
+          frozenRefKey(assembly.roots[0]!) !== frozenRefKey(skillRef) ||
+          !assembly.nodes.some((node) => frozenRefKey(node) === frozenRefKey(skillRef))
+        )
+          return yield* missing();
+        const runtime = yield* skills
+          .prepareFrozenRuntime(entry.assemblyHash, standaloneSkillEnvironment)
+          .pipe(Effect.mapError(missing));
+        if (runtime?.access.mode !== "toolkit") return yield* missing();
+        resolved.push(entry);
+      }
+      return resolved;
     });
 
     const validateWorkflowClosures = Effect.fn("SuiteV2Service.validateWorkflowClosures")(
       function* (
         coordinatorAssemblyHash: string,
-        workflows: ReadonlyArray<{
-          readonly workflowId: string;
-          readonly assembly: {
-            readonly nodes: ReadonlyArray<{
-              readonly packageId: string;
-              readonly revision: number;
-              readonly contentHash: string;
-            }>;
-            readonly edges: ReadonlyArray<
-              readonly [
-                {
-                  readonly packageId: string;
-                  readonly revision: number;
-                  readonly contentHash: string;
-                },
-                {
-                  readonly packageId: string;
-                  readonly revision: number;
-                  readonly contentHash: string;
-                },
-              ]
-            >;
-          };
-        }>,
+        workflows: ReadonlyArray<{ workflowId: string; assembly: LinxSkillAssembly }>,
       ) {
-        const refKey = (ref: {
-          readonly packageId: string;
-          readonly revision: number;
-          readonly contentHash: string;
-        }) => JSON.stringify([ref.packageId, ref.revision, ref.contentHash]);
-        const names = new Map<string, string>();
-        const entriesFor = (
-          nodes: ReadonlyArray<{
-            readonly packageId: string;
-            readonly revision: number;
-            readonly contentHash: string;
-          }>,
-        ) =>
-          Effect.forEach(nodes, (ref) =>
-            Effect.gen(function* () {
-              const key = refKey(ref);
-              const cached = names.get(key);
-              if (cached !== undefined) return { key, name: cached } satisfies SkillClosureEntry;
-              const pkg = yield* skills.getByRef(ref);
-              if (pkg === null) {
-                return yield* new LinxDependencyMissingError({
-                  entity: "suite workflow",
-                  id: ref.packageId,
-                  category: "skill-assembly-unresolved",
-                });
-              }
-              names.set(key, pkg.name);
-              return { key, name: pkg.name } satisfies SkillClosureEntry;
-            }),
-          );
+        const unavailable = (id: string) =>
+          new LinxDependencyMissingError({
+            entity: "suite workflow",
+            id,
+            category: "skill-assembly-unresolved",
+          });
         const coordinator = yield* readExpertAssembly(sql, coordinatorAssemblyHash).pipe(
-          Effect.mapError(
-            () =>
-              new LinxDependencyMissingError({
-                entity: "suite coordinator",
-                id: coordinatorAssemblyHash,
-                category: "skill-assembly-unresolved",
-              }),
-          ),
+          Effect.mapError(() => unavailable(coordinatorAssemblyHash)),
         );
-        const coordinatorEntries = yield* entriesFor(coordinator.nodes);
-        const coordinatorEdges: ReadonlyArray<SkillClosureEdge> = coordinator.edges.map(
-          ([parent, child]) => ({
-            parentKey: refKey(parent),
-            childKey: refKey(child),
-          }),
-        );
+        const names = new Map<string, string>();
         for (const workflow of workflows) {
-          const workflowEntries = yield* entriesFor(workflow.assembly.nodes);
-          const workflowEdges: ReadonlyArray<SkillClosureEdge> = workflow.assembly.edges.map(
-            ([parent, child]) => ({
-              parentKey: refKey(parent),
-              childKey: refKey(child),
-            }),
-          );
-          const merged = mergeSkillClosure(
-            [...coordinatorEntries, ...workflowEntries],
-            [...coordinatorEdges, ...workflowEdges],
-          );
+          for (const ref of [...coordinator.nodes, ...workflow.assembly.nodes]) {
+            const key = frozenRefKey(ref);
+            if (names.has(key)) continue;
+            const pkg = yield* skills.getByRef(ref);
+            if (!pkg || pkg.archived) return yield* unavailable(ref.packageId);
+            names.set(key, pkg.name);
+          }
+          const merged = projectFrozenSkills(coordinator, workflow.assembly, names);
           if (!merged.ok) {
             return yield* new LinxSuitePolicyError({
               message:
@@ -572,6 +606,7 @@ export const layer = Layer.effect(
       request: LinxPublishSuiteV2Input,
       authority?: ExpertMutationActor,
       getInstance?: LookupInstance,
+      manualRequestHash?: string,
     ) {
       if (!authority?.canManageExperts || !authority.environmentId || !authority.actor) {
         return yield* new LinxExpertWriteForbiddenError();
@@ -596,7 +631,10 @@ export const layer = Layer.effect(
             input.expectedRevision ?? null,
             configuration,
           ]);
-          return { configurationJson, requestHash: digest("linx-suite-publish/2", requestJson) };
+          return {
+            configurationJson,
+            requestHash: manualRequestHash ?? digest("linx-suite-publish/2", requestJson),
+          };
         },
         catch: () => new LinxSuitePolicyError({ message: "Invalid Suite v2 configuration." }),
       });
@@ -639,7 +677,7 @@ export const layer = Layer.effect(
           yield* validateSeatReferences(configuration);
           yield* validateWorkflows(configuration);
           const resolvedSeats = yield* resolveSeats(configuration, false);
-          const resolvedWorkflows = yield* resolveWorkflowAssemblies(configuration, false);
+          const resolvedWorkflows = yield* resolveWorkflowAssemblies(configuration);
           if (resolvedWorkflows.length > 0) {
             const coordinatorSeat = resolvedSeats.find(
               (seat) => seat.memberKey === configuration.coordinator.memberKey,
@@ -757,7 +795,158 @@ export const layer = Layer.effect(
       );
     });
 
+    const invalidManual = (message: string) => new LinxSuitePolicyError({ message });
+    const prepareManuals = Effect.fn("SuiteV2Service.prepareManuals")(function* (
+      input: LinxPreviewSuiteManualsInput,
+    ) {
+      yield* validateIconForSave(input.icon, resources);
+      const meta = new Map<string, LinxSkillCatalogEntry>();
+      const details: Array<LinxSuiteManualsPreview["details"][number]> = [];
+      const workflows: Array<LinxSuiteV2Configuration["workflows"][number]> = [];
+      for (const manual of input.manuals) {
+        const { workflowId, title, description } = manual;
+        const skillRef =
+          manual.kind === "bind"
+            ? manual.skillRef
+            : yield* skills
+                .registerManual(manual)
+                .pipe(
+                  Effect.mapError((error) =>
+                    invalidManual(
+                      error._tag === "LinxSkillInputError"
+                        ? error.reason
+                        : "Cannot register this manual safely.",
+                    ),
+                  ),
+                );
+        const workflow = { workflowId, title, description, skillRef };
+        workflows.push(workflow);
+        const assembly = yield* skills
+          .resolveV2Assembly([skillRef])
+          .pipe(Effect.mapError(() => invalidManual("Cannot resolve manual dependencies.")));
+        const root = yield* skills.getByRef(skillRef);
+        if (!root || root.archived) return yield* invalidManual("Manual is unavailable.");
+        details.push({
+          ...workflow,
+          logicalName: root.name,
+          dependencies: assembly.nodes.filter(
+            (ref) => frozenRefKey(ref) !== frozenRefKey(skillRef),
+          ),
+          assemblyHash: assembly.assemblyHash,
+        });
+        for (const ref of assembly.nodes) {
+          const node = yield* skills.getByRef(ref);
+          if (!node || node.archived)
+            return yield* invalidManual("Manual dependency is unavailable.");
+          if (node.category === "meta") meta.set(ref.packageId + "@" + ref.revision, node);
+        }
+      }
+      const configuration = { ...input.configuration, workflows };
+      const seats = yield* resolveSeats(configuration, false);
+      const review = { configuration, details, meta: [...meta.values()] };
+      const previewHash = digest(
+        "linx-suite-manual-preview/2",
+        canonicalExpertV2Json([input, seats, review]),
+      );
+      return { configuration, preview: { ...review, previewHash } };
+    });
+
+    const runManuals = Effect.fn("SuiteV2Service.runManuals")(function* (
+      input: LinxPreviewSuiteManualsInput,
+      authority?: ExpertMutationActor,
+      getInstance?: LookupInstance,
+      confirmation?: { clientRequestId: string; previewHash: string; reviewedMeta: boolean },
+    ) {
+      if (!authority?.canManageExperts || !authority.environmentId || !authority.actor) {
+        return yield* new LinxExpertWriteForbiddenError();
+      }
+      const { environmentId, actor } = authority;
+      const clientRequestId = confirmation?.clientRequestId ?? NodeCrypto.randomUUID();
+      const hash = digest(
+        "linx-suite-manual-publish/2",
+        canonicalExpertV2Json([
+          input,
+          confirmation?.previewHash ?? null,
+          ...(confirmation?.reviewedMeta ? [true] : []),
+        ]),
+      );
+      if (confirmation) {
+        const [receipt] = yield* sql<PublishReceipt>`
+          SELECT request_hash, suite_id, revision FROM suite_publish_receipts
+          WHERE environment_id = ${environmentId} AND actor = ${actor} AND client_request_id = ${clientRequestId}
+        `;
+        if (receipt) {
+          if (receipt.request_hash !== hash)
+            return yield* new LinxIdempotencyConflictError({ idempotencyKey: clientRequestId });
+          const previous = yield* getRevision(receipt.suite_id, receipt.revision);
+          if (previous) return previous;
+          return yield* new LinxSnapshotIntegrityError({ snapshotId: receipt.suite_id });
+        }
+      }
+      const { manuals: _, icon, ...base } = input;
+      const { configuration, preview } = yield* prepareManuals(input);
+      if (confirmation && preview.meta.length && !confirmation.reviewedMeta) {
+        return yield* invalidManual("Review the meta dependencies before publishing.");
+      }
+      if (confirmation && confirmation.previewHash !== preview.previewHash) {
+        return yield* invalidManual("The manual preview changed. Preview again.");
+      }
+      const revision = yield* publish(
+        { ...base, configuration, clientRequestId },
+        authority,
+        getInstance,
+        hash,
+      );
+      if (icon !== undefined) {
+        yield* sql`UPDATE suite_definitions SET icon_json = ${icon === null ? null : encodeStoredIcon(icon)} WHERE suite_id = ${revision.suiteId}`;
+      }
+      // Force rollback of all nested registrations, locks and receipts before exposing the review.
+      if (!confirmation)
+        return yield* Effect.fail({ _tag: "ManualPreviewRollback" as const, preview });
+      return revision;
+    });
+
+    const previewSuiteManuals = Effect.fn("SuiteV2Service.previewSuiteManuals")(function* (
+      request: LinxPreviewSuiteManualsInput,
+      authority?: ExpertMutationActor,
+      getInstance?: LookupInstance,
+    ) {
+      const input = yield* decodeManualPreview(request).pipe(
+        Effect.mapError(() => invalidManual("Invalid manual preview.")),
+      );
+      return yield* sql.withTransaction(runManuals(input, authority, getInstance)).pipe(
+        Effect.flatMap(() => Effect.die("Unexpected committed preview")),
+        Effect.catchTags({ ManualPreviewRollback: ({ preview }) => Effect.succeed(preview) }),
+      );
+    });
+
+    const publishSuiteManuals = Effect.fn("SuiteV2Service.publishSuiteManuals")(function* (
+      request: LinxPublishSuiteManualsInput,
+      authority?: ExpertMutationActor,
+      getInstance?: LookupInstance,
+    ) {
+      const {
+        clientRequestId,
+        previewHash,
+        reviewedMeta = false,
+        ...input
+      } = yield* decodeManualPublish(request).pipe(
+        Effect.mapError(() => invalidManual("Invalid manual publication.")),
+      );
+      return yield* sql
+        .withTransaction(
+          runManuals(input, authority, getInstance, { clientRequestId, previewHash, reviewedMeta }),
+        )
+        .pipe(
+          Effect.catchTags({
+            ManualPreviewRollback: () => Effect.die("Unexpected preview rollback"),
+          }),
+        );
+    });
+
     return SuiteV2Service.of({
+      previewSuiteManuals,
+      publishSuiteManuals,
       publish,
       archive,
       getRevision,

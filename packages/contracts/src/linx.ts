@@ -205,6 +205,7 @@ const expertV2RevisionFields = {
 };
 
 export const LinxExpertDefinitionV2 = Schema.Struct({
+  archivedAt: Schema.optionalKey(TrimmedNonEmptyString),
   ...expertV2RevisionFields,
   currentRevision: LinxExpertV2Revision,
   metadataRevision: LinxExpertV2Revision,
@@ -222,6 +223,7 @@ export const LinxExpertRevisionV2 = Schema.Struct({
 export type LinxExpertRevisionV2 = typeof LinxExpertRevisionV2.Type;
 
 export const LinxPublishExpertV2Input = Schema.Struct({
+  expectedMetadataRevision: Schema.optionalKey(LinxExpertV2Revision),
   expertId: Schema.optionalKey(LinxExpertV2Identifier),
   expectedRevision: Schema.optionalKey(
     NonNegativeInt.check(Schema.isLessThanOrEqualTo(Number.MAX_SAFE_INTEGER)),
@@ -309,6 +311,7 @@ export const LinxExpertSummary = Schema.Struct({
 export type LinxExpertSummary = typeof LinxExpertSummary.Type;
 
 export const LinxExpertDefinitionSummary = Schema.Struct({
+  archivedAt: Schema.optionalKey(TrimmedNonEmptyString),
   expertId: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   currentRevision: NonNegativeInt,
@@ -348,6 +351,8 @@ export const LinxSaveExpertInput = Schema.Struct({
 export type LinxSaveExpertInput = typeof LinxSaveExpertInput.Type;
 
 export const LinxArchiveExpertInput = Schema.Struct({
+  archived: Schema.optionalKey(Schema.Boolean),
+  expectedArchivedAt: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   expertId: TrimmedNonEmptyString,
   expectedRevision: NonNegativeInt,
 });
@@ -845,13 +850,59 @@ export const LinxPublishSuiteV2Input = Schema.Struct({
 });
 export type LinxPublishSuiteV2Input = typeof LinxPublishSuiteV2Input.Type;
 
+const { skillRef: _manualRef, ...manualFields } = LinxSuiteV2Workflow.fields;
+const draftedManualFields = {
+  ...manualFields,
+  logicalName: Schema.String.check(Schema.isMaxLength(64), Schema.isPattern(workflowIdPattern)),
+  entryText: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1048576)),
+};
+export const LinxSuiteManual = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("bind"), ...LinxSuiteV2Workflow.fields }),
+  Schema.Struct({ kind: Schema.Literal("create"), ...draftedManualFields }),
+  Schema.Struct({ kind: Schema.Literal("fork"), ...draftedManualFields, sourceRef: LinxSkillRef }),
+]);
+export type LinxSuiteManual = typeof LinxSuiteManual.Type;
+export const LinxPreviewSuiteManualsInput = Schema.Struct({
+  suiteId: LinxPublishSuiteV2Input.fields.suiteId,
+  expectedRevision: LinxPublishSuiteV2Input.fields.expectedRevision,
+  configuration: Schema.Struct(legacySuiteV2ConfigurationFields),
+  manuals: Schema.Array(LinxSuiteManual).check(Schema.isMaxLength(32)),
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
+});
+export type LinxPreviewSuiteManualsInput = typeof LinxPreviewSuiteManualsInput.Type;
+export const LinxSuiteManualsPreview = Schema.Struct({
+  configuration: LinxSuiteV2Configuration,
+  previewHash: Sha256Hex,
+  meta: Schema.Array(LinxSkillCatalogEntry),
+  details: Schema.Array(
+    Schema.Struct({
+      ...LinxSuiteV2Workflow.fields,
+      logicalName: Schema.String,
+      dependencies: Schema.Array(LinxSkillRef),
+      assemblyHash: Sha256Hex,
+    }),
+  ),
+});
+export type LinxSuiteManualsPreview = typeof LinxSuiteManualsPreview.Type;
+export const LinxPublishSuiteManualsInput = Schema.Struct({
+  ...LinxPreviewSuiteManualsInput.fields,
+  reviewedMeta: Schema.optionalKey(Schema.Boolean),
+  previewHash: Sha256Hex,
+  clientRequestId: LinxExpertV2Identifier,
+});
+export type LinxPublishSuiteManualsInput = typeof LinxPublishSuiteManualsInput.Type;
+
 export const LinxArchiveSuiteV2Input = Schema.Struct({
+  archived: Schema.optionalKey(Schema.Boolean),
+  expectedArchivedAt: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   suiteId: LinxExpertV2Identifier,
   expectedRevision: LinxExpertV2Revision,
 });
 export type LinxArchiveSuiteV2Input = typeof LinxArchiveSuiteV2Input.Type;
 
 export const LinxSuiteV2Summary = Schema.Struct({
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
+  archivedAt: Schema.optionalKey(TrimmedNonEmptyString),
   suiteId: LinxExpertV2Identifier,
   name: LinxExpertV2Identifier,
   currentRevision: LinxExpertV2Revision,
@@ -860,6 +911,7 @@ export const LinxSuiteV2Summary = Schema.Struct({
 export type LinxSuiteV2Summary = typeof LinxSuiteV2Summary.Type;
 
 export const LinxSuiteV2Revision = Schema.Struct({
+  legacyGates: Schema.optionalKey(Schema.Array(Schema.Unknown)),
   schemaVersion: Schema.Literal(2),
   suiteId: LinxExpertV2Identifier,
   revision: LinxExpertV2Revision,
@@ -1039,6 +1091,20 @@ export const LinxSuiteContextState = Schema.Struct({
   status: Schema.Literals(["open", "draining", "closed"]),
   pendingRuns: NonNegativeInt,
   pendingDelegations: NonNegativeInt,
+  delegations: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        taskId: Schema.String,
+        parentThreadId: ThreadId,
+        memberKey: Schema.String,
+        status: Schema.String,
+        updatedAt: Schema.String,
+        childThreadId: Schema.optionalKey(ThreadId),
+        delivery: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
+  nextCursor: Schema.optionalKey(Schema.String),
 });
 export type LinxSuiteContextState = typeof LinxSuiteContextState.Type;
 
@@ -1308,6 +1374,9 @@ export type LinxAuditRunInput = typeof LinxAuditRunInput.Type;
 
 export const LinxRunAudit = Schema.Struct({
   ...LinxAuditRunInput.fields,
+  workflowId: Schema.optionalKey(LinxSuiteV2Workflow.fields.workflowId),
+  workflowSkillRef: Schema.optionalKey(LinxSkillRef),
+  workflowAssemblyHash: Schema.optionalKey(Sha256Hex),
   replayOf: Schema.optionalKey(LinxAuditRunInput),
   runStatus: Schema.String,
   conclusion: Schema.Literals(["reconstructible", "partial", "integrity_failure"]),

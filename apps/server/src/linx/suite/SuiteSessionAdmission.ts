@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -6,6 +7,7 @@ import * as Option from "effect/Option";
 
 import * as ServerConfig from "../../config.ts";
 import {
+  SUITE_BUILD_ID,
   readSuiteAdmissionManifest,
   type SuiteAdmissionHost,
   suiteAdmissionSnapshot,
@@ -25,13 +27,6 @@ export const noSuiteSessionAdmission: SuiteSessionAdmissionValue = {
   scratchLaunch: false,
   replay: false,
   source: "none",
-};
-
-const developmentSuiteSessionAdmission: SuiteSessionAdmissionValue = {
-  projectLaunch: true,
-  scratchLaunch: false,
-  replay: false,
-  source: "development",
 };
 
 export const admitsSuiteSessionScope = (
@@ -82,21 +77,16 @@ export class SuiteSessionAdmission extends Context.Service<
       }),
     );
 
-  /** The unmeasured host used before ServerEnvironment resolves platform facts. */
+  /** Development and release hosts require the same measured evidence. */
   static readonly layer = Layer.effect(
     SuiteSessionAdmission,
     Effect.gen(function* () {
-      const config = yield* ServerConfig.ServerConfig;
-      // A dev URL opens candidate execution only when no measured manifest exists.
-      const manifest = yield* readSuiteAdmissionManifest(config.suiteAdmissionPath).pipe(
-        Effect.orElseSucceed(() => Option.none()),
-      );
-      const value = Option.isNone(manifest)
-        ? config.devUrl === undefined
-          ? noSuiteSessionAdmission
-          : developmentSuiteSessionAdmission
-        : noSuiteSessionAdmission;
-      return makeAdmission(value);
+      const host = {
+        build: SUITE_BUILD_ID,
+        os: yield* HostProcess.Platform,
+        arch: yield* HostProcess.Architecture,
+      };
+      return makeAdmission(yield* releaseAdmission(host));
     }),
   );
 }

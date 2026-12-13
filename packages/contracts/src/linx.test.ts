@@ -4,6 +4,8 @@ import * as Rpc from "effect/rpc/Rpc";
 import { expect, it } from "vite-plus/test";
 
 import {
+  LinxPreviewSuiteManualsInput,
+  LinxPublishSuiteManualsInput,
   LinxExpertConfiguration,
   LinxExpertDefinitionV2,
   LinxExpertRevisionV2,
@@ -193,4 +195,52 @@ it("rejects v2 routing fields on the legacy Suite launch RPC", () => {
   expect(() => decode({ ...input, memberKey: "member" })).toThrow();
   expect(() => decode({ ...input, suiteContextId: "context" })).toThrow();
   expect(() => decode({ ...input, schemaVersion: 2 })).toThrow();
+});
+
+it("keeps Suite manual RPCs strict and requires confirmation for publication", () => {
+  const preview = LinxWsRpcGroup.requests.get(WS_METHODS.linxSuitesPreviewSuiteManuals)!;
+  const publish = LinxWsRpcGroup.requests.get(WS_METHODS.linxSuitesPublishSuiteManuals)!;
+  const decode = Schema.decodeUnknownSync(
+    LinxPreviewSuiteManualsInput,
+    Context.get(preview.annotations, Rpc.ParseOptions),
+  );
+  const confirm = Schema.decodeUnknownSync(
+    LinxPublishSuiteManualsInput,
+    Context.get(publish.annotations, Rpc.ParseOptions),
+  );
+  const seat = {
+    enabled: true,
+    expertRevision: 1,
+    title: "Reviewer",
+    responsibilities: "Review changes",
+  };
+  const configuration = {
+    name: "Team",
+    instructions: "Review changes",
+    referenceSelectors: [],
+    coordinator: { ...seat, memberKey: "lead", expertId: "lead", roleType: "coordinator" },
+    specialists: [{ ...seat, memberKey: "reviewer", expertId: "reviewer", roleType: "specialist" }],
+    policy: {
+      maxActiveDelegations: 4,
+      sandbox: "read-only",
+      workspaceIsolation: "shared",
+      approval: "never",
+    },
+  };
+  const manual = {
+    kind: "create",
+    workflowId: "review",
+    title: "Review",
+    description: "Review changes",
+    logicalName: "review",
+    entryText: "Read the diff.",
+  };
+  const input = { configuration, manuals: [manual] };
+  expect(decode(input)).toEqual(input);
+  expect(() => decode({ ...input, configuration: { ...configuration, workflows: [] } })).toThrow();
+  expect(() => decode({ ...input, manuals: [{ ...manual, kind: "fork" }] })).toThrow();
+  expect(() => confirm(input)).toThrow();
+  expect(
+    confirm({ ...input, previewHash: "a".repeat(64), clientRequestId: "publish" }).manuals,
+  ).toEqual([manual]);
 });

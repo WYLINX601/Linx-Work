@@ -4,6 +4,35 @@ import { activeThreadSortKey } from "@t3tools/client-runtime/state/thread-sort";
 
 import type { SidebarSuiteWorkspace } from "./SuiteWorkspaceSidebarGroup";
 
+export function frontstageWorkspaces(workspaces: readonly SidebarSuiteWorkspace[]) {
+  const seen = new Set<string>();
+  return workspaces.map((workspace) => ({
+    ...workspace,
+    context: {
+      ...workspace.context,
+      threads: workspace.context.threads.filter((thread) => {
+        const id = thread.threadId;
+        if (thread.entryKind !== "coordinator-root" && thread.entryKind !== "direct-member-root")
+          return false;
+        if (
+          id.startsWith("linx:suite:v2:") &&
+          (!id.startsWith(
+            thread.entryKind === "coordinator-root"
+              ? "linx:suite:v2:coordinator:"
+              : "linx:suite:v2:member:",
+          ) ||
+            id.startsWith("linx:suite:v2:member:replay:"))
+        )
+          return false;
+        const key = scopedThreadKey(scopeThreadRef(workspace.environmentId, id));
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }),
+    },
+  }));
+}
+
 export function suiteWorkspaceThreadKeys(
   workspaces: readonly SidebarSuiteWorkspace[],
 ): Set<string> {
@@ -23,7 +52,7 @@ export function mergeSuiteWorkspaceRows(
   threadByKey: ReadonlyMap<string, EnvironmentThreadShell>,
 ) {
   const memberKeys = suiteWorkspaceThreadKeys(workspaces);
-  const groups = workspaces
+  const groups = frontstageWorkspaces(workspaces)
     .filter(({ context }) => context.status !== "closed")
     .map((workspace) => {
       const keys = workspace.context.threads.flatMap((thread) => {
@@ -41,7 +70,9 @@ export function mergeSuiteWorkspaceRows(
   > = [];
   let next = 0;
   for (const thread of threads) {
-    if (memberKeys.has(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)))) continue;
+    const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (thread.id.startsWith("linx:suite:v2:") || memberKeys.has(key)) continue;
+    memberKeys.add(key);
     while (next < groups.length && groups[next]!.order <= activeThreadSortKey(thread)) {
       result.push(groups[next++]!);
     }

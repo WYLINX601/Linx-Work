@@ -1,5 +1,8 @@
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as DateTime from "effect/DateTime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CommandId,
   EnvironmentId,
   ProjectId,
   ThreadId,
@@ -24,6 +27,9 @@ import {
 } from "./SuiteContextService.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 
+const commandId = CommandId.make(IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX + "catalog");
+const child = IdAllocator.derive.delegatedTaskThread({ commandId });
+const taskId = IdAllocator.derive.delegatedTaskNode({ commandId });
 const environmentId = EnvironmentId.make("scratch-context-environment");
 const projectId = ProjectId.make("scratch-context-project");
 const actor: SuiteContextActor = {
@@ -115,6 +121,21 @@ const services = (suiteConfiguration: LinxSuiteV2Configuration) =>
         Layer.mock(WorkspaceFileSystem)({}),
         Layer.mock(LinxResourceStore)({}),
         Layer.mock(ProjectionStoreV2)({
+          getThreadRecords: () =>
+            Effect.succeed({
+              subagents: [
+                {
+                  id: taskId,
+                  origin: "app_owned",
+                  threadId: "coordinator-thread",
+                  runId: "run-1",
+                  childThreadId: child,
+                  status: "completed",
+                  updatedAt: DateTime.makeUnsafe(0),
+                  result: "secret",
+                },
+              ],
+            } as never),
           getThreadShell: (threadId: ThreadId) =>
             Effect.succeed({
               id: threadId,
@@ -338,7 +359,7 @@ it.effect(
       VALUES
         ('coordinator-thread', 'fixture-snapshot', ${projectId}, NULL, '2026-12-13T00:00:00Z'),
         ('direct-thread', 'fixture-snapshot', ${projectId}, NULL, '2026-12-13T00:00:00Z'),
-        ('child-thread', 'fixture-snapshot', ${projectId}, 'coordinator-thread', '2026-12-13T00:00:00Z')
+        (${child}, 'fixture-snapshot', ${projectId}, 'coordinator-thread', '2026-12-13T00:00:00Z')
     `;
       yield* sql`
       INSERT INTO suite_frontstage_slots
@@ -358,20 +379,50 @@ it.effect(
          model_json, handoff_targets_json, handoff_receipts_json, can_read_project_files,
          state, created_at, client_request_id, request_hash)
       VALUES (${opened.suiteContextId}, ${actor.environmentId}, ${actor.actor},
-        'coordinator-thread', 'child-thread', 'command-1', 'task-1', 'run-1',
+        'coordinator-thread', ${child}, ${commandId}, ${taskId}, 'run-1',
         ${producer.memberKey}, 'pi', '{}', '[]', '[]', 1,
         'accepted', '2026-12-13T00:00:00Z', 'req-1', 'hash-1')
     `;
+      const id = opened.suiteContextId;
+      const parent = ThreadId.make("coordinator-thread");
+      const snapshot = (yield* contexts.authorizeHistory(id, actor)).suiteSnapshotId;
+      yield* sql`INSERT INTO expert_snapshots (snapshot_id,expert_id,revision,content_json,content_hash,created_at)
+        VALUES (${producer.expertId + "-snapshot"},${producer.expertId},1,'{}','producer-hash','2026-12-13T00:00:00Z')`;
+      yield* sql`UPDATE thread_expert_bindings SET suite_context_id=${id},suite_snapshot_id=${snapshot},
+        member_key=CASE WHEN t3_thread_id=${parent} THEN ${coordinator.memberKey} ELSE ${producer.memberKey} END`;
+      yield* sql`UPDATE thread_expert_bindings SET snapshot_id=${producer.expertId + "-snapshot"} WHERE t3_thread_id=${child}`;
+      assert.deepEqual((yield* contexts.getState(id, actor, false, parent)).delegations, [
+        {
+          taskId,
+          parentThreadId: parent,
+          memberKey: producer.memberKey,
+          status: "completed",
+          updatedAt: "1970-01-01T00:00:00.000Z",
+        },
+      ]);
+      assert.deepEqual(
+        (yield* contexts.getState(id, actor, false, ThreadId.make("direct-thread"))).delegations,
+        [],
+      );
+      assert.deepEqual(
+        (yield* contexts.getState(id, actor, false, parent, taskId)).delegations,
+        [],
+      );
+      assert.isTrue(
+        yield* Effect.isFailure(contexts.getState(id, { ...actor, actor: "other" }, false, parent)),
+      );
+      yield* sql`UPDATE thread_expert_bindings SET parent_thread_id=NULL WHERE t3_thread_id=${child}`;
+      assert.isTrue(yield* Effect.isFailure(contexts.getState(id, actor, false, parent)));
       const catalog = yield* contexts.workspaceCatalog(projectId, actor, { kind: "scratch" });
       const [context] = catalog.contexts;
       assert.deepEqual(
         context?.threads.map(({ threadId, memberKey }) => ({ threadId, memberKey })),
         [
-          { threadId: "coordinator-thread", memberKey: coordinator.memberKey },
-          { threadId: "direct-thread", memberKey: producer.memberKey },
+          { threadId: ThreadId.make("coordinator-thread"), memberKey: coordinator.memberKey },
+          { threadId: ThreadId.make("direct-thread"), memberKey: producer.memberKey },
         ],
       );
-      assert.notInclude(context?.threads.map(({ threadId }) => threadId) ?? [], "child-thread");
+      assert.notInclude(context?.threads.map(({ threadId }) => threadId) ?? [], child);
     }).pipe(
       Effect.provide(
         services(

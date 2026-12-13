@@ -1,4 +1,8 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
+import { serverEnvironment } from "../../state/server";
+import { StudioDirectory } from "./StudioDirectory";
 import { Link, useLocation } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 import { BotIcon, PackageIcon, PlugIcon, ServerIcon, UsersRoundIcon } from "lucide-react";
@@ -8,10 +12,11 @@ import { ContextSidebarNoticeFooter } from "../shell/ContextSidebarNoticeFooter"
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { useStudioEnvironment, type StudioSubpagePath } from "./useStudioEnvironment";
 
+const noConfig = Atom.make(null);
 export function StudioContextSidebar() {
   const gt = useGT();
   const pathname = useLocation({ select: (location) => location.pathname });
-  const { environments, requestedEnvironment, resolution, selectEnvironment } =
+  const { environments, requestedEnvironment, resolution, selectEnvironment, canManage } =
     useStudioEnvironment();
 
   const showEnvironmentPicker =
@@ -32,6 +37,12 @@ export function StudioContextSidebar() {
       : null;
 
   const search = requestedEnvironment ? { environment: requestedEnvironment } : {};
+  const unified =
+    useAtomValue(
+      selectedEnvironmentId === null
+        ? noConfig
+        : serverEnvironment.configValueAtom(selectedEnvironmentId),
+    )?.environment.capabilities.linxStudioV2 === true;
 
   const groups: ReadonlyArray<{
     readonly heading: string;
@@ -115,38 +126,47 @@ export function StudioContextSidebar() {
           </Select>
         ) : null}
       </div>
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2.5 pb-2">
-        {groups.map((group) => (
-          <div key={group.heading} className="space-y-0.5">
-            <div className="px-2 pb-1 text-2xs font-medium text-sidebar-muted-foreground/75">
-              {group.heading}
+      {unified && resolution.status === "ready" ? (
+        <StudioDirectory
+          key={resolution.environmentId}
+          environmentId={resolution.environmentId}
+          search={search}
+          canManage={canManage}
+        />
+      ) : (
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-2.5 pb-2">
+          {groups.map((group) => (
+            <div key={group.heading} className="space-y-0.5">
+              <div className="px-2 pb-1 text-2xs font-medium text-sidebar-muted-foreground/75">
+                {group.heading}
+              </div>
+              <ul className="space-y-0.5">
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = pathname === item.to;
+                  return (
+                    <li key={item.to} className="list-none">
+                      <Link
+                        to={item.to}
+                        search={search}
+                        aria-current={active ? "page" : undefined}
+                        className={cn(
+                          "flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-sidebar-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                          active &&
+                            "bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70",
+                        )}
+                      >
+                        <Icon className="size-4 shrink-0" strokeWidth={1.75} />
+                        <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
             </div>
-            <ul className="space-y-0.5">
-              {group.items.map((item) => {
-                const Icon = item.icon;
-                const active = pathname === item.to;
-                return (
-                  <li key={item.to} className="list-none">
-                    <Link
-                      to={item.to}
-                      search={search}
-                      aria-current={active ? "page" : undefined}
-                      className={cn(
-                        "flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium text-sidebar-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                        active &&
-                          "bg-sidebar-row-active light:ring-1 light:ring-inset light:ring-sidebar-border/70",
-                      )}
-                    >
-                      <Icon className="size-4 shrink-0" strokeWidth={1.75} />
-                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
       <ContextSidebarNoticeFooter />
     </div>
   );

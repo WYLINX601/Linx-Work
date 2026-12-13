@@ -46,6 +46,7 @@ import {
   StudioViewHeader,
 } from "./StudioShellChrome";
 import { StudioSuiteV2Page } from "./StudioSuiteV2Page";
+import { useStudioValue } from "./StudioWorkspace";
 
 export function StudioSuitesPage({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
@@ -53,8 +54,12 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
   const capabilities = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
     .capabilities;
   const suiteSession = resolveSuiteSessionCapabilities(capabilities);
-  const [edition, setEdition] = useState<"v2" | "legacy" | null>(null);
-  if (!suiteSession.manage || capabilities?.linxSuiteStudio !== true || !canManage) {
+  const [edition, setEdition] = useStudioValue<"v2" | "legacy">(environmentId, "suite:edition");
+  if (
+    !suiteSession.manage ||
+    capabilities?.linxSuiteStudio !== true ||
+    (!canManage && !capabilities.studioManagementV2)
+  ) {
     return <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />;
   }
 
@@ -80,7 +85,16 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
         </Button>
       </div>
       {showV2 ? (
-        <StudioSuiteV2Page key={environmentId} environmentId={environmentId} canWrite={canManage} />
+        <StudioSuiteV2Page
+          key={environmentId}
+          environmentId={environmentId}
+          summaryOnly={!canManage}
+          canWrite={
+            canManage &&
+            capabilities.studioManagementV2 === true &&
+            capabilities.suiteManualsV2 === true
+          }
+        />
       ) : (
         <StudioLegacySuitesPage key={environmentId} environmentId={environmentId} />
       )}
@@ -91,7 +105,8 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
 function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: EnvironmentId }) {
   const gt = useGT();
   const mf = useMessages();
-  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  // Legacy definitions remain available for inspection only.
+  const canManage = false;
   const definitions = useEnvironmentQuery(linxExpertDefinitions({ environmentId, input: {} }));
   const suites = useEnvironmentQuery(linxSuites({ environmentId, input: {} }));
 

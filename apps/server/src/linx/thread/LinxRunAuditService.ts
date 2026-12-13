@@ -33,7 +33,51 @@ import {
   suiteV2ThreadRole,
 } from "../suite/SuiteV2ExecutionPolicy.ts";
 import { isStandaloneExpertThread } from "./StandaloneExpertPolicy.ts";
-import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
+import {
+  ThreadBindingRepository,
+  workflowBindingRef,
+  type LinxThreadBinding,
+} from "./ThreadBindingRepository.ts";
+
+export function auditWorkflow(
+  binding: Pick<LinxThreadBinding, "workflowId" | "workflowSkillRefJson" | "workflowAssemblyHash">,
+  slotId: string | undefined,
+  receipt: { workflow_id: string | null; workflow_assembly_hash: string | null } | undefined,
+  workflows: readonly (import("@t3tools/contracts").LinxSkillRef & {
+    workflowId: string;
+    assemblyHash: string;
+  })[],
+) {
+  const { workflowId, workflowAssemblyHash, workflowSkillRefJson } = binding;
+  if (
+    workflowId === null &&
+    workflowAssemblyHash === null &&
+    workflowSkillRefJson === null &&
+    slotId == null &&
+    receipt?.workflow_id == null &&
+    receipt?.workflow_assembly_hash == null
+  )
+    return {};
+  const matches = workflows.filter((entry) => entry.workflowId === workflowId);
+  const frozen = matches[0];
+  const workflowSkillRef = workflowBindingRef(workflowSkillRefJson);
+  if (
+    !workflowId ||
+    !workflowAssemblyHash ||
+    slotId !== workflowId ||
+    receipt?.workflow_id !== workflowId ||
+    receipt.workflow_assembly_hash !== workflowAssemblyHash ||
+    matches.length !== 1 ||
+    !frozen ||
+    frozen.assemblyHash !== workflowAssemblyHash ||
+    !workflowSkillRef ||
+    frozen.packageId !== workflowSkillRef.packageId ||
+    frozen.revision !== workflowSkillRef.revision ||
+    frozen.contentHash !== workflowSkillRef.contentHash
+  )
+    return null;
+  return { workflowId, workflowAssemblyHash, workflowSkillRef };
+}
 
 const unavailable: LinxFailure = {
   code: "not_found",
@@ -132,22 +176,41 @@ export const layer = Layer.effect(
               thread_id: string;
               model_selection_json: string;
               driver_kind: string | null;
+              workflow_id: string | null;
+              workflow_assembly_hash: string | null;
               provider_version: string;
               continuation_of_run_id: string | null;
             }>`
-            SELECT thread_id, model_selection_json, driver_kind, provider_version, continuation_of_run_id
+            SELECT thread_id, workflow_id, workflow_assembly_hash, model_selection_json, driver_kind, provider_version, continuation_of_run_id
             FROM suite_v2_run_receipts WHERE environment_id = ${actor.environmentId} AND run_id = ${runId}
           `.pipe(Effect.mapError(() => unavailable));
       const continuationOfRunId = run.restartContinuationOfRunId ?? null;
       const modelSelection =
         receipt === undefined ? null : Option.getOrNull(decodeModel(receipt.model_selection_json));
+      const workflow = auditWorkflow(
+        binding,
+        suite?.workflowId,
+        receipt && "workflow_id" in receipt ? receipt : undefined,
+        context?.snapshot.resolvedWorkflows ?? [],
+      );
       const receiptConflict =
-        receipt !== undefined &&
-        (receipt.thread_id !== threadId ||
-          modelSelection === null ||
-          !modelSelectionsEqual(modelSelection, run.modelSelection) ||
-          (receipt.continuation_of_run_id !== null &&
-            receipt.continuation_of_run_id !== continuationOfRunId));
+        workflow === null ||
+        (suite != null &&
+          (binding.suiteSnapshotId !== context?.suiteSnapshotId ||
+            binding.suiteContextId !== contextId ||
+            binding.memberKey !== memberKey ||
+            (suite.lockedProviderInstanceId != null &&
+              modelSelection !== null &&
+              suite.lockedProviderInstanceId !== modelSelection.instanceId) ||
+            (suite.lockedDriver != null &&
+              receipt?.driver_kind != null &&
+              suite.lockedDriver !== receipt.driver_kind))) ||
+        (receipt !== undefined &&
+          (receipt.thread_id !== threadId ||
+            modelSelection === null ||
+            !modelSelectionsEqual(modelSelection, run.modelSelection) ||
+            (receipt.continuation_of_run_id !== null &&
+              receipt.continuation_of_run_id !== continuationOfRunId)));
       const [{ attempts, turnItems, providerThreads }, message] = yield* Effect.all([
         native.getThreadRecords(threadId, ["attempts", "turnItems", "providerThreads"], {
           runIds: [runId],
@@ -312,6 +375,7 @@ export const layer = Layer.effect(
         audit: {
           threadId,
           runId,
+          ...(identityConflict ? {} : workflow),
           runStatus: run.status,
           conclusion: integrityFailure
             ? "integrity_failure"

@@ -2,7 +2,11 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { suiteWorkspaceCatalogs } from "../state/linxSuite";
 import { resolveSuiteSessionCapabilities } from "../lib/linxSuiteSession";
 import { SuiteWorkspaceSidebarGroup } from "./suite/SuiteWorkspaceSidebarGroup";
-import { mergeSuiteWorkspaceRows, suiteWorkspaceThreadKeys } from "./suite/suiteWorkspaceRows";
+import {
+  frontstageWorkspaces,
+  mergeSuiteWorkspaceRows,
+  suiteWorkspaceThreadKeys,
+} from "./suite/suiteWorkspaceRows";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { m } from "../i18n/messages";
 import { attachSidebarTree } from "../lib/sidebarTree";
@@ -1281,13 +1285,15 @@ export default function Sidebar({
       ),
     ),
   );
-  const suiteWorkspaces = suiteCatalogs.flatMap(({ environmentId, projectId, scratch, catalog }) =>
-    catalog.contexts.map((context) => ({
-      environmentId,
-      projectId,
-      ...(scratch ? { scope: { kind: "scratch" as const } } : {}),
-      context,
-    })),
+  const suiteWorkspaces = frontstageWorkspaces(
+    suiteCatalogs.flatMap(({ environmentId, projectId, scratch, catalog }) =>
+      catalog.contexts.map((context) => ({
+        environmentId,
+        projectId,
+        ...(scratch ? { scope: { kind: "scratch" as const } } : {}),
+        context,
+      })),
+    ),
   );
   const suiteThreadKeys = suiteWorkspaceThreadKeys(suiteWorkspaces);
   const closedSuiteWorkspaces = suiteWorkspaces.filter(
@@ -1478,6 +1484,10 @@ export default function Sidebar({
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
   });
+  // Reserved threads never fall back to an ordinary row while the catalog loads.
+  for (const [key, thread] of threadByKey) {
+    if (thread.id.startsWith("linx:suite:v2:")) suiteThreadKeys.add(key);
+  }
   const ordinaryWorkingCount = workingThreads.filter(
     (thread) => !suiteThreadKeys.has(threadShellKey(thread)),
   ).length;

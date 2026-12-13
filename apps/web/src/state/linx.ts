@@ -58,6 +58,14 @@ export function suiteContextCloseReceipt(environmentId: EnvironmentId, suiteCont
   return contextCloseReceipts(JSON.stringify([environmentId, suiteContextId]));
 }
 
+export const suiteDelegationPage = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:suite-delegations",
+  tag: WS_METHODS.linxSuitesGetContextState,
+  refreshIntervalMs: 5000,
+  staleTimeMs: 0,
+  idleTtlMs: 0,
+});
+
 export const linxSuiteContextState = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:suite-context-state",
   tag: WS_METHODS.linxSuitesGetContextState,

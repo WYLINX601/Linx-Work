@@ -180,3 +180,75 @@ it.effect("reports Workflow, run and historical-expert assemblies as retention r
     }),
   ),
 );
+
+it.effect(
+  "keeps independent snapshot, binding and receipt roots and both historical attachment kinds through sweeping",
+  () =>
+    withFixture((root) =>
+      Effect.gen(function* () {
+        const sql = yield* LinxSqlite.LinxSqlClient;
+        const resources = yield* ResourceStore.LinxResourceStore;
+        const retention = yield* Retention.SuiteResourceRetention;
+        const snapshot = "a".repeat(64),
+          binding = "b".repeat(64),
+          receipt = "c".repeat(64);
+        const content = JSON.stringify({ resolvedWorkflows: [{ assemblyHash: snapshot }] });
+        yield* sql`INSERT INTO suite_snapshots (suite_snapshot_id,suite_id,revision,content_hash,content_json,created_at) VALUES ('s','suite',1,'hash',${content},CURRENT_TIMESTAMP)`;
+        yield* sql`INSERT INTO suite_contexts (suite_context_id,environment_id,project_id,owner_actor,suite_snapshot_id,scope_json,created_at) VALUES ('ctx','env','project','actor','s','{}',CURRENT_TIMESTAMP)`;
+        yield* sql`INSERT INTO expert_snapshots (snapshot_id,expert_id,revision,content_json,content_hash,created_at) VALUES ('e','expert',1,'{}','hash',CURRENT_TIMESTAMP)`;
+        yield* sql`INSERT INTO skill_assembly_locks (assembly_hash,assembly_json) VALUES (${binding},'[2,[],[],[]]')`;
+        yield* sql`INSERT INTO thread_expert_bindings (t3_thread_id,snapshot_id,t3_project_id,workflow_assembly_hash,created_at) VALUES ('thread','e','project',${binding},CURRENT_TIMESTAMP)`;
+        yield* sql`INSERT INTO suite_frontstage_slots (suite_context_id,environment_id,actor,member_key,generation,thread_id,can_read_project_files,launch_model_json) VALUES ('ctx','env','actor','lead',1,'thread',1,'{}')`;
+        yield* sql`INSERT INTO suite_v2_run_receipts (environment_id,run_id,thread_id,model_selection_json,provider_version,workflow_assembly_hash) VALUES ('env','run','thread','{}','version',${receipt})`;
+        const write = (label: string) =>
+          sql.withTransaction(
+            resources.put({ kind: "suite-drafts", bytes: new TextEncoder().encode(label) }),
+          );
+        const draft = yield* write("draft"),
+          artifact = yield* write("artifact"),
+          orphan = yield* write("orphan");
+        yield* sql`INSERT INTO suite_drafts (draft_id,environment_id,suite_context_id,suite_snapshot_id,project_id,producer_actor,producer_member_key,producer_expert_id,producer_thread_id,producer_run_id,request_id,request_hash,title,resource_path,sha256,byte_length,source_kind,created_at) VALUES ('d','env','ctx','s','project','actor','lead','expert','thread','run','req','hash','title',${draft.relativePath},${draft.sha256},5,'inline',CURRENT_TIMESTAMP)`;
+        yield* sql`INSERT INTO suite_artifact_versions (suite_context_id,ref_id,version,context_revision,draft_id,sha256,resource_path,producer_member_key,producer_expert_id,producer_thread_id,publisher_actor,client_request_id,request_hash,gate_receipt_ids_json,readers_json,created_at) VALUES ('ctx','ref',1,1,'d',${artifact.sha256},${artifact.relativePath},'lead','expert','thread','actor','req','hash','[]','[]',CURRENT_TIMESTAMP)`;
+        yield* TestClock.setTime(
+          Math.ceil(NodeFS.statSync(NodePath.join(root, orphan.relativePath)).ctimeMs + 1000),
+        );
+        yield* retention.sweep();
+        yield* TestClock.adjust("61 minutes");
+        yield* retention.sweep();
+        assert.deepEqual(yield* retention.retentionRoots(), new Set([snapshot, binding, receipt]));
+        for (const resource of [draft, artifact, orphan])
+          assert.equal(
+            NodeFS.existsSync(NodePath.join(root, resource.relativePath)),
+            resource !== orphan,
+          );
+      }),
+    ),
+);
+
+it.effect("rechecks staged manual bytes against all registered revisions before collection", () =>
+  withFixture((root) =>
+    Effect.gen(function* () {
+      const sql = yield* LinxSqlite.LinxSqlClient;
+      const resources = yield* ResourceStore.LinxResourceStore;
+      const retention = yield* Retention.SuiteResourceRetention;
+      const stage = (text: string) =>
+        resources.put({ kind: "suite-manual", bytes: new TextEncoder().encode(text) });
+      const saved = yield* stage("shared");
+      const orphan = yield* stage("rolled back");
+      const file = (path: string) => NodePath.join(root, path);
+      yield* TestClock.setTime(
+        Math.ceil(NodeFS.statSync(file(orphan.relativePath)).ctimeMs + 1000),
+      );
+      yield* retention.sweep();
+      const manifest = JSON.stringify({ files: [{ resourcePath: saved.relativePath }] });
+      yield* sql`INSERT INTO skill_packages(package_id,name,current_revision,created_at,updated_at)
+        VALUES ('manual','review',1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`;
+      yield* sql`INSERT INTO skill_package_revisions(package_id,revision,content_hash,manifest_json,schema_version,dependencies_json,file_count,total_bytes,source,created_at)
+        VALUES ('manual',1,${saved.sha256},${manifest},2,'[]',1,6,'directory',CURRENT_TIMESTAMP)`;
+      yield* TestClock.adjust("61 minutes");
+      yield* retention.sweep();
+      assert.isTrue(NodeFS.existsSync(file(saved.relativePath)));
+      assert.isFalse(NodeFS.existsSync(file(orphan.relativePath)));
+    }),
+  ),
+);

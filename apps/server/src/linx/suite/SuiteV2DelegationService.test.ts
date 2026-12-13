@@ -1,3 +1,4 @@
+import { hasWorkflowConflict } from "./SuiteCoordinatorSelection.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -235,9 +236,13 @@ const readReservation = Effect.gen(function* () {
   return row;
 });
 
-it.effect(
-  "retains claimed quota through an unverified native receipt until the exact child Run appears",
-  () =>
+it.effect.each([
+  ["completed", "cancelled", "accepted"],
+  ["interrupted", "cancelled", "released"],
+  ["failed", "failed", "released"],
+] as const)(
+  "reconciles quota for %s Run and %s task after verified disposal",
+  ([runStatus, taskStatus, expected]) =>
     Effect.gen(function* () {
       yield* runLinxMigrations;
       yield* seedReservation(0);
@@ -278,18 +283,18 @@ it.effect(
       yield* recovery.reconcile();
       assert.equal((yield* readReservation)?.state, "pending");
 
-      yield* projectRun(child, childRun, firstMessage, "completed");
+      yield* projectRun(child, childRun, firstMessage, runStatus);
       yield* recovery.reconcile();
       assert.equal((yield* readReservation)?.state, "accepted");
       assert.equal((yield* bindings.getBinding(child))?.runId, childRun);
       assert.equal((yield* bindings.getOutbox(commandId))?.state, "sent");
 
-      yield* projectTask("cancelled", false);
+      yield* projectTask(taskStatus, false);
       yield* recovery.reconcile();
       assert.equal((yield* readReservation)?.state, "accepted");
-      yield* projectTask("cancelled", true);
+      yield* projectTask(taskStatus, true);
       yield* recovery.reconcile();
-      assert.equal((yield* readReservation)?.state, "released");
+      assert.equal((yield* readReservation)?.state, expected);
     }).pipe(Effect.provide(services)),
 );
 
@@ -437,6 +442,7 @@ it.effect(
               version: 2,
               suiteId: "suite",
               suiteRevision: 1,
+              resolvedWorkflows: [],
               resolvedSeats: [
                 {
                   memberKey: seat.memberKey,
@@ -522,4 +528,26 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect("preserves coordinator selection including null across released generations", () =>
+  Effect.gen(function* () {
+    yield* runLinxMigrations;
+    yield* seedReservation(0);
+    const sql = yield* LinxSqlite.LinxSqlClient;
+    const conflicts = (workflow: string | null) =>
+      hasWorkflowConflict(sql, "context", "lead", workflow);
+    assert.isFalse(yield* conflicts("review"));
+    yield* sql`INSERT INTO suite_frontstage_slots
+      (suite_context_id, environment_id, actor, member_key, generation, thread_id, instance_id,
+        driver_kind, can_read_project_files, launch_model_json, released_at)
+      VALUES ('context', 'env', 'actor', 'lead', 1, ${parent}, ${providerInstanceId},
+        'pi', 1, ${canonicalExpertV2Json(modelSelection)}, '2026-01-01')`;
+    assert.isTrue(yield* conflicts("review"));
+    assert.isFalse(yield* conflicts(null));
+    yield* sql`UPDATE suite_frontstage_slots SET workflow_id = 'review' WHERE thread_id = ${parent}`;
+    assert.isFalse(yield* conflicts("review"));
+    assert.isTrue(yield* conflicts(null));
+    assert.isTrue(yield* conflicts("other"));
+  }).pipe(Effect.provide(services)),
 );

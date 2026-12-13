@@ -394,7 +394,13 @@ it.effect.each([false, true])(
       const catalog = {
         enabled: true,
         suites: [
-          { suiteId: open.suiteId, revision: open.revision, name: "Fixture", seats: [seat] },
+          {
+            suiteId: open.suiteId,
+            revision: open.revision,
+            name: "Fixture",
+            workflows: [],
+            seats: [seat],
+          },
         ],
         contexts: [
           {
@@ -510,10 +516,24 @@ it.effect.each([false, true])(
         assert.equal(catalogReads, enabled ? 1 : 0);
         const studioDenied = yield* Effect.flip(reader[WS_METHODS.linxSuitesListV2]({}));
         assert.propertyVal(studioDenied, "_tag", "EnvironmentAuthorizationError");
+        assert.deepEqual(
+          yield* reader[WS_METHODS.linxSuitesListV2]({ summaryOnly: true }),
+          studioSuites,
+        );
+        assert.propertyVal(
+          yield* Effect.flip(
+            reader[WS_METHODS.linxSuitesGetRevisionV2]({ suiteId: open.suiteId, revision: 1 }),
+          ),
+          "_tag",
+          "EnvironmentAuthorizationError",
+        );
         const studio = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
           Effect.provide(RpcAuthorization.layer([AuthProvidersManageScope])),
         );
         assert.deepEqual(yield* studio[WS_METHODS.linxSuitesListV2]({}), studioSuites);
+        yield* Effect.flip(
+          reader[WS_METHODS.linxSuitesListV2]({ summaryOnly: true, affectedExpertId: "private" }),
+        );
         const openDenied = yield* Effect.flip(reader[WS_METHODS.linxSuitesOpenContext](open));
         assert.propertyVal(openDenied, "_tag", "EnvironmentAuthorizationError");
         const openMemberDenied = yield* Effect.flip(

@@ -108,6 +108,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesGetContextState]: AuthOrchestrationReadScope,
   [WS_METHODS.linxExpertPreviewModels]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesWorkspaceCatalog]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesPreviewSuiteManuals]: AuthProvidersManageScope,
+  [WS_METHODS.linxSuitesPublishSuiteManuals]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesPublishV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesGetRevisionV2]: AuthProvidersManageScope,
   [WS_METHODS.linxSuitesListV2]: AuthProvidersManageScope,
@@ -366,6 +368,15 @@ const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {
+  if (
+    (method === WS_METHODS.linxSuitesListV2 || method === WS_METHODS.linxSuitesGetRevisionV2) &&
+    typeof payload === "object" &&
+    payload !== null &&
+    "summaryOnly" in payload &&
+    payload.summaryOnly === true
+  ) {
+    return [AuthOrchestrationReadScope];
+  }
   if (method === WS_METHODS.serverRetryResourceTelemetry) {
     return [AuthEnvironmentMaintainScope, AuthDiagnosticsReadScope];
   }

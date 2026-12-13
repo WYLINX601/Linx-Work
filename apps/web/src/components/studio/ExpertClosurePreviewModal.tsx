@@ -62,6 +62,9 @@ function describeClosure(preview: LinxExpertSkillPreview) {
 }
 
 export function ExpertClosurePreviewModal({
+  title,
+  changes,
+  revision,
   preview,
   requestId,
   nameFor,
@@ -73,6 +76,9 @@ export function ExpertClosurePreviewModal({
   onClose,
   onConfirm,
 }: {
+  readonly title?: string;
+  readonly changes?: readonly string[];
+  readonly revision?: number | undefined;
   readonly preview: LinxExpertSkillPreview | null;
   readonly requestId: string;
   readonly nameFor: (packageId: string) => string;
@@ -118,6 +124,19 @@ export function ExpertClosurePreviewModal({
           </p>
         </DialogHeader>
         <DialogPanel>
+          {title ? (
+            <div className="mb-4 space-y-1 rounded-lg border border-border p-3 text-sm">
+              <p className="font-medium">
+                {title} {revision ? `· v${revision}` : null}
+              </p>
+              <p className="text-muted-foreground">
+                {changes?.length ? changes.join(" · ") : gt("No configuration changes.")}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {gt("Existing chats keep their current version.")}
+              </p>
+            </div>
+          ) : null}
           {error !== null ? (
             <div role="alert" className="flex items-start gap-2 text-sm text-destructive">
               <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" />

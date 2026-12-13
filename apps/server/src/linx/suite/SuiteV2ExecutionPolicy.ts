@@ -1,3 +1,4 @@
+import { seatAccess } from "./SuiteSeatAccess.ts";
 import { isStandaloneExpertThread } from "../thread/StandaloneExpertPolicy.ts";
 import type { ExpertEntry } from "../thread/ExpertEngine.ts";
 import {
@@ -56,16 +57,13 @@ import {
   frozenSkillIsolationMessage,
   frozenSkillPreparationMessage,
 } from "../skill/SkillPackageService.ts";
-import {
-  mergeSkillClosure,
-  type SkillClosureEdge,
-  type SkillClosureEntry,
-} from "../skill/SkillClosureLimits.ts";
+import { mergeSkillClosure } from "../skill/SkillClosureLimits.ts";
 import {
   assertStandaloneExpertProvider,
   standaloneSkillEnvironment,
 } from "../thread/StandaloneExpertPolicy.ts";
-import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
+import { projectFrozenSkills, frozenRefKey } from "./FrozenSkillProjection.ts";
+import { workflowBindingRef, ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import {
   SuiteContextService,
@@ -90,7 +88,7 @@ import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktre
 import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 
-import { suiteV2ThreadRole, isSuiteIsolatedReplay } from "./SuiteThreadRole.ts";
+import { suiteV2ThreadRole, isSuiteIsolatedReplay, isMainListThread } from "./SuiteThreadRole.ts";
 export {
   suiteV2ThreadRole,
   isSuiteIsolatedReplay,
@@ -148,6 +146,9 @@ interface Actor {
 type PolicyEffect<A> = Effect.Effect<A, SuiteV2ExecutionRefused>;
 
 export interface SuiteActiveCaller {
+  readonly verifiedWorktree?:
+    | { readonly root: string; readonly projectRoot: string; readonly threadId: ThreadId }
+    | undefined;
   readonly frontstageGeneration?: number;
   readonly thread: OrchestrationV2AppThread;
   readonly runId: RunId;
@@ -294,11 +295,6 @@ export const layer = Layer.effect(
       onNone: () => noSuiteSessionAdmission,
       onSome: (service) => service.snapshot,
     });
-    const admissionManifest = Option.isSome(config)
-      ? yield* readSuiteAdmissionManifest(config.value.suiteAdmissionPath).pipe(
-          Effect.orElseSucceed(() => Option.none()),
-        )
-      : Option.none();
     const platform = yield* HostProcess.Platform;
     const architecture = yield* HostProcess.Architecture;
     const host = {
@@ -471,6 +467,29 @@ export const layer = Layer.effect(
       )
         return yield* identityUnavailable();
 
+      const selected = slot.workflow_id ?? null;
+      const workflow = context.snapshot.resolvedWorkflows?.find(
+        (entry) => entry.workflowId === selected,
+      );
+      if (selected === null) {
+        if (binding.workflowSkillRefJson != null || binding.workflowAssemblyHash != null)
+          return yield* identityUnavailable();
+      } else {
+        const ref = workflowBindingRef(binding.workflowSkillRefJson);
+        const configured = context.snapshot.configuration.workflows.find(
+          (entry) => entry.workflowId === selected,
+        );
+        if (
+          role !== "coordinator-root" ||
+          !workflow ||
+          !configured ||
+          !ref ||
+          binding.workflowAssemblyHash !== workflow.assemblyHash ||
+          frozenRefKey(ref) !== frozenRefKey(workflow) ||
+          frozenRefKey(configured.skillRef) !== frozenRefKey(workflow)
+        )
+          return yield* identityUnavailable();
+      }
       const { coordinator, specialists } = context.snapshot.configuration;
       const seat =
         role === "coordinator-root"
@@ -734,6 +753,55 @@ export const layer = Layer.effect(
       if (rows[0]?.conflicted !== 0) return yield* identityUnavailable();
     });
 
+    const requireAdmission = Effect.fn("linx.suiteV2.requireAdmission")(function* (
+      threadId: ThreadId,
+      identity: Effect.Success<ReturnType<typeof readIdentity>>,
+      driver: string,
+      version: string,
+    ) {
+      if (Option.isNone(config)) return yield* modelUnavailable();
+      const manifest = yield* readSuiteAdmissionManifest(config.value.suiteAdmissionPath).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.mapError(modelUnavailable),
+      );
+      const access = seatAccess(
+        identity.context.snapshot.configuration.policy,
+        identity.seat,
+        identity.context.scope.kind,
+        identity.actor.canWriteProjectFiles,
+      );
+      if (access === null) return yield* workspaceUnavailable();
+      const entry = suiteV2ThreadRole(threadId);
+      if (!entry || Option.isNone(manifest)) return yield* modelUnavailable();
+      const facts: SuiteAdmissionExecutionFacts = {
+        ...host,
+        entry,
+        driver,
+        driverVersion: version,
+        scope: isSuiteIsolatedReplay(threadId)
+          ? "replay"
+          : identity.context.scope.kind === "scratch"
+            ? "scratch"
+            : "project",
+        isolation: access === "root" ? "none" : access,
+      };
+      if (!suiteAdmissionAllows(manifest.value, facts, yield* Clock.currentTimeMillis))
+        return yield* modelUnavailable();
+    });
+
+    const admitBoundInstance = Effect.fn("linx.suiteV2.admitBoundInstance")(function* (
+      thread: OrchestrationV2AppThread,
+      identity: Effect.Success<ReturnType<typeof readIdentity>>,
+      model: ModelSelection,
+    ) {
+      const driver = yield* validateBoundModel(thread, identity.slot, model);
+      const instance = yield* providers.getInstance(model.instanceId);
+      if (instance?.driverKind !== driver) return yield* modelUnavailable();
+      const { version } = yield* instance.snapshot.getSnapshot;
+      if (version === null) return yield* modelUnavailable();
+      yield* requireAdmission(thread.id, identity, driver, version);
+    });
+
     const lockProvider = Effect.fn("linx.suiteV2.lockProvider")(function* (
       threadId: ThreadId,
       runId: RunId,
@@ -751,34 +819,10 @@ export const layer = Layer.effect(
         return yield* modelUnavailable();
       const { version } = yield* instance.snapshot.getSnapshot;
       if (version === null) return yield* modelUnavailable();
-      let workflowId: string | null = null;
-      let workflowAssemblyHash: string | null = null;
-      if (Option.isSome(admissionManifest)) {
-        const identity = yield* readIdentity(yield* getThread(threadId));
-        workflowId = identity.slot.workflow_id ?? null;
-        workflowAssemblyHash = identity.binding?.workflowAssemblyHash ?? null;
-        const facts = {
-          scope:
-            identity.context.scope.kind === "scratch"
-              ? ("scratch" as const)
-              : isSuiteIsolatedReplay(threadId)
-                ? ("replay" as const)
-                : ("project" as const),
-          entry: isSuiteIsolatedReplay(threadId)
-            ? ("direct-member-root" as const)
-            : (suiteV2ThreadRole(threadId) ?? "direct-member-root"),
-          driver,
-          driverVersion: version,
-          isolation:
-            identity.context.snapshot.configuration.policy.sandbox === "read-only"
-              ? identity.context.scope.kind === "scratch"
-                ? ("managed-scratch" as const)
-                : ("none" as const)
-              : ("worktree" as const),
-        } satisfies Omit<SuiteAdmissionExecutionFacts, "build" | "os" | "arch">;
-        const now = yield* Clock.currentTimeMillis;
-        if (!admittedExecution(facts, now)) return yield* modelUnavailable();
-      }
+      const identity = yield* readIdentity(yield* getThread(threadId));
+      const workflowId = identity.slot.workflow_id ?? null;
+      const workflowAssemblyHash = identity.binding.workflowAssemblyHash ?? null;
+      yield* requireAdmission(threadId, identity, driver, version);
       const modelJson = yield* Effect.try({
         try: () => canonicalExpertV2Json(model),
         catch: modelUnavailable,
@@ -879,10 +923,13 @@ export const layer = Layer.effect(
       {
         context,
         actor,
-      }: Pick<Effect.Success<ReturnType<typeof readIdentity>>, "context" | "actor">,
+        seat,
+      }: Pick<Effect.Success<ReturnType<typeof readIdentity>>, "context" | "actor" | "seat">,
     ) {
       const { policy } = context.snapshot.configuration;
-      if (policy.sandbox === "read-only") {
+      const access = seatAccess(policy, seat, context.scope.kind, actor.canWriteProjectFiles);
+      if (access === null) return yield* workspaceUnavailable();
+      if (access !== "worktree") {
         if (context.scope.kind === "scratch") {
           if (
             policy.workspaceIsolation !== "shared" ||
@@ -906,8 +953,7 @@ export const layer = Layer.effect(
           }
           return undefined;
         }
-        if (policy.workspaceIsolation === "worktree" && thread.worktreePath === null)
-          return yield* workspaceUnavailable();
+        if (thread.worktreePath !== null) return yield* workspaceUnavailable();
         return undefined;
       }
 
@@ -1006,7 +1052,7 @@ export const layer = Layer.effect(
         return yield* identityUnavailable();
       }
       const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
-      yield* validateBoundModel(thread, identity.slot, thread.modelSelection);
+      yield* admitBoundInstance(thread, identity, thread.modelSelection);
       return { ...identity, thread, verifiedWorktree };
     });
     const validateCaller = Effect.fn("linx.expert.validateCaller")(function* (
@@ -1040,12 +1086,6 @@ export const layer = Layer.effect(
       verifyCaller(threadId, instanceId).pipe(
         Effect.map(({ context }) => context.scope.kind !== "scratch"),
       );
-    const admittedExecution = (
-      facts: Omit<SuiteAdmissionExecutionFacts, keyof typeof host>,
-      now: number,
-    ) =>
-      Option.isSome(admissionManifest) &&
-      suiteAdmissionAllows(admissionManifest.value, { ...host, ...facts }, now);
     const listReferences = Effect.fn("linx.suiteV2.listReferences")(function* (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
@@ -1450,23 +1490,43 @@ export const layer = Layer.effect(
 
     const resolveWorkflowClosure = Effect.fn("linx.suiteV2.workflowClosure")(function* (
       identity: Effect.Success<ReturnType<typeof readIdentity>>,
+      nodes: ReadonlyArray<LinxSkillRef>,
     ) {
       const workflowId = identity.slot.workflow_id;
-      if (workflowId === null) return null;
+      if (workflowId == null) return null;
       const workflow = identity.context.snapshot.resolvedWorkflows.find(
         (entry) => entry.workflowId === workflowId,
       );
+      if (!workflow) return yield* identityUnavailable();
+      const expert = yield* readExpertAssembly(sql, identity.expert.assemblyHash).pipe(
+        Effect.mapError(identityUnavailable),
+      );
+      const assembly = yield* readExpertAssembly(sql, workflow.assemblyHash).pipe(
+        Effect.mapError(identityUnavailable),
+      );
       if (
-        workflow === undefined ||
-        identity.binding?.workflowAssemblyHash !== workflow.assemblyHash ||
-        identity.binding.workflowId !== workflow.workflowId
-      ) {
+        assembly.roots.length !== 1 ||
+        frozenRefKey(assembly.roots[0]!) !== frozenRefKey(workflow) ||
+        !assembly.nodes.some((ref) => frozenRefKey(ref) === frozenRefKey(workflow))
+      )
         return yield* identityUnavailable();
+      const names = new Map<string, string>();
+      for (const ref of [...nodes, ...assembly.nodes]) {
+        const key = frozenRefKey(ref);
+        if (names.has(key)) continue;
+        const pkg = yield* skills.getByRef(ref).pipe(Effect.mapError(identityUnavailable));
+        if (!pkg) return yield* identityUnavailable();
+        names.set(key, pkg.name);
       }
-      const nodes = yield* skills
-        .frozenNodes(workflow.assemblyHash)
-        .pipe(Effect.mapError(identityUnavailable));
-      return { workflow, nodes };
+      const view = projectFrozenSkills(expert, assembly, names);
+      if (!view.ok)
+        return yield* new SuiteV2ExecutionRefused({
+          message:
+            view.reason === "conflict"
+              ? "The Expert and Workflow skill closures expose conflicting package names."
+              : "The combined Expert and Workflow skill closure exceeds the package limit.",
+        });
+      return { workflow, nodes: view.nodes.slice(nodes.length) };
     });
 
     const readSkillClosure = Effect.fn("linx.suiteV2.readSkillClosure")(function* (
@@ -1479,60 +1539,16 @@ export const layer = Layer.effect(
       const nodes = yield* skills
         .frozenNodes(identity.expert.assemblyHash)
         .pipe(Effect.mapError(identityUnavailable));
-      const workflow =
-        suiteV2ThreadRole(threadId) === "coordinator-root"
-          ? yield* resolveWorkflowClosure(identity)
-          : null;
-      if (workflow !== null) {
-        const combined = [...nodes, ...workflow.nodes];
-        const entries: Array<SkillClosureEntry> = [];
-        for (const ref of combined) {
-          const pkg = yield* skills.getByRef(ref).pipe(Effect.mapError(identityUnavailable));
-          if (pkg === null) return yield* identityUnavailable();
-          entries.push({
-            key: `${ref.packageId}\0${ref.revision}\0${ref.contentHash}`,
-            name: pkg.name,
-          });
-        }
-        const refKey = (ref: LinxSkillRef) =>
-          `${ref.packageId}\0${ref.revision}\0${ref.contentHash}`;
-        const expertAssembly = yield* readExpertAssembly(sql, identity.expert.assemblyHash).pipe(
-          Effect.mapError(identityUnavailable),
-        );
-        const workflowAssembly = yield* readExpertAssembly(sql, workflow.assemblyHash).pipe(
-          Effect.mapError(identityUnavailable),
-        );
-        const edges: Array<SkillClosureEdge> = [
-          ...expertAssembly.edges.map(([parent, child]) => ({
-            parentKey: refKey(parent),
-            childKey: refKey(child),
-          })),
-          ...workflowAssembly.edges.map(([parent, child]) => ({
-            parentKey: refKey(parent),
-            childKey: refKey(child),
-          })),
-        ];
-        const merged = mergeSkillClosure(entries, edges);
-        if (!merged.ok && merged.reason === "conflict") {
-          return yield* new SuiteV2ExecutionRefused({
-            message: "The Expert and Workflow skill closures expose conflicting package names.",
-          });
-        }
-        if (!merged.ok) {
-          return yield* new SuiteV2ExecutionRefused({
-            message: "The combined Expert and Workflow skill closure exceeds the package limit.",
-          });
-        }
-      }
+      const selected = yield* resolveWorkflowClosure(identity, nodes);
       return {
         expert: { assemblyHash: identity.expert.assemblyHash, nodes },
         workflow:
-          workflow === null
+          selected === null
             ? null
             : {
-                workflowId: workflow.workflow.workflowId,
-                assemblyHash: workflow.workflow.assemblyHash,
-                nodes: workflow.nodes,
+                workflowId: selected.workflow.workflowId,
+                assemblyHash: selected.workflow.assemblyHash,
+                nodes: selected.nodes,
               },
       } satisfies LinxSkillReadClosure;
     });
@@ -1550,14 +1566,22 @@ export const layer = Layer.effect(
       }
       const { instructions } = context.snapshot.configuration;
       yield* requireAllowedInstance(slot, model);
-      yield* validateBoundModel(thread, slot, model);
+      yield* admitBoundInstance(thread, identity, model);
       const verifiedWorktree = yield* ensureSupportedWorkspace(thread, identity);
       yield* ensureRequiredReferences(identity);
       if (base.cwd === null) return yield* identityUnavailable();
       const cwd = yield* fs.realPath(base.cwd).pipe(Effect.mapError(identityUnavailable));
       if (
         cwd === path.parse(cwd).root ||
-        (verifiedWorktree !== undefined && cwd !== verifiedWorktree.root)
+        (verifiedWorktree !== undefined && cwd !== verifiedWorktree.root) ||
+        (verifiedWorktree === undefined &&
+          thread.worktreePath !== null &&
+          cwd !==
+            (yield* fs.realPath(thread.worktreePath).pipe(Effect.mapError(identityUnavailable)))) ||
+        (thread.worktreePath === null &&
+          context.workspaceRoot !== null &&
+          cwd !==
+            (yield* fs.realPath(context.workspaceRoot).pipe(Effect.mapError(identityUnavailable))))
       )
         return yield* workspaceUnavailable();
 
@@ -1612,7 +1636,7 @@ export const layer = Layer.effect(
       let workflowInstructions = "";
       const workflowClosure =
         suiteV2ThreadRole(thread.id) === "coordinator-root"
-          ? yield* resolveWorkflowClosure(identity)
+          ? yield* resolveWorkflowClosure(identity, nodes)
           : null;
       if (workflowClosure !== null) {
         const { workflow, nodes: workflowNodes } = workflowClosure;
@@ -1757,8 +1781,11 @@ export const visibleSuiteThreadIds = (
   actor: Actor | undefined,
 ): Effect.Effect<ReadonlyArray<ThreadId>> =>
   actor !== undefined && Option.isSome(policy)
-    ? policy.value.listVisibleThreads(actor).pipe(Effect.orElseSucceed(() => []))
+    ? policy.value.listVisibleThreads(actor).pipe(
+        Effect.map((ids) => ids.filter(isMainListThread)),
+        Effect.orElseSucceed(() => []),
+      )
     : Effect.succeed([]);
 
 export const visibleSuiteThread = (visible: ReadonlySet<ThreadId>, id: ThreadId) =>
-  suiteV2ThreadRole(id) === undefined || visible.has(id);
+  isMainListThread(id) && (suiteV2ThreadRole(id) === undefined || visible.has(id));

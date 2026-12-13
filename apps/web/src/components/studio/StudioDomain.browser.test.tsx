@@ -32,6 +32,7 @@ import { domainRouteMemory } from "../shell/domainRouteMemory";
 import type { StudioEnvironmentSummary } from "./useStudioEnvironment";
 
 type QueryTag =
+  | { readonly kind: "v2"; readonly environmentId: EnvironmentId; readonly id: string }
   | { readonly kind: "experts"; readonly environmentId: EnvironmentId }
   | { readonly kind: "expertDetail"; readonly environmentId: EnvironmentId; readonly id: string }
   | { readonly kind: "skills"; readonly environmentId: EnvironmentId }
@@ -77,15 +78,6 @@ const fixture = vi.hoisted(() => ({
 vi.mock(import("../Sidebar"), () => ({
   default: (() => <button type="button">Home sidebar</button>) as never,
 }));
-vi.mock(import("../../state/server"), async (original) => {
-  const actual = await original();
-  const { Atom } = await import("effect/reactivity");
-  const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
-  return {
-    ...actual,
-    primaryServerKeybindingsAtom: Atom.make(compileResolvedKeybindingsConfig([])),
-  };
-});
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
   useEnvironments: (() => ({
@@ -114,6 +106,10 @@ vi.mock(import("../../state/linx"), async (original) => ({
     kind: "expertDetail",
     environmentId,
     id: input.expertId,
+  })) as never,
+  linxSkillCatalog: (({ environmentId }: { environmentId: EnvironmentId }) => ({
+    kind: "skills",
+    environmentId,
   })) as never,
   linxSkillPackages: (({ environmentId }: { environmentId: EnvironmentId }) => ({
     kind: "skills",
@@ -170,22 +166,47 @@ vi.mock(import("../../state/linxSuiteStudio"), async (original) => ({
 }));
 vi.mock(import("../../state/server"), async (original) => {
   const [actual, { Atom }] = await Promise.all([original(), import("effect/reactivity")]);
+  const { compileResolvedKeybindingsConfig } = await import("@t3tools/shared/keybindings");
   const config = (linxStudioV2: boolean) =>
     Atom.make({
       environment: {
-        capabilities: { linxStudioV2, linxSuiteStudio: true, linxSuiteExecution: false },
+        capabilities: {
+          studioManagementV2: linxStudioV2,
+          suiteManualsV2: linxStudioV2,
+          linxStudioV2,
+          linxSuiteStudio: linxStudioV2,
+          linxSuiteExecution: false,
+        },
       },
     });
   const legacy = config(false);
   const current = config(true);
   return {
     ...actual,
+    primaryServerKeybindingsAtom: Atom.make(compileResolvedKeybindingsConfig([])),
     serverEnvironment: {
       ...actual.serverEnvironment,
       configValueAtom: (() => (fixture.studioV2 ? current : legacy)) as never,
     },
   };
 });
+vi.mock(import("../../state/linxExpertV2"), async (original) => ({
+  ...(await original()),
+  expertRevisionV2: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { expertId: string };
+  }) => ({ kind: "v2", environmentId, id: input.expertId, history: true })) as never,
+  expertV2Definition: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { expertId: string };
+  }) => ({ kind: "v2", environmentId, id: input.expertId })) as never,
+}));
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: ((query: QueryTag | null) => {
@@ -196,6 +217,37 @@ vi.mock(import("../../state/query"), async (original) => ({
     switch (query.kind) {
       case "experts":
         return { isPending: false, data: fixture.expertsByEnv[query.environmentId] ?? [], refresh };
+      case "v2": {
+        const item = fixture.expertDetailByKey[`${query.environmentId}:${query.id}`];
+        return {
+          isSuccess: true,
+          isPending: false,
+          refresh,
+          data: item
+            ? {
+                ...item,
+                icon: null,
+                metadataRevision: 7,
+                preferredModel: null,
+                configuration: {
+                  title: "history" in query ? "Earlier title" : item.title,
+                  ...("history" in query
+                    ? { preferredModel: { instanceId: "obsolete", model: "retired" } }
+                    : {}),
+                  description: "",
+                  roleType: "specialist",
+                  persona: item.persona,
+                  instructions: "",
+                  roleSource: null,
+                  skillRoots: [],
+                  references: [],
+                  nativeTools: [],
+                  mcpGrants: [],
+                },
+              }
+            : null,
+        };
+      }
       case "expertDetail":
         return {
           isPending: false,
@@ -228,6 +280,7 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 }));
 
 function resetFixtures() {
+  fixture.studioV2 = false;
   fixture.environments = [
     makeEnvironment(ENV_1, "Primary Mac", "connected"),
     makeEnvironment(ENV_2, "Remote Linux", "connected"),
@@ -430,6 +483,51 @@ function createStudioRouter(initialEntry: string) {
 }
 
 describe("AI Studio domain", () => {
+  it("keeps separate inline drafts across the shared Expert and Suite directory", async () => {
+    using _state = setupShellState();
+    fixture.studioV2 = true;
+    fixture.expertsByEnv = {};
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/experts");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    const sidebar = screen.getByRole("navigation", { name: "AI Studio" });
+    await sidebar.getByRole("button", { name: "New expert" }).click();
+    const title = screen.getByRole("textbox", { name: "Title", exact: true });
+    await title.fill("UX reviewer");
+    await expect
+      .element(screen.getByRole("heading", { name: "Persona and instructions" }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("heading", { name: "Model and capabilities" }))
+      .toBeVisible();
+    expect(screen.container.querySelector("[data-studio-index]")).toBeNull();
+    await sidebar.getByRole("button", { name: "New suite" }).click();
+    const suite = screen.getByRole("textbox", { name: "Suite name" });
+    await suite.fill("Design review");
+    const search = sidebar.getByRole("searchbox", { name: "Search experts and suites" });
+    await search.fill("UX");
+    await expect
+      .element(sidebar.getByRole("button", { name: /Design review/ }))
+      .not.toBeInTheDocument();
+    await sidebar.getByRole("button", { name: /UX reviewer/ }).click();
+    await search.fill("");
+    await expect.element(title).toHaveValue("UX reviewer");
+    await screen.getByRole("button", { name: "Manage UX reviewer" }).click();
+    await page.getByRole("menuitem", { name: "Edit details" }).click();
+    await expect.element(title).toHaveFocus();
+    await sidebar.getByRole("button", { name: /Design review/ }).click();
+    await expect.element(suite).toHaveValue("Design review");
+    await page.viewport(430, 820);
+    await expect
+      .element(screen.getByRole("button", { name: /Design review Unsaved draft/ }))
+      .toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Preview team configuration", exact: true }))
+      .toBeVisible();
+    expect(screen.container.scrollWidth).toBeLessThanOrEqual(430);
+    expect(fixture.command).not.toHaveBeenCalled();
+  });
+
   it("redirects /studio and legacy /settings/experts with replace and preserves environment across 2-group sidebar", async () => {
     using _state = setupShellState();
     await page.viewport(1280, 800);
@@ -465,28 +563,93 @@ describe("AI Studio domain", () => {
     }
   });
 
-  it("saves an Expert identity icon with the next revision", async () => {
+  it("updates an Expert icon using only the metadata revision", async () => {
     using _state = setupShellState();
     await page.viewport(1280, 800);
+    fixture.studioV2 = true;
     fixture.command.mockResolvedValue({ _tag: "Success", value: { expertId: "exp-1" } });
     const router = createStudioRouter("/studio/experts");
     await using screen = await render(<RouterProvider router={router} />, { router: false });
-    await expect.element(screen.getByRole("heading", { name: "Security Auditor" })).toBeVisible();
-
+    await expect
+      .element(screen.getByRole("textbox", { name: "Title", exact: true }))
+      .toHaveValue("Security Auditor");
     await userEvent.click(screen.getByRole("button", { name: "Change icon" }));
     await userEvent.click(screen.getByRole("button", { name: "Emoji" }));
     await userEvent.click(screen.getByRole("button", { name: "Idea" }));
     await userEvent.click(screen.getByRole("button", { name: "Save icon" }));
-    await userEvent.click(screen.getByRole("button", { name: "Save revision" }));
+    await userEvent.click(screen.getByRole("button", { name: "Apply", exact: true }));
     await vi.waitFor(() => expect(fixture.command).toHaveBeenCalled());
+    expect(fixture.command.mock.calls[0]?.[0].input).not.toHaveProperty("configuration");
     expect(fixture.command.mock.calls[0]?.[0]).toMatchObject({
       environmentId: ENV_1,
       input: {
         expertId: "exp-1",
-        expectedRevision: 2,
+        expectedMetadataRevision: 7,
         icon: { kind: "emoji", emoji: "💡" },
       },
     });
+  });
+
+  it("restores an archived Expert against the observed timestamp and revision", async () => {
+    using _state = setupShellState();
+    fixture.studioV2 = true;
+    fixture.expertsByEnv[ENV_1] = fixture.expertsByEnv[ENV_1]!.map((item) => ({
+      ...item,
+      roleType: "specialist" as const,
+      archived: true,
+      archivedAt: UPDATED_AT,
+    }));
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/experts");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await screen
+      .getByRole("navigation", { name: "AI Studio" })
+      .getByRole("button", { name: "Manage Security Auditor" })
+      .click();
+    await page.getByRole("menuitem", { name: "Restore" }).click();
+    await vi.waitFor(() =>
+      expect(fixture.command).toHaveBeenCalledWith({
+        environmentId: ENV_1,
+        input: {
+          expertId: "exp-1",
+          expectedRevision: 2,
+          expectedArchivedAt: UPDATED_AT,
+          archived: false,
+        },
+      }),
+    );
+  });
+
+  it("loads historical configuration without its obsolete model", async () => {
+    using _state = setupShellState();
+    fixture.studioV2 = true;
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/experts");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await screen.getByRole("button", { name: "Version history" }).click();
+    await screen.getByRole("button", { name: "Older" }).click();
+    await screen.getByRole("button", { name: "Load as draft" }).click();
+    await expect
+      .element(screen.getByRole("textbox", { name: "Title", exact: true }))
+      .toHaveValue("Earlier title");
+    await expect
+      .element(screen.getByText(/The saved model is unavailable/))
+      .not.toBeInTheDocument();
+    expect(fixture.command).not.toHaveBeenCalled();
+  });
+
+  it("does not offer writes to a read-only Studio user", async () => {
+    using _state = setupShellState();
+    fixture.studioV2 = true;
+    fixture.canManage = false;
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/experts");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await expect
+      .element(screen.getByRole("textbox", { name: "Title", exact: true }))
+      .toBeDisabled();
+    await expect.element(screen.getByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(fixture.command).not.toHaveBeenCalled();
   });
 
   it("keeps Experts skill selection free of Archive skill actions while Skills owns archival", async () => {
@@ -586,29 +749,15 @@ describe("AI Studio domain", () => {
     expect(fixture.command).not.toHaveBeenCalled();
   });
 
-  it("resets approval when the Suite sandbox becomes read-only", async () => {
+  it("keeps legacy Suite definitions read-only without management negotiation", async () => {
     using _state = setupShellState();
     await page.viewport(1280, 800);
     const router = createStudioRouter("/studio/suites");
     await using screen = await render(<RouterProvider router={router} />, { router: false });
-
-    await userEvent.click(screen.getByRole("button", { name: "New suite", exact: true }).first());
     await expect
-      .element(screen.getByRole("button", { name: "Team suites" }))
-      .not.toBeInTheDocument();
-    const sandbox = screen.getByRole("combobox", { name: "Sandbox" });
-    const approval = screen.getByRole("combobox", { name: "Approval" });
-    await userEvent.click(sandbox);
-    await userEvent.click(page.getByRole("option", { name: "Workspace write" }));
-    await userEvent.click(approval);
-    await userEvent.click(page.getByRole("option", { name: "On request" }));
-    await expect.element(approval).toHaveTextContent("On request");
-
-    await userEvent.click(sandbox);
-    await userEvent.click(page.getByRole("option", { name: "Read-only" }));
-    await expect.element(sandbox).toHaveTextContent("Read-only");
-    await expect.element(approval).toHaveTextContent("Never");
-    await expect.element(approval).toBeDisabled();
+      .element(screen.getByRole("button", { name: "New suite", exact: true }).first())
+      .toBeDisabled();
+    expect(fixture.command).not.toHaveBeenCalled();
   });
 
   it("blocks silent fallback on an offline target environment until the user explicitly switches", async () => {

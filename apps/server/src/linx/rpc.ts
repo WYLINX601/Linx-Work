@@ -69,6 +69,8 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxExpertsArchiveV2 ||
     value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
     value.tag === WS_METHODS.linxExpertsPinReference ||
+    value.tag === WS_METHODS.linxSuitesPreviewSuiteManuals ||
+    value.tag === WS_METHODS.linxSuitesPublishSuiteManuals ||
     value.tag === WS_METHODS.linxSuitesPublishV2 ||
     value.tag === WS_METHODS.linxSuitesArchiveV2 ||
     value.tag === WS_METHODS.linxSuitesSetProjectRegistry ||
@@ -437,10 +439,11 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxExpertsArchiveV2]: Effect.fn("LinxRpc.archiveExpertV2")(function* ({
         expertId,
         expectedRevision,
+        ...transition
       }) {
         const actor = yield* ExpertRpcActor;
         return yield* definitions
-          .archiveV2(expertId, expectedRevision, actor)
+          .archiveV2(expertId, expectedRevision, actor, transition)
           .pipe(Effect.mapError(mapExpertSkillError));
       }),
       [WS_METHODS.linxExpertsPreviewRoleImport]: Effect.fn("LinxRpc.previewRoleImport")(
@@ -518,6 +521,42 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesList]: () => mapped(suites.list()),
       [WS_METHODS.linxSuitesGet]: ({ suiteId }) => mapped(suites.get(suiteId)),
       [WS_METHODS.linxSuitesSave]: (input) => mapped(suites.save(input)),
+      [WS_METHODS.linxSuitesPreviewSuiteManuals]: Effect.fn("LinxRpc.previewSuiteManuals")(
+        function* (input) {
+          if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
+          return yield* suitesV2.value
+            .previewSuiteManuals(
+              input,
+              yield* ExpertRpcActor,
+              Option.getOrUndefined(providers)?.getInstance,
+            )
+            .pipe(
+              Effect.mapError((error) =>
+                error._tag === "LinxSuitePolicyError"
+                  ? failure("invalid_request", error.message)
+                  : mapError(error),
+              ),
+            );
+        },
+      ),
+      [WS_METHODS.linxSuitesPublishSuiteManuals]: Effect.fn("LinxRpc.publishSuiteManuals")(
+        function* (input) {
+          if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
+          return yield* suitesV2.value
+            .publishSuiteManuals(
+              input,
+              yield* ExpertRpcActor,
+              Option.getOrUndefined(providers)?.getInstance,
+            )
+            .pipe(
+              Effect.mapError((error) =>
+                error._tag === "LinxSuitePolicyError"
+                  ? failure("invalid_request", error.message)
+                  : mapError(error),
+              ),
+            );
+        },
+      ),
       [WS_METHODS.linxSuitesPublishV2]: Effect.fn("LinxRpc.publishSuiteV2")(function* (input) {
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
         return yield* suitesV2.value
@@ -533,18 +572,63 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesArchiveV2]: Effect.fn("LinxRpc.archiveSuiteV2")(function* ({
         suiteId,
         expectedRevision,
+        ...transition
       }) {
         if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
         return yield* mapped(
-          suitesV2.value.archive(suiteId, expectedRevision, yield* ExpertRpcActor),
+          suitesV2.value.archive(suiteId, expectedRevision, yield* ExpertRpcActor, transition),
         );
       }),
-      [WS_METHODS.linxSuitesListV2]: () =>
-        Option.isNone(suitesV2) ? Effect.fail(suiteUnavailable) : mapped(suitesV2.value.list()),
-      [WS_METHODS.linxSuitesGetRevisionV2]: ({ suiteId, revision }) =>
-        Option.isNone(suitesV2)
-          ? Effect.fail(suiteUnavailable)
-          : mapped(suitesV2.value.getRevision(suiteId, revision)),
+      [WS_METHODS.linxSuitesListV2]: ({ summaryOnly, affectedExpertId }) => {
+        if (Option.isNone(suitesV2)) return Effect.fail(suiteUnavailable);
+        if (!affectedExpertId) return mapped(suitesV2.value.list());
+        if (summaryOnly) return Effect.fail(failure("forbidden", "Management access required."));
+        return mapped(suitesV2.value.listActive()).pipe(
+          Effect.map((rows) =>
+            rows
+              .filter(({ configuration: c }) =>
+                [c.coordinator, ...c.specialists].some(
+                  (seat) => seat.enabled && seat.expertId === affectedExpertId,
+                ),
+              )
+              .map(({ suiteId, configuration, revision }) => ({
+                suiteId,
+                name: configuration.name,
+                currentRevision: revision,
+                archived: false,
+              })),
+          ),
+        );
+      },
+      [WS_METHODS.linxSuitesGetRevisionV2]: ({ suiteId, revision, summaryOnly }) => {
+        if (Option.isNone(suitesV2)) return Effect.fail(suiteUnavailable);
+        return mapped(suitesV2.value.getRevision(suiteId, revision)).pipe(
+          Effect.map((value) => {
+            if (!summaryOnly || !value) return value;
+            // No project paths, archived rule payloads or provider presets in reader history.
+            const { legacyGates: _legacy, configuration, ...header } = value;
+            const publicSeat = <
+              T extends
+                | typeof configuration.coordinator
+                | (typeof configuration.specialists)[number],
+            >(
+              seat: T,
+            ) => {
+              const { modelSelection: _model, ...summary } = seat;
+              return summary;
+            };
+            return {
+              ...header,
+              configuration: {
+                ...configuration,
+                referenceSelectors: [],
+                coordinator: publicSeat(configuration.coordinator),
+                specialists: configuration.specialists.map(publicSeat),
+              },
+            };
+          }),
+        );
+      },
       [WS_METHODS.linxSuitesGetProjectRegistry]: Effect.fn("LinxRpc.getSuiteProjectRegistry")(
         function* ({ projectId }) {
           if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
@@ -750,12 +834,16 @@ export const layer = LinxWsRpcGroup.toLayer(
       [WS_METHODS.linxSuitesGetContextState]: Effect.fn("LinxRpc.getSuiteContextState")(function* ({
         suiteContextId,
         includePending,
+        parentThreadId,
+        cursor,
       }) {
         if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
         return yield* suiteContexts.value.getState(
           suiteContextId,
           yield* suiteActor,
           includePending,
+          parentThreadId,
+          cursor,
         );
       }),
       [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {

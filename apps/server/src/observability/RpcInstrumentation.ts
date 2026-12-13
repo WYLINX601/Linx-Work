@@ -306,6 +306,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.linxSuitesArchive]: "linx",
   [WS_METHODS.linxSuitesLaunch]: "linx",
   [WS_METHODS.linxSuitesGetBinding]: "linx",
+  [WS_METHODS.linxSuitesPreviewSuiteManuals]: "linx",
+  [WS_METHODS.linxSuitesPublishSuiteManuals]: "linx",
   [WS_METHODS.linxSuitesPublishV2]: "linx",
   [WS_METHODS.linxSuitesArchiveV2]: "linx",
   [WS_METHODS.linxSuitesGetRevisionV2]: "linx",

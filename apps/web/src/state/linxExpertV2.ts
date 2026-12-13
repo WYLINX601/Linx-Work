@@ -12,6 +12,11 @@ export const expertV2Definition = createEnvironmentRpcQueryAtomFamily(connection
   staleTimeMs: 0,
 });
 
+export const expertRevisionV2 = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
+  label: "web:linx:expert-v2-revision",
+  tag: WS_METHODS.linxExpertsGetRevisionV2,
+});
+
 export const previewExpertClosure = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "web:linx:expert-v2-preview",
   tag: WS_METHODS.linxExpertsPreviewSkills,

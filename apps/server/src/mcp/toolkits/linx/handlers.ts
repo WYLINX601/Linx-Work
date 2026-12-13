@@ -116,7 +116,7 @@ const workflowClosure = Effect.gen(function* () {
     return null;
   }
   const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
-  if (Option.isNone(policy)) return null;
+  if (Option.isNone(policy)) return yield* invalid("The Suite thread identity is unavailable.");
   return yield* policy.value
     .readSkillClosure(thread.threadId, thread.providerInstanceId)
     .pipe(Effect.mapError(() => invalid("The Suite thread identity is unavailable.")));
@@ -124,20 +124,16 @@ const workflowClosure = Effect.gen(function* () {
 
 const boundSkills = Effect.fn("linx.boundSkills")(function* (snapshot: LinxExpertSnapshot) {
   if (snapshot.assemblyHash === undefined) return snapshot.skillSelection;
+  const closure = yield* workflowClosure;
+  if (closure !== null) {
+    if (closure.expert.assemblyHash !== snapshot.assemblyHash)
+      return yield* invalid("The frozen Expert assembly does not match the Suite binding.");
+    return [...closure.expert.nodes, ...(closure.workflow?.nodes ?? [])];
+  }
   const skills = yield* SkillPackageService.SkillPackageService;
-  const expert = yield* skills
+  return yield* skills
     .frozenNodes(snapshot.assemblyHash)
     .pipe(Effect.mapError(() => invalid("The frozen skill assembly could not be verified.")));
-  const closure = yield* workflowClosure;
-  if (closure === null) return expert;
-  return [
-    ...new Map(
-      [...expert, ...closure.workflow.nodes].map((ref) => [
-        `${ref.packageId}\0${ref.revision}\0${ref.contentHash}`,
-        ref,
-      ]),
-    ).values(),
-  ];
 });
 
 interface SkillMatch {

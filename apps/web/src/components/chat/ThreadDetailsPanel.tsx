@@ -44,6 +44,7 @@ import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
 import { SlidersHorizontalIcon } from "lucide-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
+import { SuiteDetailsDrawer } from "./SuiteDetailsDrawer";
 import { SuiteRunAudit } from "./SuiteThreadLifecycle";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -97,6 +98,7 @@ interface ThreadDetailsPanelProps extends Pick<
   ) => Promise<ProjectScriptActionResult>;
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   usage: ThreadDetailsUsageInput;
+  suiteParentContextId?: string | undefined;
   suiteAuditRunIds?: readonly RunId[] | undefined;
 }
 
@@ -206,6 +208,18 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
+              {props.suiteParentContextId && (
+                <SuiteDetailsDrawer
+                  key={JSON.stringify([
+                    props.environmentId,
+                    props.threadId,
+                    props.suiteParentContextId,
+                  ])}
+                  environmentId={props.environmentId}
+                  parentThreadId={props.threadId}
+                  suiteContextId={props.suiteParentContextId}
+                />
+              )}
               {props.suiteAuditRunIds && props.suiteAuditRunIds.length > 0 ? (
                 <ThreadDetailsSection
                   headingId="thread-details-suite-audit-heading"

@@ -19,7 +19,7 @@ const EXTENSION_PATTERN = /^[a-z0-9]{1,10}$/;
 const RELATIVE_PATH_PATTERN =
   /^([a-z0-9-]+)\/([0-9a-f]{2})\/([0-9a-f]{64})(?:\.([a-z0-9]{1,10}))?$/;
 
-const suiteResourceKinds = ["suite-context-references", "suite-drafts"] as const;
+const suiteResourceKinds = ["suite-context-references", "suite-drafts", "suite-manual"] as const;
 
 const isCanonicalSuiteResource = (relativePath: string) => {
   const match = RELATIVE_PATH_PATTERN.exec(relativePath);

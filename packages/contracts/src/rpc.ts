@@ -90,6 +90,9 @@ import {
   LinxOpenSuiteMemberInput,
   LinxOpenSuiteMemberResult,
   LinxPublishSuiteV2Input,
+  LinxPreviewSuiteManualsInput,
+  LinxPublishSuiteManualsInput,
+  LinxSuiteManualsPreview,
   LinxSuiteV2Revision,
   LinxSuiteV2Summary,
   LinxSaveSuiteInput,
@@ -853,6 +856,8 @@ export const WS_METHODS = {
   linxSuitesArchive: "linx.suites.archive",
   linxSuitesLaunch: "linx.suites.launch",
   linxSuitesGetBinding: "linx.suites.getBinding",
+  linxSuitesPreviewSuiteManuals: "linx.suites.previewManuals",
+  linxSuitesPublishSuiteManuals: "linx.suites.publishManuals",
   linxSuitesPublishV2: "linx.suites.publishV2",
   linxSuitesArchiveV2: "linx.suites.archiveV2",
   linxSuitesGetRevisionV2: "linx.suites.getRevisionV2",
@@ -2786,6 +2791,16 @@ export const LinxWsRpcGroup = RpcGroup.make(
     success: Schema.NullOr(LinxSuiteBinding),
     error: LinxFailure,
   }),
+  Rpc.make(WS_METHODS.linxSuitesPreviewSuiteManuals, {
+    payload: LinxPreviewSuiteManualsInput,
+    success: LinxSuiteManualsPreview,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesPublishSuiteManuals, {
+    payload: LinxPublishSuiteManualsInput,
+    success: LinxSuiteV2Revision,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesPublishV2, {
     payload: LinxPublishSuiteV2Input,
     success: LinxSuiteV2Revision,
@@ -2797,12 +2812,16 @@ export const LinxWsRpcGroup = RpcGroup.make(
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxSuitesListV2, {
-    payload: {},
+    payload: {
+      summaryOnly: Schema.optionalKey(Schema.Boolean),
+      affectedExpertId: Schema.optionalKey(TrimmedNonEmptyString),
+    },
     success: Schema.Array(LinxSuiteV2Summary),
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxSuitesGetRevisionV2, {
     payload: {
+      summaryOnly: Schema.optionalKey(Schema.Boolean),
       suiteId: LinxSuiteV2Revision.fields.suiteId,
       revision: LinxSuiteV2Revision.fields.revision,
     },
@@ -2833,6 +2852,8 @@ export const LinxWsRpcGroup = RpcGroup.make(
     payload: LinxSuiteContextStateInput.mapFields((fields) => ({
       ...fields,
       includePending: Schema.optionalKey(Schema.Boolean),
+      parentThreadId: Schema.optionalKey(ThreadId),
+      cursor: Schema.optionalKey(Schema.String),
     })),
     success: LinxSuiteContextState,
     error: LinxFailure,

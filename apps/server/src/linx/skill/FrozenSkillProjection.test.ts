@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
+import { projectFrozenSkills, frozenRefKey } from "../suite/FrozenSkillProjection.ts";
 import { prepareFrozenSkillProjection } from "./FrozenSkillProjection.ts";
 
 type Input = Parameters<typeof prepareFrozenSkillProjection>[0];
@@ -220,4 +221,24 @@ describe.skipIf(process.geteuid === undefined)("Frozen Skill projection", () => 
     expect(await NodeFSP.readdir(NodePath.join(input.root, "packages"))).toEqual([]);
     expect(await NodeFSP.readdir(NodePath.join(input.root, "assemblies"))).toEqual([]);
   });
+});
+
+it("isolates simultaneous workflow views and enforces depth across a shared subtree", () => {
+  const refs = Array.from({ length: 10 }, (_, i) => ({
+    packageId: "skill_" + String(i).padStart(24, "0"),
+    revision: 1,
+    contentHash: "a".repeat(64),
+  }));
+  const names = new Map(refs.map((ref) => [frozenRefKey(ref), ref.packageId]));
+  const group = (nodes: typeof refs) => ({
+    assemblyHash: nodes[0]!.packageId,
+    nodes,
+    edges: nodes.slice(1).map((child, i) => [nodes[i]!, child] as const),
+  });
+  const expert = group(refs.slice(0, 1));
+  for (const index of [1, 2, 0]) {
+    const view = projectFrozenSkills(expert, index ? group([refs[0]!, refs[index]!]) : null, names);
+    expect(view.ok && view.nodes).toEqual(index ? [refs[0], refs[index]] : [refs[0]]);
+  }
+  expect(projectFrozenSkills(group(refs.slice(0, 6)), group(refs.slice(5)), names).ok).toBe(false);
 });

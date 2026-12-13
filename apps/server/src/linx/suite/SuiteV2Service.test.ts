@@ -1,4 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the test allocates a temporary Linx resource root.
+import * as NodeCrypto from "node:crypto";
+import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -324,7 +326,13 @@ it.effect(
         assert.deepEqual(yield* service.list(), [currentSummary]);
         yield* service.assertActive("legacy-suite");
         yield* service.archive(revision.suiteId, 3, authority);
-        assert.deepEqual(yield* service.list(), [{ ...currentSummary, archived: true }]);
+        const [entry] = yield* service.list();
+        assert.isString(entry?.archivedAt);
+        assert.deepEqual(entry, {
+          ...currentSummary,
+          archived: true,
+          archivedAt: entry!.archivedAt!,
+        });
         assert.deepEqual(yield* service.listActive(), []);
         assert.deepEqual(
           yield* sql`
@@ -337,6 +345,19 @@ it.effect(
           (yield* Effect.flip(service.assertActive("legacy-suite")))._tag,
           "LinxDefinitionArchivedError",
         );
+        const restore = { archived: false, expectedArchivedAt: entry!.archivedAt! };
+        assert.equal(
+          (yield* Effect.flip(
+            service.archive(revision.suiteId, 3, authority, {
+              ...restore,
+              expectedArchivedAt: "wrong",
+            }),
+          ))._tag,
+          "LinxRevisionConflictError",
+        );
+        yield* service.archive(revision.suiteId, 3, authority, restore);
+        yield* service.archive(revision.suiteId, 3, authority, restore);
+        assert.deepEqual(yield* service.list(), [currentSummary]);
       }),
     ),
 );
@@ -439,7 +460,8 @@ it.effect("rejects invalid seat, workflow and selector configurations before per
           service.publish(
             {
               clientRequestId: `invalid-${index}`,
-              configuration: row.value,
+              // Intentionally invalid wire payloads exercise the service decoder.
+              configuration: row.value as LinxSuiteV2Configuration,
             },
             authority,
           ),
@@ -479,7 +501,16 @@ it.effect("resolves enabled seat snapshots and rechecks current archives", () =>
         (yield* Effect.flip(service.resolveSeats(withDisabled, true)))._tag,
         "LinxDependencyMissingError",
       );
-      yield* sql`UPDATE suite_definitions SET archived_at = 'archived' WHERE suite_id = ${published.suiteId}`;
+      assert.equal(
+        (yield* Effect.flip(
+          service.publish(
+            { clientRequestId: "republish-archived-seat", configuration: withDisabled },
+            authority,
+          ),
+        ))._tag,
+        "LinxDependencyMissingError",
+      );
+      yield* sql`UPDATE suite_definitions SET archived_at = 'archived'  WHERE suite_id = ${published.suiteId}`;
       assert.equal(
         (yield* Effect.flip(service.assertActive(published.suiteId)))._tag,
         "LinxDefinitionArchivedError",
@@ -521,7 +552,7 @@ it.effect("freezes Workflow Skill assemblies and rejects widening seat sandboxes
           },
           authority,
         );
-        const resolved = yield* service.resolveWorkflows(published.configuration, true);
+        const resolved = yield* service.resolveWorkflows(published);
         assert.deepEqual(
           resolved.map(({ workflowId, packageId, revision, contentHash }) => ({
             workflowId,
@@ -545,6 +576,28 @@ it.effect("freezes Workflow Skill assemblies and rejects widening seat sandboxes
           `,
           [{ workflow_id: "requirements-review" }],
         );
+        yield* skills.archive(workflow.skillRef.packageId, workflow.skillRef.revision);
+        assert.deepEqual(yield* service.resolveWorkflows(published, resolved), resolved);
+        yield* Effect.flip(
+          service.publish(
+            { clientRequestId: "after-archive", configuration: published.configuration },
+            authority,
+          ),
+        );
+        assert.deepEqual(yield* service.resolveWorkflows(published), resolved);
+        yield* Effect.flip(
+          service.resolveWorkflows(published, [{ ...resolved[0]!, assemblyHash: "0".repeat(64) }]),
+        );
+        yield* sql`INSERT INTO suite_v2_workflow_assemblies
+          SELECT suite_id, revision, 'extra', skill_ref_json, assembly_hash, created_at
+          FROM suite_v2_workflow_assemblies WHERE suite_id = ${published.suiteId}`;
+        yield* Effect.flip(service.resolveWorkflows(published));
+        yield* sql`DELETE FROM suite_v2_workflow_assemblies WHERE workflow_id = 'extra'`;
+        yield* sql`UPDATE suite_v2_workflow_assemblies SET skill_ref_json = '{}'
+          WHERE suite_id = ${published.suiteId}`;
+        yield* Effect.flip(service.resolveWorkflows(published));
+        yield* sql`DELETE FROM suite_v2_workflow_assemblies WHERE suite_id = ${published.suiteId}`;
+        yield* Effect.flip(service.resolveWorkflows(published));
         const widened = yield* Effect.flip(
           service.publish(
             {
@@ -664,4 +717,109 @@ it.effect("rejects Workflows whose closures collide with the Coordinator or each
       }
     }),
   ),
+);
+
+it.effect("reads mixed legacy and current revisions without rewriting gate bytes", () =>
+  withServices(() =>
+    Effect.gen(function* () {
+      const suite = yield* SuiteV2Service;
+      const sql = yield* LinxSqlClient;
+      const old = yield* suite.publish({ clientRequestId: "historical", configuration }, authority);
+      yield* suite.publish(
+        { clientRequestId: "modern", configuration: { ...configuration, name: "Modern" } },
+        authority,
+      );
+      const { workflows: _, ...rest } = old.configuration;
+      const json = canonicalExpertV2Json({ ...rest, gates: [{ id: "old" }] });
+      const digest = NodeCrypto.createHash("sha256")
+        .update("linx-suite-configuration/2\0")
+        .update(json)
+        .digest("hex");
+      yield* sql`UPDATE suite_v2_revisions SET configuration_json=${json},configuration_hash=${digest} WHERE suite_id=${old.suiteId}`;
+      assert.deepEqual((yield* suite.getRevision(old.suiteId, 1))?.configuration.workflows, []);
+      assert.deepEqual((yield* suite.getRevision(old.suiteId, 1))?.legacyGates, [{ id: "old" }]);
+      assert.equal((yield* suite.listActive()).length, 2);
+      assert.deepEqual(
+        yield* sql`SELECT configuration_json FROM suite_v2_revisions WHERE suite_id=${old.suiteId}`,
+        [{ configuration_json: json }],
+      );
+    }),
+  ),
+);
+
+it.effect(
+  "rolls back manual previews and stale confirmations, then replays create and fork receipts",
+  () =>
+    withServices(() =>
+      Effect.gen(function* () {
+        const service = yield* SuiteV2Service;
+        const sql = yield* LinxSqlClient;
+        const { workflows: _, ...base } = configuration;
+        const manual = {
+          kind: "create",
+          workflowId: "review",
+          title: "Review",
+          description: "Review changes",
+          logicalName: "review-changes",
+          entryText: "Check evidence.",
+        } as const;
+        const input = { configuration: base, manuals: [manual] };
+        const preview = yield* service.previewSuiteManuals(input, authority);
+        assert.equal(preview.details[0]?.logicalName, manual.logicalName);
+        const request = {
+          ...input,
+          previewHash: preview.previewHash,
+          clientRequestId: "manual-create",
+        };
+        yield* Effect.flip(
+          service.publishSuiteManuals(
+            { ...request, manuals: [{ ...manual, entryText: "Changed." }] },
+            authority,
+          ),
+        );
+        assert.lengthOf(yield* sql`SELECT * FROM skill_packages`, 0);
+        assert.lengthOf(yield* sql`SELECT * FROM suite_publish_receipts`, 0);
+        const first = yield* service.publishSuiteManuals(request, authority);
+        assert.deepEqual(yield* service.publishSuiteManuals(request, authority), first);
+        yield* Effect.flip(service.previewSuiteManuals(input, authority));
+        const sourceRef = first.configuration.workflows[0]!.skillRef;
+        const conflict = yield* Effect.flip(
+          service.publishSuiteManuals({ ...request, icon: null }, authority),
+        );
+        assert.equal(conflict._tag, "LinxIdempotencyConflictError");
+        const bind = {
+          configuration: base,
+          manuals: [
+            {
+              ...first.configuration.workflows[0]!,
+              kind: "bind" as const,
+              title: "Different title",
+            },
+          ],
+        };
+        const bound = yield* service.previewSuiteManuals(bind, authority);
+        const shared = yield* service.publishSuiteManuals(
+          { ...bind, previewHash: bound.previewHash, clientRequestId: "manual-bind" },
+          authority,
+        );
+        assert.deepEqual(shared.configuration.workflows[0]?.skillRef, sourceRef);
+        yield* Effect.flip(
+          service.previewSuiteManuals(bind, { ...authority, canManageExperts: false }),
+        );
+        const fork = {
+          configuration: base,
+          suiteId: first.suiteId,
+          expectedRevision: 1,
+          manuals: [{ ...manual, kind: "fork" as const, logicalName: "review-copy", sourceRef }],
+        };
+        const copy = yield* service.previewSuiteManuals(fork, authority);
+        assert.lengthOf(yield* sql`SELECT * FROM skill_packages`, 1);
+        const confirm = { ...fork, previewHash: copy.previewHash, clientRequestId: "manual-copy" };
+        const second = yield* service.publishSuiteManuals(confirm, authority);
+        assert.deepEqual(yield* service.publishSuiteManuals(confirm, authority), second);
+        assert.notEqual(second.configuration.workflows[0]?.skillRef.packageId, sourceRef.packageId);
+        assert.lengthOf(yield* sql`SELECT * FROM skill_packages`, 2);
+        assert.deepEqual(yield* service.getRevision(first.suiteId, 1), first);
+      }),
+    ),
 );

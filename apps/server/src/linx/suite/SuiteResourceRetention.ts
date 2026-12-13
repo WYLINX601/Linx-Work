@@ -60,6 +60,10 @@ export const layer = Layer.effect(
             UNION SELECT resource_path FROM suite_v2_delegated_refs
             UNION SELECT resource_path FROM suite_drafts
             UNION SELECT resource_path FROM suite_artifact_versions
+            UNION SELECT json_extract(file.value, '$.resourcePath') AS resource_path
+              FROM skill_package_revisions AS revision,
+                   json_each(revision.manifest_json, '$.files') AS file
+              WHERE json_extract(file.value, '$.resourcePath') LIKE 'suite-manual/%'
           `;
           for (const { resource_path } of references) candidates.delete(resource_path);
 

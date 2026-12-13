@@ -98,3 +98,78 @@ it.effect("a late failure cannot downgrade a sent launch", () =>
     }),
   ),
 );
+
+it.effect(
+  "rejects incomplete Workflow identity and mismatched retries with an unchanged request hash",
+  () =>
+    withRepository(() =>
+      Effect.gen(function* () {
+        const repository = yield* ThreadBindingRepository;
+        for (const patch of [
+          { workflowId: "review" },
+          { workflowSkillRefJson: "{}" },
+          { workflowAssemblyHash: "a".repeat(64) },
+        ]) {
+          assert.equal(
+            (yield* Effect.flip(repository.bindAndEnqueue({ ...input, ...patch })))._tag,
+            "LinxIdempotencyConflictError",
+          );
+        }
+        assert.isNull(yield* repository.getBinding(input.threadId));
+        yield* repository.bindAndEnqueue(input);
+        for (const patch of [
+          { snapshotId: "other" },
+          { memberKey: "other" },
+          { threadId: "other" },
+        ]) {
+          assert.equal(
+            (yield* Effect.flip(repository.bindAndEnqueue({ ...input, ...patch })))._tag,
+            "LinxIdempotencyConflictError",
+          );
+        }
+      }),
+    ),
+);
+
+it.effect("binds only the selected frozen seat and exact Workflow revision", () =>
+  withRepository(() =>
+    Effect.gen(function* () {
+      const sql = yield* LinxSqlClient;
+      const repository = yield* ThreadBindingRepository;
+      const ref = {
+        packageId: "skill_" + "a".repeat(24),
+        contentHash: "b".repeat(64),
+        revision: 1,
+      };
+      const workflow = { ...ref, workflowId: "review", assemblyHash: "c".repeat(64) };
+      const content = JSON.stringify({
+        resolvedSeats: [{ memberKey: "lead", snapshotId: input.snapshotId }],
+        resolvedWorkflows: [workflow],
+      });
+      yield* sql`INSERT INTO suite_snapshots (suite_snapshot_id,suite_id,revision,content_hash,content_json,created_at) VALUES ('s','suite',1,'hash',${content},CURRENT_TIMESTAMP)`;
+      yield* sql`INSERT INTO suite_contexts (suite_context_id,environment_id,project_id,owner_actor,suite_snapshot_id,scope_json,created_at) VALUES ('ctx','env',${input.projectId},'actor','s','{}',CURRENT_TIMESTAMP)`;
+      yield* sql`INSERT INTO skill_assembly_locks (assembly_hash,assembly_json) VALUES (${workflow.assemblyHash},'[2,[],[],[]]')`;
+      const request = {
+        ...input,
+        suiteContextId: "ctx",
+        suiteSnapshotId: "s",
+        memberKey: "lead",
+        workflowId: "review",
+        workflowAssemblyHash: workflow.assemblyHash,
+        workflowSkillRefJson: JSON.stringify(ref),
+      };
+      for (const patch of [
+        { memberKey: "other" },
+        { workflowSkillRefJson: JSON.stringify({ ...ref, revision: 2 }) },
+        { workflowAssemblyHash: "d".repeat(64) },
+      ]) {
+        assert.equal(
+          (yield* Effect.flip(repository.bindAndEnqueue({ ...request, ...patch })))._tag,
+          "LinxIdempotencyConflictError",
+        );
+      }
+      assert.isFalse((yield* repository.bindAndEnqueue(request)).resumed);
+      assert.isTrue((yield* repository.bindAndEnqueue(request)).resumed);
+    }),
+  ),
+);

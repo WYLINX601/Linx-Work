@@ -3,6 +3,7 @@ import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { Button } from "../ui/button";
 import { useGT } from "gt-react";
+import { ChevronDownIcon, Trash2Icon } from "lucide-react";
 
 import {
   expertBlock,
@@ -62,10 +63,10 @@ export function StudioExpertModel({
 
   return (
     <div className="min-w-0 space-y-1.5">
-      <span className="block text-xs font-medium text-muted-foreground">
-        {gt("Execution model")}
-      </span>
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-0 items-center gap-1">
+        <span className="me-auto max-w-[45%] shrink-0 pe-2 text-sm font-medium break-words">
+          {gt("Execution model")}
+        </span>
         {active ? (
           <ProviderModelPicker
             environmentId={environmentId}
@@ -75,9 +76,12 @@ export function StudioExpertModel({
             instanceEntries={entries}
             modelOptionsByInstance={options}
             disabled={!!disabled}
-            popupAlign="start"
+            popupAlign="end"
             triggerAriaLabel={gt("Execution model")}
-            triggerClassName="h-8 w-full max-w-none border border-input bg-background px-2 text-sm sm:max-w-none"
+            triggerClassName="max-w-none text-sm font-normal text-foreground sm:max-w-none"
+            triggerSuffix={
+              <ChevronDownIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+            }
             {...(!current ? { triggerLabel: placeholder } : {})}
             onInstanceModelChange={(instanceId, model) => {
               if (!disabled && options.get(instanceId)?.some((item) => item.slug === model))
@@ -88,22 +92,26 @@ export function StudioExpertModel({
           <Button
             type="button"
             disabled
-            variant="outline"
+            variant="ghost"
+            size="sm"
             aria-label={gt("Execution model")}
-            className="min-w-0 flex-1 justify-start"
+            className="min-w-0 shrink"
           >
             <span className="truncate">{placeholder}</span>
+            <ChevronDownIcon aria-hidden="true" />
           </Button>
         )}
         {value && (
           <Button
             type="button"
             disabled={!!disabled}
-            variant="ghost"
-            size="sm"
+            variant="ghost-destructive"
+            size="icon-sm"
+            aria-label={text("Clear preset", "清除预设")}
+            title={text("Clear preset", "清除预设")}
             onClick={() => onChange(null)}
           >
-            {text("Clear preset", "清除预设")}
+            <Trash2Icon />
           </Button>
         )}
       </div>
@@ -112,11 +120,13 @@ export function StudioExpertModel({
           {gt("The saved model is unavailable. Choose a replacement or clear the preset.")}
         </p>
       )}
-      <ExpertModelAvailability environmentId={environmentId} blocked={blocked} empty={empty} />
-      {!empty && (
-        <p className="text-xs text-muted-foreground">
-          {text("Project access is checked before running.", "运行前将检查项目权限。")}
-        </p>
+      {empty && (
+        <ExpertModelAvailability
+          environmentId={environmentId}
+          blocked={blocked}
+          empty
+          showUnavailableProviders={false}
+        />
       )}
     </div>
   );

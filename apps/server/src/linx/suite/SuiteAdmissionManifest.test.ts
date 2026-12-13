@@ -49,6 +49,10 @@ it("admits only exact host, scope, driver, isolation and live windows", () => {
     isolation: "managed-scratch" as const,
   };
   assert.isTrue(suiteAdmissionAllows(manifest([record()]), facts, now));
+  assert.isFalse(suiteAdmissionAllows(manifest([record({ evidence: " " })]), facts, now));
+  assert.isFalse(
+    suiteAdmissionAllows(manifest([record({ os: "windows" })]), { ...facts, os: "windows" }, now),
+  );
   assert.isFalse(suiteAdmissionAllows(manifest([record({ build: "other" })]), facts, now));
   assert.isFalse(suiteAdmissionAllows(manifest([record({ driverVersion: "0.9.0" })]), facts, now));
   assert.isFalse(suiteAdmissionAllows(manifest([record({ validFrom: future })]), facts, now));

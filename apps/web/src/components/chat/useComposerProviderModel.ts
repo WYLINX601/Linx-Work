@@ -38,6 +38,7 @@ export function useComposerProviderModel(
     readonly promptInjectionState: ReturnType<typeof getComposerPromptInjectionState>;
     readonly threadStarted: boolean;
     readonly modelLocked?: boolean;
+    readonly launchingExpert?: boolean;
   },
 ) {
   const {
@@ -55,7 +56,10 @@ export function useComposerProviderModel(
     modelLocked = false,
   } = input;
   const storedDraftModelState = useComposerDraftModelState(threadRef);
-  const draftModelState = modelLocked ? null : storedDraftModelState;
+  const draftModelState =
+    modelLocked || (input.launchingExpert && !storedDraftModelState?.modelSelectionExplicit)
+      ? null
+      : storedDraftModelState;
   const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
     providerStatuses,
     settings,

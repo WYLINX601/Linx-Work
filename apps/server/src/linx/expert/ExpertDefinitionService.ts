@@ -17,6 +17,7 @@ import type * as PlatformError from "effect/PlatformError";
 import type * as SqlError from "effect/sql/SqlError";
 
 import type {
+  LinxArchiveExpertInput,
   LinxExpertDefinition,
   LinxExpertDefinitionSummary,
   LinxExpertDefinitionV2,
@@ -265,6 +266,7 @@ export class ExpertDefinitionService extends Context.Service<
       expertId: string,
       expectedRevision: number,
       actor: ExpertMutationActor | undefined,
+      transition?: Partial<LinxArchiveExpertInput>,
     ) => Effect.Effect<LinxExpertDefinitionV2, ExpertWriteError | LinxExpertWriteForbiddenError>;
     readonly get: (
       expertId: string,
@@ -683,7 +685,9 @@ export const layer = Layer.effect(
 
     const v2Definition = (
       snapshot: LinxExpertSnapshotV2,
-      metadata: Pick<DefinitionRow, "metadata_revision" | "preferred_model_json">,
+      metadata: Pick<DefinitionRow, "metadata_revision" | "preferred_model_json"> & {
+        readonly archived_at?: string | null;
+      },
       archived: boolean,
       iconJson: string | null,
     ): LinxExpertDefinitionV2 => ({
@@ -693,6 +697,7 @@ export const layer = Layer.effect(
       metadataRevision: metadata.metadata_revision,
       preferredModel: parsePreferredModel(metadata.preferred_model_json),
       archived,
+      ...(archived && metadata.archived_at ? { archivedAt: metadata.archived_at } : {}),
       icon: parseStoredIcon(iconJson),
       snapshotId: snapshot.snapshotId,
       contentHash: snapshot.contentHash,
@@ -757,6 +762,10 @@ export const layer = Layer.effect(
                   input.approvedAssemblyHash,
                   input.icon === undefined ? [] : [input.icon],
                   input.preferredModel === undefined ? [] : [input.preferredModel],
+                  // Keep the original digest for receipts created before dual concurrency checks.
+                  ...(input.expectedMetadataRevision === undefined
+                    ? []
+                    : [input.expectedMetadataRevision]),
                 ]);
                 const requestHash = NodeCrypto.createHash("sha256")
                   .update(`linx-expert-publish/2\0${canonical}`)
@@ -820,6 +829,22 @@ export const layer = Layer.effect(
               yield* checkActive(row);
               if (row.current_revision !== input.expectedRevision) {
                 return yield* revisionConflict(input.expectedRevision, row);
+              }
+            }
+            if (row && (input.icon !== undefined || input.preferredModel !== undefined)) {
+              if (input.expectedMetadataRevision === undefined) {
+                return yield* new LinxSkillInputError({
+                  location: "expectedMetadataRevision",
+                  reason:
+                    "Upgrade the client and reload preferences before publishing a mixed update",
+                });
+              }
+              if (input.expectedMetadataRevision !== row.metadata_revision) {
+                return yield* new LinxRevisionConflictError({
+                  entity: "expert metadata",
+                  expectedRevision: input.expectedMetadataRevision,
+                  actualRevision: row.metadata_revision,
+                });
               }
             }
             for (const reference of configuration.references) {
@@ -893,7 +918,7 @@ export const layer = Layer.effect(
                     metadata_revision = metadata_revision + 1,
                     updated_at = ${DateTime.formatIso(yield* DateTime.now)}
                 WHERE expert_id = ${saved.row.expert_id}
-                  AND metadata_revision = ${currentMetadataRevision}
+                  AND metadata_revision = ${input.expectedMetadataRevision!}
                 RETURNING metadata_revision
               `;
               if (metadata.length === 0) {
@@ -1060,7 +1085,16 @@ export const layer = Layer.effect(
                 actualRevision: row.metadata_revision,
               });
             }
-            const updated = yield* sql<{ readonly metadata_revision: number }>`
+            const changed =
+              iconJson !== row.icon_json ||
+              (input.preferredModel !== undefined &&
+                !samePreferredModel(
+                  parsePreferredModel(row.preferred_model_json),
+                  input.preferredModel,
+                ));
+            let resultingRevision = row.metadata_revision;
+            if (changed) {
+              const updated = yield* sql<{ readonly metadata_revision: number }>`
               UPDATE expert_definitions
               SET metadata_revision = metadata_revision + 1,
                   icon_json = ${iconJson},
@@ -1074,19 +1108,21 @@ export const layer = Layer.effect(
                 AND metadata_revision = ${input.expectedMetadataRevision}
               RETURNING metadata_revision
             `;
-            if (updated.length === 0) {
-              return yield* new LinxRevisionConflictError({
-                entity: "expert metadata",
-                expectedRevision: input.expectedMetadataRevision,
-                actualRevision: row.metadata_revision,
-              });
+              if (updated.length === 0) {
+                return yield* new LinxRevisionConflictError({
+                  entity: "expert metadata",
+                  expectedRevision: input.expectedMetadataRevision,
+                  actualRevision: row.metadata_revision,
+                });
+              }
+              resultingRevision = updated[0]!.metadata_revision;
             }
             yield* sql`
               INSERT INTO expert_metadata_receipts
                 (environment_id, actor, client_request_id, expert_id, request_hash,
                  resulting_metadata_revision, created_at)
               VALUES (${environmentId}, ${actor}, ${input.clientRequestId}, ${input.expertId},
-                ${requestHash}, ${updated[0]!.metadata_revision},
+                ${requestHash}, ${resultingRevision},
                 ${DateTime.formatIso(yield* DateTime.now)})
             `;
             const [current] = yield* selectDefinition(input.expertId);
@@ -1142,6 +1178,7 @@ export const layer = Layer.effect(
         snapshotId: row.snapshot_id,
         contentHash: row.content_hash,
         archived: row.archived_at !== null,
+        ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
         updatedAt: row.updated_at,
         icon: parseStoredIcon(row.icon_json),
       }));
@@ -1151,6 +1188,7 @@ export const layer = Layer.effect(
       expertId: string,
       expectedRevision: number,
       schemaVersion: 1 | 2,
+      transition: Partial<LinxArchiveExpertInput> = {},
     ) {
       const row = yield* findDefinition(expertId);
       const current = yield* selectCurrentRevision(row);
@@ -1158,14 +1196,20 @@ export const layer = Layer.effect(
       if (row.current_revision !== expectedRevision)
         return yield* revisionConflict(expectedRevision, row);
       const snapshot = yield* readRevision(current);
-      if (schemaVersion === 2 && row.archived_at !== null) return { row, snapshot };
+      const archived = transition.archived ?? true;
+      if (schemaVersion === 2 && archived === (row.archived_at !== null)) return { row, snapshot };
+      if (
+        (!archived || transition.expectedArchivedAt !== undefined) &&
+        transition.expectedArchivedAt !== row.archived_at
+      )
+        return yield* revisionConflict(expectedRevision, row);
       const now = DateTime.formatIso(yield* DateTime.now);
       yield* sql`
         UPDATE expert_definitions
-        SET archived_at = ${now}, updated_at = ${now}
-        WHERE expert_id = ${expertId} AND current_revision = ${expectedRevision}
+        SET archived_at = ${archived ? now : null}, updated_at = ${now}
+        WHERE expert_id = ${expertId} AND current_revision = ${expectedRevision} AND archived_at IS ${row.archived_at}
       `;
-      return { row: { ...row, archived_at: now, updated_at: now }, snapshot };
+      return { row: { ...row, archived_at: archived ? now : null, updated_at: now }, snapshot };
     });
 
     const archive = Effect.fn("ExpertDefinitionService.archive")(function* (
@@ -1193,15 +1237,21 @@ export const layer = Layer.effect(
       expertId: string,
       expectedRevision: number,
       actor: ExpertMutationActor | undefined,
+      transition?: Partial<LinxArchiveExpertInput>,
     ) {
       return yield* sql.withTransaction(
         Effect.gen(function* () {
           yield* validateV2Write(actor);
-          const { row, snapshot } = yield* archiveRevision(expertId, expectedRevision, 2);
+          const { row, snapshot } = yield* archiveRevision(
+            expertId,
+            expectedRevision,
+            2,
+            transition,
+          );
           if (snapshot.schemaVersion !== 2) {
             return yield* new LinxSnapshotIntegrityError({ snapshotId: snapshot.snapshotId });
           }
-          return v2Definition(snapshot, row, true, row.icon_json);
+          return v2Definition(snapshot, row, row.archived_at !== null, row.icon_json);
         }),
       );
     });

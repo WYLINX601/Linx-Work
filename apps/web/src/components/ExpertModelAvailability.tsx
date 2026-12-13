@@ -78,12 +78,14 @@ export function ExpertModelAvailability({
   environmentId,
   blocked,
   empty,
+  showUnavailableProviders = true,
   showModels = false,
   locked = false,
 }: {
   environmentId: EnvironmentId;
   blocked: readonly BlockedEngine[];
   empty: boolean;
+  showUnavailableProviders?: boolean;
   showModels?: boolean;
   locked?: boolean;
 }) {
@@ -134,7 +136,7 @@ export function ExpertModelAvailability({
           )}
         </p>
       )}
-      {blocked.length > 0 && (
+      {showUnavailableProviders && blocked.length > 0 && (
         <details open={empty} className="min-w-0">
           <summary className="cursor-pointer">
             {text("Unavailable providers", "不可用的提供方")} ({blocked.length})

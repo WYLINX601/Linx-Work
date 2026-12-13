@@ -96,12 +96,15 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       manage: Schema.optionalKey(Schema.Boolean),
       projectLaunch: Schema.optionalKey(Schema.Boolean),
       scratchLaunch: Schema.optionalKey(Schema.Boolean),
+      delegations: Schema.optionalKey(Schema.Boolean),
       history: Schema.optionalKey(Schema.Boolean),
       replay: Schema.optionalKey(Schema.Boolean),
     }),
   ),
   /** Legacy v1 Lead / old-client execution switch. New session code does not read it. */
   linxSuiteExecution: Schema.optionalKey(Schema.Boolean),
+  suiteManualsV2: Schema.optionalKey(Schema.Boolean),
+  studioManagementV2: Schema.optionalKey(Schema.Boolean),
   linxStudioV2: Schema.optionalKey(Schema.Boolean),
   linxSuiteStudio: Schema.optionalKey(Schema.Boolean),
   /** A DPoP session from a pairing link renews at /oauth/token; pair with a bearer where absent. */

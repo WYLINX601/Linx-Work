@@ -136,100 +136,111 @@ const configuration = {
   },
 } satisfies LinxSuiteV2Revision;
 
-it("publishes a Suite with role-specific Expert picks at their current revisions", async () => {
-  fixture.command.mockReset().mockResolvedValue({ _tag: "Success", value: { suiteId: "created" } });
-  const onChanged = vi.fn();
-  await using screen = await render(
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  const { Atom } = await import("effect/reactivity");
+  const config = Atom.make({ environment: { capabilities: { suiteManualsV2: true } } });
+  return {
+    ...actual,
+    serverEnvironment: { ...actual.serverEnvironment, configValueAtom: (() => config) as never },
+  };
+});
+const ok = { _tag: "Success", value: { previewHash: "f".repeat(64), details: [], meta: [] } };
+function editor(initial: LinxSuiteV2Revision | null = configuration) {
+  return render(
     <StudioSuiteV2Editor
       environmentId={environmentId}
       canWrite
-      initial={null}
+      initial={initial}
       experts={choices}
       expertsError={null}
       skills={skillCatalog}
       skillsError={null}
-      onChanged={onChanged}
+      onChanged={() => {}}
     />,
   );
-
-  const expertFields = screen.getByRole("combobox", { name: "Expert", exact: true });
-  expect(expertFields.nth(0).element().textContent).toContain("Review lead");
-  expect(expertFields.nth(0).element().textContent).not.toContain("Legacy expert");
-  expect(expertFields.nth(1).element().textContent).not.toContain("Review lead");
+}
+const click = (name: string | RegExp) => page.getByRole("button", { name }).click();
+async function openMember() {
+  await click(/^1$/);
+  await click("Delivery member");
+}
+it("selects Experts by role and publishes exact revisions only after preview", async () => {
+  fixture.command
+    .mockReset()
+    .mockResolvedValueOnce(ok)
+    .mockResolvedValueOnce({ _tag: "Success", value: { suiteId: "created" } });
+  await using screen = await editor(null);
   await userEvent.fill(screen.getByRole("textbox", { name: "Suite name" }), "New team");
-  await userEvent.selectOptions(expertFields.nth(0), "lead");
-  await userEvent.selectOptions(expertFields.nth(1), "delivery");
-  const responsibilities = screen.getByRole("textbox", { name: "Responsibilities" });
-  await userEvent.fill(responsibilities.nth(0), "Review.");
-  await userEvent.fill(responsibilities.nth(1), "Deliver.");
-  await userEvent.click(screen.getByRole("button", { name: "Publish revision" }));
-
-  await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith("created"));
-  expect(fixture.command).toHaveBeenCalledExactlyOnceWith({
-    environmentId,
-    input: {
-      clientRequestId: expect.any(String),
-      configuration: expect.objectContaining({
-        name: "New team",
-        coordinator: expect.objectContaining({ expertId: "lead", expertRevision: 5 }),
-        specialists: [expect.objectContaining({ expertId: "delivery", expertRevision: 2 })],
-      }),
+  for (const id of ["lead", "delivery"]) {
+    if (id === "lead") await click(/Coordinator/);
+    else {
+      await click(/^1$/);
+      await click("Select an Expert");
+    }
+    const pick = screen.getByRole("combobox", { name: "Expert", exact: true });
+    expect(pick.element().textContent).not.toContain("Legacy expert");
+    expect(pick.element().textContent).not.toContain(id === "lead" ? "Delivery" : "Review lead");
+    await userEvent.selectOptions(pick, id);
+    await userEvent.fill(screen.getByRole("textbox", { name: "Responsibilities" }), "Review");
+    await click("Apply to draft");
+  }
+  await click("Preview team configuration");
+  expect(fixture.command).toHaveBeenCalledOnce();
+  await click("Publish revision");
+  expect(fixture.command.mock.calls[1]?.[0].input).toMatchObject({
+    clientRequestId: expect.any(String),
+    previewHash: ok.value.previewHash,
+    manuals: [],
+    configuration: {
+      coordinator: { expertId: "lead", expertRevision: 5 },
+      specialists: [{ expertId: "delivery", expertRevision: 2 }],
     },
   });
 });
-
-it("adds a Workflow with a Skill runbook and preserves the selected revision settings", async () => {
-  fixture.command.mockReset().mockResolvedValue({ _tag: "Success", value: configuration });
-  const onChanged = vi.fn();
-  await using screen = await render(
-    <StudioSuiteV2Editor
-      environmentId={environmentId}
-      canWrite
-      initial={configuration}
-      experts={choices}
-      expertsError={null}
-      skills={skillCatalog}
-      skillsError={null}
-      onChanged={onChanged}
-    />,
-  );
-
-  await expect.element(screen.getByText("Expert revision 3")).toBeVisible();
-  await userEvent.click(screen.getByRole("button", { name: "Add Workflow" }));
-  await expect
-    .element(screen.getByRole("combobox", { name: "Workflow Skill runbook" }).last())
-    .toHaveAccessibleDescription(/Fork it to a new logical name/);
-  await userEvent.fill(screen.getByRole("textbox", { name: "Workflow ID" }).last(), "extra-review");
-  await userEvent.fill(
-    screen.getByRole("textbox", { name: "Workflow title" }).last(),
-    "Extra review",
-  );
-  await userEvent.selectOptions(
-    screen.getByRole("combobox", { name: "Workflow Skill runbook" }).last(),
-    `${skillCatalog[0]!.ref.packageId}@${skillCatalog[0]!.ref.revision}@${skillCatalog[0]!.ref.contentHash}`,
-  );
-  await userEvent.click(screen.getByRole("button", { name: "Publish revision" }));
-  await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith(configuration.suiteId));
-  expect(fixture.command).toHaveBeenCalledExactlyOnceWith({
-    environmentId,
-    input: {
-      suiteId: configuration.suiteId,
-      expectedRevision: 4,
-      clientRequestId: expect.any(String),
-      configuration: expect.objectContaining({
-        workflows: [
-          ...configuration.configuration.workflows,
-          expect.objectContaining({
-            workflowId: "extra-review",
-            title: "Extra review",
-            skillRef: skillCatalog[0]!.ref,
-          }),
-        ],
-      }),
-    },
+it("retains exact references, requires meta review and reuses the request after failure", async () => {
+  fixture.command
+    .mockReset()
+    .mockResolvedValueOnce({ ...ok, value: { ...ok.value, meta: skillCatalog } })
+    .mockResolvedValueOnce({ _tag: "Failure", cause: new Error("offline") })
+    .mockResolvedValueOnce({ _tag: "Success", value: configuration });
+  await using screen = await editor();
+  await click("Add workflow");
+  await click("Write manual");
+  for (const [name, value] of [
+    ["Title", "New guide"],
+    ["Workflow ID", "review"],
+    ["New Skill name", "new-guide"],
+    ["Manual text (Markdown)", "Body"],
+  ] as const)
+    await userEvent.fill(screen.getByRole("textbox", { name, exact: true }), value);
+  await click("Apply to draft");
+  await click("Preview team configuration");
+  const confirm = page.getByRole("button", { name: "Publish revision" });
+  await expect.element(confirm).toBeDisabled();
+  await page.getByRole("checkbox", { name: /reviewed/ }).click();
+  await confirm.click();
+  await confirm.click();
+  const input = fixture.command.mock.calls[1]?.[0].input;
+  expect(input).toEqual(fixture.command.mock.calls[2]?.[0].input);
+  expect(input.configuration).not.toHaveProperty("workflows");
+  expect(input.manuals[0]).toEqual({ ...configuration.configuration.workflows[0], kind: "bind" });
+  expect(input.manuals[2]).toMatchObject({
+    kind: "create",
+    logicalName: "new-guide",
+    entryText: "Body",
   });
+  expect(input.expectedRevision).toBe(4);
 });
-
+it("discards secondary edits and rejects traversal", async () => {
+  await using screen = await editor();
+  await click(/References/);
+  await userEvent.fill(screen.getByRole("textbox", { name: "Relative path" }), "../brief.md");
+  await click("Apply to draft");
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(screen.getByText("manuals/release.md")).toBeVisible();
+});
 it("keeps published configurations readable without exposing writes", async () => {
   fixture.command.mockReset();
   await using screen = await render(
@@ -297,9 +308,10 @@ it("restricts only the coordinator to Pi and clears an unavailable preset withou
         onChanged={() => {}}
       />,
     );
+    await click(/Coordinator/);
     const picks = screen.getByRole("button", { name: "Execution model", exact: true });
     const lead = picks.nth(0),
-      member = picks.nth(1);
+      member = picks.nth(0);
     expect(lead.element().textContent).toContain("saved-model");
     await lead.click();
     await expect.element(page.getByRole("option", { name: /pi fixture/ })).toBeVisible();
@@ -307,12 +319,16 @@ it("restricts only the coordinator to Pi and clears an unavailable preset withou
     await userEvent.keyboard("{Escape}");
     await screen.getByRole("button", { name: "Clear preset" }).click();
     expect(lead.element().textContent).toContain("No preset");
+    await click("Apply to draft");
+    await openMember();
     await member.click();
     await page.getByRole("button", { name: /codex engine/ }).click();
     expect(page.getByRole("button", { name: "claudeAgent engine" }).elements()).toHaveLength(0);
     expect(page.getByRole("option", { name: /codex default/ }).elements()).toHaveLength(0);
     await page.getByRole("option", { name: /codex fixture/ }).click();
-    await userEvent.click(screen.getByRole("button", { name: "Publish revision" }));
+    await click("Apply to draft");
+    fixture.command.mockResolvedValue(ok);
+    await click("Preview team configuration");
     await vi.waitFor(() => expect(fixture.command).toHaveBeenCalledOnce());
     const sent = fixture.command.mock.calls[0]?.[0].input.configuration;
     expect(sent.coordinator).not.toHaveProperty("modelSelection");
@@ -323,4 +339,91 @@ it("restricts only the coordinator to Pi and clears an unavailable preset withou
   } finally {
     fixture.providers.clear();
   }
+});
+
+it("locks approval, clears automatic edits, and keeps required seats visible", async () => {
+  fixture.command.mockReset().mockResolvedValue(ok);
+  await using screen = await editor({
+    ...configuration,
+    configuration: {
+      ...configuration.configuration,
+      specialists: [
+        {
+          ...configuration.configuration.specialists[0]!,
+          runtimeMode: "auto-accept-edits",
+          sandbox: "workspace-write",
+        },
+      ],
+    },
+  });
+  const permission = screen.getByRole("combobox", { name: /Team permission/ });
+  await userEvent.selectOptions(permission, "read-only");
+  await expect.element(screen.getByText(/Some seats require project files/)).toBeVisible();
+  await expect.element(screen.getByText("Reject actions requiring approval")).toBeVisible();
+  await userEvent.selectOptions(permission, "workspace-write");
+  await click("Preview team configuration");
+  const config = fixture.command.mock.calls[0]?.[0].input.configuration;
+  expect(config.policy).toMatchObject({
+    approval: "never",
+    workspaceIsolation: "worktree",
+    maxActiveDelegations: 2,
+  });
+  expect(config.specialists[0].runtimeMode).toBe("approval-required");
+  expect(config.specialists[0]).not.toHaveProperty("sandbox");
+});
+it("shows historical rules separately before replacing them", async () => {
+  await using screen = await editor({ ...configuration, legacyGates: [{ title: "Old rule" }] });
+  await screen.getByText("Historical rules (read only)").click();
+  await expect.element(screen.getByText(/Old rule/)).toBeVisible();
+});
+
+it("keeps the settings card sticky at 876px and stacks it at 690px without overflow", async () => {
+  await page.viewport(1280, 900);
+  await using screen = await editor();
+  const aside = screen.getByRole("complementary", { name: "Work settings" }).element();
+  const grid = aside.parentElement!;
+  const editorRoot = grid.closest("fieldset")!.parentElement!;
+  for (const width of [876, 690, 387]) {
+    editorRoot.style.boxSizing = "content-box";
+    editorRoot.style.width = width + "px";
+    editorRoot.style.flex = "none";
+    editorRoot.style.scrollbarGutter = "auto";
+    editorRoot.style.height = "770px";
+    expect(grid.clientWidth).toBe(width);
+    expect(editorRoot.scrollWidth).toBeLessThanOrEqual(editorRoot.clientWidth);
+    if (width === 876) {
+      expect(Math.round(aside.getBoundingClientRect().width)).toBe(342);
+      expect(Math.round(grid.firstElementChild!.getBoundingClientRect().width)).toBe(512);
+      expect(getComputedStyle(aside).position).toBe("sticky");
+      expect(getComputedStyle(aside).top).toBe("16px");
+    } else
+      expect(aside.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+        grid.firstElementChild!.getBoundingClientRect().bottom,
+      );
+  }
+});
+
+it("keeps the roster open with mixed selection and protects the last active specialist", async () => {
+  const seats = Array.from({ length: 5 }, (_, i) => ({
+    ...configuration.configuration.specialists[0]!,
+    memberKey: "s" + i,
+    title: "Reviewer " + i,
+  }));
+  await using screen = await editor({
+    ...configuration,
+    configuration: { ...configuration.configuration, specialists: seats, referenceSelectors: [] },
+  });
+  await click(/^5$/);
+  for (let i = 0; i < 4; i++) {
+    await page.getByRole("checkbox", { name: "Reviewer " + i }).click();
+    await expect
+      .element(screen.getByRole("button", { name: String(4 - i), exact: true }))
+      .toBeVisible();
+  }
+  await expect.element(page.getByRole("checkbox", { name: "Reviewer 4" })).toBeDisabled();
+  const all = page.getByRole("checkbox", { name: "All specialists" });
+  await expect.element(all).toHaveAttribute("aria-checked", "mixed");
+  await all.click();
+  await expect.element(screen.getByRole("button", { name: "5", exact: true })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
 });

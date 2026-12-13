@@ -62,8 +62,8 @@ function StudioMobileHeader() {
   ];
 
   return (
-    <div className="flex flex-col gap-2 border-b border-border/60 bg-background px-4 pt-12 pb-2.5 md:hidden">
-      <div className="flex items-center justify-between gap-2">
+    <div className="flex shrink-0 flex-col border-b border-border/60 bg-background px-3 pb-1 md:hidden">
+      <div className="flex min-h-[var(--workspace-topbar-height)] items-center justify-between gap-2 ps-10">
         <span className="text-sm font-semibold">{gt("AI Studio")}</span>
         {showEnvironmentPicker && environments.length > 0 ? (
           <Select
@@ -94,7 +94,7 @@ function StudioMobileHeader() {
       </div>
       <nav
         aria-label={gt("AI Studio sections")}
-        className="flex items-center gap-1 overflow-x-auto"
+        className="flex items-center justify-between gap-1 overflow-x-auto [scrollbar-width:none]"
       >
         {tabs.map((tab) => {
           const Icon = tab.icon;
@@ -106,11 +106,11 @@ function StudioMobileHeader() {
               search={search}
               aria-current={active ? "page" : undefined}
               className={cn(
-                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                 active && "bg-muted text-foreground",
               )}
             >
-              <Icon className="size-3.5 shrink-0" />
+              <Icon className="hidden size-3.5 shrink-0 min-[480px]:block" />
               <span>{tab.label}</span>
             </Link>
           );

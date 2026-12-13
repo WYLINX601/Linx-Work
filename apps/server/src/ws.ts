@@ -260,6 +260,7 @@ import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAut
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as LinxRpc from "./linx/rpc.ts";
+import { isMainListThread } from "./linx/suite/SuiteThreadRole.ts";
 import {
   canAccessSuiteThread,
   SuiteV2ExecutionPolicy,
@@ -1200,7 +1201,9 @@ const listVisibleRpcSuiteThreads = Effect.gen(function* () {
 });
 
 const filterRpcThreads = <T extends { readonly id: ThreadId }>(rows: ReadonlyArray<T>) =>
-  Effect.filter(rows, ({ id }) => canReadRpcThread(id));
+  Effect.filter(rows, ({ id }) =>
+    isMainListThread(id) ? canReadRpcThread(id) : Effect.succeed(false),
+  );
 
 export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subscribeShell")(
   function* (input: {
@@ -1297,7 +1300,11 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       events: ReadonlyArray<ShellApplicationEvent>,
     ) {
       const coalesced = yield* Effect.filter(coalesceShellApplicationEvents(events), (stored) =>
-        "aggregateKind" in stored ? Effect.succeed(true) : canReadRpcThread(stored.event.threadId),
+        "aggregateKind" in stored
+          ? Effect.succeed(true)
+          : isMainListThread(stored.event.threadId)
+            ? canReadRpcThread(stored.event.threadId)
+            : Effect.succeed(false),
       );
       const threadIds = coalesced.flatMap((stored) =>
         "aggregateKind" in stored ? [] : [stored.event.threadId],

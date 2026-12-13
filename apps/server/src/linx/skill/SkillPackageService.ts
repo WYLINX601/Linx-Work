@@ -28,6 +28,7 @@ import type {
   LinxSkillPackageRevision,
   LinxSkillPackageSummary,
   LinxSkillRef,
+  LinxSuiteManual,
   LinxSkillSearchInput,
 } from "@t3tools/contracts";
 
@@ -405,10 +406,24 @@ export class SkillPackageService extends Context.Service<
     readonly previewBundle: (
       base64: string,
     ) => Effect.Effect<LinxSkillBundleImportPreview, LinxSkillInputError | LinxStorageError>;
+    readonly registerManual: (
+      manual: Exclude<LinxSuiteManual, { kind: "bind" }>,
+    ) => Effect.Effect<
+      LinxSkillRef,
+      | LinxResourcePathError
+      | PlatformError.PlatformError
+      | LinxSkillInputError
+      | LinxSkillIntegrityError
+      | LinxDependencyMissingError
+      | LinxStorageError
+      | SqlError.SqlError
+    >;
     readonly importBundle: (
       base64: string,
     ) => Effect.Effect<
       LinxSkillPackageDetail,
+      | LinxResourcePathError
+      | PlatformError.PlatformError
       | LinxSkillInputError
       | LinxSkillIntegrityError
       | LinxDependencyMissingError
@@ -853,18 +868,17 @@ export const layer = Layer.effect(
           try: () =>
             manifestInfo === null
               ? readStandardSkillFrontmatter(entryFile.bytes, name)
-              : readSkillFrontmatter(entryFile.bytes, name),
+              : { metadata: readSkillFrontmatter(entryFile.bytes, name), version: null },
           catch: (cause) =>
             isSkillInputError(cause)
               ? cause
               : new LinxSkillInputError({ location: entry, reason: "invalid frontmatter" }),
         });
-        const standard = manifestInfo === null ? frontmatter : null;
-        if (standard !== null) {
-          version = standard.version;
+        if (frontmatter.version !== null) {
+          version = frontmatter.version;
           packageId = packageIdFor(name, version);
         }
-        const frontmatterMetadata = manifestInfo === null ? standard!.metadata : frontmatter;
+        const frontmatterMetadata = frontmatter.metadata;
         license = frontmatterMetadata.license ?? "";
         metadata = {
           schemaVersion: 2,
@@ -1037,7 +1051,9 @@ export const layer = Layer.effect(
                 previous.files.some(
                   (file, index) =>
                     file.bytes !== storedFiles[index]?.bytes ||
-                    file.resourcePath !== storedFiles[index]?.resourcePath,
+                    (file.resourcePath !== storedFiles[index]?.resourcePath &&
+                      file.resourcePath !==
+                        `suite-manual/${file.sha256.slice(0, 2)}/${file.sha256}`),
                 )
               ) {
                 return yield* new LinxSkillIntegrityError({ packageId, revision });
@@ -1692,7 +1708,10 @@ export const layer = Layer.effect(
       };
     });
 
-    const importBundle = Effect.fn("SkillPackageService.importBundle")(function* (base64: string) {
+    const importBundle = Effect.fn("SkillPackageService.importBundle")(function* (
+      base64: string,
+      kind: "skill" | "suite-manual" = "skill",
+    ) {
       const bundle = yield* readBundle(base64);
       const files = yield* bundleFiles(bundle);
       const entry = files.find((file) => file.path === bundle.entry);
@@ -1761,7 +1780,7 @@ export const layer = Layer.effect(
       }
       const storedFiles: LinxSkillFile[] = [];
       for (const file of files) {
-        const stored = yield* resources.put({ kind: "skill", bytes: file.bytes });
+        const stored = yield* resources.put({ kind, bytes: file.bytes });
         storedFiles.push({
           path: file.path,
           sha256: stored.sha256,
@@ -1842,7 +1861,69 @@ export const layer = Layer.effect(
       );
     });
 
+    // The caller owns the outer transaction, including the name reservation.
+    const registerManual = Effect.fn("SkillPackageService.registerManual")(function* (
+      manual: Exclude<LinxSuiteManual, { kind: "bind" }>,
+    ) {
+      const { logicalName: name, entryText } = manual;
+      const invalid = (reason: string) => new LinxSkillInputError({ location: name, reason });
+      if (!entryText.isWellFormed() || !entryText.trim())
+        return yield* invalid("Empty or invalid manual.");
+      if ((yield* sql`SELECT 1 FROM skill_packages WHERE name = ${name} LIMIT 1`).length) {
+        return yield* invalid("This logical name is already registered.");
+      }
+      let source: ReturnType<typeof decodeBundle> | undefined;
+      let header = `---\nname: ${JSON.stringify(name)}\ndescription: ${JSON.stringify(manual.description.trim() || manual.title)}\n---\n`;
+      if (manual.kind === "fork") {
+        const ref = manual.sourceRef;
+        const installed = yield* getByRef(ref);
+        if (!installed || installed.archived)
+          return yield* invalid("Source revision is unavailable.");
+        const exported = yield* exportBundle(ref.packageId, ref.revision);
+        source = yield* readBundle(Buffer.from(exported.bundleJson).toString("base64"));
+        const original = source.files.find((file) => file.path === "SKILL.md");
+        if (!original) return yield* invalid("Missing SKILL.md.");
+        const bytes = Buffer.from(original.base64, "base64");
+        if (sha256(bytes) !== original.sha256) return yield* invalid("Damaged source entry.");
+        const originalHeader = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/u.exec(
+          bytes.toString("utf8"),
+        )?.[0];
+        if (!originalHeader || !/^name:[^\r\n]*$/mu.test(originalHeader))
+          return yield* invalid("Cannot safely rename source frontmatter.");
+        header = originalHeader.replace(/^name:[^\r\n]*$/mu, `name: ${JSON.stringify(name)}`);
+        if (!header.endsWith("\n")) header += "\n";
+      }
+      const bytes = Buffer.from(header + entryText);
+      if (bytes.byteLength > 256 * 1024 || bytes.includes(0)) {
+        return yield* invalid(
+          "Manual must be readable UTF-8 text of at most 256 KiB including its header.",
+        );
+      }
+      const bundle = {
+        bundleSchemaVersion: 1,
+        kind: "linx-skill",
+        version: "1.0.0",
+        entry: "SKILL.md",
+        license: "",
+        description: manual.description.trim() || manual.title,
+        dependencies: [],
+        ...source,
+        name,
+        files: [
+          ...(source?.files ?? []).filter((file) => file.path !== "SKILL.md"),
+          { path: "SKILL.md", sha256: sha256(bytes), base64: bytes.toString("base64") },
+        ],
+      };
+      const result = yield* importBundle(
+        Buffer.from(JSON.stringify(bundle)).toString("base64"),
+        "suite-manual",
+      );
+      if (!result.importedRef) return yield* invalid("Registration did not return a revision.");
+      return result.importedRef;
+    });
+
     return SkillPackageService.of({
+      registerManual,
       previewDirectory,
       importDirectory,
       exportBundle,

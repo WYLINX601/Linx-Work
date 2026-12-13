@@ -76,7 +76,11 @@ const inWindow = (record: SuiteAdmissionManifest["records"][number], now: number
 };
 
 const hostMatches = (record: SuiteAdmissionManifest["records"][number], host: SuiteAdmissionHost) =>
-  record.build === host.build && record.os === host.os && record.arch === host.arch;
+  (host.os === "darwin" || host.os === "linux") &&
+  record.evidence.trim().length > 0 &&
+  record.build === host.build &&
+  record.os === host.os &&
+  record.arch === host.arch;
 
 export const readSuiteAdmissionManifest = Effect.fn("SuiteAdmission.readManifest")(function* (
   path: string,

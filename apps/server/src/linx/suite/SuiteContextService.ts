@@ -8,6 +8,7 @@ import {
   ModelSelection,
   ProjectId,
   CommandId,
+  NodeId,
   type LinxFailure,
   type LinxOpenSuiteContextInput,
   type LinxOpenSuiteContextResult,
@@ -20,6 +21,8 @@ import {
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { isMainListThread } from "./SuiteThreadRole.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -172,6 +175,8 @@ export class SuiteContextService extends Context.Service<
       id: string,
       actor: SuiteContextActor | undefined,
       includePending?: boolean,
+      parentThreadId?: ThreadId,
+      cursor?: string,
     ) => Effect.Effect<LinxSuiteContextState, LinxFailure>;
     readonly reconcileClosed: () => Effect.Effect<void, LinxFailure, ThreadManagementService>;
     readonly authorizeOpenMember: (
@@ -560,8 +565,12 @@ export const layer = Layer.effect(
       id: string,
       actor: SuiteContextActor | undefined,
       includePending?: boolean,
+      parentThreadId?: ThreadId,
+      cursor?: string,
     ) {
       const context = yield* authorizeHistory(id, actor);
+      if (cursor !== undefined && parentThreadId === undefined)
+        return yield* Effect.fail(unavailable);
       if (includePending === true && context.ownerActor !== actor?.actor) {
         return yield* Effect.fail(unavailable);
       }
@@ -569,6 +578,89 @@ export const layer = Layer.effect(
         SELECT closed_at, drained_at FROM suite_contexts WHERE suite_context_id = ${id}
       `.pipe(Effect.mapError(() => storageFailure));
       if (row === undefined) return yield* Effect.fail(unavailable);
+      if (parentThreadId !== undefined) {
+        if (!actor || includePending || !isMainListThread(parentThreadId))
+          return yield* Effect.fail(unavailable);
+        const native = yield* Effect.fromOption(projection, () => storageFailure);
+        const [slot] = yield* sql<{ member_key: string }>`
+          SELECT s.member_key FROM suite_frontstage_slots s
+          JOIN thread_expert_bindings b ON b.t3_thread_id=s.thread_id
+            AND b.suite_context_id=s.suite_context_id AND b.member_key=s.member_key
+            AND b.t3_project_id=${context.projectId} AND b.suite_snapshot_id=${context.suiteSnapshotId}
+          WHERE s.suite_context_id=${id} AND s.thread_id=${parentThreadId}
+            AND s.actor=${actor.actor} AND s.environment_id=${context.environmentId}
+        `.pipe(Effect.mapError(() => storageFailure));
+        if (!slot) return yield* Effect.fail(unavailable);
+        const parent = yield* native
+          .getThreadShell(parentThreadId)
+          .pipe(Effect.mapError(() => storageFailure));
+        if (!parent || parent.deletedAt !== null || parent.projectId !== context.projectId)
+          return yield* Effect.fail(unavailable);
+        const rows = yield* sql<{
+          task_id: string;
+          parent_run_id: string;
+          child_thread_id: string;
+          member_key: string;
+          command_id: string;
+          snapshot_id: string | null;
+        }>`
+          SELECT d.task_id,d.parent_run_id,d.child_thread_id,d.member_key,d.command_id,b.snapshot_id
+          FROM suite_v2_delegations d LEFT JOIN thread_expert_bindings b
+            ON b.t3_thread_id=d.child_thread_id AND b.parent_thread_id=d.parent_thread_id
+            AND b.suite_context_id=d.suite_context_id AND b.member_key=d.member_key
+            AND b.suite_snapshot_id=${context.suiteSnapshotId} AND b.t3_project_id=${context.projectId}
+          WHERE d.suite_context_id=${id} AND d.environment_id=${context.environmentId}
+            AND d.actor=${actor.actor} AND d.parent_thread_id=${parentThreadId}
+            AND d.state IN ('accepted','released') AND d.task_id > ${cursor ?? ""}
+          ORDER BY d.task_id LIMIT 51
+        `.pipe(Effect.mapError(() => storageFailure));
+        const page = rows.slice(0, 50);
+        const tasks =
+          page.length === 0
+            ? []
+            : (yield* native
+                .getThreadRecords(parentThreadId, ["subagents"], {
+                  subagentIds: page.map((d) => NodeId.make(d.task_id)),
+                })
+                .pipe(Effect.mapError(() => storageFailure))).subagents;
+        const delegations: Array<NonNullable<LinxSuiteContextState["delegations"]>[number]> = [];
+        for (const d of page) {
+          const commandId = CommandId.make(d.command_id);
+          const task = tasks.find((t) => t.id === d.task_id);
+          if (
+            !task ||
+            task.origin !== "app_owned" ||
+            task.threadId !== parentThreadId ||
+            task.runId !== d.parent_run_id ||
+            task.childThreadId !== d.child_thread_id ||
+            !d.snapshot_id ||
+            !context.snapshot.resolvedSeats.some(
+              (s) => s.memberKey === d.member_key && s.snapshotId === d.snapshot_id,
+            ) ||
+            IdAllocator.derive.delegatedTaskThread({ commandId }) !== d.child_thread_id ||
+            IdAllocator.derive.delegatedTaskNode({ commandId }) !== d.task_id
+          )
+            return yield* Effect.fail(unavailable);
+          if (delegations.at(-1)?.taskId === task.id) continue;
+          delegations.push({
+            taskId: task.id,
+            parentThreadId,
+            memberKey: d.member_key,
+            status: task.status,
+            updatedAt: DateTime.formatIso(task.updatedAt),
+            ...(task.completionDelivery ? { delivery: task.completionDelivery.state } : {}),
+          });
+        }
+        yield* authorizeHistory(id, actor);
+        return {
+          suiteContextId: id,
+          status: row.closed_at === null ? "open" : row.drained_at === null ? "draining" : "closed",
+          pendingRuns: 0,
+          pendingDelegations: 0,
+          delegations,
+          ...(rows.length > 50 ? { nextCursor: page[49]!.task_id } : {}),
+        } satisfies LinxSuiteContextState;
+      }
       if ((row.closed_at === null && includePending !== true) || row.drained_at !== null) {
         return {
           suiteContextId: id,
@@ -733,10 +825,10 @@ export const layer = Layer.effect(
             SELECT thread_id, member_key,
               (released_at IS NULL AND closing_command_id IS NULL) AS active
             FROM suite_frontstage_slots
-            WHERE suite_context_id = ${row.suite_context_id} AND actor = ${actor.actor}
+            WHERE suite_context_id = ${row.suite_context_id} AND actor = ${actor.actor} AND environment_id = ${actor.environmentId}
           `.pipe(Effect.mapError(() => storageFailure));
           const threads = yield* Effect.forEach(
-            members,
+            members.filter((member) => isMainListThread(ThreadId.make(member.thread_id))),
             (member) =>
               Effect.gen(function* () {
                 const shell = yield* native
@@ -957,7 +1049,16 @@ export const layer = Layer.effect(
         const replay = yield* authorizeOpenMember(receipt.suite_context_id, actor);
         yield* suite.assertActive(replay.snapshot.suiteId).pipe(
           Effect.andThen(suite.resolveSeats(replay.snapshot.configuration, true)),
-          Effect.andThen(suite.resolveWorkflows(replay.snapshot.configuration, true)),
+          Effect.andThen(
+            suite.resolveWorkflows(
+              {
+                suiteId: replay.snapshot.suiteId,
+                revision: replay.snapshot.suiteRevision,
+                configuration: replay.snapshot.configuration,
+              },
+              replay.snapshot.resolvedWorkflows,
+            ),
+          ),
           Effect.mapError(() =>
             failure(
               "dependency_missing",
@@ -1110,7 +1211,7 @@ export const layer = Layer.effect(
               ),
             );
             const resolvedWorkflows = yield* suite
-              .resolveWorkflows(revision.configuration, true)
+              .resolveWorkflows(revision)
               .pipe(
                 Effect.mapError(() =>
                   failure(

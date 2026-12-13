@@ -1,3 +1,4 @@
+import { suiteLaunchIntent } from "../../lib/linxSuiteSession";
 import { msg } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -1107,7 +1108,11 @@ export function useComposerSend(input: ComposerSendInput) {
       : undefined;
     if (suite) {
       const unavailable = m(msg("Could not start the Suite thread. Your draft was kept."));
-      if (suite.environmentId !== environmentId || suite.projectId !== activeProject.id) {
+      if (
+        !suiteLaunchIntent(suite) ||
+        suite.environmentId !== environmentId ||
+        suite.projectId !== activeProject.id
+      ) {
         setThreadError(threadIdForSend, unavailable);
         return;
       }
@@ -1132,19 +1137,8 @@ export function useComposerSend(input: ComposerSendInput) {
         ? { modelSelection: ctxSelectedModelSelection }
         : {};
       const memberRequestId = suite.memberRequestId ?? randomUUID();
-      let pending = {
-        environmentId: suite.environmentId,
-        projectId: suite.projectId,
-        suiteId: suite.suiteId,
-        name: suite.name,
-        seat: suite.seat,
-        ...(suite.workflowId === undefined ? {} : { workflowId: suite.workflowId }),
-        target: suite.target,
-        ...(suite.sessionProtocol === 1 ? { sessionProtocol: 1 as const } : {}),
-        ...(suite.memberThreadId === undefined ? {} : { memberThreadId: suite.memberThreadId }),
-        ...(suite.memberGeneration === undefined
-          ? {}
-          : { memberGeneration: suite.memberGeneration }),
+      let pending: typeof suite = {
+        ...suite,
         attempt,
         memberRequestId,
         stage:
@@ -1182,6 +1176,7 @@ export function useComposerSend(input: ComposerSendInput) {
           // A failed seat claim must resume this workspace, including after a reload.
           pending = {
             ...pending,
+            contextRequestId: suite.target.requestId,
             target: { kind: "existing", suiteContextId },
             stage: "member",
           };
@@ -1279,6 +1274,7 @@ export function useComposerSend(input: ComposerSendInput) {
         if (isCurrentRouteThread())
           await navigate({ ...threadLocation({ kind: "server", threadRef }, targetProjectKey) });
       } catch (error) {
+        if (!stillSelected()) return;
         const message = errorDisplayMessage(error, m) ?? unavailable;
         if (
           suite.sessionProtocol === 1 &&
@@ -1297,6 +1293,7 @@ export function useComposerSend(input: ComposerSendInput) {
             void _memberGeneration;
             useComposerDraftStore.getState().setLinxSuiteLaunch(composerDraftTarget, {
               ...withoutMemberIdentity,
+              attempt: null,
               memberRequestId: randomUUID(),
               stage: current.target.kind === "existing" ? "member" : "context",
             });

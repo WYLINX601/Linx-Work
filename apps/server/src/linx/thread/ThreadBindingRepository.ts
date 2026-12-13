@@ -1,3 +1,6 @@
+import { LinxSkillRef, LinxSuiteV2Workflow } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -6,6 +9,14 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import { LinxIdempotencyConflictError, LinxStorageError } from "../persistence/Errors.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+
+const isWorkflowId = Schema.is(LinxSuiteV2Workflow.fields.workflowId);
+const isAssemblyHash = Schema.is(LinxSkillRef.fields.contentHash);
+const decodeRef = Schema.decodeUnknownOption(Schema.fromJsonString(LinxSkillRef), {
+  onExcessProperty: "error",
+});
+export const workflowBindingRef = (json: string | null) =>
+  json === null ? null : Option.getOrNull(decodeRef(json));
 
 export interface LinxThreadBinding {
   readonly threadId: string;
@@ -188,6 +199,43 @@ export const layer = Layer.effect(
     ) {
       const result = yield* sql.withTransaction(
         Effect.gen(function* () {
+          const ref = input.workflowSkillRefJson ?? null;
+          if (input.workflowId != null || ref !== null || input.workflowAssemblyHash != null) {
+            const skill = workflowBindingRef(ref);
+            if (
+              !input.suiteContextId ||
+              !input.suiteSnapshotId ||
+              !input.memberKey ||
+              !isWorkflowId(input.workflowId) ||
+              !isAssemblyHash(input.workflowAssemblyHash) ||
+              skill === null ||
+              !input.workflowId ||
+              !input.workflowAssemblyHash
+            ) {
+              return yield* new LinxIdempotencyConflictError({
+                idempotencyKey: input.idempotencyKey,
+              });
+            }
+            const matches = yield* sql<{ matches_ref: number }>`
+            SELECT (json_extract(w.value, '$.assemblyHash') = ${input.workflowAssemblyHash}
+              AND json_extract(w.value, '$.packageId') = ${skill.packageId}
+              AND json_extract(w.value, '$.revision') = ${skill.revision}
+              AND json_extract(w.value, '$.contentHash') = ${skill.contentHash}
+              AND json_extract(seat.value, '$.snapshotId') = ${input.snapshotId}) AS matches_ref
+            FROM suite_contexts c JOIN suite_snapshots s ON s.suite_snapshot_id = c.suite_snapshot_id,
+              json_each(s.content_json, '$.resolvedWorkflows') w,
+              json_each(s.content_json, '$.resolvedSeats') seat
+            WHERE c.suite_context_id = ${input.suiteContextId} AND c.project_id = ${input.projectId}
+              AND c.suite_snapshot_id = ${input.suiteSnapshotId}
+              AND json_extract(w.value, '$.workflowId') = ${input.workflowId}
+              AND json_extract(seat.value, '$.memberKey') = ${input.memberKey}
+          `;
+            if (matches.length !== 1 || matches[0]?.matches_ref !== 1) {
+              return yield* new LinxIdempotencyConflictError({
+                idempotencyKey: input.idempotencyKey,
+              });
+            }
+          }
           const existingOutbox = (yield* selectOutbox(input.idempotencyKey))[0];
           if (existingOutbox !== undefined) {
             if (existingOutbox.request_hash !== input.requestHash) {
@@ -201,6 +249,22 @@ export const layer = Layer.effect(
                 operation: "query",
                 entity: "thread_expert_bindings",
                 category: "missing-for-outbox",
+              });
+            }
+            if (
+              existingBinding.t3_thread_id !== input.threadId ||
+              existingBinding.t3_project_id !== input.projectId ||
+              existingBinding.snapshot_id !== input.snapshotId ||
+              existingBinding.parent_thread_id !== (input.parentThreadId ?? null) ||
+              existingBinding.suite_snapshot_id !== (input.suiteSnapshotId ?? null) ||
+              existingBinding.suite_context_id !== (input.suiteContextId ?? null) ||
+              existingBinding.member_key !== (input.memberKey ?? null) ||
+              existingBinding.workflow_id !== (input.workflowId ?? null) ||
+              existingBinding.workflow_skill_ref_json !== ref ||
+              existingBinding.workflow_assembly_hash !== (input.workflowAssemblyHash ?? null)
+            ) {
+              return yield* new LinxIdempotencyConflictError({
+                idempotencyKey: input.idempotencyKey,
               });
             }
             return {
