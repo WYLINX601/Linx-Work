@@ -196,6 +196,9 @@ it("adds a Workflow with a Skill runbook and preserves the selected revision set
 
   await expect.element(screen.getByText("Expert revision 3")).toBeVisible();
   await userEvent.click(screen.getByRole("button", { name: "Add Workflow" }));
+  await expect
+    .element(screen.getByRole("combobox", { name: "Workflow Skill runbook" }).last())
+    .toHaveAccessibleDescription(/Fork it to a new logical name/);
   await userEvent.fill(screen.getByRole("textbox", { name: "Workflow ID" }).last(), "extra-review");
   await userEvent.fill(
     screen.getByRole("textbox", { name: "Workflow title" }).last(),

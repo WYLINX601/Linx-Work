@@ -27,6 +27,7 @@ import { StudioSectionCard } from "./StudioShellChrome";
 type SuiteReference = LinxSuiteV2Configuration["referenceSelectors"][number];
 type SuiteWorkflow = LinxSuiteV2Configuration["workflows"][number];
 type Row<A> = { readonly rowId: string; readonly value: A };
+const workflowGuidanceId = "suite-workflow-fork-guidance";
 
 function blankSeat<R extends LinxSuiteV2Seat["roleType"]>(roleType: R) {
   return {
@@ -687,6 +688,7 @@ export function StudioSuiteV2Editor({
                 </div>
                 <Field label={gt("Workflow Skill runbook")}>
                   <select
+                    aria-describedby={workflowGuidanceId}
                     className="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm outline-none focus:ring-2 focus:ring-inset focus:ring-ring disabled:opacity-60"
                     value={selectedSkillValue}
                     onChange={(event) => {
@@ -732,7 +734,7 @@ export function StudioSuiteV2Editor({
               {skillsError}
             </p>
           ) : null}
-          <p className="text-xs text-muted-foreground">
+          <p id={workflowGuidanceId} role="note" className="text-xs text-muted-foreground">
             {gt(
               "Editing a shared Registry Skill is not allowed here. Fork it to a new logical name, then bind the fork.",
             )}
