@@ -31,6 +31,7 @@ import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
@@ -101,6 +102,7 @@ export const layer = Layer.effect(
     const sql = yield* LinxSqlClient;
     const suites = yield* SuiteV2Service;
     const experts = yield* ExpertSnapshotService;
+    const definitions = yield* ExpertDefinitionService;
     const bindings = yield* ThreadBindingRepository;
     const projects = yield* ProjectionStoreV2;
     const launches = yield* ThreadLaunchService;
@@ -676,7 +678,10 @@ export const layer = Layer.effect(
         if (expert?.schemaVersion !== 2 || modelResolver.resolveExpertModel === undefined) {
           return yield* Effect.fail(missing);
         }
-        const preferred = expert.configuration.preferredModel;
+        const definition = yield* definitions
+          .identity(expert.expertId)
+          .pipe(Effect.mapError(() => missing));
+        const preferred = definition?.preferredModel ?? null;
         const defaultModel =
           seat.modelSelection ??
           context.modelSelection ??

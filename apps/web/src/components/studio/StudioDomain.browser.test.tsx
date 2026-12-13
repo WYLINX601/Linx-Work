@@ -150,6 +150,24 @@ vi.mock(import("../../state/linx"), async (original) => ({
     id: input.suiteId,
   })) as never,
 }));
+vi.mock(import("../../state/linxSuiteStudio"), async (original) => ({
+  ...(await original()),
+  studioSuitesV2: (({ environmentId }: { environmentId: EnvironmentId }) => ({
+    kind: "suites",
+    environmentId,
+  })) as never,
+  studioSuiteRevisionV2: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { suiteId: string };
+  }) => ({
+    kind: "suiteDetail",
+    environmentId,
+    id: input.suiteId,
+  })) as never,
+}));
 vi.mock(import("../../state/server"), async (original) => {
   const [actual, { Atom }] = await Promise.all([original(), import("effect/reactivity")]);
   const config = (linxStudioV2: boolean) =>
@@ -230,6 +248,8 @@ function resetFixtures() {
     updatedAt: UPDATED_AT,
     archived: false,
     contentHash: "a".repeat(64),
+    metadataRevision: 1,
+    preferredModel: null,
   };
   fixture.expertsByEnv = {
     [ENV_1]: [expert1],
@@ -242,6 +262,8 @@ function resetFixtures() {
         updatedAt: UPDATED_AT,
         archived: false,
         contentHash: "b".repeat(64),
+        metadataRevision: 1,
+        preferredModel: null,
       },
     ],
   };
@@ -269,6 +291,8 @@ function resetFixtures() {
       createdAt: UPDATED_AT,
       archived: false,
       contentHash: "b".repeat(64),
+      metadataRevision: 1,
+      preferredModel: null,
       persona: "Review remote code.",
       references: [],
       skillSelection: [],

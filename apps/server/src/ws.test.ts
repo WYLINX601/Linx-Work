@@ -1082,8 +1082,8 @@ it.live("keys Expert publication receipts by the authenticated WebSocket session
         references: [],
         nativeTools: [],
         mcpGrants: [],
-        preferredModel: null,
       },
+      preferredModel: null,
     };
     const call = (
       socket: WebSocket,

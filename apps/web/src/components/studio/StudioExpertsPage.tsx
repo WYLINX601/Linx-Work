@@ -4,6 +4,7 @@ import {
   type EnvironmentId,
   type LinxExpertConfiguration,
   type LinxExpertSkillPreview,
+  type LinxExpertPreferredModel,
   type LinxPublishExpertV2Input,
   type LinxIdentityIcon,
   type LinxMcpConnectionSummary,
@@ -37,6 +38,7 @@ import {
   expertV2Definition,
   previewExpertClosure,
   publishExpertV2,
+  updateExpertMetadata,
 } from "../../state/linxExpertV2";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -80,7 +82,7 @@ interface ExpertEditorForm {
   readonly description: string;
   readonly instructions: string;
   readonly roleType: LinxExpertConfiguration["roleType"];
-  readonly preferredModel: LinxExpertConfiguration["preferredModel"];
+  readonly preferredModel: LinxExpertPreferredModel | null;
   readonly skills: ReadonlyArray<SkillChoice>;
   readonly nativeTools: LinxExpertConfiguration["nativeTools"];
   readonly grants: ReadonlyArray<GrantChoice>;
@@ -153,6 +155,7 @@ export function StudioExpertsPage({
   const runArchiveV2 = useAtomCommand(archiveExpertV2, { reportFailure: false });
   const runPreview = useAtomCommand(previewExpertClosure, { reportFailure: false });
   const runPublish = useAtomCommand(publishExpertV2, { reportFailure: false });
+  const runUpdateMetadata = useAtomCommand(updateExpertMetadata, { reportFailure: false });
 
   const errorText = (result: AtomCommandResult<unknown, unknown> | null): string | null => {
     if (result?._tag !== "Failure") return null;
@@ -218,7 +221,7 @@ export function StudioExpertsPage({
             description: loadedV2?.configuration.description ?? "",
             instructions: loadedV2?.configuration.instructions ?? "",
             roleType: loadedV2?.configuration.roleType ?? "specialist",
-            preferredModel: loadedV2?.configuration.preferredModel ?? null,
+            preferredModel: loadedV2?.preferredModel ?? null,
             skills:
               loadedV2?.configuration.skillRoots ??
               (v2Mode ? (loaded.skillRoots ?? loaded.skillSelection) : loaded.skillSelection),
@@ -306,15 +309,49 @@ export function StudioExpertsPage({
         description: form.description,
         instructions: form.instructions,
         roleType: form.roleType,
-        preferredModel: form.preferredModel,
         skillRoots: form.skills,
         mcpGrants: form.grants,
       };
+      if (loadedV2 !== null) {
+        const configurationUnchanged =
+          JSON.stringify(configuration) === JSON.stringify(loadedV2.configuration);
+        const iconUnchanged = JSON.stringify(form.icon) === JSON.stringify(loadedV2.icon);
+        const preferredModelChanged =
+          form.preferredModel?.instanceId !== loadedV2.preferredModel?.instanceId ||
+          form.preferredModel?.model !== loadedV2.preferredModel?.model;
+        if (configurationUnchanged && iconUnchanged && preferredModelChanged) {
+          setError(null);
+          setPending("metadata");
+          const metadata = await runUpdateMetadata({
+            environmentId,
+            input: {
+              expertId: loadedV2.expertId,
+              expectedMetadataRevision: loadedV2.metadataRevision,
+              clientRequestId: randomUUID(),
+              preferredModel: form.preferredModel,
+            },
+          });
+          setPending(null);
+          const failure = errorText(metadata);
+          if (failure !== null) {
+            setError(failure);
+            v2Detail.refresh();
+            return;
+          }
+          setEdit(null);
+          refreshLinxIdentityCaches();
+          definitions.refresh();
+          detail.refresh();
+          v2Detail.refresh();
+          return;
+        }
+      }
       const input = {
         ...(loaded === null
           ? {}
           : { expertId: loaded.expertId, expectedRevision: loaded.currentRevision }),
         configuration,
+        preferredModel: form.preferredModel,
         icon: form.icon,
         clientRequestId: randomUUID(),
       };

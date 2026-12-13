@@ -90,7 +90,6 @@ const withServices = <A, E>(
           references: [],
           nativeTools: [],
           mcpGrants: [],
-          preferredModel: null,
         },
       });
       yield* sql`

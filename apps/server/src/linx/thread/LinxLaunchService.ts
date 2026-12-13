@@ -205,11 +205,21 @@ export const layer = Layer.effect(
           );
         }
       }
+      const preferredModel =
+        snapshot.schemaVersion === 2
+          ? yield* definitions
+              .identity(snapshot.expertId)
+              .pipe(
+                Effect.mapError(() =>
+                  failure("launch_failed", "The Expert metadata could not be read."),
+                ),
+              )
+          : null;
       const preferred =
-        snapshot.schemaVersion === 2 && snapshot.configuration.preferredModel !== null
+        preferredModel?.preferredModel != null
           ? {
-              ...snapshot.configuration.preferredModel,
-              instanceId: ProviderInstanceId.make(snapshot.configuration.preferredModel.instanceId),
+              ...preferredModel.preferredModel,
+              instanceId: ProviderInstanceId.make(preferredModel.preferredModel.instanceId),
             }
           : null;
       const modelSelection =

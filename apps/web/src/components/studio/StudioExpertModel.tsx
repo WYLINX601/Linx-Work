@@ -1,4 +1,4 @@
-import type { EnvironmentId, LinxExpertConfiguration, LinxSuiteV2Seat } from "@t3tools/contracts";
+import type { EnvironmentId, LinxExpertPreferredModel, LinxSuiteV2Seat } from "@t3tools/contracts";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { Button } from "../ui/button";
@@ -25,7 +25,7 @@ export function StudioExpertModel({
   readonly environmentId: EnvironmentId;
   readonly coordinatorSeat?: boolean;
   readonly specialistSeat?: boolean;
-  readonly value: LinxExpertConfiguration["preferredModel"];
+  readonly value: LinxExpertPreferredModel | null;
   readonly disabled?: boolean;
   readonly onChange: (selection: Selection | null) => void;
 }) {

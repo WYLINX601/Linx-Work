@@ -96,7 +96,6 @@ const v2Configuration = {
   references: [],
   nativeTools: ["list_thread_issues", "list_thread_pull_requests"],
   mcpGrants: [],
-  preferredModel: null,
 } satisfies LinxExpertConfiguration;
 
 const writer = { environmentId: "environment-a", actor: "session-a", canManageExperts: true };
@@ -156,6 +155,7 @@ it.effect(
           configuration: v2Configuration,
           approvedAssemblyHash: preview.assembly.assemblyHash,
           icon: { kind: "emoji", emoji: "✨" } as const,
+          preferredModel: { instanceId: "codex", model: "gpt-5.4" } as const,
         };
         const [first, retry] = yield* Effect.all(
           [
@@ -998,6 +998,71 @@ it.effect("serializes a snapshot-only P1 upgrade against the legacy snapshot wri
       assert.deepEqual(yield* snapshots.getById(original.snapshotId), original);
       assert.equal((yield* Effect.flip(snapshots.create(legacy)))._tag, "LinxSkillInputError");
       assert.isNotNull(yield* definitions.getV2(expertId));
+    }),
+  ),
+);
+
+it.effect("updates only Definition metadata without adding an Expert revision", () =>
+  withServices(makeTempDir(), () =>
+    Effect.gen(function* () {
+      const definitions = yield* ExpertDefinitionService;
+      const snapshots = yield* ExpertSnapshotService;
+      const sql = yield* LinxSqlClient;
+      const preview = yield* definitions.previewSkills({ skillRoots: [] });
+      const published = yield* definitions.publishV2(
+        {
+          clientRequestId: "metadata-publish",
+          configuration: v2Configuration,
+          approvedAssemblyHash: preview.assembly.assemblyHash,
+          icon: { kind: "emoji", emoji: "✨" },
+          preferredModel: null,
+        },
+        writer,
+      );
+      const request = {
+        expertId: published.expertId,
+        expectedMetadataRevision: published.metadataRevision,
+        clientRequestId: "metadata-model",
+        preferredModel: { instanceId: "codex", model: "gpt-5.4" },
+      } as const;
+      const updated = yield* definitions.updateMetadata(request, writer);
+      assert.equal(updated.metadataRevision, published.metadataRevision + 1);
+      assert.equal(updated.currentRevision, published.currentRevision);
+      assert.equal(updated.contentHash, published.contentHash);
+      assert.equal(updated.snapshotId, published.snapshotId);
+      assert.deepEqual(updated.preferredModel, request.preferredModel);
+      assert.deepEqual(updated.configuration, published.configuration);
+      assert.deepEqual(yield* sql`SELECT revision FROM expert_revisions`, [
+        { revision: published.currentRevision },
+      ]);
+      assert.deepEqual(yield* sql`SELECT COUNT(*) AS count FROM expert_snapshots`, [{ count: 1 }]);
+      assert.deepEqual(yield* definitions.getV2(published.expertId), updated);
+      assert.deepEqual(yield* snapshots.getById(published.snapshotId), {
+        ...(yield* snapshots.getById(published.snapshotId)),
+      });
+
+      assert.deepEqual(yield* definitions.updateMetadata(request, writer), updated);
+      const conflict = yield* Effect.flip(
+        definitions.updateMetadata(
+          {
+            ...request,
+            clientRequestId: "metadata-model-conflict",
+            preferredModel: { instanceId: "codex", model: "gpt-5.2" },
+          },
+          writer,
+        ),
+      );
+      assert.equal(conflict._tag, "LinxRevisionConflictError");
+      const reused = yield* Effect.flip(
+        definitions.updateMetadata(
+          {
+            ...request,
+            preferredModel: { instanceId: "codex", model: "gpt-5.2" },
+          },
+          writer,
+        ),
+      );
+      assert.equal(reused._tag, "LinxIdempotencyConflictError");
     }),
   ),
 );

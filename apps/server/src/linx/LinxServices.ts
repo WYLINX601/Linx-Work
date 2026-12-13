@@ -75,6 +75,7 @@ const reconcileFrontstage = Layer.effectDiscard(
   Layer.provideMerge(suiteMemberLayer),
   Layer.provide(layerFromApplicationReceipts),
   Layer.provide(t3ThreadLauncherLayer),
+  Layer.provide(definitions),
   Layer.provideMerge(layerSuiteContext),
   Layer.provide(storageLayer),
 );

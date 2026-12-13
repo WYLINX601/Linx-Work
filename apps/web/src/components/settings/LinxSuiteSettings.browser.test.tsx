@@ -51,7 +51,14 @@ const updatedAt = "2026-11-25T00:00:00.000Z";
 const experts: ReadonlyArray<LinxExpertDefinitionSummary> = [
   { expertId: "lead", title: "Lead Expert", currentRevision: 3, snapshotId: "lead-3" },
   { expertId: "reviewer", title: "Reviewer", currentRevision: 4, snapshotId: "reviewer-4" },
-].map((expert) => ({ ...expert, updatedAt, archived: false, contentHash: "a".repeat(64) }));
+].map((expert) => ({
+  ...expert,
+  updatedAt,
+  archived: false,
+  contentHash: "a".repeat(64),
+  metadataRevision: 1,
+  preferredModel: null,
+}));
 const member = {
   expertId: "reviewer",
   memberKey: "code-review",

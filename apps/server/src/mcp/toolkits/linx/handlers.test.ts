@@ -108,7 +108,6 @@ it.effect(
           references: [reference],
           nativeTools: [],
           mcpGrants: [],
-          preferredModel: null,
         },
       });
       yield* bindings.bindAndEnqueue({
@@ -534,7 +533,6 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
         references: [],
         nativeTools: [],
         mcpGrants: snapshot.mcpGrants,
-        preferredModel: null,
       },
     });
     yield* bindings.bindAndEnqueue({

@@ -65,6 +65,7 @@ const isExpertV2Write = (
   "tag" in value &&
   "payload" in value &&
   (value.tag === WS_METHODS.linxExpertsPublishV2 ||
+    value.tag === WS_METHODS.linxExpertsUpdateMetadata ||
     value.tag === WS_METHODS.linxExpertsArchiveV2 ||
     value.tag === WS_METHODS.linxExpertsPreviewRoleImport ||
     value.tag === WS_METHODS.linxExpertsPinReference ||
@@ -424,6 +425,12 @@ export const layer = LinxWsRpcGroup.toLayer(
           .publishV2(input, actor)
           .pipe(Effect.mapError(mapExpertSkillError));
       }),
+      [WS_METHODS.linxExpertsUpdateMetadata]: Effect.fn("LinxRpc.updateExpertMetadata")(
+        function* (input) {
+          const actor = yield* ExpertRpcActor;
+          return yield* definitions.updateMetadata(input, actor).pipe(Effect.mapError(mapError));
+        },
+      ),
       [WS_METHODS.linxExpertsGetV2]: ({ expertId }) => mapped(definitions.getV2(expertId)),
       [WS_METHODS.linxExpertsGetRevisionV2]: ({ expertId, revision }) =>
         mapped(definitions.getRevisionV2(expertId, revision)),
@@ -655,8 +662,11 @@ export const layer = LinxWsRpcGroup.toLayer(
           const snapshot = yield* snapshots.getById(snapshotId).pipe(Effect.mapError(() => denied));
           if (snapshot?.schemaVersion !== 2) return yield* Effect.fail(denied);
           assemblyHash = snapshot.assemblyHash;
-          if (snapshot.configuration.preferredModel)
-            preferred = yield* decodePreviewModel(snapshot.configuration.preferredModel).pipe(
+          const definition = yield* definitions
+            .identity(snapshot.expertId)
+            .pipe(Effect.mapError(() => denied));
+          if (definition?.preferredModel)
+            preferred = yield* decodePreviewModel(definition.preferredModel).pipe(
               Effect.mapError(() => denied),
             );
         }

@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   LinxExpertSkillPreview as LinxExpertSkillPreviewSchema,
+  LinxExpertPreferredModel as LinxExpertPreferredModelSchema,
   LinxPublishExpertV2Input as PublishExpertV2Schema,
 } from "@t3tools/contracts";
 import type * as PlatformError from "effect/PlatformError";
@@ -19,6 +20,7 @@ import type {
   LinxExpertDefinition,
   LinxExpertDefinitionSummary,
   LinxExpertDefinitionV2,
+  LinxExpertPreferredModel,
   LinxExpertRevisionV2,
   LinxPublishExpertV2Input,
   LinxExpertSkillPreview,
@@ -70,11 +72,13 @@ import { SkillPackageService } from "../skill/SkillPackageService.ts";
 interface DefinitionRow {
   readonly expert_id: string;
   readonly current_revision: number;
+  readonly metadata_revision: number;
   readonly title_utf8: Uint8Array;
   readonly archived_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly icon_json: string | null;
+  readonly preferred_model_json: string | null;
 }
 
 interface RevisionRow {
@@ -91,6 +95,14 @@ interface PublicationReceipt {
   readonly expert_id: string;
   readonly revision: number;
   readonly icon_json: string | null;
+  readonly metadata_revision: number | null;
+  readonly preferred_model_json: string | null;
+}
+
+interface MetadataReceipt {
+  readonly request_hash: string;
+  readonly expert_id: string;
+  readonly resulting_metadata_revision: number;
 }
 
 export interface ExpertMutationActor {
@@ -105,6 +117,26 @@ export interface ExpertMutationActor {
 const decodePublishV2 = Schema.decodeUnknownEffect(PublishExpertV2Schema, {
   onExcessProperty: "error",
 });
+const decodePreferredModel = Schema.decodeUnknownOption(
+  Schema.fromJsonString(LinxExpertPreferredModelSchema),
+);
+
+const parsePreferredModel = (raw: string | null): LinxExpertPreferredModel | null => {
+  if (raw === null) return null;
+  const parsed = decodePreferredModel(raw);
+  return parsed._tag === "Some" ? parsed.value : null;
+};
+
+const preferredModelJson = (model: LinxExpertDefinitionV2["preferredModel"]): string =>
+  model === null ? "null" : JSON.stringify({ instanceId: model.instanceId, model: model.model });
+
+const samePreferredModel = (
+  left: LinxExpertPreferredModel | null,
+  right: LinxExpertPreferredModel | null,
+): boolean =>
+  left === null
+    ? right === null
+    : right !== null && left.instanceId === right.instanceId && left.model === right.model;
 
 const newExpertId = (): string => `expert_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
 
@@ -198,6 +230,24 @@ export class ExpertDefinitionService extends Context.Service<
       LinxExpertDefinitionV2,
       ExpertWriteError | LinxExpertWriteForbiddenError | LinxIdempotencyConflictError
     >;
+    readonly updateMetadata: (
+      input: {
+        readonly expertId: string;
+        readonly expectedMetadataRevision: number;
+        readonly clientRequestId: string;
+        readonly icon?: LinxIdentityIcon | null;
+        readonly preferredModel?: LinxExpertPreferredModel | null;
+      },
+      actor: ExpertMutationActor | undefined,
+    ) => Effect.Effect<
+      LinxExpertDefinitionV2,
+      | ExpertWriteError
+      | LinxExpertWriteForbiddenError
+      | LinxIdempotencyConflictError
+      | LinxRevisionConflictError
+      | LinxDefinitionMissingError
+      | LinxDefinitionArchivedError
+    >;
     readonly getV2: (
       expertId: string,
     ) => Effect.Effect<
@@ -239,10 +289,12 @@ export class ExpertDefinitionService extends Context.Service<
       | SqlError.SqlError
     >;
     /** Display metadata only; unlike `get`, it never reads the current revision's snapshot. */
-    readonly identity: (
-      expertId: string,
-    ) => Effect.Effect<
-      { readonly title: string; readonly icon: LinxIdentityIcon | null } | null,
+    readonly identity: (expertId: string) => Effect.Effect<
+      {
+        readonly title: string;
+        readonly icon: LinxIdentityIcon | null;
+        readonly preferredModel: LinxExpertPreferredModel | null;
+      } | null,
       LinxStorageError | SqlError.SqlError
     >;
     readonly assertSelectable: (
@@ -268,7 +320,8 @@ export const layer = Layer.effect(
 
     const selectDefinition = (expertId: string) =>
       sql<DefinitionRow>`
-        SELECT expert_id, current_revision, CAST(title AS BLOB) AS title_utf8, archived_at, created_at, updated_at, icon_json
+        SELECT expert_id, current_revision, metadata_revision, CAST(title AS BLOB) AS title_utf8,
+               archived_at, created_at, updated_at, icon_json, preferred_model_json
         FROM expert_definitions WHERE expert_id = ${expertId}
       `;
 
@@ -459,6 +512,8 @@ export const layer = Layer.effect(
       expertId: row.expert_id,
       title: definitionTitle(row),
       currentRevision: row.current_revision,
+      metadataRevision: row.metadata_revision,
+      preferredModel: parsePreferredModel(row.preferred_model_json),
       snapshotId: snapshot.snapshotId,
       contentHash: snapshot.contentHash,
       archived: row.archived_at !== null,
@@ -548,12 +603,14 @@ export const layer = Layer.effect(
           : icon === null
             ? null
             : encodeStoredIcon(icon);
+      const preferredJson = row?.preferred_model_json ?? null;
       if (icon != null && iconJson !== row?.icon_json) yield* validateIconForSave(icon, resources);
       if (row === undefined) {
         yield* sql`
           INSERT INTO expert_definitions
-            (expert_id, current_revision, title, archived_at, created_at, updated_at, icon_json)
-          VALUES (${expertId}, ${revision}, ${title}, NULL, ${now}, ${now}, ${iconJson})
+            (expert_id, current_revision, metadata_revision, title, archived_at, created_at, updated_at,
+             icon_json, preferred_model_json)
+          VALUES (${expertId}, ${revision}, 1, ${title}, NULL, ${now}, ${now}, ${iconJson}, ${preferredJson})
         `;
       }
       const snapshot = yield* createSnapshot(expertId, revision);
@@ -626,12 +683,15 @@ export const layer = Layer.effect(
 
     const v2Definition = (
       snapshot: LinxExpertSnapshotV2,
+      metadata: Pick<DefinitionRow, "metadata_revision" | "preferred_model_json">,
       archived: boolean,
       iconJson: string | null,
     ): LinxExpertDefinitionV2 => ({
       schemaVersion: 2,
       expertId: snapshot.expertId,
       currentRevision: snapshot.revision,
+      metadataRevision: metadata.metadata_revision,
+      preferredModel: parsePreferredModel(metadata.preferred_model_json),
       archived,
       icon: parseStoredIcon(iconJson),
       snapshotId: snapshot.snapshotId,
@@ -656,8 +716,9 @@ export const layer = Layer.effect(
       const now = DateTime.formatIso(yield* DateTime.now);
       yield* sql`
         INSERT INTO expert_definitions
-          (expert_id, current_revision, title, created_at, updated_at)
-        VALUES (${expertId}, ${p1.revision}, ${expertId}, ${p1.createdAt}, ${now})
+          (expert_id, current_revision, metadata_revision, title, created_at, updated_at,
+           preferred_model_json)
+        VALUES (${expertId}, ${p1.revision}, 1, ${expertId}, ${p1.createdAt}, ${now}, 'null')
       `;
       yield* sql`
         INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at)
@@ -695,6 +756,7 @@ export const layer = Layer.effect(
                   configuration,
                   input.approvedAssemblyHash,
                   input.icon === undefined ? [] : [input.icon],
+                  input.preferredModel === undefined ? [] : [input.preferredModel],
                 ]);
                 const requestHash = NodeCrypto.createHash("sha256")
                   .update(`linx-expert-publish/2\0${canonical}`)
@@ -705,7 +767,9 @@ export const layer = Layer.effect(
             });
 
             const [receipt] = yield* sql<PublicationReceipt>`
-          SELECT request_hash, expert_id, revision, icon_json FROM expert_publish_receipts
+          SELECT request_hash, expert_id, revision, icon_json, metadata_revision,
+                 preferred_model_json
+          FROM expert_publish_receipts
           WHERE environment_id = ${environmentId} AND actor = ${actor}
             AND client_request_id = ${input.clientRequestId}
         `;
@@ -727,7 +791,23 @@ export const layer = Layer.effect(
               if (snapshot.schemaVersion !== 2) {
                 return yield* new LinxSnapshotIntegrityError({ snapshotId: revision.snapshot_id });
               }
-              return v2Definition(snapshot, false, receipt.icon_json);
+              const [definition] = yield* selectDefinition(receipt.expert_id);
+              if (definition === undefined)
+                return yield* new LinxStorageError({
+                  operation: "read",
+                  entity: "expert_definitions",
+                  category: "publication-definition-missing",
+                });
+              return v2Definition(
+                snapshot,
+                {
+                  metadata_revision: receipt.metadata_revision ?? definition.metadata_revision,
+                  preferred_model_json:
+                    receipt.preferred_model_json ?? definition.preferred_model_json,
+                },
+                false,
+                receipt.icon_json,
+              );
             }
 
             let row: DefinitionRow | undefined;
@@ -778,6 +858,21 @@ export const layer = Layer.effect(
               },
               row,
             );
+            const currentMetadataRevision = row?.metadata_revision ?? 1;
+            const currentPreferredModel = parsePreferredModel(row?.preferred_model_json ?? null);
+            const preferredModel =
+              input.preferredModel === undefined ? currentPreferredModel : input.preferredModel;
+            const iconChanged =
+              row !== undefined &&
+              input.icon !== undefined &&
+              (input.icon === null
+                ? row.icon_json !== null
+                : encodeStoredIcon(input.icon) !== row.icon_json);
+            const preferredChanged =
+              row !== undefined &&
+              input.preferredModel !== undefined &&
+              !samePreferredModel(currentPreferredModel, preferredModel);
+            const advanceMetadata = iconChanged || preferredChanged;
             const saved = yield* writeRevision(
               row,
               configuration.title,
@@ -786,13 +881,53 @@ export const layer = Layer.effect(
               (expertId, revision) =>
                 snapshots.createV2({ expertId, revision, configuration, assemblyHash }),
             );
+            let resultingMetadataRevision = currentMetadataRevision;
+            let resultingPreferredModelJson = row?.preferred_model_json ?? "null";
+            if (input.preferredModel !== undefined) {
+              resultingPreferredModelJson = preferredModelJson(preferredModel);
+            }
+            if (advanceMetadata) {
+              const metadata = yield* sql<{ readonly metadata_revision: number }>`
+                UPDATE expert_definitions
+                SET preferred_model_json = ${resultingPreferredModelJson},
+                    metadata_revision = metadata_revision + 1,
+                    updated_at = ${DateTime.formatIso(yield* DateTime.now)}
+                WHERE expert_id = ${saved.row.expert_id}
+                  AND metadata_revision = ${currentMetadataRevision}
+                RETURNING metadata_revision
+              `;
+              if (metadata.length === 0) {
+                return yield* revisionConflict(input.expectedRevision, saved.row);
+              }
+              resultingMetadataRevision = metadata[0]!.metadata_revision;
+            } else if (
+              input.preferredModel !== undefined &&
+              preferredModelJson(preferredModel) !== (row?.preferred_model_json ?? "null")
+            ) {
+              yield* sql`
+                UPDATE expert_definitions
+                SET preferred_model_json = ${resultingPreferredModelJson},
+                    updated_at = ${DateTime.formatIso(yield* DateTime.now)}
+                WHERE expert_id = ${saved.row.expert_id}
+              `;
+            }
             yield* sql`
           INSERT INTO expert_publish_receipts
-            (environment_id, actor, client_request_id, request_hash, expert_id, revision, icon_json)
+            (environment_id, actor, client_request_id, request_hash, expert_id, revision,
+             icon_json, metadata_revision, preferred_model_json)
           VALUES (${environmentId}, ${actor}, ${input.clientRequestId}, ${requestHash},
-            ${saved.snapshot.expertId}, ${saved.snapshot.revision}, ${saved.row.icon_json})
+            ${saved.snapshot.expertId}, ${saved.snapshot.revision}, ${saved.row.icon_json},
+            ${resultingMetadataRevision}, ${resultingPreferredModelJson})
         `;
-            return v2Definition(saved.snapshot, false, saved.row.icon_json);
+            return v2Definition(
+              saved.snapshot,
+              {
+                metadata_revision: resultingMetadataRevision,
+                preferred_model_json: resultingPreferredModelJson,
+              },
+              false,
+              saved.row.icon_json,
+            );
           }),
         )
         .pipe(Effect.mapError((cause) => (cause._tag === "SqlError" ? toError(cause) : cause)));
@@ -807,7 +942,7 @@ export const layer = Layer.effect(
             const revision = yield* selectCurrentRevision(row);
             const snapshot = yield* readRevision(revision);
             return snapshot.schemaVersion === 2
-              ? v2Definition(snapshot, row.archived_at !== null, row.icon_json)
+              ? v2Definition(snapshot, row, row.archived_at !== null, row.icon_json)
               : null;
           }),
         ),
@@ -836,6 +971,142 @@ export const layer = Layer.effect(
       } satisfies LinxExpertRevisionV2;
     });
 
+    const updateMetadata = Effect.fn("ExpertDefinitionService.updateMetadata")(function* (
+      input: {
+        readonly expertId: string;
+        readonly expectedMetadataRevision: number;
+        readonly clientRequestId: string;
+        readonly icon?: LinxIdentityIcon | null;
+        readonly preferredModel?: LinxExpertPreferredModel | null;
+      },
+      authority: ExpertMutationActor | undefined,
+    ) {
+      return yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const { environmentId, actor } = yield* validateV2Write(authority);
+            const [row] = yield* selectDefinition(input.expertId);
+            if (row === undefined) {
+              return yield* new LinxDefinitionMissingError({
+                entity: "expert",
+                id: input.expertId,
+              });
+            }
+            const requestHash = NodeCrypto.createHash("sha256")
+              .update(
+                `linx-expert-metadata/1\0${canonicalExpertV2Json({
+                  expertId: input.expertId,
+                  expectedMetadataRevision: input.expectedMetadataRevision,
+                  ...(input.icon === undefined ? {} : { icon: input.icon }),
+                  ...(input.preferredModel === undefined
+                    ? {}
+                    : { preferredModel: input.preferredModel }),
+                })}`,
+              )
+              .digest("hex");
+            const [receipt] = yield* sql<MetadataReceipt>`
+              SELECT request_hash, expert_id, resulting_metadata_revision
+              FROM expert_metadata_receipts
+              WHERE environment_id = ${environmentId} AND actor = ${actor}
+                AND client_request_id = ${input.clientRequestId}
+            `;
+            if (receipt !== undefined) {
+              if (receipt.request_hash !== requestHash) {
+                return yield* new LinxIdempotencyConflictError({
+                  idempotencyKey: input.clientRequestId,
+                });
+              }
+              const [current] = yield* selectDefinition(input.expertId);
+              if (current === undefined) {
+                return yield* new LinxDefinitionMissingError({
+                  entity: "expert",
+                  id: input.expertId,
+                });
+              }
+              const revision = yield* selectCurrentRevision(current);
+              const snapshot = yield* readRevision(revision);
+              if (snapshot.schemaVersion !== 2) {
+                return yield* new LinxSnapshotIntegrityError({
+                  snapshotId: revision.snapshot_id,
+                });
+              }
+              return v2Definition(
+                snapshot,
+                current,
+                current.archived_at !== null,
+                current.icon_json,
+              );
+            }
+            yield* checkActive(row);
+            const iconJson =
+              input.icon === undefined
+                ? row.icon_json
+                : input.icon === null
+                  ? null
+                  : encodeStoredIcon(input.icon);
+            const currentIcon = parseStoredIcon(row.icon_json);
+            if (
+              input.icon !== undefined &&
+              input.icon !== null &&
+              input.icon.kind === "image" &&
+              !(currentIcon?.kind === "image" && currentIcon.assetPath === input.icon.assetPath)
+            ) {
+              yield* validateIconForSave(input.icon, resources);
+            }
+            if (row.metadata_revision !== input.expectedMetadataRevision) {
+              return yield* new LinxRevisionConflictError({
+                entity: "expert metadata",
+                expectedRevision: input.expectedMetadataRevision,
+                actualRevision: row.metadata_revision,
+              });
+            }
+            const updated = yield* sql<{ readonly metadata_revision: number }>`
+              UPDATE expert_definitions
+              SET metadata_revision = metadata_revision + 1,
+                  icon_json = ${iconJson},
+                  preferred_model_json = ${
+                    input.preferredModel === undefined
+                      ? row.preferred_model_json
+                      : preferredModelJson(input.preferredModel)
+                  },
+                  updated_at = ${DateTime.formatIso(yield* DateTime.now)}
+              WHERE expert_id = ${input.expertId}
+                AND metadata_revision = ${input.expectedMetadataRevision}
+              RETURNING metadata_revision
+            `;
+            if (updated.length === 0) {
+              return yield* new LinxRevisionConflictError({
+                entity: "expert metadata",
+                expectedRevision: input.expectedMetadataRevision,
+                actualRevision: row.metadata_revision,
+              });
+            }
+            yield* sql`
+              INSERT INTO expert_metadata_receipts
+                (environment_id, actor, client_request_id, expert_id, request_hash,
+                 resulting_metadata_revision, created_at)
+              VALUES (${environmentId}, ${actor}, ${input.clientRequestId}, ${input.expertId},
+                ${requestHash}, ${updated[0]!.metadata_revision},
+                ${DateTime.formatIso(yield* DateTime.now)})
+            `;
+            const [current] = yield* selectDefinition(input.expertId);
+            if (current === undefined) {
+              return yield* new LinxDefinitionMissingError({
+                entity: "expert",
+                id: input.expertId,
+              });
+            }
+            const revision = yield* selectCurrentRevision(current);
+            const snapshot = yield* readRevision(revision);
+            if (snapshot.schemaVersion !== 2) {
+              return yield* new LinxSnapshotIntegrityError({ snapshotId: revision.snapshot_id });
+            }
+            return v2Definition(snapshot, current, current.archived_at !== null, current.icon_json);
+          }),
+        )
+        .pipe(Effect.mapError((cause) => (cause._tag === "SqlError" ? toError(cause) : cause)));
+    });
+
     const get = Effect.fn("ExpertDefinitionService.get")(function* (expertId: string) {
       return yield* readDefinition(expertId);
     });
@@ -848,8 +1119,9 @@ export const layer = Layer.effect(
           readonly role_type: string | null;
         }
       >`
-        SELECT d.expert_id, d.current_revision, CAST(d.title AS BLOB) AS title_utf8, d.archived_at, d.created_at, d.updated_at,
-               d.icon_json, r.snapshot_id, s.content_hash,
+        SELECT d.expert_id, d.current_revision, d.metadata_revision, CAST(d.title AS BLOB) AS title_utf8,
+               d.archived_at, d.created_at, d.updated_at, d.icon_json, d.preferred_model_json,
+               r.snapshot_id, s.content_hash,
                CASE WHEN s.schema_version = 2 AND json_valid(s.content_json)
                     THEN json_extract(s.content_json, '$[0].roleType') END AS role_type
         FROM expert_definitions AS d
@@ -862,6 +1134,8 @@ export const layer = Layer.effect(
         expertId: row.expert_id,
         title: definitionTitle(row),
         currentRevision: row.current_revision,
+        metadataRevision: row.metadata_revision,
+        preferredModel: parsePreferredModel(row.preferred_model_json),
         ...(row.role_type === "coordinator" || row.role_type === "specialist"
           ? { roleType: row.role_type }
           : {}),
@@ -905,6 +1179,8 @@ export const layer = Layer.effect(
         expertId,
         title: definitionTitle(row),
         currentRevision: row.current_revision,
+        metadataRevision: row.metadata_revision,
+        preferredModel: parsePreferredModel(row.preferred_model_json),
         snapshotId: snapshot.snapshotId,
         contentHash: snapshot.contentHash,
         archived: true,
@@ -925,19 +1201,26 @@ export const layer = Layer.effect(
           if (snapshot.schemaVersion !== 2) {
             return yield* new LinxSnapshotIntegrityError({ snapshotId: snapshot.snapshotId });
           }
-          return v2Definition(snapshot, true, row.icon_json);
+          return v2Definition(snapshot, row, true, row.icon_json);
         }),
       );
     });
 
     const identity = Effect.fn("ExpertDefinitionService.identity")(function* (expertId: string) {
-      const rows = yield* sql<Pick<DefinitionRow, "title_utf8" | "icon_json">>`
-        SELECT CAST(title AS BLOB) AS title_utf8, icon_json FROM expert_definitions WHERE expert_id = ${expertId}
+      const rows = yield* sql<
+        Pick<DefinitionRow, "title_utf8" | "icon_json" | "preferred_model_json">
+      >`
+        SELECT CAST(title AS BLOB) AS title_utf8, icon_json, preferred_model_json
+        FROM expert_definitions WHERE expert_id = ${expertId}
       `;
       const row = rows[0];
       return row === undefined
         ? null
-        : { title: definitionTitle(row), icon: parseStoredIcon(row.icon_json) };
+        : {
+            title: definitionTitle(row),
+            icon: parseStoredIcon(row.icon_json),
+            preferredModel: parsePreferredModel(row.preferred_model_json),
+          };
     });
 
     const assertSelectable = Effect.fn("ExpertDefinitionService.assertSelectable")(function* (
@@ -956,6 +1239,7 @@ export const layer = Layer.effect(
       previewSkills,
       publishSkills,
       publishV2,
+      updateMetadata,
       getV2,
       getRevisionV2,
       archiveV2,

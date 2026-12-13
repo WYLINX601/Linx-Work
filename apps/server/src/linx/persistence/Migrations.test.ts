@@ -24,6 +24,7 @@ import Migration016 from "./Migrations/016_SuiteProjectRegistry.ts";
 import Migration023 from "./Migrations/023_SuiteProjectIndexRefresh.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "./LinxSqlite.ts";
 import { runLinxMigrations } from "./Migrations.ts";
+import Migration031 from "./Migrations/031_ExpertMetadataRevision.ts";
 import {
   ExpertDefinitionService,
   layer as expertDefinitions,
@@ -79,7 +80,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 30);
+    assert.equal(rows[0]?.count, 31);
   }).pipe(Effect.provide(layer));
 });
 
@@ -296,5 +297,70 @@ it.effect("keeps the interim Skill assembly and snapshot readable after migratio
     );
     assert.equal(definition?.snapshotId, "interim-snapshot");
     assert.equal(definition?.assemblyHash, assemblyHash);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("backfills 11-field Expert preferences without rewriting the snapshot", () => {
+  const layer = linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer));
+  return Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    yield* runLinxMigrations;
+    yield* sql`DROP TABLE expert_metadata_receipts`;
+    yield* sql`ALTER TABLE expert_definitions DROP COLUMN metadata_revision`;
+    yield* sql`ALTER TABLE expert_definitions DROP COLUMN preferred_model_json`;
+    yield* sql`ALTER TABLE expert_publish_receipts DROP COLUMN metadata_revision`;
+    yield* sql`ALTER TABLE expert_publish_receipts DROP COLUMN preferred_model_json`;
+    yield* sql`DELETE FROM linx_migrations WHERE name LIKE '031%'`;
+    const content = [
+      {
+        title: "Requirements analyst",
+        description: "",
+        roleType: "specialist",
+        persona: "Analyze requirements.",
+        instructions: "",
+        roleSource: null,
+        skillRoots: [],
+        references: [],
+        nativeTools: [],
+        mcpGrants: [],
+        preferredModel: { instanceId: "codex", model: "gpt-5.4" },
+      },
+      "2a8cda2d583841aae2bb54a580932a5610f2413ddbbff4e6c2605d3e46ffe2b4",
+    ];
+    const contentJson = JSON.stringify(content);
+    const contentHash = NodeCrypto.createHash("sha256")
+      .update(`linx-expert/2\0${contentJson}`)
+      .digest("hex");
+    const snapshotId = `snap_${NodeCrypto.createHash("sha256")
+      .update(`analyst\0${1}\0${contentHash}`)
+      .digest("hex")
+      .slice(0, 32)}`;
+    yield* sql`
+      INSERT INTO expert_definitions
+        (expert_id, current_revision, title, created_at, updated_at, icon_json)
+      VALUES ('analyst', 1, 'Requirements analyst', '2026-12-01', '2026-12-01', NULL)
+    `;
+    yield* sql`
+      INSERT INTO expert_snapshots
+        (snapshot_id, expert_id, revision, schema_version, content_json, content_hash, created_at)
+      VALUES (${snapshotId}, 'analyst', 1, 2, ${contentJson}, ${contentHash}, '2026-12-01')
+    `;
+    yield* sql`
+      INSERT INTO expert_revisions (expert_id, revision, snapshot_id, created_at)
+      VALUES ('analyst', 1, ${snapshotId}, '2026-12-01')
+    `;
+    yield* Effect.provideService(Migration031, SqlClient.SqlClient, sql);
+    const [definition] = yield* sql<{
+      readonly metadata_revision: number;
+      readonly preferred_model_json: string | null;
+    }>`SELECT metadata_revision, preferred_model_json FROM expert_definitions`;
+    assert.deepEqual(definition, {
+      metadata_revision: 1,
+      preferred_model_json: '{"instanceId":"codex","model":"gpt-5.4"}',
+    });
+    assert.deepEqual(
+      yield* sql`SELECT content_json, content_hash FROM expert_snapshots WHERE snapshot_id = ${snapshotId}`,
+      [{ content_json: contentJson, content_hash: contentHash }],
+    );
   }).pipe(Effect.provide(layer));
 });

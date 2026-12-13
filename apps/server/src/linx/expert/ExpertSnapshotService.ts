@@ -9,8 +9,10 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import type * as SqlError from "effect/sql/SqlError";
 import {
+  LinxLegacyExpertConfiguration,
   LinxSkillRef,
   type LinxExpertConfiguration,
+  type LinxExpertPreferredModel,
   type LinxExpertSummary,
 } from "@t3tools/contracts";
 
@@ -73,6 +75,7 @@ interface LegacyExpertSnapshot extends LinxExpertSnapshotContent, SnapshotMetada
 export interface LinxExpertSnapshotV2 extends LinxExpertSnapshotContent, SnapshotMetadata {
   readonly schemaVersion: 2;
   readonly configuration: LinxExpertConfiguration;
+  readonly legacyPreferredModel: LinxExpertPreferredModel | null;
   readonly assemblyHash: string;
   readonly skillRoots: ReadonlyArray<LinxSkillRef>;
 }
@@ -138,6 +141,7 @@ interface SnapshotRow {
   readonly created_at: string;
   readonly title?: string;
   readonly icon_json?: string | null;
+  readonly preferred_model_json?: string | null;
 }
 
 const metadata = (row: SnapshotRow): SnapshotMetadata => ({
@@ -149,6 +153,19 @@ const metadata = (row: SnapshotRow): SnapshotMetadata => ({
 });
 
 const isAssemblyHash = Schema.is(LinxSkillRef.fields.contentHash);
+
+const withoutPreferredModel = (
+  configuration: LinxLegacyExpertConfiguration,
+): LinxExpertConfiguration => {
+  const { preferredModel: _preferredModel, ...core } = configuration;
+  return core;
+};
+const decodeLegacyConfiguration = Schema.decodeUnknownOption(LinxLegacyExpertConfiguration, {
+  onExcessProperty: "error",
+});
+const decodePreferredModelJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ instanceId: Schema.String, model: Schema.String })),
+);
 
 const v2Content = (config: LinxExpertConfiguration, assemblyHash: string): string => {
   if (!isAssemblyHash(assemblyHash)) throw new Error("The Skill assembly hash is invalid.");
@@ -184,14 +201,22 @@ const verifiedSnapshot = (row: SnapshotRow) =>
         );
       }
       const assemblyHash = parsed[1];
-      const configuration = normalizeExpertV2Configuration(parsed[0]);
-      if (v2Content(configuration, assemblyHash) !== row.content_json) {
+      const legacy = decodeLegacyConfiguration(parsed[0]);
+      const configuration = normalizeExpertV2Configuration(
+        legacy._tag === "Some" ? withoutPreferredModel(legacy.value) : parsed[0],
+      );
+      const canonical =
+        legacy._tag === "Some"
+          ? canonicalExpertV2Json([legacy.value, assemblyHash])
+          : v2Content(configuration, assemblyHash);
+      if (canonical !== row.content_json) {
         throw new Error("The Expert Snapshot content is not canonical.");
       }
       return {
         ...metadata(row),
         schemaVersion: 2,
         configuration,
+        legacyPreferredModel: legacy._tag === "Some" ? legacy.value.preferredModel : null,
         persona: configuration.persona,
         references: configuration.references,
         skillSelection: [],
@@ -412,7 +437,7 @@ export const layer = Layer.effect(
         SELECT snapshot.snapshot_id, snapshot.expert_id, snapshot.revision,
                snapshot.schema_version, snapshot.content_json, snapshot.content_hash, snapshot.created_at,
                COALESCE(definition.title, snapshot.expert_id) AS title,
-               definition.icon_json
+               definition.icon_json, definition.preferred_model_json
         FROM expert_snapshots AS snapshot
         INNER JOIN (
           SELECT expert_id AS expert, MAX(revision) AS latest
@@ -447,8 +472,19 @@ export const layer = Layer.effect(
           snapshotId,
           revision,
           contentHash,
+          ...(snapshot.schemaVersion === 2 ? { schemaVersion: 2 as const } : {}),
           ...(snapshot.schemaVersion === 2
-            ? { schemaVersion: 2 as const, preferredModel: snapshot.configuration.preferredModel }
+            ? {
+                preferredModel:
+                  row.preferred_model_json === null || row.preferred_model_json === undefined
+                    ? (snapshot.legacyPreferredModel ?? null)
+                    : (() => {
+                        const parsed = decodePreferredModelJson(row.preferred_model_json);
+                        return parsed._tag === "Some"
+                          ? parsed.value
+                          : (snapshot.legacyPreferredModel ?? null);
+                      })(),
+              }
             : {}),
           personaPreview: persona.slice(0, 160),
           icon: parseStoredIcon(row.icon_json ?? null),

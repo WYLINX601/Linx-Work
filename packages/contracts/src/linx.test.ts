@@ -62,7 +62,6 @@ const analyst = {
   references: [],
   nativeTools: [],
   mcpGrants: [],
-  preferredModel: null,
 } as const;
 
 const contentHash = "e2f8f823b29a5d45e110762519d1c84bce82329a3634880654e15d3d7270a596";
@@ -93,7 +92,14 @@ it("decodes the published Expert configuration vector without changing its Unico
     assemblyHash,
     contentHash,
   };
-  const definition = { ...common, currentRevision: 1, icon: null, archived: false };
+  const definition = {
+    ...common,
+    currentRevision: 1,
+    metadataRevision: 1,
+    preferredModel: null,
+    icon: null,
+    archived: false,
+  };
   expect(decodeDefinition(definition)).toEqual(definition);
   const revision = { ...common, revision: 1, createdAt: "2026-12-10T08:00:00Z" };
   expect(decodeRevision(revision)).toEqual(revision);
@@ -101,9 +107,8 @@ it("decodes the published Expert configuration vector without changing its Unico
 
 it("requires explicit nullable fields and keeps client-supplied authority out of Expert v2", () => {
   const { roleSource: _roleSource, ...withoutSource } = analyst;
-  const { preferredModel: _preferredModel, ...withoutModel } = analyst;
   expect(() => decodeConfiguration(withoutSource)).toThrow();
-  expect(() => decodeConfiguration(withoutModel)).toThrow();
+  expect(() => decodeConfiguration({ ...analyst, preferredModel: null })).toThrow();
   expect(decodePublish(publish)).toEqual(publish);
 
   expect(() => decodePublish({ ...publish, actor: "forged" })).toThrow();
@@ -148,7 +153,6 @@ it("rejects repeated Expert capability identifiers even when the rest of their r
     ...analyst,
     roleType: "coordinator",
     roleSource: { label: "Role", sha256: contentHash },
-    preferredModel: { instanceId: "codex", model: "test" },
     skillRoots: [root],
     references: [reference],
     mcpGrants: [grant],

@@ -26,3 +26,8 @@ export const archiveExpertV2 = createEnvironmentRpcCommand(connectionAtomRuntime
   label: "web:linx:expert-v2-archive",
   tag: WS_METHODS.linxExpertsArchiveV2,
 });
+
+export const updateExpertMetadata = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:expert-metadata-update",
+  tag: WS_METHODS.linxExpertsUpdateMetadata,
+});

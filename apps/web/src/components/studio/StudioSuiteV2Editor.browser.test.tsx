@@ -43,6 +43,8 @@ const choices: readonly LinxExpertDefinitionSummary[] = experts.map((expert) => 
   contentHash: "a".repeat(64),
   archived: false,
   updatedAt: now,
+  metadataRevision: 1,
+  preferredModel: null,
 }));
 const configuration = {
   suiteId: "suite-existing",

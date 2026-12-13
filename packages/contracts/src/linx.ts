@@ -179,11 +179,21 @@ export const LinxExpertConfiguration = Schema.Struct({
       "MCP connection IDs must be unique.",
     ),
   ),
-  preferredModel: Schema.NullOr(
-    Schema.Struct({ instanceId: LinxExpertV2Identifier, model: LinxExpertV2Identifier }),
-  ),
 });
 export type LinxExpertConfiguration = typeof LinxExpertConfiguration.Type;
+
+export const LinxExpertPreferredModel = Schema.Struct({
+  instanceId: LinxExpertV2Identifier,
+  model: LinxExpertV2Identifier,
+});
+export type LinxExpertPreferredModel = typeof LinxExpertPreferredModel.Type;
+
+/** The 11-field v2 configuration persisted before preferredModel moved to Definition metadata. */
+export const LinxLegacyExpertConfiguration = Schema.Struct({
+  ...LinxExpertConfiguration.fields,
+  preferredModel: Schema.NullOr(LinxExpertPreferredModel),
+});
+export type LinxLegacyExpertConfiguration = typeof LinxLegacyExpertConfiguration.Type;
 
 const expertV2RevisionFields = {
   schemaVersion: Schema.Literal(2),
@@ -197,6 +207,8 @@ const expertV2RevisionFields = {
 export const LinxExpertDefinitionV2 = Schema.Struct({
   ...expertV2RevisionFields,
   currentRevision: LinxExpertV2Revision,
+  metadataRevision: LinxExpertV2Revision,
+  preferredModel: Schema.NullOr(LinxExpertPreferredModel),
   archived: Schema.Boolean,
   icon: Schema.NullOr(LinxIdentityIcon),
 });
@@ -218,6 +230,7 @@ export const LinxPublishExpertV2Input = Schema.Struct({
   configuration: LinxExpertConfiguration,
   approvedAssemblyHash: Sha256Hex,
   icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
+  preferredModel: Schema.optionalKey(Schema.NullOr(LinxExpertPreferredModel)),
 }).check(
   Schema.makeFilter(
     ({ expertId, expectedRevision }) =>
@@ -226,6 +239,15 @@ export const LinxPublishExpertV2Input = Schema.Struct({
   ),
 );
 export type LinxPublishExpertV2Input = typeof LinxPublishExpertV2Input.Type;
+
+export const LinxUpdateExpertMetadataInput = Schema.Struct({
+  expertId: LinxExpertV2Identifier,
+  expectedMetadataRevision: LinxExpertV2Revision,
+  clientRequestId: LinxExpertV2Identifier,
+  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
+  preferredModel: Schema.optionalKey(Schema.NullOr(LinxExpertPreferredModel)),
+});
+export type LinxUpdateExpertMetadataInput = typeof LinxUpdateExpertMetadataInput.Type;
 
 export const LINX_EXPERT_ROLE_IMPORT_MAX_BYTES = 128 * 1024;
 export const LINX_EXPERT_REFERENCE_MAX_BYTES = 256 * 1024;
@@ -274,7 +296,7 @@ export const LinxExpertSnapshot = Schema.Struct({
 export type LinxExpertSnapshot = typeof LinxExpertSnapshot.Type;
 
 export const LinxExpertSummary = Schema.Struct({
-  preferredModel: Schema.optionalKey(LinxExpertConfiguration.fields.preferredModel),
+  preferredModel: Schema.optionalKey(Schema.NullOr(LinxExpertPreferredModel)),
   schemaVersion: Schema.optionalKey(Schema.Literals([1, 2])),
   expertId: LinxExpertSnapshot.fields.expertId,
   title: TrimmedNonEmptyString,
@@ -290,6 +312,8 @@ export const LinxExpertDefinitionSummary = Schema.Struct({
   expertId: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   currentRevision: NonNegativeInt,
+  metadataRevision: NonNegativeInt,
+  preferredModel: Schema.NullOr(LinxExpertPreferredModel),
   roleType: Schema.optionalKey(LinxExpertConfiguration.fields.roleType),
   snapshotId: TrimmedNonEmptyString,
   contentHash: Sha256Hex,

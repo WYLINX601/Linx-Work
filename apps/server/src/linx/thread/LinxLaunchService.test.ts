@@ -474,8 +474,8 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
           references: [],
           nativeTools: [],
           mcpGrants: [],
-          preferredModel: { ...explicit, model: "chosen-preference" },
         },
+        preferredModel: { ...explicit, model: "chosen-preference" },
       },
       principal,
     );
