@@ -7,11 +7,18 @@ import { useAtomValue } from "@effect/atom-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
-import { PackageIcon, SearchIcon, XIcon } from "lucide-react";
+import { DownloadIcon, FileUpIcon, PackageIcon, SearchIcon, XIcon } from "lucide-react";
 import { useState } from "react";
 
 import { m } from "../../i18n/messages";
-import { archiveSkill, importSkill, linxSkillCatalog, linxSkillPackages } from "../../state/linx";
+import {
+  archiveSkill,
+  exportSkillBundle,
+  importSkill,
+  importSkillBundle,
+  linxSkillCatalog,
+  linxSkillPackages,
+} from "../../state/linx";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
@@ -34,6 +41,7 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
   const [category, setCategory] = useState<LinxSkillCategory | null>(null);
   const [includeArchived, setIncludeArchived] = useState(false);
   const [skillPath, setSkillPath] = useState("");
+  const [bundleBase64, setBundleBase64] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const skills = useEnvironmentQuery(
     v2Enabled ? null : linxSkillPackages({ environmentId, input: {} }),
@@ -54,12 +62,9 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
   const [error, setError] = useState<string | null>(null);
 
   const runImport = useAtomCommand(importSkill, { reportFailure: false });
+  const runImportBundle = useAtomCommand(importSkillBundle, { reportFailure: false });
+  const runExportBundle = useAtomCommand(exportSkillBundle, { reportFailure: false });
   const runArchiveSkill = useAtomCommand(archiveSkill, { reportFailure: false });
-
-  const errorText = (result: AtomCommandResult<unknown, unknown> | null): string | null => {
-    if (result?._tag !== "Failure") return null;
-    return thrownErrorMessage(result.cause, mf) ?? mf(m("The request failed."));
-  };
 
   const packages = skills.data ?? [];
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
@@ -85,6 +90,11 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
         .map((pkg) => ({ ...pkg, category: undefined, description: undefined, source: undefined }));
   const refresh = v2Enabled ? catalog.refresh : skills.refresh;
   const listError = v2Enabled ? catalog.error : skills.error;
+
+  const errorText = (result: AtomCommandResult<unknown, unknown> | null): string | null => {
+    if (result?._tag !== "Failure") return null;
+    return thrownErrorMessage(result.cause, mf) ?? mf(m("The request failed."));
+  };
 
   const importPackage = async () => {
     if (!canManage || pending !== null) return;
@@ -123,12 +133,61 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
     refresh();
   };
 
+  const exportPackageBundle = async (packageId: string, name: string) => {
+    if (!canManage || pending !== null) return;
+    setPending(`export:${packageId}`);
+    setError(null);
+    const result = await runExportBundle({ environmentId, input: { packageId } });
+    setPending(null);
+    const failure = errorText(result);
+    if (failure !== null) {
+      setError(failure);
+      return;
+    }
+    if (result._tag !== "Success" || result.value === undefined) return;
+    const url = URL.createObjectURL(
+      new Blob([result.value.bundleJson], { type: "application/json" }),
+    );
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${name.replace(/[^a-z0-9._-]+/gi, "-")}.linx-skill.json`;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  };
+
+  const chooseBundle = async (file: File | undefined) => {
+    if (file === undefined) return;
+    if (file.size > 12 * 1024 * 1024) {
+      setError(mf(m("Choose a Linx skill bundle no larger than 12 MiB.")));
+      return;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    setBundleBase64(btoa(binary));
+  };
+
+  const importBundleFile = async () => {
+    if (!canManage || pending !== null || bundleBase64 === null) return;
+    setPending("import-bundle");
+    setError(null);
+    const result = await runImportBundle({ environmentId, input: { base64: bundleBase64 } });
+    setPending(null);
+    const failure = errorText(result);
+    if (failure !== null) {
+      setError(failure);
+      return;
+    }
+    setBundleBase64(null);
+    refresh();
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <StudioViewHeader
         title={gt("Skills")}
         description={gt(
-          "Import a directory containing linx-skill.json. Files are hashed and stored read-only.",
+          "Import a standard SKILL.md directory or a portable Linx skill bundle. Files are hashed and stored read-only.",
         )}
       />
       <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-6 py-5">
@@ -138,7 +197,7 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
           <StudioSectionCard
             title={gt("Import local skill package")}
             description={gt(
-              "Provide an absolute directory path on the target environment containing linx-skill.json.",
+              "Provide an absolute directory path on the target environment. A standard SKILL.md directory without linx-skill.json imports with category unset.",
             )}
           >
             <form
@@ -166,6 +225,37 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
                 {error}
               </p>
             ) : null}
+          </StudioSectionCard>
+
+          <StudioSectionCard
+            title={gt("Portable skill bundle")}
+            description={gt(
+              "Bundles contain only the frozen skill files and symbolic dependency refs. Local ids, paths and credentials are never exported.",
+            )}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                type="file"
+                accept="application/json,.json"
+                aria-label={gt("Linx skill bundle")}
+                className="min-w-0 flex-1"
+                disabled={!canManage || pending !== null}
+                onChange={(event) => {
+                  void chooseBundle(event.target.files?.[0]);
+                  event.target.value = "";
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                disabled={!canManage || pending !== null || bundleBase64 === null}
+                onClick={() => void importBundleFile()}
+              >
+                <FileUpIcon className="size-3.5" />
+                {gt("Import bundle")}
+              </Button>
+              {pending === "import-bundle" ? <Spinner /> : null}
+            </div>
           </StudioSectionCard>
 
           <StudioSectionCard
@@ -269,7 +359,7 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      {installed.category !== undefined ? (
+                      {installed.category !== undefined && installed.category !== null ? (
                         <Badge size="sm" variant="secondary">
                           {categories[installed.category]}
                         </Badge>
@@ -279,20 +369,33 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
                           {gt("Archived")}
                         </Badge>
                       ) : (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={!canManage || pending !== null}
-                          onClick={() =>
-                            void archivePackage(
-                              installed.packageId,
-                              installed.currentRevision,
-                              installed.category !== undefined,
-                            )
-                          }
-                        >
-                          {gt("Archive")}
-                        </Button>
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={!canManage || pending !== null}
+                            onClick={() =>
+                              void exportPackageBundle(installed.packageId, installed.name)
+                            }
+                          >
+                            <DownloadIcon className="size-3.5" />
+                            {gt("Export")}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={!canManage || pending !== null}
+                            onClick={() =>
+                              void archivePackage(
+                                installed.packageId,
+                                installed.currentRevision,
+                                installed.category !== undefined,
+                              )
+                            }
+                          >
+                            {gt("Archive")}
+                          </Button>
+                        </>
                       )}
                     </div>
                   </li>

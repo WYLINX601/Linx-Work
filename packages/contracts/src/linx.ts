@@ -405,7 +405,7 @@ export const LinxSkillPackageRevision = Schema.Struct({
   source: TrimmedNonEmptyString,
   createdAt: TrimmedNonEmptyString,
   schemaVersion: Schema.optionalKey(Schema.Literal(2)),
-  category: Schema.optionalKey(LinxSkillCategory),
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
   description: Schema.optionalKey(Schema.String),
   compatibility: Schema.optionalKey(Schema.String),
 });
@@ -432,7 +432,7 @@ const LinxSkillSource = Schema.Literals(["directory", "unknown"]);
 
 export const LinxSkillSearchInput = Schema.Struct({
   query: Schema.optionalKey(TrimmedString.check(Schema.isMaxLength(256))),
-  category: Schema.optionalKey(LinxSkillCategory),
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
   source: Schema.optionalKey(LinxSkillSource),
   includeArchived: Schema.optionalKey(Schema.Boolean),
 });
@@ -443,7 +443,7 @@ export const LinxSkillCatalogEntry = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(120)),
   version: SkillVersion,
   description: Schema.optionalKey(Schema.String),
-  category: Schema.optionalKey(LinxSkillCategory),
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
   source: LinxSkillSource,
   archived: Schema.Boolean,
 });
@@ -459,12 +459,90 @@ export const LinxSkillImportPreview = Schema.Struct({
   totalBytes: NonNegativeInt,
   license: Schema.String,
   schemaVersion: Schema.Literals([1, 2]),
-  category: Schema.optionalKey(LinxSkillCategory),
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
   description: Schema.optionalKey(Schema.String),
   compatibility: Schema.optionalKey(Schema.String),
   dependencies: Schema.Array(LinxSkillRef),
+  importedStandardManifest: Schema.optionalKey(Schema.Boolean),
 });
 export type LinxSkillImportPreview = typeof LinxSkillImportPreview.Type;
+
+const LINX_SKILL_BUNDLE_MAX_BASE64_LENGTH = Math.ceil((8 * 1024 * 1024 * 4) / 3) + 4;
+
+/** Portable Skill bundle. Local ids, resource paths and environment metadata are omitted. */
+export const LinxSkillBundle = Schema.Struct({
+  bundleSchemaVersion: Schema.Literal(1),
+  kind: Schema.Literal("linx-skill"),
+  name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64)),
+  version: SkillVersion,
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
+  entry: Schema.Literal("SKILL.md"),
+  license: Schema.String,
+  description: Schema.String,
+  compatibility: Schema.optionalKey(Schema.String),
+  dependencies: Schema.Array(
+    Schema.Struct({
+      name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64)),
+      version: SkillVersion,
+      packageId: LinxSkillRef.fields.packageId,
+      revision: NonNegativeInt,
+      contentHash: Sha256Hex,
+    }),
+  ),
+  files: Schema.Array(
+    Schema.Struct({
+      path: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(240)),
+      sha256: Sha256Hex,
+      base64: Schema.String,
+    }),
+  ),
+});
+export type LinxSkillBundle = typeof LinxSkillBundle.Type;
+
+export const LinxExportSkillBundleInput = Schema.Struct({
+  packageId: TrimmedNonEmptyString,
+  revision: Schema.optionalKey(NonNegativeInt),
+});
+export type LinxExportSkillBundleInput = typeof LinxExportSkillBundleInput.Type;
+
+export const LinxImportSkillBundleInput = Schema.Struct({
+  base64: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(LINX_SKILL_BUNDLE_MAX_BASE64_LENGTH),
+  ),
+});
+export type LinxImportSkillBundleInput = typeof LinxImportSkillBundleInput.Type;
+
+export const LinxSkillBundleExport = Schema.Struct({
+  bundleJson: Schema.String,
+  sha256: Sha256Hex,
+  name: Schema.String,
+  version: SkillVersion,
+  fileCount: NonNegativeInt,
+  totalBytes: NonNegativeInt,
+});
+export type LinxSkillBundleExport = typeof LinxSkillBundleExport.Type;
+
+export const LinxSkillBundleImportPreview = Schema.Struct({
+  name: Schema.String,
+  version: SkillVersion,
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
+  description: Schema.String,
+  license: Schema.String,
+  compatibility: Schema.optionalKey(Schema.String),
+  fileCount: NonNegativeInt,
+  totalBytes: NonNegativeInt,
+  dependencies: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      version: SkillVersion,
+      packageId: LinxSkillRef.fields.packageId,
+      revision: NonNegativeInt,
+      contentHash: Sha256Hex,
+    }),
+  ),
+});
+export type LinxSkillBundleImportPreview = typeof LinxSkillBundleImportPreview.Type;
 
 export const LinxMcpTool = Schema.Struct({
   name: TrimmedNonEmptyString,
@@ -1099,7 +1177,7 @@ export const LinxThreadBinding = Schema.Struct({
         packageId: TrimmedNonEmptyString,
         name: TrimmedNonEmptyString,
         description: Schema.optionalKey(Schema.String),
-        category: Schema.optionalKey(LinxSkillCategory),
+        category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
       }),
     ),
   ),

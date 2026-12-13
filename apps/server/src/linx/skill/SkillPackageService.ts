@@ -4,7 +4,10 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
-import { LinxSkillRef as LinxSkillRefSchema } from "@t3tools/contracts";
+import {
+  LinxSkillBundle as LinxSkillBundleSchema,
+  LinxSkillRef as LinxSkillRefSchema,
+} from "@t3tools/contracts";
 import { readOnly } from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -16,6 +19,8 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import type {
   LinxSkillAssembly,
+  LinxSkillBundleExport,
+  LinxSkillBundleImportPreview,
   LinxSkillCatalogEntry,
   LinxSkillCategory,
   LinxSkillImportPreview,
@@ -47,7 +52,12 @@ import {
   type LinxSkillResolutionError,
 } from "./SkillDependencyResolver.ts";
 import { prepareFrozenSkillProjection } from "./FrozenSkillProjection.ts";
-import { decodeSkillManifest, MANIFEST_FILE, readSkillFrontmatter } from "./SkillManifest.ts";
+import {
+  decodeSkillManifest,
+  MANIFEST_FILE,
+  readSkillFrontmatter,
+  readStandardSkillFrontmatter,
+} from "./SkillManifest.ts";
 
 export interface LinxSkillFile {
   readonly path: string;
@@ -66,6 +76,7 @@ export interface LinxSkillManifest extends SkillV2Metadata {
   readonly version: string;
   readonly entry: string;
   readonly license: string;
+  readonly importedStandardManifest?: boolean;
   readonly dependencies: ReadonlyArray<LinxSkillRef>;
   readonly files: ReadonlyArray<LinxSkillFile>;
 }
@@ -126,7 +137,12 @@ const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_DEPTH = 16;
 const MAX_PATH_LENGTH = 240;
 const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_BUNDLE_BYTES = 12 * 1024 * 1024;
 const MAX_DEPENDENCY_DEPTH = 8;
+const BUNDLE_PATH = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*\\)[A-Za-z0-9._/-]+$/;
+const decodeBundle = Schema.decodeUnknownSync(LinxSkillBundleSchema, {
+  onExcessProperty: "error",
+});
 const isAssemblyManifest = Schema.is(
   Schema.Struct({
     name: Schema.String,
@@ -256,7 +272,7 @@ const compareUtf8 = (left: string, right: string): number =>
 const canonicalV2Content = (input: {
   readonly name: string;
   readonly version: string;
-  readonly category: LinxSkillCategory;
+  readonly category: LinxSkillCategory | null;
   readonly entry: string;
   readonly dependencies: ReadonlyArray<LinxSkillRef>;
   readonly files: ReadonlyArray<FileDigest>;
@@ -264,7 +280,7 @@ const canonicalV2Content = (input: {
   JSON.stringify([
     input.name,
     input.version,
-    input.category,
+    input.category ?? null,
     input.entry,
     input.dependencies.map(skillRefTuple),
     input.files.map((file) => [file.path, file.sha256]),
@@ -315,7 +331,9 @@ const catalogEntry = (
   name: manifest.name,
   version: manifest.version,
   ...(manifest.description === undefined ? {} : { description: manifest.description }),
-  ...(manifest.category === undefined ? {} : { category: manifest.category }),
+  ...(manifest.category === undefined || manifest.category === null
+    ? {}
+    : { category: manifest.category }),
   source: publicSource(row.source),
   archived,
 });
@@ -344,7 +362,7 @@ const skillMetadata = ({
   compatibility,
 }: SkillV2Metadata): SkillV2Metadata => ({
   ...(schemaVersion === undefined ? {} : { schemaVersion }),
-  ...(category === undefined ? {} : { category }),
+  ...(category === undefined || category === null ? {} : { category }),
   ...(description === undefined ? {} : { description }),
   ...(compatibility === undefined ? {} : { compatibility }),
 });
@@ -372,6 +390,30 @@ export class SkillPackageService extends Context.Service<
       | LinxSkillPreviewChangedError
       | LinxResourcePathError
       | PlatformError.PlatformError
+    >;
+    readonly exportBundle: (
+      packageId: string,
+      revision?: number,
+    ) => Effect.Effect<
+      LinxSkillBundleExport,
+      | LinxDependencyMissingError
+      | LinxSkillInputError
+      | LinxSkillIntegrityError
+      | LinxStorageError
+      | SqlError.SqlError
+    >;
+    readonly previewBundle: (
+      base64: string,
+    ) => Effect.Effect<LinxSkillBundleImportPreview, LinxSkillInputError | LinxStorageError>;
+    readonly importBundle: (
+      base64: string,
+    ) => Effect.Effect<
+      LinxSkillPackageDetail,
+      | LinxSkillInputError
+      | LinxSkillIntegrityError
+      | LinxDependencyMissingError
+      | LinxStorageError
+      | SqlError.SqlError
     >;
     readonly list: () => Effect.Effect<
       ReadonlyArray<LinxSkillPackageSummary>,
@@ -500,15 +542,17 @@ export const layer = Layer.effect(
           if (row.schema_version === 2) {
             const { category, description, name, version } = manifest;
             if (
-              category === undefined ||
               description === undefined ||
               packageIdFor(name, version) !== row.package_id ||
-              hashV2Content(canonicalV2Content({ ...manifest, category })) !== row.content_hash ||
+              hashV2Content(canonicalV2Content({ ...manifest, category: category ?? null })) !==
+                row.content_hash ||
               manifest.files.length !== row.file_count ||
               manifest.files.reduce((total, file) => total + file.bytes, 0) !== row.total_bytes
             ) {
               throw new Error("Skill manifest content mismatch");
             }
+          } else if (manifest.importedStandardManifest === true) {
+            throw new Error("Legacy skill manifest cannot be imported-standard");
           } else if (verifyLegacyHash && contentHashFor(manifest) !== row.content_hash) {
             throw new Error("Legacy skill manifest content mismatch");
           }
@@ -529,7 +573,10 @@ export const layer = Layer.effect(
           return yield* integrityError;
         }
         const metadata = yield* Effect.try({
-          try: () => readSkillFrontmatter(bytes, manifest.name),
+          try: () =>
+            manifest.importedStandardManifest === true
+              ? readStandardSkillFrontmatter(bytes, manifest.name).metadata
+              : readSkillFrontmatter(bytes, manifest.name),
           catch: () => integrityError,
         });
         if (
@@ -634,24 +681,56 @@ export const layer = Layer.effect(
 
       const manifestPath = NodePath.join(root, MANIFEST_FILE);
       const manifestInfo = yield* Effect.tryPromise({
-        try: () => NodeFS.promises.lstat(manifestPath),
-        catch: () => dependency(MANIFEST_FILE, "manifest-missing"),
+        try: async () => {
+          try {
+            return await NodeFS.promises.lstat(manifestPath);
+          } catch (cause) {
+            if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
+            throw cause;
+          }
+        },
+        catch: () => dependency(MANIFEST_FILE, "manifest-unreadable"),
       });
-      if (!manifestInfo.isFile()) {
+      if (manifestInfo !== null && !manifestInfo.isFile()) {
         return yield* dependency(MANIFEST_FILE, "manifest-not-a-regular-file");
       }
-      if (manifestInfo.size > MAX_MANIFEST_BYTES) {
+      if (manifestInfo !== null && manifestInfo.size > MAX_MANIFEST_BYTES) {
         return yield* limit("manifest bytes", manifestInfo.size, MAX_MANIFEST_BYTES);
       }
-      const manifestBytes = yield* readScannedFile(manifestPath, MANIFEST_FILE, manifestInfo);
-      const decoded = yield* Effect.try({
-        try: () => decodeSkillManifest(manifestBytes),
-        catch: (cause) =>
-          isSkillInputError(cause)
-            ? cause
-            : new LinxSkillInputError({ location: MANIFEST_FILE, reason: "invalid manifest" }),
-      });
-      if (decoded.schemaVersion === 2 && NodePath.basename(root) !== decoded.name) {
+      let decoded:
+        | ReturnType<typeof decodeSkillManifest>
+        | {
+            readonly schemaVersion: 2;
+            readonly name: string;
+            readonly version: string;
+            readonly category: null;
+            readonly entry: "SKILL.md";
+            readonly dependencies: readonly [];
+          };
+      if (manifestInfo === null) {
+        decoded = {
+          schemaVersion: 2,
+          name: NodePath.basename(root),
+          version: "0.0.0-import",
+          category: null,
+          entry: "SKILL.md",
+          dependencies: [],
+        };
+      } else {
+        const manifestBytes = yield* readScannedFile(manifestPath, MANIFEST_FILE, manifestInfo);
+        decoded = yield* Effect.try({
+          try: () => decodeSkillManifest(manifestBytes),
+          catch: (cause) =>
+            isSkillInputError(cause)
+              ? cause
+              : new LinxSkillInputError({ location: MANIFEST_FILE, reason: "invalid manifest" }),
+        });
+      }
+      if (
+        manifestInfo !== null &&
+        decoded.schemaVersion === 2 &&
+        NodePath.basename(root) !== decoded.name
+      ) {
         return yield* new LinxSkillInputError({
           location: `${MANIFEST_FILE} name`,
           reason: "must match the package directory name",
@@ -741,19 +820,23 @@ export const layer = Layer.effect(
         },
         catch: () => dependency(".", "directory-changed-during-scan"),
       });
-      const finalManifestInfo = yield* Effect.tryPromise({
-        try: () => NodeFS.promises.lstat(manifestPath),
-        catch: () => dependency(MANIFEST_FILE, "file-unreadable-or-changed"),
-      });
-      if (!sameFile(manifestInfo, finalManifestInfo)) {
-        return yield* dependency(MANIFEST_FILE, "file-unreadable-or-changed");
+      if (manifestInfo !== null) {
+        const finalManifestInfo = yield* Effect.tryPromise({
+          try: () => NodeFS.promises.lstat(manifestPath),
+          catch: () => dependency(MANIFEST_FILE, "file-unreadable-or-changed"),
+        });
+        if (!sameFile(manifestInfo, finalManifestInfo)) {
+          return yield* dependency(MANIFEST_FILE, "file-unreadable-or-changed");
+        }
       }
 
       const entryFile = files.find((file) => file.path === entry);
       if (entryFile === undefined) return yield* dependency(entry, "entry-missing");
 
-      const { name, version, schemaVersion } = decoded;
-      const packageId = packageIdFor(name, version);
+      const schemaVersion = decoded.schemaVersion;
+      const { name } = decoded;
+      let version = decoded.version;
+      let packageId = packageIdFor(name, version);
       const dependencies =
         decoded.schemaVersion === 2
           ? canonicalSkillRefs(decoded.dependencies ?? [])
@@ -767,26 +850,36 @@ export const layer = Layer.effect(
       let metadata: SkillV2Metadata = {};
       if (decoded.schemaVersion === 2) {
         const frontmatter = yield* Effect.try({
-          try: () => readSkillFrontmatter(entryFile.bytes, name),
+          try: () =>
+            manifestInfo === null
+              ? readStandardSkillFrontmatter(entryFile.bytes, name)
+              : readSkillFrontmatter(entryFile.bytes, name),
           catch: (cause) =>
             isSkillInputError(cause)
               ? cause
               : new LinxSkillInputError({ location: entry, reason: "invalid frontmatter" }),
         });
-        license = frontmatter.license ?? "";
+        const standard = manifestInfo === null ? frontmatter : null;
+        if (standard !== null) {
+          version = standard.version;
+          packageId = packageIdFor(name, version);
+        }
+        const frontmatterMetadata = manifestInfo === null ? standard!.metadata : frontmatter;
+        license = frontmatterMetadata.license ?? "";
         metadata = {
           schemaVersion: 2,
-          category: decoded.category,
-          description: frontmatter.description,
-          ...(frontmatter.compatibility === undefined
+          category: decoded.category ?? null,
+          description: frontmatterMetadata.description,
+          ...(manifestInfo === null ? { importedStandardManifest: true } : {}),
+          ...(frontmatterMetadata.compatibility === undefined
             ? {}
-            : { compatibility: frontmatter.compatibility }),
+            : { compatibility: frontmatterMetadata.compatibility }),
         };
         files.sort((left, right) => compareUtf8(left.path, right.path));
         canonicalV2 = canonicalV2Content({
           name,
           version,
-          category: decoded.category,
+          category: decoded.category ?? null,
           entry,
           dependencies,
           files,
@@ -810,7 +903,13 @@ export const layer = Layer.effect(
         license,
         dependencies,
       };
-      return { preview, files, canonicalV2, locatorHash: sha256(`linx-skill-source/1\0${root}`) };
+      return {
+        preview,
+        files,
+        canonicalV2,
+        importedStandardManifest: manifestInfo === null,
+        locatorHash: sha256(`linx-skill-source/1\0${root}`),
+      };
     });
 
     const validateRegistration = Effect.fn("SkillPackageService.validateRegistration")(function* ({
@@ -887,7 +986,8 @@ export const layer = Layer.effect(
       directory: string,
       expectedContentHash?: string,
     ) {
-      const { preview, files, canonicalV2, locatorHash } = yield* scanDirectory(directory);
+      const { preview, files, canonicalV2, importedStandardManifest, locatorHash } =
+        yield* scanDirectory(directory);
       const { packageId, contentHash, name, version, entryPath, license, dependencies } = preview;
       if (expectedContentHash !== undefined && expectedContentHash !== contentHash) {
         return yield* new LinxSkillPreviewChangedError({
@@ -910,6 +1010,7 @@ export const layer = Layer.effect(
 
       const manifestJson = JSON.stringify({
         ...(preview.schemaVersion === 2 ? skillMetadata({ ...preview, schemaVersion: 2 }) : {}),
+        ...(importedStandardManifest ? { importedStandardManifest: true } : {}),
         name,
         version,
         entry: entryPath,
@@ -925,10 +1026,11 @@ export const layer = Layer.effect(
             revision = matching.revision;
             if (canonicalV2 !== undefined) {
               const previous = yield* verifiedManifest(matching);
-              const { category } = previous;
               if (
-                category === undefined ||
-                canonicalV2Content({ ...previous, category }) !== canonicalV2 ||
+                canonicalV2Content({
+                  ...previous,
+                  category: previous.category ?? null,
+                }) !== canonicalV2 ||
                 previous.license !== license ||
                 previous.description !== preview.description ||
                 previous.compatibility !== preview.compatibility ||
@@ -1411,9 +1513,341 @@ export const layer = Layer.effect(
       return { path: file.path, content, sha256: file.sha256, bytes: bytes.byteLength };
     });
 
+    const readBundle = Effect.fn("SkillPackageService.readBundle")(function* (base64: string) {
+      if (base64.length > Math.ceil((MAX_BUNDLE_BYTES * 4) / 3) + 4) {
+        return yield* new LinxSkillInputError({
+          location: "bundle",
+          reason: "exceeds the 12 MiB limit",
+        });
+      }
+      const bytes = yield* Effect.try({
+        try: () => new Uint8Array(Buffer.from(base64, "base64")),
+        catch: () => new LinxSkillInputError({ location: "bundle", reason: "invalid base64" }),
+      });
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_BUNDLE_BYTES) {
+        return yield* new LinxSkillInputError({ location: "bundle", reason: "invalid size" });
+      }
+      const text = yield* Effect.try({
+        try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        catch: () => new LinxSkillInputError({ location: "bundle", reason: "invalid UTF-8" }),
+      });
+      return yield* Effect.try({
+        try: () => decodeBundle(JSON.parse(text)),
+        catch: () =>
+          new LinxSkillInputError({
+            location: "bundle",
+            reason: "expected a valid linx-skill bundle with no extra fields",
+          }),
+      });
+    });
+
+    const bundleFiles = Effect.fn("SkillPackageService.bundleFiles")(function* (
+      bundle: ReturnType<typeof decodeBundle>,
+    ) {
+      const seen = new Set<string>();
+      let totalBytes = 0;
+      const files: Array<FileDigest & { readonly bytes: Uint8Array }> = [];
+      for (const file of bundle.files) {
+        if (
+          file.path !== normalizeRelative(file.path, 2) ||
+          !BUNDLE_PATH.test(file.path) ||
+          file.path === MANIFEST_FILE
+        ) {
+          return yield* new LinxSkillInputError({
+            location: `bundle files ${file.path}`,
+            reason: "must be a normalized relative path",
+          });
+        }
+        const folded = file.path.toLowerCase();
+        if (seen.has(folded)) {
+          return yield* new LinxSkillInputError({
+            location: `bundle files ${file.path}`,
+            reason: "duplicate path",
+          });
+        }
+        seen.add(folded);
+        const bytes = yield* Effect.try({
+          try: () => new Uint8Array(Buffer.from(file.base64, "base64")),
+          catch: () =>
+            new LinxSkillInputError({
+              location: `bundle files ${file.path}`,
+              reason: "invalid base64",
+            }),
+        });
+        if (
+          bytes.byteLength === 0 ||
+          bytes.byteLength > MAX_FILE_BYTES ||
+          sha256(bytes) !== file.sha256
+        ) {
+          return yield* new LinxSkillInputError({
+            location: `bundle files ${file.path}`,
+            reason: "sha256 or size mismatch",
+          });
+        }
+        totalBytes += bytes.byteLength;
+        if (files.length >= MAX_FILES || totalBytes > MAX_TOTAL_BYTES) {
+          return yield* new LinxSkillInputError({
+            location: "bundle files",
+            reason: "exceeds file or byte limits",
+          });
+        }
+        files.push({ path: file.path, sha256: file.sha256, bytes });
+      }
+      files.sort((left, right) => compareUtf8(left.path, right.path));
+      return files;
+    });
+
+    const previewBundle = Effect.fn("SkillPackageService.previewBundle")(function* (
+      base64: string,
+    ) {
+      const bundle = yield* readBundle(base64);
+      const files = yield* bundleFiles(bundle);
+      const entry = files.find((file) => file.path === bundle.entry);
+      if (entry === undefined) {
+        return yield* new LinxSkillInputError({
+          location: `bundle files ${bundle.entry}`,
+          reason: "entry is missing",
+        });
+      }
+      yield* Effect.try({
+        try: () => readStandardSkillFrontmatter(entry.bytes, bundle.name),
+        catch: () =>
+          new LinxSkillInputError({ location: bundle.entry, reason: "invalid frontmatter" }),
+      });
+      return {
+        name: bundle.name,
+        version: bundle.version,
+        ...(bundle.category === undefined || bundle.category === null
+          ? {}
+          : { category: bundle.category }),
+        description: bundle.description,
+        license: bundle.license,
+        ...(bundle.compatibility === undefined ? {} : { compatibility: bundle.compatibility }),
+        fileCount: files.length,
+        totalBytes: files.reduce((total, file) => total + file.bytes.byteLength, 0),
+        dependencies: bundle.dependencies,
+      };
+    });
+
+    const exportBundle = Effect.fn("SkillPackageService.exportBundle")(function* (
+      packageId: string,
+      revision?: number,
+    ) {
+      const pkg = (yield* selectPackage(packageId))[0];
+      if (pkg === undefined) return yield* dependency(packageId, "package-missing");
+      const selected = revision ?? pkg.current_revision;
+      const row = (yield* selectRevision(packageId, selected))[0];
+      if (row === undefined) return yield* dependency(packageId, "revision-missing");
+      if (row.schema_version !== 2) {
+        return yield* new LinxSkillInputError({
+          location: "bundle",
+          reason: "only schema version 2 packages can be exported",
+        });
+      }
+      const manifest = yield* verifiedManifest(row);
+      const dependencies = yield* Effect.forEach(manifest.dependencies, (ref) =>
+        selectVerifiedManifest(ref.packageId, ref.revision, ref.contentHash).pipe(
+          Effect.map((dependencyManifest) => ({
+            name: dependencyManifest.name,
+            version: dependencyManifest.version,
+            packageId: ref.packageId,
+            revision: ref.revision,
+            contentHash: ref.contentHash,
+          })),
+        ),
+      );
+      const files = yield* Effect.forEach(manifest.files, (file) =>
+        resources.read(file.resourcePath, file.bytes, MAX_FILE_BYTES).pipe(
+          Effect.mapError(() => new LinxSkillIntegrityError({ packageId, revision: selected })),
+          Effect.map((bytes) => ({
+            path: file.path,
+            sha256: file.sha256,
+            base64: Buffer.from(bytes).toString("base64"),
+          })),
+        ),
+      );
+      const bundle = {
+        bundleSchemaVersion: 1 as const,
+        kind: "linx-skill" as const,
+        name: manifest.name,
+        version: manifest.version,
+        ...(manifest.category === undefined || manifest.category === null
+          ? {}
+          : { category: manifest.category }),
+        entry: "SKILL.md" as const,
+        license: manifest.license,
+        description: manifest.description ?? "",
+        ...(manifest.compatibility === undefined ? {} : { compatibility: manifest.compatibility }),
+        dependencies,
+        files,
+      };
+      const bundleJson = JSON.stringify(bundle);
+      return {
+        bundleJson,
+        sha256: sha256(bundleJson),
+        name: manifest.name,
+        version: manifest.version,
+        fileCount: files.length,
+        totalBytes: manifest.files.reduce((total, file) => total + file.bytes, 0),
+      };
+    });
+
+    const importBundle = Effect.fn("SkillPackageService.importBundle")(function* (base64: string) {
+      const bundle = yield* readBundle(base64);
+      const files = yield* bundleFiles(bundle);
+      const entry = files.find((file) => file.path === bundle.entry);
+      if (entry === undefined) {
+        return yield* new LinxSkillInputError({
+          location: `bundle files ${bundle.entry}`,
+          reason: "entry is missing",
+        });
+      }
+      const metadata = yield* Effect.try({
+        try: () => readStandardSkillFrontmatter(entry.bytes, bundle.name),
+        catch: () =>
+          new LinxSkillInputError({ location: bundle.entry, reason: "invalid frontmatter" }),
+      });
+      if (
+        bundle.description !== metadata.metadata.description ||
+        bundle.compatibility !== metadata.metadata.compatibility
+      ) {
+        return yield* new LinxSkillInputError({
+          location: "bundle",
+          reason: "description and compatibility must match the SKILL.md frontmatter",
+        });
+      }
+      const dependencies = canonicalSkillRefs(
+        bundle.dependencies.map(({ packageId, revision, contentHash }) => ({
+          packageId,
+          revision,
+          contentHash,
+        })),
+      );
+      const filesForHash = files.map(({ path, sha256 }) => ({ path, sha256 }));
+      const canonicalV2 = canonicalV2Content({
+        name: bundle.name,
+        version: bundle.version,
+        category: bundle.category ?? null,
+        entry: bundle.entry,
+        dependencies,
+        files: filesForHash,
+      });
+      const contentHash = hashV2Content(canonicalV2);
+      const preview: LinxSkillImportPreview = {
+        schemaVersion: 2,
+        packageId: packageIdFor(bundle.name, bundle.version),
+        contentHash,
+        name: bundle.name,
+        version: bundle.version,
+        entryPath: bundle.entry,
+        fileCount: files.length,
+        totalBytes: files.reduce((total, file) => total + file.bytes.byteLength, 0),
+        license: metadata.metadata.license ?? "",
+        dependencies,
+        ...(bundle.category === undefined || bundle.category === null
+          ? {}
+          : { category: bundle.category }),
+        description: metadata.metadata.description,
+        ...(metadata.metadata.compatibility === undefined
+          ? {}
+          : { compatibility: metadata.metadata.compatibility }),
+        importedStandardManifest: true,
+      };
+      if (preview.license !== bundle.license) {
+        return yield* new LinxSkillInputError({
+          location: "bundle license",
+          reason: "must match the SKILL.md frontmatter",
+        });
+      }
+      const storedFiles: LinxSkillFile[] = [];
+      for (const file of files) {
+        const stored = yield* resources.put({ kind: "skill", bytes: file.bytes });
+        storedFiles.push({
+          path: file.path,
+          sha256: stored.sha256,
+          resourcePath: stored.relativePath,
+          bytes: file.bytes.byteLength,
+        });
+      }
+      const { packageId } = preview;
+      const manifestJson = JSON.stringify({
+        schemaVersion: 2,
+        ...(preview.category === undefined || preview.category === null
+          ? {}
+          : { category: preview.category }),
+        importedStandardManifest: true,
+        name: preview.name,
+        version: preview.version,
+        entry: preview.entryPath,
+        license: preview.license,
+        description: preview.description,
+        ...(preview.compatibility === undefined ? {} : { compatibility: preview.compatibility }),
+        files: storedFiles,
+      });
+      return yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const matching = yield* validateRegistration(preview);
+          const now = DateTime.formatIso(yield* DateTime.now);
+          let revision: number;
+          if (matching !== undefined) {
+            revision = matching.revision;
+          } else {
+            yield* sql`
+              INSERT INTO skill_packages
+                (package_id, name, current_revision, archived_at, created_at, updated_at)
+              VALUES (${packageId}, ${preview.name}, 1, NULL, ${now}, ${now})
+              ON CONFLICT(package_id) DO NOTHING
+            `;
+            const [next] = yield* sql<{ readonly revision: number }>`
+              SELECT COALESCE(MAX(revision), 0) + 1 AS revision
+              FROM skill_package_revisions WHERE package_id = ${packageId}
+            `;
+            if (next === undefined) {
+              return yield* new LinxStorageError({
+                operation: "query",
+                entity: "skill_package_revisions",
+                category: "next-revision-missing",
+              });
+            }
+            revision = next.revision;
+            yield* sql`
+              INSERT INTO skill_package_revisions
+                (package_id, revision, content_hash, manifest_json, schema_version, dependencies_json,
+                 file_count, total_bytes, source, created_at)
+              VALUES
+                (${packageId}, ${revision}, ${contentHash}, ${manifestJson}, 2,
+                 ${JSON.stringify(dependencies)}, ${preview.fileCount}, ${preview.totalBytes}, 'directory', ${now})
+            `;
+            yield* sql`
+              UPDATE skill_packages
+              SET current_revision = ${revision}, updated_at = ${now}
+              WHERE package_id = ${packageId}
+            `;
+          }
+          yield* sql`
+            INSERT INTO skill_package_sources
+              (package_id, revision, kind, locator_hash, source_version, imported_at)
+            VALUES (${packageId}, ${revision}, 'directory', ${sha256(bundle.name)}, ${preview.version}, ${now})
+          `;
+          const current = yield* detail(packageId);
+          if (current === null) {
+            return yield* new LinxStorageError({
+              operation: "read",
+              entity: "skill_packages",
+              category: "missing-after-insert",
+            });
+          }
+          return { ...current, importedRef: { packageId, revision, contentHash } };
+        }),
+      );
+    });
+
     return SkillPackageService.of({
       previewDirectory,
       importDirectory,
+      exportBundle,
+      previewBundle,
+      importBundle,
       list,
       search,
       getByRef,

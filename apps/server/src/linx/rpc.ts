@@ -487,6 +487,12 @@ export const layer = LinxWsRpcGroup.toLayer(
         skills
           .importDirectory(path, expectedContentHash)
           .pipe(Effect.mapError(mapSkillRegistrationError)),
+      [WS_METHODS.linxSkillsExportBundle]: ({ packageId, revision }) =>
+        skills.exportBundle(packageId, revision).pipe(Effect.mapError(mapSkillRegistrationError)),
+      [WS_METHODS.linxSkillsPreviewBundle]: ({ base64 }) =>
+        skills.previewBundle(base64).pipe(Effect.mapError(mapSkillRegistrationError)),
+      [WS_METHODS.linxSkillsImportBundle]: ({ base64 }) =>
+        skills.importBundle(base64).pipe(Effect.mapError(mapSkillRegistrationError)),
       [WS_METHODS.linxWorkspaceImportAttachment]: (input) =>
         assetImports
           .importAttachment(input)

@@ -12,7 +12,9 @@ import {
   type ChatAttachment,
   type LinxArchiveExpertInput,
   type LinxArchiveSkillInput,
+  type LinxExportSkillBundleInput,
   type LinxImportSkillInput,
+  type LinxImportSkillBundleInput,
   type LinxLaunchThreadInput,
   type LinxSaveExpertInput,
   type LinxUploadAvatarInput,
@@ -825,6 +827,18 @@ export const archiveLinxSkill = Effect.fn("EnvironmentCommands.archiveLinxSkill"
 ) {
   return yield* request(WS_METHODS.linxSkillsArchive, input);
 });
+
+export const exportLinxSkillBundle = Effect.fn("EnvironmentCommands.exportLinxSkillBundle")(
+  function* (input: LinxExportSkillBundleInput) {
+    return yield* request(WS_METHODS.linxSkillsExportBundle, input);
+  },
+);
+
+export const importLinxSkillBundle = Effect.fn("EnvironmentCommands.importLinxSkillBundle")(
+  function* (input: LinxImportSkillBundleInput) {
+    return yield* request(WS_METHODS.linxSkillsImportBundle, input);
+  },
+);
 
 export const launchLinxSuite = Effect.fn("EnvironmentCommands.launchLinxSuite")(function* (
   input: LinxLaunchSuiteInput,

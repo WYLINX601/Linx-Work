@@ -31,7 +31,7 @@ const ManifestV2 = Schema.Struct({
     Schema.isMaxLength(64),
   ),
   version: SkillVersion,
-  category: LinxSkillCategory,
+  category: Schema.optionalKey(Schema.NullOr(LinxSkillCategory)),
   entry: Schema.Literal(ENTRY_FILE),
   dependencies: Schema.optionalKey(Schema.Array(LinxSkillRef)),
 });
@@ -41,6 +41,12 @@ const decodeV2 = Schema.decodeUnknownSync(ManifestV2, { onExcessProperty: "error
 const Frontmatter = Schema.Struct({
   name: Schema.String,
   description: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1024)),
+  version: Schema.optionalKey(SkillVersion),
+  metadata: Schema.optionalKey(
+    Schema.Struct({
+      version: Schema.optionalKey(SkillVersion),
+    }),
+  ),
   license: Schema.optionalKey(Schema.String),
   compatibility: Schema.optionalKey(
     Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(500)),
@@ -117,4 +123,38 @@ export const readSkillFrontmatter = (bytes: Uint8Array, name: string) => {
     });
   }
   return metadata;
+};
+
+/** A standard SKILL.md directory without a Linx manifest. */
+export const readStandardSkillFrontmatter = (bytes: Uint8Array, directoryName: string) => {
+  let metadata: typeof Frontmatter.Type;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[1];
+    if (frontmatter === undefined) throw new Error("Missing frontmatter delimiters");
+    metadata = decodeFrontmatter(parseYaml(frontmatter, { logLevel: "silent" }));
+    if (metadata.name !== directoryName) throw new Error("Name mismatch");
+    for (const value of [
+      metadata.name,
+      metadata.description,
+      metadata.version,
+      metadata.metadata?.version,
+      metadata.license,
+      metadata.compatibility,
+    ]) {
+      if (value !== undefined && !value.isWellFormed()) throw new Error("Invalid Unicode");
+    }
+    if (metadata.description.trim().length === 0) throw new Error("Empty description");
+  } catch {
+    throw new LinxSkillInputError({
+      location: `${ENTRY_FILE} frontmatter`,
+      reason:
+        "expected valid YAML whose name matches the directory, a nonempty description, and optional version, metadata.version, license and compatibility strings",
+    });
+  }
+  return {
+    metadata,
+    version: metadata.version ?? metadata.metadata?.version ?? "0.0.0-import",
+    category: null as LinxSkillCategory | null,
+  };
 };

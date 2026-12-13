@@ -973,3 +973,92 @@ it.effect("reads the entry or a named file and rejects paths outside the frozen 
     }),
   );
 });
+
+it.effect("imports a standard SKILL.md directory without a Linx manifest", () => {
+  const directory = makeTempDir("linx-skill-");
+  const packageDir = NodePath.join(directory, "bmad-review");
+  NodeFS.mkdirSync(NodePath.join(packageDir, "references"), { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(packageDir, "SKILL.md"),
+    "---\nname: bmad-review\ndescription: Review implementation evidence\nversion: 2.1.0\nlicense: MIT\n---\n# Review\n",
+  );
+  NodeFS.writeFileSync(NodePath.join(packageDir, "references", "checklist.md"), "Check.\n");
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const preview = yield* skills.previewDirectory(packageDir);
+      assert.equal(preview.name, "bmad-review");
+      assert.equal(preview.version, "2.1.0");
+      assert.isNull(preview.category);
+      assert.equal(preview.importedStandardManifest, true);
+      assert.equal(preview.fileCount, 2);
+      const imported = yield* skills.importDirectory(packageDir, preview.contentHash);
+      assert.equal(imported.name, "bmad-review");
+      assert.equal(imported.revisions[0]?.version, "2.1.0");
+      const catalog = yield* skills.search({});
+      assert.equal(catalog[0]?.category, undefined);
+      assert.deepEqual(yield* skills.importDirectory(packageDir, preview.contentHash), imported);
+    }),
+  );
+});
+
+it.effect("uses the deterministic import version when a standard SKILL.md omits it", () => {
+  const directory = makeTempDir("linx-skill-");
+  const packageDir = NodePath.join(directory, "plain-skill");
+  NodeFS.mkdirSync(packageDir, { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(packageDir, "SKILL.md"),
+    "---\nname: plain-skill\ndescription: Plain metadata\nmetadata:\n  version: 0.9.0\n---\n# Plain\n",
+  );
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const preview = yield* skills.previewDirectory(packageDir);
+      assert.equal(preview.version, "0.9.0");
+      NodeFS.writeFileSync(
+        NodePath.join(packageDir, "SKILL.md"),
+        "---\nname: plain-skill\ndescription: Plain metadata\n---\n# Plain\n",
+      );
+      const fallback = yield* skills.previewDirectory(packageDir);
+      assert.equal(fallback.version, "0.0.0-import");
+      assert.equal(fallback.packageId, (yield* skills.importDirectory(packageDir)).packageId);
+    }),
+  );
+});
+
+it.effect("round-trips a sanitized skill bundle without local ids or paths", () => {
+  const directory = makeTempDir("linx-skill-");
+  const packageDir = NodePath.join(directory, "reviewer");
+  writeV2Package(packageDir, { category: null }, { "references/tone.md": "Be direct.\n" });
+  return withService(directory, () =>
+    Effect.gen(function* () {
+      const skills = yield* SkillPackageService;
+      const imported = yield* skills.importDirectory(packageDir);
+      const exported = yield* skills.exportBundle(imported.packageId);
+      assert.equal(exported.bundleJson.includes(directory), false);
+      assert.equal(exported.bundleJson.includes("packageId"), false);
+      assert.equal(exported.bundleJson.includes("resourcePath"), false);
+      const parsed = JSON.parse(exported.bundleJson) as {
+        readonly files: ReadonlyArray<{ readonly path: string }>;
+      };
+      assert.deepEqual(
+        parsed.files.map((file) => file.path),
+        ["SKILL.md", "references/tone.md"],
+      );
+      const base64 = Buffer.from(exported.bundleJson, "utf8").toString("base64");
+      const preview = yield* skills.previewBundle(base64);
+      assert.equal(preview.name, "reviewer");
+      assert.equal(preview.fileCount, 2);
+      const reimported = yield* skills.importBundle(base64);
+      assert.equal(reimported.packageId, imported.packageId);
+      assert.equal(reimported.revisions[0]?.contentHash, imported.revisions[0]?.contentHash);
+      assert.equal(
+        (yield* skills.readFile({
+          ...reimported.revisions[0]!,
+          relativePath: "references/tone.md",
+        })).content,
+        "Be direct.\n",
+      );
+    }),
+  );
+});

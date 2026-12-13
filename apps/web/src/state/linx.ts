@@ -2,10 +2,12 @@ import {
   archiveLinxExpert,
   archiveLinxSkill,
   archiveLinxSuite,
+  exportLinxSkillBundle,
   launchLinxSuite,
   saveLinxSuite,
   disableLinxConnection,
   importLinxSkill,
+  importLinxSkillBundle,
   launchLinxThread,
   saveLinxConnection,
   saveLinxExpert,
@@ -170,6 +172,16 @@ export const importSkill = createEnvironmentCommand(connectionAtomRuntime, {
 export const archiveSkill = createEnvironmentCommand(connectionAtomRuntime, {
   label: "web:linx:archive-skill",
   execute: archiveLinxSkill,
+});
+
+export const exportSkillBundle = createEnvironmentCommand(connectionAtomRuntime, {
+  label: "web:linx:export-skill-bundle",
+  execute: exportLinxSkillBundle,
+});
+
+export const importSkillBundle = createEnvironmentCommand(connectionAtomRuntime, {
+  label: "web:linx:import-skill-bundle",
+  execute: importLinxSkillBundle,
 });
 
 export const saveConnection = createEnvironmentCommand(connectionAtomRuntime, {
