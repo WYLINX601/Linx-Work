@@ -515,7 +515,14 @@ export function LinxRolePicker({
                     selected={choice.workspace.suiteId === selectedSuite?.suiteId}
                     avatar={<UsersRoundIcon className="size-4 shrink-0" strokeWidth={1.75} />}
                     label={choice.workspace.name}
-                    detail={gt("{count} members", { count: choice.workspace.seats.length })}
+                    detail={
+                      "workflows" in choice.workspace && choice.workspace.workflows.length > 0
+                        ? gt("{count} members · {workflows} Workflows", {
+                            count: choice.workspace.seats.length,
+                            workflows: choice.workspace.workflows.length,
+                          })
+                        : gt("{count} members", { count: choice.workspace.seats.length })
+                    }
                     onClick={() => chooseWorkspace(choice)}
                   />
                 ))
