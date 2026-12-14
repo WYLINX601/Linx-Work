@@ -11,6 +11,8 @@ import {
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
   T3_PI_STANDALONE_EXPERT_ENV,
+  T3_PI_APPROVAL_POLICY_ENV,
+  T3_PI_MCP_BEARER_FILE_ENV,
 } from "./mcpExtensionSource.ts";
 
 const PI_STANDALONE_EXPERT_VERSION = "1.5.2";
@@ -173,7 +175,7 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution 
   return { ok: true, args };
 }
 
-function bearerTokenFromAuthorizationHeader(header: string): string {
+export function bearerTokenFromAuthorizationHeader(header: string): string {
   return header.startsWith("Bearer ") ? header.slice("Bearer ".length) : header;
 }
 
@@ -273,6 +275,16 @@ export function buildPiRpcLaunch(input: {
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
   readonly standaloneExpertPromptPath?: string | undefined;
+  /**
+   * A private handoff file for the bearer. The extension opens it with O_NOFOLLOW and
+   * unlinks it before any tool can run; it never appears in env or argv.
+   */
+  readonly mcpBearerFilePath?: string | undefined;
+  readonly approvalPolicy?: unknown;
+  /** A hard read-only runtime sandbox, independent of the interaction mode. */
+  readonly readOnly?: boolean;
+  /** Set by the server only after W0 admitted this host/driver/entry. */
+  readonly nativeExecution?: boolean;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 }): {
   readonly args: ReadonlyArray<string>;
@@ -313,6 +325,8 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
   delete environment[T3_PI_STANDALONE_EXPERT_ENV];
+  delete environment[T3_PI_APPROVAL_POLICY_ENV];
+  delete environment[T3_PI_MCP_BEARER_FILE_ENV];
 
   if (input.standaloneExpertPromptPath !== undefined) {
     if (input.extensionPath === undefined || input.mcpSession === undefined) {
@@ -330,7 +344,9 @@ export function buildPiRpcLaunch(input: {
         "--no-prompt-templates",
         "--no-themes",
         "--no-mcp",
-        "--no-builtin-tools",
+        ...(input.nativeExecution === true && input.readOnly !== true
+          ? []
+          : ["--no-builtin-tools"]),
         "--system-prompt",
         input.standaloneExpertPromptPath,
         "--append-system-prompt",
@@ -341,12 +357,20 @@ export function buildPiRpcLaunch(input: {
       env: {
         ...environment,
         [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+        ...(input.approvalPolicy === "never" ? { [T3_PI_APPROVAL_POLICY_ENV]: "never" } : {}),
         [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath,
-        [T3_PI_RUNTIME_MODE_ENV]: "approval-required",
+        [T3_PI_RUNTIME_MODE_ENV]:
+          input.nativeExecution === true && input.readOnly !== true
+            ? (input.runtimeMode ?? "approval-required")
+            : "approval-required",
         [T3_MCP_URL_ENV]: input.mcpSession.endpoint,
-        [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
-          input.mcpSession.authorizationHeader,
-        ),
+        ...(input.mcpBearerFilePath === undefined
+          ? {
+              [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
+                input.mcpSession.authorizationHeader,
+              ),
+            }
+          : { [T3_PI_MCP_BEARER_FILE_ENV]: input.mcpBearerFilePath }),
       },
     };
   }
@@ -367,9 +391,13 @@ export function buildPiRpcLaunch(input: {
       ...(hasT3Mcp && input.mcpSession !== undefined
         ? {
             [T3_MCP_URL_ENV]: input.mcpSession.endpoint,
-            [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
-              input.mcpSession.authorizationHeader,
-            ),
+            ...(input.mcpBearerFilePath === undefined
+              ? {
+                  [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
+                    input.mcpSession.authorizationHeader,
+                  ),
+                }
+              : { [T3_PI_MCP_BEARER_FILE_ENV]: input.mcpBearerFilePath }),
           }
         : {}),
     },

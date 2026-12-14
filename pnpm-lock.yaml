@@ -861,6 +861,9 @@ importers:
       '@cursor/sdk':
         specifier: 1.4.2
         version: 1.4.2(patch_hash=caa7fd9ce847cbae996855b9c6035055f7d0acc542234032aa3585c39818d918)(zod@4.6.7)
+      '@decimalturn/toml-patch':
+        specifier: 3.3.6
+        version: 3.3.6
       '@effect/platform-node':
         specifier: 4.1.5
         version: 4.1.5(bufferutil@4.1.0)(effect@4.1.5(patch_hash=14a7acd734809d8dddbf2c19c4ec01fdd2ffae60a612de42b5ed29860216052a))(redis@6.2.1)(utf-8-validate@6.0.6)
@@ -870,6 +873,9 @@ importers:
       '@ff-labs/fff-node':
         specifier: 0.11.0
         version: 0.11.0(patch_hash=93f62a76399b435a76588b2bef237db0a1e85880c1ac0d0759c416e9cc579252)
+      '@modelcontextprotocol/sdk':
+        specifier: 1.32.2
+        version: 1.32.2(supports-color@8.1.1)(zod@4.6.7)
       '@muse-code/sdk':
         specifier: 1.4.6
         version: 1.4.6(patch_hash=7b495b607fc5d76b444c7c4d58821e839726a30e6f3c53564f0d59f2d5b42101)(@types/node@24.12.4)
@@ -954,6 +960,9 @@ importers:
       ffi-rs:
         specifier: 1.3.2
         version: 1.3.2
+      jsonc-parser:
+        specifier: 3.3.1
+        version: 3.3.1
       node-pty:
         specifier: 1.2.0-beta.15
         version: 1.2.0-beta.15(patch_hash=ff8117509663fe1d5a07ef2648c324e80a9349b7d90401a00a591702615b8b30)
@@ -3847,6 +3856,10 @@ packages:
     peerDependenciesMeta:
       '@types/react':
         optional: true
+
+  '@decimalturn/toml-patch@3.3.6':
+    resolution: {integrity: sha512-x73HVxlKdeiM7bXkMbnfx/DrT8+T2Yao8YDLBTv+k/YlhBJFad+FbbX5olzjwveqUTyA2doJiUZXy7yI3V+QPg==}
+    engines: {node: '>=16'}
 
   '@dimforge/rapier3d-compat@0.12.0':
     resolution: {integrity: sha512-uekIGetywIgopfD97oDL5PfeezkFpNhwlzlaEYNOA0N6ghdsOvh/HYjSMek5Q2O1PYvRSDFcqFVJl4r4ZBwOow==}
@@ -15240,6 +15253,8 @@ snapshots:
       react-day-picker: 10.0.1(@types/react@19.3.0)(react@19.3.0)
     optionalDependencies:
       '@types/react': 19.3.0
+
+  '@decimalturn/toml-patch@3.3.6': {}
 
   '@dimforge/rapier3d-compat@0.12.0': {}
 

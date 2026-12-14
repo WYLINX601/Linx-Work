@@ -41,7 +41,11 @@ export interface ServerDerivedPaths {
   readonly dbPath: string;
   readonly linxDbPath: string;
   readonly suiteAdmissionPath: string;
+  /** W0 evidence for standalone Expert native execution; absent means read-only Toolkit. */
+  readonly expertNativeExecutionAdmissionPath: string;
   readonly linxResourceDir: string;
+  /** Server-owned read-only projection root; never inside a worktree or writable root. */
+  readonly linxSkillProjectionDir: string;
   readonly keybindingsConfigPath: string;
   readonly settingsPath: string;
   readonly environmentThemesDir: string;
@@ -165,7 +169,9 @@ export const deriveServerPaths = Effect.fn(function* (
     dbPath,
     linxDbPath: join(stateDir, "linx.sqlite"),
     suiteAdmissionPath: join(baseDir, "suite-admission.json"),
+    expertNativeExecutionAdmissionPath: join(baseDir, "expert-native-execution.json"),
     linxResourceDir: join(stateDir, "linx-resources"),
+    linxSkillProjectionDir: join(stateDir, "linx-skill-projections"),
     keybindingsConfigPath: join(stateDir, "keybindings.json"),
     settingsPath: join(stateDir, "settings.json"),
     environmentThemesDir: join(stateDir, "themes"),
@@ -204,6 +210,7 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
       fs.makeDirectory(derivedPaths.terminalLogsDir, { recursive: true }),
       fs.makeDirectory(derivedPaths.attachmentsDir, { recursive: true }),
       fs.makeDirectory(derivedPaths.linxResourceDir, { recursive: true }),
+      fs.makeDirectory(derivedPaths.linxSkillProjectionDir, { recursive: true }),
       fs.makeDirectory(derivedPaths.worktreesDir, { recursive: true }),
       fs.makeDirectory(path.dirname(derivedPaths.keybindingsConfigPath), { recursive: true }),
       fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true }),
@@ -226,6 +233,13 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
     .pipe(
       Effect.catch((cause) =>
         Effect.logWarning("Could not restrict Linx resource directory permissions.", { cause }),
+      ),
+    );
+  yield* fs
+    .chmod(derivedPaths.linxSkillProjectionDir, 0o700)
+    .pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not restrict the Linx Skill projection directory.", { cause }),
       ),
     );
 

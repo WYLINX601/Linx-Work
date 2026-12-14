@@ -16563,6 +16563,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           : undefined,
         "On branch main\nwarning: dirty",
       );
+      assert.equal(
+        bash?.type === "turn_item.updated" && bash.turnItem.type === "command_execution"
+          ? bash.turnItem.cwd
+          : undefined,
+        "/workspace",
+      );
+      assert.equal(
+        bash?.type === "turn_item.updated" && bash.turnItem.type === "command_execution"
+          ? bash.turnItem.cwdSource
+          : undefined,
+        "policy",
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -26658,4 +26670,19 @@ it("keeps T3 approvals active for frozen Claude Expert tool calls", () => {
     tools: [],
     installPermissionCallback: true,
   });
+});
+
+it("uses the target thread's native tools for an admitted Claude Expert", () => {
+  const policy = ClaudeAdapterV2.claudeRuntimeQueryPolicyForRuntimePolicy(
+    ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "auto-accept-edits",
+      interactionMode: "default",
+      cwd: "/project",
+      standaloneExpertInstructions: "frozen",
+      expertNativeExecution: true,
+    }),
+  );
+  assert.equal(policy.permissionMode, "acceptEdits");
+  assert.isTrue(policy.installPermissionCallback);
+  assert.isUndefined(policy.tools);
 });

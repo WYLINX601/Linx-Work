@@ -30,6 +30,10 @@ export interface LinxThreadBinding {
   readonly workflowId: string | null;
   readonly workflowSkillRefJson: string | null;
   readonly workflowAssemblyHash: string | null;
+  /** 1 for bindings created before native Expert commands existed; 2 once created under it. */
+  readonly commandPolicyVersion: number;
+  /** Set only by a verified `thread.runtime-mode.set`; pre-upgrade rows stay NULL. */
+  readonly nativeExecutionUnlockedAt: string | null;
   readonly createdAt: string;
 }
 
@@ -65,6 +69,8 @@ export interface LinxBindAndEnqueueInput {
   readonly workflowId?: string | null;
   readonly workflowSkillRefJson?: string | null;
   readonly workflowAssemblyHash?: string | null;
+  /** New v2 launches record 2 so they may execute once W0 admits the host and driver. */
+  readonly commandPolicyVersion?: number;
 }
 
 export interface LinxRunSkillAssemblyInput {
@@ -93,6 +99,8 @@ interface BindingRow {
   readonly workflow_id: string | null;
   readonly workflow_skill_ref_json: string | null;
   readonly workflow_assembly_hash: string | null;
+  readonly command_policy_version: number;
+  readonly native_execution_unlocked_at: string | null;
   readonly created_at: string;
 }
 
@@ -123,6 +131,8 @@ const toBinding = (row: BindingRow): LinxThreadBinding => ({
   workflowId: row.workflow_id,
   workflowSkillRefJson: row.workflow_skill_ref_json,
   workflowAssemblyHash: row.workflow_assembly_hash,
+  commandPolicyVersion: row.command_policy_version,
+  nativeExecutionUnlockedAt: row.native_execution_unlocked_at,
   createdAt: row.created_at,
 });
 
@@ -169,6 +179,11 @@ export class ThreadBindingRepository extends Context.Service<
       idempotencyKey: string,
       lastError: string,
     ) => Effect.Effect<void, LinxStorageError | SqlError.SqlError>;
+    /** Records a verified user mode selection. Never called for replay or inferred unlocks. */
+    readonly unlockNativeExecution: (
+      threadId: string,
+      unlockedAt: string,
+    ) => Effect.Effect<boolean, LinxStorageError | SqlError.SqlError>;
   }
 >()("t3/linx/thread/ThreadBindingRepository") {}
 
@@ -181,7 +196,8 @@ export const layer = Layer.effect(
       sql<BindingRow>`
         SELECT t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
                suite_snapshot_id, suite_context_id, member_key, workflow_id,
-               workflow_skill_ref_json, workflow_assembly_hash, created_at
+               workflow_skill_ref_json, workflow_assembly_hash, command_policy_version,
+               native_execution_unlocked_at, created_at
         FROM thread_expert_bindings
         WHERE t3_thread_id = ${threadId}
       `;
@@ -261,7 +277,9 @@ export const layer = Layer.effect(
               existingBinding.member_key !== (input.memberKey ?? null) ||
               existingBinding.workflow_id !== (input.workflowId ?? null) ||
               existingBinding.workflow_skill_ref_json !== ref ||
-              existingBinding.workflow_assembly_hash !== (input.workflowAssemblyHash ?? null)
+              existingBinding.workflow_assembly_hash !== (input.workflowAssemblyHash ?? null) ||
+              (input.commandPolicyVersion !== undefined &&
+                existingBinding.command_policy_version !== input.commandPolicyVersion)
             ) {
               return yield* new LinxIdempotencyConflictError({
                 idempotencyKey: input.idempotencyKey,
@@ -282,16 +300,18 @@ export const layer = Layer.effect(
           }
 
           const createdAt = DateTime.formatIso(yield* DateTime.now);
+          const commandPolicyVersion = input.commandPolicyVersion ?? 1;
           yield* sql`
             INSERT INTO thread_expert_bindings
               (t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
                suite_snapshot_id, suite_context_id, member_key, workflow_id,
-               workflow_skill_ref_json, workflow_assembly_hash, created_at)
+               workflow_skill_ref_json, workflow_assembly_hash, command_policy_version, created_at)
             VALUES
               (${input.threadId}, ${input.snapshotId}, ${input.projectId}, ${input.runId ?? null},
                ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null}, ${input.suiteContextId ?? null},
                ${input.memberKey ?? null}, ${input.workflowId ?? null},
-               ${input.workflowSkillRefJson ?? null}, ${input.workflowAssemblyHash ?? null}, ${createdAt})
+               ${input.workflowSkillRefJson ?? null}, ${input.workflowAssemblyHash ?? null},
+               ${commandPolicyVersion}, ${createdAt})
           `;
           yield* sql`
             INSERT INTO linx_outbox
@@ -432,6 +452,23 @@ export const layer = Layer.effect(
       `;
     });
 
+    const unlockNativeExecution = Effect.fn("ThreadBindingRepository.unlockNativeExecution")(
+      function* (threadId: string, unlockedAt: string) {
+        // A single write turns the pre-upgrade restriction off. Repeating it keeps the first
+        // verified selection so later replays cannot claim a fresh unlock.
+        yield* sql`
+          UPDATE thread_expert_bindings
+          SET native_execution_unlocked_at = COALESCE(native_execution_unlocked_at, ${unlockedAt})
+          WHERE t3_thread_id = ${threadId}
+        `;
+        const [row] = yield* sql<{ readonly unlocked_at: string | null }>`
+          SELECT native_execution_unlocked_at AS unlocked_at
+          FROM thread_expert_bindings WHERE t3_thread_id = ${threadId}
+        `;
+        return row?.unlocked_at != null;
+      },
+    );
+
     return ThreadBindingRepository.of({
       bindAndEnqueue,
       getBinding,
@@ -439,6 +476,7 @@ export const layer = Layer.effect(
       markSent,
       markFailed,
       markPending,
+      unlockNativeExecution,
     });
   }),
 );

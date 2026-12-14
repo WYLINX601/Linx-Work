@@ -77,6 +77,7 @@ import { useChatShortcuts } from "./chat/useChatShortcuts";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Schema from "effect/Schema";
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
@@ -1094,6 +1095,7 @@ export default function ChatView(props: ChatViewProps) {
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
   const canReadLinxBinding = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
+  const canAuditStandaloneRun = useEnvironmentScope(environmentId, AuthAccessWriteScope);
   const linxBindingQuery = useEnvironmentQuery(
     isServerThread && canReadLinxBinding && activeThreadId !== null
       ? linxThreadBinding({ environmentId, input: { threadId: activeThreadId } })
@@ -4601,7 +4603,7 @@ export default function ChatView(props: ChatViewProps) {
                       : undefined
                   }
                   suiteAuditRunIds={
-                    suiteContextId === undefined
+                    suiteContextId === undefined && (!standaloneExpert || !canAuditStandaloneRun)
                       ? undefined
                       : serverProjection?.runs.map((run) => run.id)
                   }

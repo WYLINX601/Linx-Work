@@ -579,8 +579,7 @@ export const layer = Layer.effect(
       `.pipe(Effect.mapError(() => storageFailure));
       if (row === undefined) return yield* Effect.fail(unavailable);
       if (parentThreadId !== undefined) {
-        if (!actor || includePending || !isMainListThread(parentThreadId))
-          return yield* Effect.fail(unavailable);
+        if (!actor || !isMainListThread(parentThreadId)) return yield* Effect.fail(unavailable);
         const native = yield* Effect.fromOption(projection, () => storageFailure);
         const [slot] = yield* sql<{ member_key: string }>`
           SELECT s.member_key FROM suite_frontstage_slots s
@@ -652,11 +651,20 @@ export const layer = Layer.effect(
           });
         }
         yield* authorizeHistory(id, actor);
+        const pendingSummary =
+          includePending === true && row.drained_at === null
+            ? yield* contextWork(id).pipe(
+                Effect.map(({ threads, pendingDelegations }) => ({
+                  pendingRuns: threads.reduce((total, thread) => total + thread.runs.length, 0),
+                  pendingDelegations,
+                })),
+              )
+            : { pendingRuns: 0, pendingDelegations: 0 };
         return {
           suiteContextId: id,
           status: row.closed_at === null ? "open" : row.drained_at === null ? "draining" : "closed",
-          pendingRuns: 0,
-          pendingDelegations: 0,
+          pendingRuns: pendingSummary.pendingRuns,
+          pendingDelegations: pendingSummary.pendingDelegations,
           delegations,
           ...(rows.length > 50 ? { nextCursor: page[49]!.task_id } : {}),
         } satisfies LinxSuiteContextState;

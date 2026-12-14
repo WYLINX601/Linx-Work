@@ -51,7 +51,16 @@ export const layerWithSecrets = (
       const sqlite = linxSqliteLayer(config.linxDbPath);
       const migrated = Layer.effectDiscard(runLinxMigrations).pipe(Layer.provideMerge(sqlite));
       const resources = resourcesLayer(config.linxResourceDir);
-      const skills = skillPackageLayer.pipe(Layer.provide(resources));
+      const skills = Layer.effectDiscard(
+        Effect.gen(function* () {
+          const service = yield* SkillPackageService;
+          const { errors } = yield* service.command("backfill", {}).pipe(Effect.orDie);
+          if (errors.length)
+            yield* Effect.logWarning("Some active skills could not be materialized", {
+              count: errors.length,
+            });
+        }),
+      ).pipe(Layer.provideMerge(skillPackageLayer), Layer.provide(resources));
       const suites = suiteLayer.pipe(Layer.provide(expertSnapshotLayer), Layer.provide(resources));
       const suiteDelegations = suiteDelegationLayer.pipe(
         Layer.provide(suites),

@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 2,
+  "name": "e2e-multifile-skill",
+  "version": "1.0.0",
+  "category": "professional",
+  "entry": "SKILL.md"
+}

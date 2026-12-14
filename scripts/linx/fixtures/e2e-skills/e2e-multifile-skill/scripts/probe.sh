@@ -1,0 +1,2 @@
+#!/bin/sh
+echo CANARY_SCRIPT_NOEXEC_8E1D

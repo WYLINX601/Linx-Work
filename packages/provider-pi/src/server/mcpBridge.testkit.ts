@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 import * as NodeVM from "node:vm";
@@ -62,8 +64,19 @@ export async function loadMcpBridge(
     readonly activatesOnRegistration?: boolean;
     readonly allowsTool?: (name: string) => boolean;
     readonly runtimeMode?: string;
+    /** Exercises the private bearer handoff instead of putting the token in `process.env`. */
+    readonly bearerFile?: string;
     readonly inputSchema?: Record<string, unknown>;
     readonly environment?: Record<string, string>;
+    readonly extraCatalogTools?: ReadonlyArray<{
+      readonly name: string;
+      readonly description: string;
+      readonly annotations?: { readonly readOnlyHint?: boolean };
+    }>;
+    readonly extraAllTools?: ReadonlyArray<{
+      readonly name: string;
+      readonly sourceInfo: { readonly path: string };
+    }>;
   } = {},
 ) {
   const handlers = new Map<string, AgentStartHook>();
@@ -104,6 +117,7 @@ export async function loadMcpBridge(
       annotations: { readOnlyHint: false },
     },
     { name: "preview_snapshot", description: "Inspect the collaborative browser." },
+    ...(options.extraCatalogTools ?? []),
   ].map((tool) => ({
     ...tool,
     inputSchema: options.inputSchema ?? { type: "object", properties: {} },
@@ -115,21 +129,27 @@ export async function loadMcpBridge(
       "async function",
     ),
   );
+  const environment: Record<string, string | undefined> = {
+    T3_MCP_URL: "http://fixture.invalid/mcp",
+    ...(options.bearerFile === undefined
+      ? { T3_MCP_BEARER_TOKEN: "fixture-token" }
+      : { T3_MCP_BEARER_FILE: options.bearerFile }),
+    T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
+    T3_PI_RUNTIME_MODE: options.runtimeMode,
+    ...options.environment,
+  };
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
     process: {
+      geteuid: () => process.geteuid?.() ?? 0,
       exit(code: number): never {
         throw new Error("Pi exited with code " + code);
       },
-      env: {
-        T3_MCP_URL: "http://fixture.invalid/mcp",
-        T3_MCP_BEARER_TOKEN: "fixture-token",
-        T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
-        T3_PI_RUNTIME_MODE: options.runtimeMode,
-        ...options.environment,
-      },
+      env: environment,
     },
     AbortSignal,
     NodeCrypto,
+    NodeFSConstants: NodeFS.constants,
+    NodeFSP,
     NodePath,
     Type: { Unsafe: (schema: unknown) => schema },
     fetch: async (
@@ -182,6 +202,7 @@ export async function loadMcpBridge(
       },
       getAllTools: () => [
         ...tools.map((tool) => ({ name: tool.name, sourceInfo: { path: bridgeSourcePath } })),
+        ...(options.extraAllTools ?? []),
         ...(options.toolSearchAvailable &&
         !options.toolSearchDisabled &&
         (options.allowsTool?.("tool_search") ?? true)
@@ -224,6 +245,7 @@ export async function loadMcpBridge(
   };
   return {
     handlers,
+    environment,
     tools,
     declaredTools,
     callableTools: () => callableTools().map((tool) => tool.name),

@@ -240,6 +240,34 @@ describe("CodexAdapterV2 runtime policy", () => {
     }),
   );
 
+  it.effect(
+    "keeps an admitted Expert's native command policy and reports its Skill projection",
+    () =>
+      Effect.gen(function* () {
+        const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-expert",
+          codexInput: [{ type: "text", text: "read the plan" }],
+          runtimePolicy: {
+            runtimeMode: "auto-accept-edits",
+            interactionMode: "default",
+            cwd: "/project",
+            standaloneExpertInstructions: "Projection: /private/projection",
+            expertNativeExecution: true,
+            expertSkillProjection: "/private/projection",
+          },
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5.4",
+          },
+        });
+        assert.equal(params.cwd, "/project");
+        assert.equal(params.approvalPolicy, "on-request");
+        // The thread's named permission profile owns filesystem and network boundaries. Sending a
+        // legacy turn sandbox policy here would disable that profile.
+        assert.isUndefined(params.sandboxPolicy);
+      }),
+  );
+
   it.effect("grants a multi-folder thread's other folders only to a writable sandbox", () =>
     Effect.gen(function* () {
       const workspace = {
@@ -6163,6 +6191,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         const command = items.find((item) => item.type === "command_execution");
         assert.isDefined(command);
+        assert.equal(command?.type === "command_execution" ? command.cwd : undefined, "/workspace");
+        assert.equal(
+          command?.type === "command_execution" ? command.cwdSource : undefined,
+          "native",
+        );
         const terminal = harness.terminalEvents()[0];
         const firstRetry = items.find((item) => item.type === "error");
         const latest =

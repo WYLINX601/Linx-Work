@@ -573,7 +573,44 @@ export const LinxSkillBundleImportPreview = Schema.Struct({
 });
 export type LinxSkillBundleImportPreview = typeof LinxSkillBundleImportPreview.Type;
 
+export const ExternalAgentId = Schema.Literals([
+  "claude_code",
+  "codex",
+  "pi",
+  "oh_my_pi",
+  "antigravity",
+]);
+export const McpTransportKind = Schema.Literals(["streamable_http", "sse", "stdio"]);
+export const McpDiscoveryStatus = Schema.Literals(["pending", "failed", "verified"]);
+export const SyncHealthStatus = Schema.Literals([
+  "disabled",
+  "synced",
+  "broken_missing",
+  "drifted",
+  "conflict",
+]);
+export const SideEffectClass = Schema.Literals(["read_only", "mutating", "unknown"]);
+export const SkillGroup = Schema.Struct({
+  groupId: TrimmedNonEmptyString,
+  displayName: TrimmedNonEmptyString,
+  colorToken: Schema.Literals(["blue", "emerald", "violet", "amber", "rose", "teal", "gray"]),
+  sortOrder: Schema.Number,
+});
+export const BoundExpertBadge = Schema.Struct({
+  expertId: TrimmedNonEmptyString,
+  title: Schema.String,
+  avatarUrl: Schema.optionalKey(Schema.String),
+});
+export const AgentPathCandidate = Schema.Struct({
+  path: TrimmedNonEmptyString,
+  exists: Schema.Boolean,
+  itemCount: NonNegativeInt,
+  isRecommended: Schema.Boolean,
+  envVarHint: Schema.optionalKey(Schema.String),
+});
 export const LinxMcpTool = Schema.Struct({
+  sideEffectClass: Schema.optionalKey(SideEffectClass),
+  blockedInReadOnlyExpert: Schema.optionalKey(Schema.Boolean),
   name: TrimmedNonEmptyString,
   description: Schema.String,
   schemaHash: Sha256Hex,
@@ -587,6 +624,9 @@ export const LinxMcpAuthMode = Schema.Literals(["none", "bearer", "keep"]);
 export type LinxMcpAuthMode = typeof LinxMcpAuthMode.Type;
 
 export const LinxMcpConnectionSummary = Schema.Struct({
+  transportKind: Schema.optionalKey(McpTransportKind),
+  discoveryStatus: Schema.optionalKey(McpDiscoveryStatus),
+  logicalServerKey: Schema.optionalKey(Schema.String),
   connectionId: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
   endpoint: TrimmedNonEmptyString,
@@ -1362,6 +1402,15 @@ export const LinxThreadBinding = Schema.Struct({
       workflowId: Schema.optionalKey(TrimmedNonEmptyString),
     }),
   ),
+  /** The server-resolved Expert execution gate, when the thread projection is available. */
+  execution: Schema.optionalKey(
+    Schema.Struct({
+      mode: Schema.Literals(["native", "toolkit"]),
+      requestedRuntimeMode: RuntimeMode,
+      effectiveRuntimeMode: RuntimeMode,
+      reason: Schema.optionalKey(Schema.String),
+    }),
+  ),
   createdAt: TrimmedNonEmptyString,
 });
 export type LinxThreadBinding = typeof LinxThreadBinding.Type;
@@ -1371,6 +1420,42 @@ export const LinxAuditRunInput = Schema.Struct({
   runId: RunId,
 });
 export type LinxAuditRunInput = typeof LinxAuditRunInput.Type;
+
+export const LinxRunNativeCallEvidence = Schema.Struct({
+  nativeCallId: Schema.NullOr(TrimmedNonEmptyString),
+  providerTurnId: Schema.NullOr(TrimmedNonEmptyString),
+  kind: Schema.Literals(["command", "tool"]),
+  driver: Schema.NullOr(Schema.String),
+  model: Schema.NullOr(Schema.String),
+  cwd: Schema.NullOr(Schema.String),
+  commandSha256: Schema.NullOr(Sha256Hex),
+  exitCode: Schema.NullOr(Schema.Int),
+  binding: Schema.Literals(["verified", "rejected"]),
+  classification: Schema.Literals(["not_verified", "commandResult", "frozenSkillDelivery"]),
+  reasons: Schema.Array(Schema.String),
+});
+export type LinxRunNativeCallEvidence = typeof LinxRunNativeCallEvidence.Type;
+
+export const LinxRunArtifactEvidence = Schema.Struct({
+  nativeCallId: TrimmedNonEmptyString,
+  relativePath: LinxSuiteProjectRelativePath,
+  expectedSha256: Schema.NullOr(Sha256Hex),
+  recordedSha256: Sha256Hex,
+  observedSha256: Schema.NullOr(Sha256Hex),
+  producedOrUpdated: Schema.Boolean,
+  verification: Schema.Literals(["verified", "unavailable", "mismatch", "rejected"]),
+  classification: Schema.Literals(["not_verified", "commandResult", "frozenSkillDelivery"]),
+  sprintStatus: Schema.optionalKey(
+    Schema.Struct({
+      valid: Schema.Boolean,
+      projectName: Schema.NullOr(Schema.String),
+      projectKey: Schema.NullOr(Schema.String),
+      storyKeys: Schema.Array(Schema.String),
+    }),
+  ),
+  reasons: Schema.Array(Schema.String),
+});
+export type LinxRunArtifactEvidence = typeof LinxRunArtifactEvidence.Type;
 
 export const LinxRunAudit = Schema.Struct({
   ...LinxAuditRunInput.fields,
@@ -1411,6 +1496,19 @@ export const LinxRunAudit = Schema.Struct({
     Schema.Struct({
       invocations: NonNegativeInt,
       turns: NonNegativeInt,
+    }),
+  ),
+  artifactEvidence: Schema.optionalKey(
+    Schema.Struct({
+      deliveryClassification: Schema.Literals([
+        "not_verified",
+        "commandResult",
+        "frozenSkillDelivery",
+      ]),
+      calls: Schema.Array(LinxRunNativeCallEvidence),
+      artifacts: Schema.Array(LinxRunArtifactEvidence),
+      reasons: Schema.Array(Schema.String),
+      truncated: Schema.Boolean,
     }),
   ),
   gaps: Schema.Array(Schema.String),
@@ -1459,3 +1557,11 @@ export const LinxExpertSkillFailure = Schema.Struct({
   resolution: Schema.optionalKey(LinxSkillResolutionDetail),
 });
 export type LinxExpertSkillFailure = typeof LinxExpertSkillFailure.Type;
+export type ExternalAgentId = typeof ExternalAgentId.Type;
+export type McpTransportKind = typeof McpTransportKind.Type;
+export type McpDiscoveryStatus = typeof McpDiscoveryStatus.Type;
+export type SyncHealthStatus = typeof SyncHealthStatus.Type;
+export type SideEffectClass = typeof SideEffectClass.Type;
+export type SkillGroup = typeof SkillGroup.Type;
+export type BoundExpertBadge = typeof BoundExpertBadge.Type;
+export type AgentPathCandidate = typeof AgentPathCandidate.Type;

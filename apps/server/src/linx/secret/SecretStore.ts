@@ -5,6 +5,8 @@ import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeUtil from "node:util";
 
+import { ServerConfig } from "../../config.ts";
+import { fileSecretBackend } from "./FileSecretBackend.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -32,10 +34,10 @@ export class SecretStore extends Context.Service<
   }
 >()("t3/linx/secret/SecretStore") {}
 
-class KeychainCommandError extends Schema.TaggedError<KeychainCommandError>()(
-  "KeychainCommandError",
-  { message: Schema.String },
-) {}
+class KeychainCommandError extends Schema.TaggedError<
+  KeychainCommandError,
+  { readonly brand: unique symbol }
+>()("KeychainCommandError", { message: Schema.String }) {}
 
 const missingItem = (error: unknown): boolean => {
   if (typeof error !== "object" || error === null) return false;
@@ -64,14 +66,12 @@ const keychainLayer = Layer.effect(
             const child = NodeChildProcess.spawn(SECURITY_BINARY, ["-i"], {
               stdio: ["pipe", "ignore", "pipe"],
             });
-            let stderr = "";
-            child.stderr.on("data", (chunk: Buffer) => {
-              stderr += chunk.toString("utf8");
-            });
+            child.stderr.resume();
+            child.stdin.on("error", () => reject(new Error("keychain-write-failed")));
             child.once("error", () => reject(new Error("keychain-unavailable")));
             child.once("close", (code) => {
               if (code === 0) resolve();
-              else reject(new Error(`keychain-write-failed:${stderr.trim().slice(0, 200)}`));
+              else reject(new Error("keychain-write-failed"));
             });
             child.stdin.end(command);
             return promise;
@@ -226,10 +226,40 @@ const unsupportedLayer = Layer.effect(
   }),
 );
 
+const withFileFallback = (primary: SecretStore["Service"], stateDir: string, windows: boolean) => {
+  const files = fileSecretBackend(stateDir, windows);
+  const safely = <A>(operation: "put" | "resolve" | "remove", run: () => Promise<A>) =>
+    Effect.tryPromise({
+      try: run,
+      catch: () => new LinxSecretStoreError({ operation, category: windows ? "dpapi" : "vault" }),
+    });
+  return SecretStore.of({
+    put: Effect.fn("SecretStore.put")((value) =>
+      primary.put(value).pipe(Effect.catch(() => safely("put", () => files.put(value)))),
+    ),
+    resolve: Effect.fn("SecretStore.resolve")((ref) =>
+      files.valid(ref) ? safely("resolve", () => files.resolve(ref)) : primary.resolve(ref),
+    ),
+    remove: Effect.fn("SecretStore.remove")((ref) =>
+      files.valid(ref) ? safely("remove", () => files.remove(ref)) : primary.remove(ref),
+    ),
+  });
+};
+
 export const layer = Layer.unwrap(
   Effect.map(HostProcess.Platform, (platform) => {
     if (platform === "darwin" && NodeFS.existsSync(SECURITY_BINARY)) return keychainLayer;
-    if (platform === "linux" || platform === "win32") return nativeKeyring;
+    if (platform === "linux" || platform === "win32")
+      return Layer.effect(
+        SecretStore,
+        Effect.gen(function* () {
+          const primary = yield* SecretStore;
+          const config = yield* Effect.serviceOption(ServerConfig);
+          return config._tag === "Some"
+            ? withFileFallback(primary, config.value.stateDir, platform === "win32")
+            : primary;
+        }),
+      ).pipe(Layer.provide(nativeKeyring));
     return unsupportedLayer;
   }),
 );

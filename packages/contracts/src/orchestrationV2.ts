@@ -901,6 +901,14 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
   startedModes: Schema.optional(
     Schema.Struct({ runtimeMode: RuntimeMode, interactionMode: ProviderInteractionMode }),
   ),
+  /** The server-resolved modes for Expert/Suite turns; omitted for ordinary threads. */
+  effectiveModes: Schema.optional(
+    Schema.Struct({
+      runtimeMode: RuntimeMode,
+      interactionMode: ProviderInteractionMode,
+      nativeExecution: Schema.Boolean,
+    }),
+  ),
 });
 export type OrchestrationV2RunAttempt = typeof OrchestrationV2RunAttempt.Type;
 
@@ -1976,6 +1984,10 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("command_execution"),
     input: Schema.String,
+    /** Native working directory, when the driver reports the command's actual cwd. */
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    /** How the command cwd was established when the driver reports it. */
+    cwdSource: Schema.optional(Schema.Literals(["native", "policy"])),
     output: Schema.optional(Schema.String),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
@@ -2877,6 +2889,10 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("command_execution"),
     input: Schema.String,
+    /** Native working directory, when the driver reports the command's actual cwd. */
+    cwd: Schema.optional(TrimmedNonEmptyString),
+    /** How the command cwd was established when the driver reports it. */
+    cwdSource: Schema.optional(Schema.Literals(["native", "policy"])),
     output: Schema.optional(Schema.String),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),

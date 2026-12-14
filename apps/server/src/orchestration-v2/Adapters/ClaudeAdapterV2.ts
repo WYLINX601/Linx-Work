@@ -1,6 +1,6 @@
 import {
-  claudeExpertAuth,
   controlledClaudeOptions,
+  resolveClaudeExpertEnv,
   verifyClaudeExpertBinary,
   verifiedClaudeToolkit,
 } from "../../provider/ClaudeExpertRuntime.ts";
@@ -2850,6 +2850,22 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__t3_submit_output",
 ];
 
+const CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS: ReadonlySet<string> = new Set([
+  "mcp__t3-code__linx_expert_context",
+  "mcp__t3-code__linx_skill_search",
+  "mcp__t3-code__linx_skill_read",
+  "mcp__t3-code__linx_reference_read",
+  "mcp__t3-code__linx_mcp_list_tools",
+  "mcp__t3-code__linx_list_context_refs",
+  "mcp__t3-code__linx_read_context_ref",
+  "mcp__t3-code__linx_suite_members",
+]);
+
+const CLAUDE_EXPERT_AUTO_SUITE_TOOLS: ReadonlySet<string> = new Set([
+  "mcp__t3-code__linx_write_worktree_file",
+  "mcp__t3-code__linx_suite_delegate",
+]);
+
 // request_secret can wait an hour; exceed Claude's default 60 s timeout.
 export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 
@@ -3781,7 +3797,10 @@ export function claudeRuntimeQueryPolicyForRuntimePolicy(
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
   availability: ClaudeBypassAvailability = CLAUDE_BYPASS_FULLY_AVAILABLE,
 ): ClaudeRuntimeQueryPolicy {
-  if (runtimePolicy.standaloneExpertInstructions !== undefined)
+  if (
+    runtimePolicy.standaloneExpertInstructions !== undefined &&
+    runtimePolicy.expertNativeExecution !== true
+  )
     return { permissionMode: "default", tools: [], installPermissionCallback: true };
   const requestedMode = permissionModeForClaudeRuntimePolicy(runtimePolicy);
   const downgraded = requestedMode === "bypassPermissions" && availability.bypassDisabled;
@@ -6260,6 +6279,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     openSession: Effect.fn("ClaudeAdapterV2.openSession")(
       function* (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) {
         const frozen = input.runtimePolicy.standaloneExpertInstructions;
+        const expertEnv =
+          frozen === undefined
+            ? undefined
+            : resolveClaudeExpertEnv(
+                adapterOptions.environment,
+                yield* readClaudeSettingsEnv(
+                  adapterOptions.settings,
+                  input.runtimePolicy.cwd ?? undefined,
+                  adapterOptions.environment,
+                ).pipe(
+                  Effect.provideService(FileSystem.FileSystem, fileSystem),
+                  Effect.provideService(Path.Path, path),
+                ),
+              );
         const profileKey =
           frozen === undefined
             ? ""
@@ -6270,7 +6303,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     [
                       adapterOptions.instanceId,
                       input.threadId,
-                      ...Object.entries(claudeExpertAuth(adapterOptions.environment) ?? {}).flat(),
+                      ...Object.entries(expertEnv ?? {})
+                        .sort(([left], [right]) => left.localeCompare(right))
+                        .flat(),
                     ]
                       .map((v) => v?.length + ":" + v)
                       .join(""),
@@ -6286,7 +6321,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         if (frozen !== undefined) {
           if (
             !frozen.trim() ||
-            !claudeExpertAuth(adapterOptions.environment) ||
+            !expertEnv ||
             adapterOptions.settings.launchArgs.trim() ||
             input.runtimePolicy.isolatedReplayInputSha256 !== undefined
           )
@@ -7723,6 +7758,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? readPath
               : undefined;
           const itemType = input.classification.itemType;
+          const toolCommandCwd = firstStringInputField(input.toolInput, ["cwd", "workdir"]);
+          const commandCwd = toolCommandCwd ?? input.context?.input.runtimePolicy.cwd ?? undefined;
+          const commandCwdSource =
+            toolCommandCwd !== undefined
+              ? ("native" as const)
+              : commandCwd !== undefined
+                ? ("policy" as const)
+                : undefined;
           const webSearchPatterns = webSearchPatternsFromClaudeTool({
             toolInput: input.toolInput,
             output: input.output,
@@ -7742,6 +7785,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ...itemBase,
                   type: "command_execution",
                   input: commandInputFromClaudeTool(input.toolName, input.toolInput),
+                  ...(commandCwd === undefined ? {} : { cwd: commandCwd }),
+                  ...(commandCwdSource === undefined ? {} : { cwdSource: commandCwdSource }),
                   ...(outputText.length === 0 ? {} : { output: outputText }),
                 }
               : itemType === "file_change"
@@ -13103,6 +13148,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          if (
+            frozen !== undefined &&
+            (CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS.has(toolName) ||
+              (CLAUDE_EXPERT_AUTO_SUITE_TOOLS.has(toolName) &&
+                context.input.runtimePolicy.approvalPolicy === "never"))
+          ) {
+            return {
+              behavior: "allow",
+              updatedInput: toolInput,
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
+
           if (!requiresClaudeApproval(context)) {
             return {
               behavior: "allow",
@@ -13831,7 +13889,32 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             frozen === undefined
               ? queryOptions
               : yield* Effect.try({
-                  try: () => controlledClaudeOptions(queryOptions, frozen, expertHome),
+                  try: () =>
+                    controlledClaudeOptions(
+                      {
+                        ...queryOptions,
+                        ...(turnInput.runtimePolicy.cwd === null
+                          ? {}
+                          : { cwd: turnInput.runtimePolicy.cwd }),
+                        env: {
+                          ...(queryOptions.env?.PATH === undefined
+                            ? {}
+                            : { PATH: queryOptions.env.PATH }),
+                          ...expertEnv,
+                        },
+                      },
+                      frozen,
+                      expertHome,
+                      {
+                        nativeExecution: turnInput.runtimePolicy.expertNativeExecution === true,
+                        ...(turnInput.runtimePolicy.cwd === null
+                          ? {}
+                          : { cwd: turnInput.runtimePolicy.cwd }),
+                        denyPath: (value) =>
+                          value.includes(expertHome) ||
+                          value.includes(path.join(expertHome, ".claude")),
+                      },
+                    ),
                   catch: incompatible,
                 });
           const resolvedTurnCwd = yield* fileSystem

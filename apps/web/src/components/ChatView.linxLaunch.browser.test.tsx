@@ -624,6 +624,45 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
       ],
       items: [],
       references: [],
+      artifactEvidence: {
+        deliveryClassification: "commandResult" as const,
+        calls: [
+          {
+            nativeCallId: "command-call",
+            providerTurnId: "provider-turn",
+            kind: "command" as const,
+            driver: "pi",
+            model: "latest-model",
+            cwd: "/workspace",
+            commandSha256: "a".repeat(64),
+            exitCode: 0,
+            binding: "verified" as const,
+            classification: "commandResult" as const,
+            reasons: ["frozen-delivery-not-proven"],
+          },
+        ],
+        artifacts: [
+          {
+            nativeCallId: "artifact-call",
+            relativePath: "sprint-status.yaml",
+            expectedSha256: null,
+            recordedSha256: "b".repeat(64),
+            observedSha256: "b".repeat(64),
+            producedOrUpdated: true,
+            verification: "verified" as const,
+            classification: "commandResult" as const,
+            sprintStatus: {
+              valid: true,
+              projectName: "LinxWorkOS",
+              projectKey: "NOKEY",
+              storyKeys: ["1-1-foundation"],
+            },
+            reasons: [],
+          },
+        ],
+        reasons: ["frozen-delivery-not-proven"],
+        truncated: false,
+      },
       gaps:
         input.runId === earlier
           ? []
@@ -640,6 +679,10 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
   );
   await expect.element(screen.getByText("latest-model · fixture-pi")).toBeVisible();
   await expect.element(screen.getByText("frozen-suite")).toBeVisible();
+  await expect.element(screen.getByText("Command result only")).toBeVisible();
+  await expect.element(screen.getByText("1 of 1 native calls bound")).toBeVisible();
+  await expect.element(screen.getByText("sprint-status.yaml")).toBeVisible();
+  await expect.element(screen.getByText("LinxWorkOS · 1-1-foundation")).toBeVisible();
   await expect
     .element(screen.getByText("Some reference evidence is unavailable with the current access."))
     .toBeVisible();

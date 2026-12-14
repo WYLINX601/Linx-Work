@@ -10,6 +10,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { vi } from "vite-plus/test";
+import { ServerConfig } from "../../config.ts";
 import { freezeExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
@@ -48,11 +50,13 @@ const writePackage = (
 const withService = <A, E>(
   directory: string,
   run: () => Effect.Effect<A, E, SkillPackageService | LinxSqlClient>,
+  configured = false,
 ) => {
   const resourceDir = NodePath.join(directory, "resources");
   NodeFS.mkdirSync(resourceDir, { recursive: true });
   const resources = resourcesLayer(resourceDir);
   const layer = Layer.merge(skillPackageLayer.pipe(Layer.provide(resources)), resources).pipe(
+    Layer.provide(configured ? ServerConfig.layerTest(directory, directory) : Layer.empty),
     Layer.provideMerge(linxSqliteLayer(":memory:")),
     Layer.provide(NodeServices.layer),
   );
@@ -1062,3 +1066,124 @@ it.effect("round-trips a sanitized skill bundle without local ids or paths", () 
     }),
   );
 });
+
+it.effect(
+  "discovers duplicate sources, skips managed copies and requires explicit revision upgrades",
+  () => {
+    const directory = makeTempDir("linx-discovery-");
+    const roots = ["one", "two"].map((agentId) => ({
+      agentId,
+      path: NodePath.join(directory, agentId),
+    }));
+    for (const root of roots) writeV2Package(NodePath.join(root.path, "example"));
+    const path = NodePath.join(directory, "one", "example");
+    return withService(
+      directory,
+      () =>
+        Effect.gen(function* () {
+          const { command } = yield* SkillPackageService;
+          vi.stubEnv("HOME", directory);
+          const discover = () => command("discoverLocal", { skillDirs: roots });
+          const found = yield* discover();
+          assert.lengthOf(found.groups, 1);
+          assert.lengthOf(found.groups[0].sources, 2);
+          const adopt = (conflictResolution?: string) =>
+            command("importBatch", { items: [{ path, conflictResolution }] });
+          const first = (yield* adopt()).results[0];
+          assert.equal(first.ref.revision, 1);
+          const [row] = (yield* command("syncMatrix", {})).rows;
+          NodeFS.symlinkSync(row.materializedPath, NodePath.join(directory, "one", "managed"));
+          assert.deepEqual(yield* discover(), { groups: [], warnings: [] });
+          NodeFS.appendFileSync(NodePath.join(path, "SKILL.md"), "Changed");
+          assert.equal((yield* discover()).groups[0].conflict, true);
+          assert.equal((yield* adopt()).results[0].error, "SkillLogicalNameConflict");
+          const upgraded = (yield* adopt("upgrade_revision")).results[0];
+          assert.equal(upgraded.ref.packageId, first.ref.packageId);
+          assert.equal(upgraded.ref.revision, 2);
+        }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs()))),
+      true,
+    );
+  },
+);
+
+it.effect("previews and edits the entry while retaining companion files and dependencies", () => {
+  const directory = makeTempDir("linx-edit-");
+  const root = NodePath.join(directory, "example");
+  const dep = NodePath.join(directory, "base");
+  writeV2Package(dep);
+  return withService(
+    directory,
+    () =>
+      Effect.gen(function* () {
+        const skills = yield* SkillPackageService;
+        const base = (yield* skills.importDirectory(dep)).importedRef;
+        assert.isDefined(base);
+        writeV2Package(root, { dependencies: [base] }, { "notes/example.md": "keep" });
+        const original = yield* skills.importDirectory(root);
+        const skillMdBody = "---\nname: example\ndescription: Updated\n---\nEdited";
+        const input = { logicalNameKey: "example", skillMdBody };
+        const preview = yield* skills.command("update", { ...input, dryRunPreview: true });
+        assert.equal(preview.diff.after, skillMdBody);
+        assert.equal((yield* skills.get(original.packageId))?.currentRevision, 1);
+        const { ref } = yield* skills.command("update", input);
+        assert.equal(ref.revision, 2);
+        assert.equal(ref.contentHash, preview.preview.contentHash);
+        const [row] = (yield* skills.command("syncMatrix", {})).rows.filter(
+          (r: { logicalNameKey: string }) => r.logicalNameKey === "example",
+        );
+        assert.equal(
+          NodeFS.readFileSync(NodePath.join(row.materializedPath, "notes/example.md"), "utf8"),
+          "keep",
+        );
+        assert.equal(
+          NodeFS.readFileSync(NodePath.join(row.materializedPath, "SKILL.md"), "utf8"),
+          skillMdBody,
+        );
+        assert.deepEqual((yield* skills.resolveV2Assembly([ref])).edges, [[ref, base]]);
+      }),
+    true,
+  );
+});
+
+it.effect(
+  "backfills missing active skills twice and changes group membership without changing content",
+  () => {
+    const directory = makeTempDir("linx-backfill-");
+    const root = NodePath.join(directory, "example");
+    writeV2Package(root);
+    return withService(
+      directory,
+      () =>
+        Effect.gen(function* () {
+          const skills = yield* SkillPackageService;
+          const sql = yield* LinxSqlClient;
+          const { importedRef } = yield* skills.importDirectory(root);
+          assert.isDefined(importedRef);
+          const matrix = () => skills.command("syncMatrix", {});
+          const [before] = (yield* matrix()).rows;
+          yield* sql`DELETE FROM skill_active_projections`;
+          NodeFS.rmSync(before.materializedPath, { recursive: true });
+          for (let i = 0; i < 2; i++)
+            assert.deepEqual(yield* skills.command("backfill", {}), { errors: [] });
+          assert.isTrue(NodeFS.existsSync(NodePath.join(before.materializedPath, "SKILL.md")));
+          const rebuilt = (yield* matrix()).rows;
+          assert.lengthOf(rebuilt, 1);
+          assert.equal(rebuilt[0].activeRevision, importedRef.revision);
+          const { groupId } = yield* skills.command("groups.create", { displayName: "Tools" });
+          const failed = yield* Effect.result(
+            skills.command("assignGroup", { groupId, logicalNameKeys: ["example", "missing"] }),
+          );
+          assert.equal(failed._tag, "Failure");
+          assert.deepEqual((yield* matrix()).rows, rebuilt);
+          yield* skills.command("assignGroup", { groupId, logicalNameKeys: ["example"] });
+          const grouped = yield* matrix();
+          assert.equal(grouped.groups[0].memberCount, 1);
+          assert.equal(grouped.rows[0].groupId, groupId);
+          assert.equal(grouped.rows[0].activeContentHash, importedRef.contentHash);
+          yield* skills.command("groups.delete", { groupId });
+          assert.deepEqual((yield* matrix()).rows, rebuilt);
+        }),
+      true,
+    );
+  },
+);

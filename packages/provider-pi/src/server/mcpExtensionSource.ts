@@ -9,6 +9,8 @@ export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const T3_PI_STANDALONE_EXPERT_ENV = "T3_PI_STANDALONE_EXPERT";
+export const T3_PI_APPROVAL_POLICY_ENV = "T3_PI_APPROVAL_POLICY";
+export const T3_PI_MCP_BEARER_FILE_ENV = "T3_MCP_BEARER_FILE";
 export const T3_PI_INPUT_EVIDENCE_ENV = "T3_PI_INPUT_EVIDENCE";
 export const T3_PI_REPLAY_DIGEST_ENV = "T3_PI_REPLAY_INPUT_SHA256";
 export const T3_PI_INPUT_SEAL_STATUS = "t3:provider-single-input-seal";
@@ -21,6 +23,7 @@ export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 export const PI_T3_MCP_EXTENSION_SOURCE = `\
 import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
+import { constants as NodeFSConstants } from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { Type } from "typebox";
@@ -30,6 +33,8 @@ const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const STANDALONE_EXPERT_ENV = ${JSON.stringify(T3_PI_STANDALONE_EXPERT_ENV)};
+const APPROVAL_POLICY_ENV = ${JSON.stringify(T3_PI_APPROVAL_POLICY_ENV)};
+const BEARER_FILE_ENV = ${JSON.stringify(T3_PI_MCP_BEARER_FILE_ENV)};
 const INPUT_EVIDENCE_ENV = ${JSON.stringify(T3_PI_INPUT_EVIDENCE_ENV)};
 const REPLAY_DIGEST_ENV = ${JSON.stringify(T3_PI_REPLAY_DIGEST_ENV)};
 const INPUT_SEAL_STATUS = ${JSON.stringify(T3_PI_INPUT_SEAL_STATUS)};
@@ -62,6 +67,37 @@ type McpTool = {
 function env(name: string): string | undefined {
   const value = process.env[name];
   return value && value.length > 0 ? value : undefined;
+}
+
+async function readBearerToken(): Promise<string | undefined> {
+  const file = env(BEARER_FILE_ENV);
+  if (file !== undefined) delete process.env[BEARER_FILE_ENV];
+  const directToken = file === undefined ? env(TOKEN_ENV) : undefined;
+  delete process.env[TOKEN_ENV];
+  if (file === undefined) return directToken;
+  try {
+    const handle = await NodeFSP.open(file, NodeFSConstants.O_RDONLY | NodeFSConstants.O_NOFOLLOW);
+    try {
+      const stat = await handle.stat();
+      try {
+        // Unlink before reading, so no later descendant of a builtin tool can open the
+        // path. The open descriptor remains valid for this extension.
+        await NodeFSP.unlink(file);
+      } catch {
+        return undefined;
+      }
+      if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.uid !== process.geteuid?.()) {
+        return undefined;
+      }
+      const token = (await handle.readFile("utf8")).trim();
+      return token.length === 0 ? undefined : token;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    await NodeFSP.unlink(file).catch(() => undefined);
+    return undefined;
+  }
 }
 
 function runtimeMode(): RuntimeMode {
@@ -423,23 +459,58 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     typeof pi.getAllTools === "function" &&
     pi.getAllTools().some((tool) => tool.name === "tool_search" && BUILTIN_TOOL_SEARCH_PATHS.has(tool.sourceInfo?.path ?? ""));
 
+  const PUBLIC_PREFIX = "mcp__t3-code__";
+  const ALIAS_PREFIX = "mcp__t3_code__";
   const readOnlyMcpTools = new Set<string>();
-  const isReadOnlyMcpTool = (name: string) => {
+  const registeredT3McpTools = new Set<string>();
+  const isRegisteredT3McpBridgeTool = (name: string) => {
     const extensionPath = env(EXTENSION_PATH_ENV);
-    if (extensionPath === undefined || !readOnlyMcpTools.has(name) || typeof pi.getAllTools !== "function") return false;
+    if (extensionPath === undefined || typeof pi.getAllTools !== "function") return false;
     // A user extension may own the same name. Only our registered HTTP bridge
-    // may inherit the canonical T3 server's read-only annotation.
+    // may inherit the canonical T3 server's read-only annotation or Suite policy.
     return pi.getAllTools().some((tool) => tool.name === name &&
       typeof tool.sourceInfo?.path === "string" &&
       NodePath.resolve(tool.sourceInfo.path) === NodePath.resolve(extensionPath));
+  };
+  const isReadOnlyMcpTool = (name: string) =>
+    readOnlyMcpTools.has(name) && isRegisteredT3McpBridgeTool(name);
+  const stripT3McpPrefix = (name: string) =>
+    name.startsWith(PUBLIC_PREFIX)
+      ? name.slice(PUBLIC_PREFIX.length)
+      : name.startsWith(ALIAS_PREFIX)
+        ? name.slice(ALIAS_PREFIX.length)
+        : undefined;
+  const isAuthorizedLinxSuiteTool = (name: string) => {
+    if (!standaloneExpert || env(APPROVAL_POLICY_ENV) !== "never" || !registeredT3McpTools.has(name)) {
+      return false;
+    }
+    const rawName = stripT3McpPrefix(name);
+    return (
+      rawName !== undefined &&
+      // The coordinator consumes its own delivered results through task_status.
+      (rawName.startsWith("linx_") || rawName === "task_status") &&
+      isRegisteredT3McpBridgeTool(name)
+    );
   };
 
   pi.on("tool_call", async (event, ctx) => {
     if (replayDigest !== undefined) return { block: true, reason: "Historical replay cannot execute tools." };
     const mode = runtimeMode();
-    if (mode === "full-access") return;
-    if ((event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) || isReadOnlyMcpTool(event.toolName)) {
+    const approvalPolicy = env(APPROVAL_POLICY_ENV);
+    // Native Expert execution is the only case where Pi's own policy may bypass this gate.
+    // Replay and read-only still win, including against a stale full-access environment.
+    if (mode === "full-access" && standaloneExpert) return;
+    if (
+      (event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) ||
+      isReadOnlyMcpTool(event.toolName) ||
+      isAuthorizedLinxSuiteTool(event.toolName)
+    ) {
       return;
+    }
+    // \`never\` refuses every action that would need approval. It must not fall through to
+    // the interactive confirm below, which would turn a hard refusal into a prompt.
+    if (approvalPolicy === "never") {
+      return { block: true, reason: \`\${event.toolName} requires approval, which this Suite policy refuses.\` };
     }
     if (mode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) {
       return;
@@ -455,7 +526,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   });
 
   const endpoint = env(URL_ENV);
-  const token = env(TOKEN_ENV);
+  const token = await readBearerToken();
   if (endpoint === undefined || token === undefined) {
     if (standaloneExpert) throw new Error("Missing standalone Expert MCP credentials.");
     pi.on("session_start", async (_event, ctx) => {
@@ -471,7 +542,6 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // bridge as the credential owner: mcp.json overrides native registrations.
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
   const directTools = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
-  const ALIAS_PREFIX = "mcp__t3_code__";
   let deferOptionalTools = supportsExposure;
   const isDeferred = (name: string) => deferOptionalTools && !directTools.has(name);
   // An alias follows its public tool: gone when --exclude-tools removed it,
@@ -481,8 +551,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     registered: ReadonlySet<string>,
     active: ReadonlyArray<string>,
   ) =>
-    registered.has("mcp__t3-code__" + name) &&
-    (isDeferred(name) || active.includes("mcp__t3-code__" + name));
+    registered.has(PUBLIC_PREFIX + name) &&
+    (isDeferred(name) || active.includes(PUBLIC_PREFIX + name));
   let catalog: ReadonlyArray<McpTool> = [];
 
   const client = createMcpClient(endpoint, token);
@@ -492,12 +562,14 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     // Preserve public names for saved loadouts and tool selectors. The alias,
     // Pi's own MCP name for T3, reserves it against Pi's configured MCP servers.
     // model-only keeps it out of codemode; it hides its own declaration.
-    const prefixes = supportsExposure ? ["mcp__t3-code__", ALIAS_PREFIX] : ["mcp__t3-code__"];
+    const prefixes = supportsExposure ? [PUBLIC_PREFIX, ALIAS_PREFIX] : [PUBLIC_PREFIX];
     readOnlyMcpTools.clear();
+    registeredT3McpTools.clear();
     for (const tool of catalog) {
       const name = tool.name;
       for (const prefix of prefixes) {
         const toolName = \`\${prefix}\${name}\`;
+        registeredT3McpTools.add(toolName);
         if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
         const isAlias = prefix === ALIAS_PREFIX;
         const exposure = isAlias ? "model-only" : isDeferred(name) ? "deferred" : "direct";

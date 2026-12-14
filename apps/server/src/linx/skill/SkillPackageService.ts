@@ -1,5 +1,21 @@
 // @effect-diagnostics globalJsonInEffect:off - stored JSON is parsed in pure helpers or guarded by Effect.try.
 // @effect-diagnostics nodeBuiltinImport:off - skill import hashes and validates files from disk.
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Option from "effect/Option";
+import { ServerConfig } from "../../config.ts";
+import { skillGroups } from "./SkillGroupService.ts";
+import { discoverLocal } from "./LocalSkillDiscoveryService.ts";
+import {
+  digestDirectory,
+  digestFiles,
+  ignoredFile,
+  logicalKey,
+  resolveSkillRoot,
+  slugify,
+  swapDirectory,
+  writeFiles,
+} from "./UnifiedSkillDirectoryService.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -103,6 +119,14 @@ export interface IsolatedSkillEnvironment {
     readonly root: string;
     readonly worktree: string;
     readonly authorizedScriptExecution?: true;
+  };
+  /**
+   * Optional read-only projection for an admitted native-execution Expert. The authenticated
+   * Toolkit access stays in force; this only adds verified paths the adapter may disclose.
+   */
+  readonly frozenProjection?: {
+    readonly root: string;
+    readonly worktree: string;
   };
   readonly authenticatedTextToolkit?: true;
 }
@@ -379,6 +403,7 @@ type SkillPreviewError =
 export class SkillPackageService extends Context.Service<
   SkillPackageService,
   {
+    readonly command: (action: string, input: any) => Effect.Effect<any, Error>;
     readonly previewDirectory: (
       directory: string,
     ) => Effect.Effect<LinxSkillImportPreview, SkillPreviewError>;
@@ -483,7 +508,11 @@ export class SkillPackageService extends Context.Service<
       hash: string,
       environment: IsolatedSkillEnvironment | null,
     ) => Effect.Effect<
-      (LinxResolvedAssembly & { readonly access: FrozenSkillAccess }) | null,
+      | (LinxResolvedAssembly & {
+          readonly access: FrozenSkillAccess;
+          readonly projection?: string;
+        })
+      | null,
       LinxDependencyMissingError | LinxSkillIntegrityError | LinxStorageError | SqlError.SqlError
     >;
     readonly frozenPackage: (ref: LinxSkillRef) => Effect.Effect<
@@ -673,8 +702,12 @@ export const layer = Layer.effect(
 
     const scanDirectory = Effect.fn("SkillPackageService.scanDirectory")(function* (
       directory: string,
+      overrides?: { name?: string; version?: string },
     ) {
-      const requestedRoot = NodePath.resolve(directory);
+      const requestedRoot = yield* Effect.tryPromise({
+        try: () => resolveSkillRoot(directory),
+        catch: () => dependency(".", "directory-unreadable"),
+      });
       const rootInfo = yield* Effect.tryPromise({
         try: () => NodeFS.promises.lstat(requestedRoot),
         catch: () => dependency(".", "directory-unreadable"),
@@ -706,7 +739,7 @@ export const layer = Layer.effect(
         },
         catch: () => dependency(MANIFEST_FILE, "manifest-unreadable"),
       });
-      if (manifestInfo !== null && !manifestInfo.isFile()) {
+      if (manifestInfo !== null && (!manifestInfo.isFile() || manifestInfo.nlink > 1)) {
         return yield* dependency(MANIFEST_FILE, "manifest-not-a-regular-file");
       }
       if (manifestInfo !== null && manifestInfo.size > MAX_MANIFEST_BYTES) {
@@ -791,6 +824,7 @@ export const layer = Layer.effect(
             try: () => NodeFS.promises.lstat(absolute),
             catch: () => dependency(relative, "unreadable"),
           });
+          if (info.isFile() && info.nlink > 1) return yield* dependency(relative, "hardlink");
           if (info.isSymbolicLink()) return yield* dependency(relative, "symlink");
           if (decoded.schemaVersion === 1 && relative === MANIFEST_FILE && info.isFile()) continue;
           const folded =
@@ -804,7 +838,7 @@ export const layer = Layer.effect(
             continue;
           }
           if (!info.isFile()) return yield* dependency(relative, "not-a-regular-file");
-          if (relative === MANIFEST_FILE) continue;
+          if (ignoredFile(name)) continue;
           if (files.length >= MAX_FILES) {
             return yield* limit("file count", files.length + 1, MAX_FILES);
           }
@@ -849,7 +883,7 @@ export const layer = Layer.effect(
       if (entryFile === undefined) return yield* dependency(entry, "entry-missing");
 
       const schemaVersion = decoded.schemaVersion;
-      const { name } = decoded;
+      let { name } = decoded;
       let version = decoded.version;
       let packageId = packageIdFor(name, version);
       const dependencies =
@@ -875,9 +909,31 @@ export const layer = Layer.effect(
               : new LinxSkillInputError({ location: entry, reason: "invalid frontmatter" }),
         });
         if (frontmatter.version !== null) {
+          name = frontmatter.metadata.name.trim() || name;
           version = frontmatter.version;
           packageId = packageIdFor(name, version);
         }
+        const requestedName = overrides?.name ?? name;
+        if (requestedName !== name) {
+          if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(requestedName) || requestedName.length > 64)
+            return yield* dependency("name", "invalid");
+          const original = Buffer.from(entryFile.bytes).toString("utf8");
+          const rewritten = original.replace(
+            /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/u,
+            (header) =>
+              /^name:/m.test(header)
+                ? header.replace(/^name:.*$/m, "name: " + requestedName)
+                : header.replace(/\n/, "\nname: " + requestedName + "\n"),
+          );
+          const bytes = Buffer.from(rewritten);
+          totalBytes += bytes.length - entryFile.bytes.length;
+          Object.assign(entryFile, { bytes, sha256: sha256(bytes) });
+          name = requestedName;
+        }
+        version = overrides?.version ?? version;
+        if (!version.trim() || version.length > 64 || !name.trim() || name.length > 120)
+          return yield* dependency("identity", "invalid");
+        packageId = packageIdFor(name, version);
         const frontmatterMetadata = frontmatter.metadata;
         license = frontmatterMetadata.license ?? "";
         metadata = {
@@ -999,9 +1055,10 @@ export const layer = Layer.effect(
     const importDirectory = Effect.fn("SkillPackageService.importDirectory")(function* (
       directory: string,
       expectedContentHash?: string,
+      overrides?: { name?: string; version?: string },
     ) {
       const { preview, files, canonicalV2, importedStandardManifest, locatorHash } =
-        yield* scanDirectory(directory);
+        yield* scanDirectory(directory, overrides);
       const { packageId, contentHash, name, version, entryPath, license, dependencies } = preview;
       if (expectedContentHash !== undefined && expectedContentHash !== contentHash) {
         return yield* new LinxSkillPreviewChangedError({
@@ -1419,12 +1476,17 @@ export const layer = Layer.effect(
         pkg.files.some((file) => file.path.toLowerCase().startsWith("scripts/")),
       );
       // Expert v2 always requires authenticated Toolkit access, even on dual-capability hosts.
+      // An admitted native-execution Expert may additionally disclose one verified read-only
+      // projection; it never switches the access mode away from the Toolkit.
       const fileDiscovery = environment.expertPolicyEnforced
-        ? undefined
+        ? environment.frozenProjection
         : environment.fileDiscovery;
       if (
         fileDiscovery !== undefined &&
-        (!hasScripts || fileDiscovery.authorizedScriptExecution === true)
+        (environment.expertPolicyEnforced === true ||
+          !hasScripts ||
+          (fileDiscovery as { readonly authorizedScriptExecution?: true })
+            .authorizedScriptExecution === true)
       ) {
         const runResourceRead = Effect.runPromiseWith(yield* Effect.context<never>());
         const projected = yield* Effect.tryPromise({
@@ -1446,7 +1508,11 @@ export const layer = Layer.effect(
           return {
             assemblyHash,
             assemblyJson,
-            access: { mode: "files", directory: projected } satisfies FrozenSkillAccess,
+            access:
+              environment.expertPolicyEnforced === true
+                ? ({ mode: "toolkit" } satisfies FrozenSkillAccess)
+                : ({ mode: "files", directory: projected } satisfies FrozenSkillAccess),
+            projection: projected,
           };
         }
       }
@@ -1922,18 +1988,388 @@ export const layer = Layer.effect(
       return result.importedRef;
     });
 
+    const config = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
+    const root = config ? NodePath.join(config.stateDir, "linx", "unified-skills") : "";
+    const groups = skillGroups(sql);
+    const lock = Semaphore.makeUnsafe(1);
+    type Active = {
+      logical_name_key: string;
+      slug: string;
+      active_package_id: string;
+      active_revision: number;
+      active_content_hash: string;
+      dir_digest: string;
+      materialized_path: string;
+      source_kind: string;
+      source_locator: string | null;
+      source_agent: string | null;
+      remote_source_id: string | null;
+      remote_version_or_sha: string | null;
+      group_id: string | null;
+      available_upstream_summary_json: string | null;
+    };
+    const active = () =>
+      sql<Active>`SELECT * FROM skill_active_projections ORDER BY logical_name_key`;
+    const findActive = (key: string) =>
+      sql<Active>`SELECT * FROM skill_active_projections WHERE logical_name_key=${key}`.pipe(
+        Effect.map((rows) => rows[0]),
+      );
+    const invalid = (reason: string) => new LinxSkillInputError({ location: "skill", reason });
+    const io = <A>(run: () => Promise<A>) =>
+      Effect.tryPromise({
+        try: run,
+        catch: (e) => invalid(e instanceof Error ? e.message : "SkillSecurityViolation"),
+      });
+    const project = Effect.fn("Skills.project")(function* (key: string, remove = false) {
+      if (!config) return;
+      const sync = yield* io(() => import("../sync/StudioSyncService.ts"));
+      yield* (remove ? sync.uninstallSkill(key) : sync.refreshSkill(key)).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.provideService(ServerConfig, config),
+        Effect.mapError((e) => invalid(e.message)),
+      );
+    });
+    const load = Effect.fn("Skills.load")(function* (packageId: string, revision: number) {
+      const row = (yield* selectRevision(packageId, revision))[0];
+      if (!row) return yield* invalid("SkillMissing");
+      const manifest = yield* verifiedManifest(row, true);
+      const files = yield* Effect.forEach(manifest.files, (file) =>
+        Effect.gen(function* () {
+          return { path: file.path, bytes: yield* verifiedResource(file, true) };
+        }),
+      );
+      return { manifest, files, row };
+    });
+    const materialize = Effect.fn("Skills.materialize")(function* (
+      ref: LinxSkillRef,
+      source: any = {},
+    ) {
+      if (!config) return;
+      const { packageId, revision, contentHash } = ref;
+      const { manifest, files, row } = yield* load(packageId, revision);
+      if (contentHash !== row.content_hash) return yield* invalid("SkillIntegrity");
+      const key = logicalKey(manifest.name);
+      const old = yield* findActive(key);
+      let slug = old?.slug ?? slugify(key);
+      if (!old && (yield* sql`SELECT 1 FROM skill_active_projections WHERE slug=${slug}`).length)
+        slug = slugify(key, true);
+      const path = NodePath.join(root, slug);
+      const digest = digestFiles(manifest.files);
+      const groupId = source.groupId === undefined ? (old?.group_id ?? null) : source.groupId;
+      const sourceKind = source.sourceKind ?? old?.source_kind ?? "local_import";
+      const locator = source.sourceLocator ?? source.path ?? old?.source_locator ?? null;
+      const remoteId = source.sourceKind
+        ? (source.remoteSourceId ?? null)
+        : (old?.remote_source_id ?? null);
+      const upstream = source.sourceKind
+        ? (source.remoteVersionOrSha ?? null)
+        : (old?.remote_version_or_sha ?? null);
+      const agent = source.sourceKind ? (source.sourceAgent ?? null) : (old?.source_agent ?? null);
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const same =
+        old?.active_content_hash === contentHash &&
+        old.active_package_id === packageId &&
+        old.active_revision === revision;
+      if (!same || source.sourceKind || source.groupId !== undefined) {
+        yield* sql`INSERT INTO skill_active_projections(logical_name_key,slug,group_id,active_package_id,active_revision,active_content_hash,dir_digest,materialized_path,source_kind,source_agent,source_locator,remote_source_id,remote_version_or_sha,updated_at)
+      VALUES(${key},${slug},${groupId},${packageId},${revision},${contentHash},${digest},${path},${sourceKind},${agent},${locator},${remoteId},${upstream},${now})
+      ON CONFLICT(logical_name_key) DO UPDATE SET group_id=excluded.group_id,active_package_id=excluded.active_package_id,active_revision=excluded.active_revision,active_content_hash=excluded.active_content_hash,dir_digest=excluded.dir_digest,materialized_path=excluded.materialized_path,source_kind=excluded.source_kind,source_agent=excluded.source_agent,source_locator=excluded.source_locator,remote_source_id=excluded.remote_source_id,remote_version_or_sha=excluded.remote_version_or_sha,available_upstream_sha=NULL,available_upstream_summary_json=NULL,updated_at=excluded.updated_at`;
+      }
+      if (same && (yield* Effect.promise(() => digestDirectory(path).catch(() => null))) === digest)
+        return;
+      const marker = {
+        path: ".linx-managed.json",
+        bytes: Buffer.from(JSON.stringify({ logicalNameKey: key, ...ref, dirDigest: digest })),
+      };
+      const finish = yield* io(() =>
+        swapDirectory(root, slug, !!old, [...files.filter((f) => f.path !== marker.path), marker]),
+      );
+      yield* project(key).pipe(
+        Effect.onExit((exit) => io(() => finish(exit._tag === "Success")).pipe(Effect.orDie)),
+      );
+    });
+    const deactivate = Effect.fn("Skills.deactivate")(function* (a: Active) {
+      yield* project(a.logical_name_key, true);
+      yield* sql`DELETE FROM skill_active_projections WHERE logical_name_key=${a.logical_name_key}`;
+      const finish = yield* io(() => swapDirectory(root, a.slug, true));
+      yield* io(() => finish(true));
+    });
+    const legacyImport = <A extends { importedRef: LinxSkillRef }, E>(
+      effect: Effect.Effect<A, E>,
+      source: any,
+    ) =>
+      !config
+        ? effect
+        : lock.withPermits(1)(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const result = yield* effect;
+                yield* materialize(result.importedRef, source);
+                return result;
+              }),
+            ),
+          );
+    const legacyArchive = (id: string, revision: number, schema?: 2) =>
+      !config
+        ? archive(id, revision, schema)
+        : lock.withPermits(1)(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const result = yield* archive(id, revision, schema);
+                const a = (yield* active()).find((a) => a.active_package_id === id);
+                if (a) yield* deactivate(a);
+                return result;
+              }),
+            ),
+          );
+    const packages = () =>
+      sql<PackageRow>`SELECT * FROM skill_packages ORDER BY updated_at DESC,package_id`;
+    const matrix = Effect.fn("Skills.matrix")(function* () {
+      const experts = yield* sql<{
+        expert_id: string;
+        title: string;
+        icon_json: string | null;
+        name: string;
+      }>`
+      SELECT DISTINCT d.expert_id,d.title,d.icon_json,p.name FROM expert_definitions d
+      JOIN expert_revisions r ON r.expert_id=d.expert_id AND r.revision=d.current_revision
+      JOIN skill_assembly_locks l ON l.assembly_hash=r.assembly_hash
+      JOIN json_each(l.assembly_json,'$[2]') n JOIN skill_packages p ON p.package_id=json_extract(n.value,'$[0]')
+      WHERE d.archived_at IS NULL`;
+      const rows = [];
+      for (const a of yield* active()) {
+        const key = a.logical_name_key;
+        const row = (yield* selectRevision(a.active_package_id, a.active_revision))[0];
+        if (!row) return yield* invalid("SkillMissing");
+        const m = yield* readManifest(row);
+        rows.push({
+          logicalNameKey: key,
+          name: m.name,
+          slug: a.slug,
+          description: m.description ?? "",
+          category: m.category ?? null,
+          version: m.version,
+          groupId: a.group_id,
+          materializedPath: a.materialized_path,
+          activeRevision: a.active_revision,
+          activePackageId: a.active_package_id,
+          activeContentHash: a.active_content_hash,
+          dirDigest: a.dir_digest,
+          sourceKind: a.source_kind,
+          sourceAgent: a.source_agent,
+          sourceLocator: a.source_locator,
+          remoteSourceId: a.remote_source_id,
+          remoteVersionOrSha: a.remote_version_or_sha,
+          availableUpstreamSummary: a.available_upstream_summary_json
+            ? JSON.parse(a.available_upstream_summary_json)
+            : null,
+          boundExperts: [
+            ...new Map(
+              experts
+                .filter((e) => logicalKey(e.name) === key)
+                .map((e) => [
+                  e.expert_id,
+                  {
+                    expertId: e.expert_id,
+                    title: e.title,
+                    icon: e.icon_json ? JSON.parse(e.icon_json) : null,
+                  },
+                ]),
+            ).values(),
+          ],
+        });
+      }
+      return { rows, groups: yield* groups.list() };
+    });
+    const adopt = Effect.fn("Skills.adopt")(function* (item: any) {
+      const overrides = { name: item.newName ?? item.name, version: item.version };
+      const { preview } = yield* scanDirectory(item.path, overrides);
+      const key = logicalKey(preview.name);
+      const old = yield* findActive(key);
+      if (
+        old &&
+        old.active_content_hash !== preview.contentHash &&
+        !["upgrade_revision", "new_revision", "revision", "upgrade", "newRevision"].includes(
+          item.conflictResolution,
+        )
+      )
+        return yield* invalid("SkillLogicalNameConflict");
+      const result = yield* importDirectory(item.path, preview.contentHash, overrides);
+      const ref = result.importedRef;
+      yield* sql`UPDATE skill_packages SET archived_at=NULL,current_revision=${ref.revision} WHERE package_id=${ref.packageId}`;
+      yield* materialize(ref, { ...item, sourceKind: item.sourceKind ?? "local_import" });
+      return { logicalNameKey: key, ref };
+    });
+    const edit = Effect.fn("Skills.edit")(function* (action: string, input: any) {
+      const key = action === "create" ? logicalKey(input.name) : input.logicalNameKey;
+      const old = yield* findActive(key);
+      if (action === "create" && old) return yield* invalid("SkillLogicalNameConflict");
+      if (action === "update" && !old) return yield* invalid("SkillMissing");
+      const previous = old ? yield* load(old.active_package_id, old.active_revision) : undefined;
+      const m = previous?.manifest;
+      const name = m?.name ?? input.name;
+      if (
+        (input.name !== undefined && input.name !== name) ||
+        !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) ||
+        name.length > 64
+      )
+        return yield* invalid("InvalidSkillName");
+      const before = Buffer.from(
+        previous?.files.find((f) => f.path === "SKILL.md")?.bytes ?? [],
+      ).toString("utf8");
+      const body = input.skillMdBody ?? before;
+      const manifest = {
+        schemaVersion: 2,
+        name,
+        version: input.version ?? m?.version ?? "1.0.0",
+        entry: "SKILL.md",
+        category: input.category === undefined ? (m?.category ?? null) : input.category,
+        dependencies: m?.dependencies ?? [],
+      };
+      const dir = yield* io(async () => {
+        await NodeFS.promises.mkdir(root, { recursive: true, mode: 0o700 });
+        return NodeFS.promises.mkdtemp(NodePath.join(root, ".edit-"));
+      });
+      return yield* Effect.gen(function* () {
+        const target = NodePath.join(dir, name);
+        yield* io(() =>
+          writeFiles(target, [
+            ...(previous?.files ?? []).filter(
+              (f) => f.path !== "SKILL.md" && f.path !== MANIFEST_FILE,
+            ),
+            { path: "SKILL.md", bytes: Buffer.from(body) },
+            { path: MANIFEST_FILE, bytes: Buffer.from(JSON.stringify(manifest)) },
+          ]),
+        );
+        const preview = yield* previewDirectory(target);
+        if (input.dryRunPreview)
+          return { preview, diff: { before, after: body }, logicalNameKey: key };
+        const result = yield* importDirectory(target, preview.contentHash);
+        const ref = result.importedRef;
+        yield* sql`UPDATE skill_packages SET archived_at=NULL,current_revision=${ref.revision} WHERE package_id=${ref.packageId}`;
+        yield* materialize(ref, {
+          groupId: input.groupId,
+          ...(!old ? { sourceKind: "manual" } : {}),
+        });
+        return { ref, logicalNameKey: key };
+      }).pipe(
+        Effect.ensuring(
+          Effect.promise(() => NodeFS.promises.rm(dir, { recursive: true, force: true })),
+        ),
+      );
+    });
+    const dispatch = Effect.fn("Skills.command")(function* (action: string, input: any) {
+      if (action.startsWith("groups.") || action === "assignGroup")
+        return yield* sql.withTransaction(groups.command(action, input));
+      if (action === "syncMatrix") return yield* matrix();
+      if (!config) return yield* invalid("Missing ServerConfig");
+      if (action === "discoverLocal")
+        return yield* discoverLocal(input, root, yield* active(), scanDirectory);
+      if (action === "importBatch") {
+        const results = [];
+        for (const item of input.items) {
+          const result = yield* Effect.result(sql.withTransaction(adopt(item)));
+          if (result._tag === "Success") results.push(result.success);
+          else
+            results.push({
+              error: isSkillInputError(result.failure)
+                ? result.failure.reason
+                : result.failure.message,
+            });
+        }
+        return { results };
+      }
+      if (action === "backfill") {
+        const seen = new Set<string>();
+        const errors: string[] = [];
+        for (const pkg of yield* packages()) {
+          const key = logicalKey(pkg.name);
+          if (pkg.archived_at || seen.has(key)) continue;
+          seen.add(key);
+          const old = yield* findActive(key);
+          const row = (yield* selectRevision(
+            old?.active_package_id ?? pkg.package_id,
+            old?.active_revision ?? pkg.current_revision,
+          ))[0];
+          if (!row) {
+            errors.push(key);
+            continue;
+          }
+          const outcome = yield* Effect.result(
+            sql.withTransaction(
+              materialize({
+                packageId: row.package_id,
+                revision: row.revision,
+                contentHash: row.content_hash,
+              }),
+            ),
+          );
+          if (outcome._tag === "Failure") errors.push(key);
+        }
+        return { errors };
+      }
+      if (action === "create" || action === "update")
+        return yield* sql.withTransaction(edit(action, input));
+      const key = input.logicalNameKey;
+      const a = yield* findActive(key);
+      if (!a) return yield* invalid("SkillMissing");
+      const related = (yield* packages()).filter((p) => logicalKey(p.name) === key);
+      const syncStates = yield* sql<{
+        agent_id: string;
+        enabled: number;
+      }>`SELECT * FROM skill_sync_states WHERE logical_name_key=${key}`;
+      if (action === "archiveActive") {
+        const affectedAgents = syncStates.filter((s) => s.enabled).map((s) => s.agent_id);
+        if (input.confirm === true)
+          yield* sql.withTransaction(
+            Effect.gen(function* () {
+              yield* deactivate(a);
+              for (const pkg of related)
+                if (!pkg.archived_at) yield* archive(pkg.package_id, pkg.current_revision, 2);
+            }),
+          );
+        return { affectedAgents, archived: input.confirm === true };
+      }
+      if (action === "getDetail") {
+        const data = yield* load(a.active_package_id, a.active_revision);
+        const revisions = [];
+        for (const pkg of related)
+          revisions.push(...((yield* detail(pkg.package_id))?.revisions ?? []));
+        const skillMdBody = Buffer.from(
+          data.files.find((f) => f.path === data.manifest.entry)?.bytes ?? [],
+        ).toString("utf8");
+        return {
+          ...(yield* matrix()).rows.find((r) => r.logicalNameKey === key),
+          revisions,
+          files: fileSummaries(data.manifest),
+          skillMdBody,
+          dependencies: data.manifest.dependencies,
+          syncStates,
+        };
+      }
+      return yield* invalid("UnknownSkillAction");
+    });
+    const command = (action: string, input: any) => lock.withPermits(1)(dispatch(action, input));
     return SkillPackageService.of({
+      command,
       registerManual,
       previewDirectory,
-      importDirectory,
+      importDirectory: Effect.fn("Skills.importDirectory")((directory: string, hash?: string) =>
+        legacyImport(importDirectory(directory, hash), {
+          sourceKind: "local_import",
+          sourceLocator: directory,
+        }),
+      ),
       exportBundle,
       previewBundle,
-      importBundle,
+      importBundle: Effect.fn("Skills.importBundle")((base64: string) =>
+        legacyImport(importBundle(base64), { sourceKind: "bundle" }),
+      ),
       list,
       search,
       getByRef,
       get,
-      archive,
+      archive: legacyArchive,
       resolveV2Assembly,
       resolveAssembly,
       frozenNodes: Effect.fn("SkillPackageService.frozenNodes")((hash) =>

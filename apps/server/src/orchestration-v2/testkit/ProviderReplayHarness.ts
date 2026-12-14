@@ -105,6 +105,7 @@ export function makeReplayServerConfig(
     const worktreesDir = path.join(baseDir, "worktrees");
     const providerStatusCacheDir = path.join(baseDir, "caches");
     const linxResourceDir = path.join(stateDir, "linx-resources");
+    const linxSkillProjectionDir = path.join(stateDir, "linx-skill-projections");
 
     for (const directory of [
       stateDir,
@@ -116,6 +117,7 @@ export function makeReplayServerConfig(
       worktreesDir,
       providerStatusCacheDir,
       linxResourceDir,
+      linxSkillProjectionDir,
     ]) {
       yield* fs.makeDirectory(directory, { recursive: true });
     }
@@ -153,7 +155,9 @@ export function makeReplayServerConfig(
       dbPath: path.join(stateDir, "state.sqlite"),
       linxDbPath: path.join(stateDir, "linx.sqlite"),
       suiteAdmissionPath: path.join(baseDir, "suite-admission.json"),
+      expertNativeExecutionAdmissionPath: path.join(baseDir, "expert-native-execution.json"),
       linxResourceDir,
+      linxSkillProjectionDir,
       keybindingsConfigPath: path.join(stateDir, "keybindings.json"),
       settingsPath: path.join(stateDir, "settings.json"),
       providerStatusCacheDir,

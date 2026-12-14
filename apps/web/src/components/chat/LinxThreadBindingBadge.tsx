@@ -38,21 +38,35 @@ export function LinxThreadBindingBadge({
   const memberTitle = readIdentityTitle(suite?.memberTitle, binding?.expertId ?? "");
   const name = isSuiteLead ? suite.name : (memberTitle ?? expertName);
   const icon = isSuiteLead ? (suite.icon ?? null) : (binding?.expertIcon ?? null);
+  const toolkitOnly = binding?.execution?.mode === "toolkit";
   const pill =
     binding === null || binding === undefined ? null : (
-      <Badge className={cn("max-w-full", className)} variant="secondary" size="sm">
-        <span className="flex min-w-0 items-center gap-1.5">
-          <LinxIdentityAvatar
-            environmentId={environmentId}
-            icon={icon}
-            name={name}
-            entityId={isSuiteLead ? (suite.suiteId ?? name) : binding.expertId}
-            kind={isSuiteLead ? "suite" : "expert"}
-            size="xs"
-          />
-          <span className="truncate">{name}</span>
-        </span>
-      </Badge>
+      <span className="flex min-w-0 items-center gap-1">
+        <Badge className={cn("max-w-full", className)} variant="secondary" size="sm">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <LinxIdentityAvatar
+              environmentId={environmentId}
+              icon={icon}
+              name={name}
+              entityId={isSuiteLead ? (suite.suiteId ?? name) : binding.expertId}
+              kind={isSuiteLead ? "suite" : "expert"}
+              size="xs"
+            />
+            <span className="truncate">{name}</span>
+          </span>
+        </Badge>
+        {toolkitOnly ? (
+          <Badge
+            variant="outline"
+            size="sm"
+            title={gt("Native tools")}
+            aria-label={`${gt("Native tools")}: ${gt("Read-only")}`}
+            data-expert-toolkit-only="true"
+          >
+            {gt("Read-only")}
+          </Badge>
+        ) : null}
+      </span>
     );
   if (memberDetail) return suite?.role === "member" ? pill : null;
   return (

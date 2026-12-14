@@ -70,6 +70,13 @@ export const ProviderAdapterV2RuntimePolicy = Schema.Struct({
   sandboxPolicy: Schema.optional(Schema.Unknown),
   suiteIsolation: Schema.optional(Schema.Literal(true)),
   standaloneExpertInstructions: Schema.optional(Schema.String),
+  /**
+   * Set by the server only after the W0 admission and the thread's explicit unlock. Adapters use
+   * it to stop overriding cwd, mode and approvals; it never grants anything on its own.
+   */
+  expertNativeExecution: Schema.optional(Schema.Literal(true)),
+  /** Server-verified read-only Skill projection the adapter may disclose to the model. */
+  expertSkillProjection: Schema.optional(Schema.String),
   recordProviderInputEvidence: Schema.optional(Schema.Literal(true)),
   isolatedReplayInputSha256: Schema.optional(
     Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),

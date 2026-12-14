@@ -76,6 +76,8 @@ it.effect("rejects malformed manifests", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const dir = yield* fs.makeTempDirectoryScoped();
+    assert.isTrue(Option.isNone(yield* readSuiteAdmissionManifest(`${dir}/missing.json`)));
+    assert.deepEqual(yield* readSuiteAdmissionManifest(dir), Option.some(manifest([])));
     for (const raw of [
       "not json",
       JSON.stringify({ version: 2, records: [] }),
@@ -83,7 +85,7 @@ it.effect("rejects malformed manifests", () =>
     ]) {
       const path = `${dir}/admission.json`;
       yield* fs.writeFileString(path, raw);
-      assert.isTrue(Option.isNone(yield* readSuiteAdmissionManifest(path)));
+      assert.deepEqual(yield* readSuiteAdmissionManifest(path), Option.some(manifest([])));
     }
     const valid = `${dir}/valid.json`;
     yield* fs.writeFileString(valid, JSON.stringify(manifest([record()])));

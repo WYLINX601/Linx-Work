@@ -66,6 +66,32 @@ it.effect("rejects the same key with a different request hash", () =>
   ),
 );
 
+it.effect("keeps legacy bindings locked and records the first explicit unlock", () =>
+  withRepository(() =>
+    Effect.gen(function* () {
+      const repository = yield* ThreadBindingRepository;
+      const legacy = yield* repository.bindAndEnqueue(input);
+      assert.equal(legacy.binding.commandPolicyVersion, 1);
+      assert.isNull(legacy.binding.nativeExecutionUnlockedAt);
+
+      yield* repository.unlockNativeExecution(input.threadId, "2026-12-14T01:00:00.000Z");
+      yield* repository.unlockNativeExecution(input.threadId, "2026-12-14T02:00:00.000Z");
+      const unlocked = yield* repository.getBinding(input.threadId);
+      assert.equal(unlocked?.nativeExecutionUnlockedAt, "2026-12-14T01:00:00.000Z");
+
+      const current = yield* repository.bindAndEnqueue({
+        ...input,
+        idempotencyKey: "linx:launch:current",
+        commandId: "linx:launch:current",
+        threadId: "linx:launch:current",
+        commandPolicyVersion: 2,
+      });
+      assert.equal(current.binding.commandPolicyVersion, 2);
+      assert.isNull(current.binding.nativeExecutionUnlockedAt);
+    }),
+  ),
+);
+
 it.effect("rolls back the binding when the command id is already used", () =>
   withRepository(() =>
     Effect.gen(function* () {

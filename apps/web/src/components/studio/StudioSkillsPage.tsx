@@ -1,3 +1,4 @@
+import { StudioSync } from "./StudioSync";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -193,6 +194,12 @@ export function StudioSkillsPage({ environmentId }: { readonly environmentId: En
       <div className="scrollbar-gutter-both min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto w-full max-w-4xl space-y-5">
           {!canManage ? <StudioPermissionNotice /> : null}
+          <StudioSync
+            kind="skills"
+            environmentId={environmentId}
+            canManage={canManage}
+            refresh={refresh}
+          />
 
           <StudioSectionCard
             title={gt("Import local skill package")}

@@ -1,5 +1,11 @@
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+
+const decodeSnapshot = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const encodePreferredModel = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Struct({ instanceId: Schema.String, model: Schema.String })),
+);
 
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -57,7 +63,7 @@ export default Effect.gen(function* () {
     ORDER BY definition.expert_id
   `;
   for (const row of rows) {
-    const content = JSON.parse(row.content_json) as unknown;
+    const content = decodeSnapshot(row.content_json);
     if (!Array.isArray(content) || typeof content[0] !== "object" || content[0] === null) continue;
     const preferred = (content[0] as { readonly preferredModel?: unknown }).preferredModel;
     if (preferred === null) {
@@ -78,7 +84,7 @@ export default Effect.gen(function* () {
     }
     yield* sql`
       UPDATE expert_definitions
-      SET preferred_model_json = ${JSON.stringify({
+      SET preferred_model_json = ${encodePreferredModel({
         instanceId: preferred.instanceId,
         model: preferred.model,
       })}

@@ -3,10 +3,16 @@ import { suiteContextTools, suiteV2ReferenceTools } from "../../linx/expert/Expe
 import { expertNativeToolCapability } from "../../linx/expert/ExpertNativeTools.ts";
 import {
   expertCodexArgs,
+  expertCodexNativeArgs,
+  expertCodexRestrictedArgs,
   isolationFailure,
   prepareExpertCodex,
   supportsCodexExpert,
 } from "../../provider/CodexExpertRuntime.ts";
+import {
+  buildCodexExpertPermissionProfile,
+  type CodexExpertPermissionProfile,
+} from "../../provider/CodexExpertPermissionProfile.ts";
 import { pipe } from "effect/Function";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
@@ -130,6 +136,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
 import {
   describeMcpElicitation,
+  shouldAutoAcceptCodexMcpElicitation,
   toMcpElicitationResponse,
 } from "../../provider/CodexMcpElicitation.ts";
 import {
@@ -945,7 +952,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
         ? runtimeModeDefaults.approvalPolicy
         : yield* decodeTurnApprovalPolicy(input.runtimePolicy.approvalPolicy);
     const baseSandboxPolicy =
-      input.runtimePolicy.suiteIsolation === true
+      input.runtimePolicy.suiteIsolation === true ||
+      input.runtimePolicy.expertNativeExecution === true
         ? undefined
         : input.runtimePolicy.sandboxPolicy === undefined
           ? runtimeModeDefaults.sandboxPolicy
@@ -1670,6 +1678,10 @@ export interface CodexAppServerClientFactoryShape {
     readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly expertCwd?: string;
+    readonly expertExtraArgs?: ReadonlyArray<string>;
+    readonly expertRestrictedArgs?: ReadonlyArray<string>;
+    /** Native-only flags for an admitted Expert; the restricted path never receives these. */
+    readonly expertNativeArgs?: ReadonlyArray<string>;
     readonly settings: CodexSettings;
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
@@ -1740,7 +1752,10 @@ function codexThreadRuntimeParams(input: {
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly expertCwd?: string | undefined;
+  /** The cwd the Expert's thread actually runs in. Toolkit-only Experts keep the private one. */
+  readonly threadCwd?: string | undefined;
   readonly suiteProfile?: string | undefined;
+  readonly expertPermissionProfile?: CodexExpertPermissionProfile | undefined;
 }): {
   readonly developerInstructions?: string;
   readonly cwd?: string;
@@ -1758,12 +1773,13 @@ function codexThreadRuntimeParams(input: {
         };
   if (input.expertCwd && input.runtimePolicy?.standaloneExpertInstructions && t3Server) {
     return {
-      cwd: input.expertCwd,
+      cwd: input.threadCwd ?? input.expertCwd,
       developerInstructions: input.runtimePolicy.standaloneExpertInstructions,
       ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
       config: {
         "mcp_servers.t3-code": { ...t3Server, required: true },
         mcp_optional_startup_grace_ms: 10_000,
+        ...input.expertPermissionProfile?.config,
       },
     };
   }
@@ -1847,7 +1863,7 @@ const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
   Schema.Struct({ thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }) }),
 );
 
-const decodeSuiteProfile = Schema.decodeUnknownEffect(
+const decodeAppliedPermissionProfile = Schema.decodeUnknownEffect(
   Schema.Struct({
     cwd: Schema.String,
     activePermissionProfile: Schema.Struct({ id: Schema.String }),
@@ -2086,7 +2102,13 @@ export const layerAppServerClientFactory: Layer.Layer<
               ? codexAppServerArgs(
                   resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
                 )
-              : [...codexAppServerArgs(input.settings.launchArgs), ...expertCodexArgs],
+              : [
+                  ...codexAppServerArgs(input.settings.launchArgs),
+                  ...expertCodexArgs,
+                  ...(input.expertRestrictedArgs ?? []),
+                  ...(input.expertNativeArgs ?? []),
+                  ...(input.expertExtraArgs ?? []),
+                ],
           env: environment,
           threadId: input.threadId,
         }).pipe(Effect.provideService(AgentScope, agentScope));
@@ -2296,7 +2318,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          ...(expert ? { expertCwd: expert.cwd } : {}),
+          ...(expert
+            ? {
+                expertCwd: expert.cwd,
+                ...(input.runtimePolicy.expertNativeExecution === true
+                  ? { expertNativeArgs: expertCodexNativeArgs }
+                  : { expertRestrictedArgs: expertCodexRestrictedArgs }),
+                ...(expert.extraArgs.length > 0 ? { expertExtraArgs: expert.extraArgs } : {}),
+              }
+            : {}),
           settings: expert?.settings ?? resolvedRuntime?.config ?? adapterOptions.settings,
           environment:
             expert?.environment ?? resolvedRuntime?.environment ?? adapterOptions.environment,
@@ -2422,6 +2452,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
         );
         // A failed open is discarded, so the next turn spawns the updated binary.
+        const nativeExpert = input.runtimePolicy.expertNativeExecution === true;
         if (adapterOptions.compatibility !== undefined || expert) yield* ensureInitialized;
         let activeLogin: string | undefined;
         const verifyExpert = Effect.fn("CodexAdapterV2.verifyExpert")(function* (
@@ -2456,12 +2487,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               activeLogin = login.accessToken;
             }
           }
+          const verifiedCwd = nativeExpert ? (policy?.cwd ?? expert.cwd) : expert.cwd;
           const { config } = yield* client
-            .request("config/read", { cwd: expert.cwd, includeLayers: false })
+            .request("config/read", { cwd: verifiedCwd, includeLayers: false })
             .pipe(withAppServerDeadline("config/read"));
           if (Object.keys(config.mcp_servers ?? {}).length > 0) return yield* isolationFailure();
           const catalog = yield* client
-            .request("skills/list", { cwds: [expert.cwd], forceReload: true })
+            .request("skills/list", { cwds: [verifiedCwd], forceReload: true })
             .pipe(withAppServerDeadline("skills/list"));
           if (
             catalog.data.length !== 1 ||
@@ -2733,6 +2765,58 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           string,
           readonly [cwd: string, runtimeMode: RuntimeMode]
         >();
+        const expertPermissionByNativeThread = new Map<string, CodexExpertPermissionProfile>();
+        const expertRuntimePolicyByNativeThread = new Map<
+          string,
+          ProviderAdapter.ProviderAdapterV2RuntimePolicy
+        >();
+        const makeExpertPermissionProfile = Effect.fn("CodexAdapterV2.makeExpertPermissionProfile")(
+          function* (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy, cwd: string) {
+            if (expert === undefined) return undefined;
+            return buildCodexExpertPermissionProfile({
+              id: `linx-expert-${yield* randomUuidV4}`,
+              cwd,
+              policy,
+              stateDir: serverConfig.stateDir,
+              projection:
+                policy.expertNativeExecution === true ? policy.expertSkillProjection : undefined,
+            });
+          },
+        );
+        const verifyExpertPermissionProfile = Effect.fn(
+          "CodexAdapterV2.verifyExpertPermissionProfile",
+        )(function* (
+          response: unknown,
+          nativeThreadId: string,
+          profile: CodexExpertPermissionProfile,
+          policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        ) {
+          const effective = yield* decodeAppliedPermissionProfile(response);
+          const [expectedCwd, actualCwd] = yield* Effect.all([
+            fileSystem.realPath(profile.cwd).pipe(Effect.orElseSucceed(() => profile.cwd)),
+            fileSystem.realPath(effective.cwd).pipe(Effect.orElseSucceed(() => effective.cwd)),
+          ]);
+          if (effective.activePermissionProfile.id !== profile.id || expectedCwd !== actualCwd) {
+            return yield* isolationFailure();
+          }
+          expertPermissionByNativeThread.set(nativeThreadId, profile);
+          expertRuntimePolicyByNativeThread.set(nativeThreadId, policy);
+        });
+        const expertPermissionStillMatches = (
+          profile: CodexExpertPermissionProfile,
+          policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+          cwd: string,
+        ) =>
+          JSON.stringify(
+            buildCodexExpertPermissionProfile({
+              id: profile.id,
+              cwd,
+              policy,
+              stateDir: serverConfig.stateDir,
+              projection:
+                policy.expertNativeExecution === true ? policy.expertSkillProjection : undefined,
+            }).config,
+          ) === JSON.stringify(profile.config);
         const registerSuiteNativePolicy = Effect.fn("CodexAdapterV2.registerSuiteNativePolicy")(
           function* (
             response: unknown,
@@ -2740,7 +2824,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
             profile: string,
           ) {
-            const effective = yield* decodeSuiteProfile(response);
+            const effective = yield* decodeAppliedPermissionProfile(response);
             if (effective.activePermissionProfile.id !== profile || effective.cwd !== policy.cwd) {
               return yield* new SuiteExecutionRefused({
                 message: "Codex did not activate the requested Suite sandbox.",
@@ -4637,6 +4721,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             updatedAt,
             type: "command_execution",
             input: item.command,
+            cwd: item.cwd,
+            cwdSource: "native",
             ...(item.aggregatedOutput === null || item.aggregatedOutput === undefined
               ? {}
               : { output: item.aggregatedOutput }),
@@ -6703,7 +6789,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               } satisfies CodexSchema.McpServerElicitationRequestResponse;
             }
 
-            if (!expert && context.input.runtimePolicy.runtimeMode === "full-access") {
+            if (
+              shouldAutoAcceptCodexMcpElicitation({
+                expert: expert !== undefined,
+                serverName: payload.serverName,
+                runtimePolicy: context.input.runtimePolicy,
+              })
+            ) {
               return acceptance;
             }
 
@@ -8211,6 +8303,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 });
               }
             }
+            if (expert !== undefined) {
+              const cwd =
+                turnInput.runtimePolicy.expertNativeExecution === true
+                  ? (turnInput.runtimePolicy.cwd ?? expert.cwd)
+                  : expert.cwd;
+              const profile = expertPermissionByNativeThread.get(threadId);
+              if (
+                profile === undefined ||
+                !expertPermissionStillMatches(profile, turnInput.runtimePolicy, cwd)
+              ) {
+                return yield* isolationFailure();
+              }
+            }
             // A thread can reach its first turn without ensureThread or resumeThread, like a fork.
             if (!appThreadByNativeThread.has(threadId)) {
               appThreadByNativeThread.set(threadId, turnInput.threadId);
@@ -8239,20 +8344,27 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: expert
                 ? {
                     ...turnInput.runtimePolicy,
-                    cwd: expert.cwd,
+                    cwd:
+                      turnInput.runtimePolicy.expertNativeExecution === true
+                        ? turnInput.runtimePolicy.cwd
+                        : expert.cwd,
                     workspace: undefined,
-                    runtimeMode: "approval-required",
-                    sandboxPolicy: { type: "readOnly", networkAccess: false },
-                    // Keep filesystem and permission escalation disabled. T3 owns MCP decisions.
-                    approvalPolicy: {
-                      granular: {
-                        mcp_elicitations: true,
-                        request_permissions: false,
-                        rules: false,
-                        sandbox_approval: false,
-                        skill_approval: false,
-                      },
-                    },
+                    ...(turnInput.runtimePolicy.expertNativeExecution === true
+                      ? {}
+                      : {
+                          runtimeMode: "approval-required" as const,
+                          sandboxPolicy: { type: "readOnly" as const, networkAccess: false },
+                          // Keep filesystem and permission escalation disabled. T3 owns MCP decisions.
+                          approvalPolicy: {
+                            granular: {
+                              mcp_elicitations: true,
+                              request_permissions: false,
+                              rules: false,
+                              sandbox_approval: false,
+                              skill_approval: false,
+                            },
+                          },
+                        }),
                   }
                 : turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
@@ -8486,18 +8598,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             Effect.catchIf(isCodexThreadNotFoundError, () =>
               Effect.all([
                 readMcpSession(providerThread.appThreadId),
-                readStdioMcpServers(undefined),
+                expert ? Effect.succeed([]) : readStdioMcpServers(undefined),
               ]).pipe(
-                Effect.flatMap(([mcpSession, stdioMcpServers]) =>
-                  resumeNativeThread(threadId, {
+                Effect.flatMap(([mcpSession, stdioMcpServers]) => {
+                  const expertPolicy = expertRuntimePolicyByNativeThread.get(threadId);
+                  const expertPermission = expertPermissionByNativeThread.get(threadId);
+                  if (
+                    expert !== undefined &&
+                    (expertPolicy === undefined || expertPermission === undefined)
+                  ) {
+                    return isolationFailure();
+                  }
+                  const resumed = resumeNativeThread(threadId, {
                     excludeTurns: true,
                     ...codexThreadRuntimeParams({
                       threadId: providerThread.appThreadId,
                       mcpSession,
                       stdioMcpServers,
+                      expertCwd: expert?.cwd,
+                      threadCwd: expertPermission?.cwd,
+                      expertPermissionProfile: expertPermission,
+                      ...(expertPolicy === undefined ? {} : { runtimePolicy: expertPolicy }),
                     }),
-                  }),
-                ),
+                  });
+                  if (expertPermission === undefined) return resumed;
+                  if (expertPolicy === undefined) return isolationFailure();
+                  return resumed.pipe(
+                    Effect.tap((raw) =>
+                      verifyExpertPermissionProfile(raw, threadId, expertPermission, expertPolicy),
+                    ),
+                  );
+                }),
                 Effect.andThen(request),
               ),
             ),
@@ -8683,6 +8814,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     threadInput.runtimePolicy.suiteIsolation === true
                       ? `linx-suite-${yield* randomUuidV4}`
                       : undefined;
+                  const threadCwd =
+                    threadInput.runtimePolicy.expertNativeExecution === true
+                      ? (threadInput.runtimePolicy.cwd ?? undefined)
+                      : expert?.cwd;
+                  const expertPermissionProfile =
+                    expert === undefined
+                      ? undefined
+                      : threadCwd === undefined
+                        ? yield* isolationFailure()
+                        : yield* makeExpertPermissionProfile(threadInput.runtimePolicy, threadCwd);
                   const params = {
                     ...codexThreadRuntimeParams({
                       threadId: threadInput.threadId,
@@ -8693,22 +8834,33 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       runtimePolicy: threadInput.runtimePolicy,
                       suiteProfile,
                       expertCwd: expert?.cwd,
+                      threadCwd,
+                      expertPermissionProfile,
                     }),
                     // Codex identifies delegated children as subagents in MCP tool calls.
                     ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
                       ? { threadSource: "subagent" as const }
                       : {}),
                   };
-                  if (suiteProfile === undefined)
+                  if (suiteProfile === undefined && expertPermissionProfile === undefined)
                     return yield* client.request("thread/start", params);
                   const raw = yield* client.raw.request("thread/start", params);
                   const started = yield* decodeCodexStartedThread(raw);
-                  yield* registerSuiteNativePolicy(
-                    raw,
-                    started.thread.id,
-                    threadInput.runtimePolicy,
-                    suiteProfile,
-                  );
+                  if (suiteProfile !== undefined) {
+                    yield* registerSuiteNativePolicy(
+                      raw,
+                      started.thread.id,
+                      threadInput.runtimePolicy,
+                      suiteProfile,
+                    );
+                  } else if (expertPermissionProfile !== undefined) {
+                    yield* verifyExpertPermissionProfile(
+                      raw,
+                      started.thread.id,
+                      expertPermissionProfile,
+                      threadInput.runtimePolicy,
+                    );
+                  }
                   return started;
                 }),
               ),
@@ -8749,12 +8901,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const suiteProfile =
                 suitePolicy === undefined ? undefined : `linx-suite-${yield* randomUuidV4}`;
               if (suiteProfile !== undefined) suiteNativePolicies.delete(nativeThreadId);
+              const threadCwd =
+                threadInput.runtimePolicy?.expertNativeExecution === true
+                  ? (threadInput.runtimePolicy.cwd ?? undefined)
+                  : expert?.cwd;
+              const expertPermissionProfile =
+                expert === undefined
+                  ? undefined
+                  : threadInput.runtimePolicy === undefined || threadCwd === undefined
+                    ? yield* isolationFailure()
+                    : yield* makeExpertPermissionProfile(threadInput.runtimePolicy, threadCwd);
               const verifiedSession = yield* verifyExpert(appThreadId, threadInput.runtimePolicy);
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
                 ...codexThreadRuntimeParams({
                   threadId: appThreadId,
                   expertCwd: expert?.cwd,
+                  threadCwd,
                   mcpSession: verifiedSession ?? (yield* readMcpSession(appThreadId)),
                   stdioMcpServers:
                     expert || threadInput.runtimePolicy?.suiteIsolation === true
@@ -8762,6 +8925,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       : yield* readStdioMcpServers(threadInput.runtimePolicy?.cwd),
                   disabledMcpServers: yield* readSuiteMcpServers(threadInput.runtimePolicy),
                   suiteProfile,
+                  expertPermissionProfile,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
@@ -8777,11 +8941,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(appThreadId == null ? resume : reportingResume(appThreadId, resume)),
                 withAppServerDeadline("thread/resume"),
-                Effect.tap((raw) =>
-                  suiteProfile === undefined || suitePolicy === undefined
-                    ? Effect.void
-                    : registerSuiteNativePolicy(raw, nativeThreadId, suitePolicy, suiteProfile),
-                ),
+                Effect.tap((raw) => {
+                  if (suiteProfile !== undefined && suitePolicy !== undefined) {
+                    return registerSuiteNativePolicy(
+                      raw,
+                      nativeThreadId,
+                      suitePolicy,
+                      suiteProfile,
+                    );
+                  }
+                  if (
+                    expertPermissionProfile !== undefined &&
+                    threadInput.runtimePolicy !== undefined
+                  ) {
+                    return verifyExpertPermissionProfile(
+                      raw,
+                      nativeThreadId,
+                      expertPermissionProfile,
+                      threadInput.runtimePolicy,
+                    );
+                  }
+                  return Effect.void;
+                }),
                 Effect.flatMap(decodeCodexResumeMetadata),
                 // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>

@@ -13,10 +13,10 @@ import { SecretStore, layerMemory as secretStoreMemory } from "../secret/SecretS
 import { ExternalMcpClient, layer as externalMcpLayer } from "./ExternalMcpClient.ts";
 import { McpConnectionService, layer as connectionLayer } from "./McpConnectionService.ts";
 
-class MockServerStartError extends Schema.TaggedError<MockServerStartError>()(
-  "MockServerStartError",
-  { cause: Schema.Defect() },
-) {}
+class MockServerStartError extends Schema.TaggedError<
+  MockServerStartError,
+  { readonly brand: unique symbol }
+>()("MockServerStartError", { cause: Schema.Defect() }) {}
 
 const ECHO_TOOLS = [
   {
@@ -49,6 +49,10 @@ const startServer = (
           let receivedRequests = 0;
           const server = NodeHttp.createServer((request, response) => {
             receivedRequests += 1;
+            if (request.method !== "POST") {
+              response.writeHead(405).end();
+              return;
+            }
             if (
               options.acceptedTokens !== undefined &&
               !options.acceptedTokens.includes(
@@ -377,4 +381,106 @@ it.live("stores only a bearer reference, rotates it, and deletes it on disable",
       }),
     );
   }).pipe(Effect.scoped),
+);
+
+it.live("keeps drafts isolated, gates grants on verification and revokes the live head", () =>
+  Effect.gen(function* () {
+    const server = yield* startServer(ECHO_TOOLS, { acceptedTokens: ["example-token"] });
+    return yield* withService(() =>
+      Effect.gen(function* () {
+        const api = yield* McpConnectionService;
+        const draft = {
+          name: "example",
+          transportKind: "streamable_http",
+          endpointUrl: server.endpoint,
+          headerSlots: { Authorization: { kind: "secret_set", value: "Bearer example-token" } },
+          skipDiscovery: true,
+        };
+        const saved = yield* api.command("save", draft);
+        assert.equal(saved.discoveryStatus, "pending");
+        assert.equal(server.receivedRequests(), 0);
+        assert.equal(JSON.stringify(saved).includes("example-token"), false);
+        const id = saved.connectionId;
+        assert.equal(yield* api.resolveCurrentGrant(id, 1), null);
+        assert.equal(yield* api.resolveRevision(id, 1), null);
+        assert.equal((yield* Effect.result(api.runtimeConfig(id, 1)))._tag, "Failure");
+        const keep = {
+          ...draft,
+          connectionId: id,
+          headerSlots: { Authorization: { kind: "secret_keep", slotKey: "Authorization" } },
+        };
+        const tested = yield* api.command("test", keep);
+        assert.equal(tested.tools[0].name, "echo");
+        assert.equal((yield* api.get(id))?.discoveryStatus, "pending");
+        assert.equal(
+          (yield* Effect.result(
+            api.command("test", { ...keep, endpointUrl: server.endpoint + "/other" }),
+          ))._tag,
+          "Failure",
+        );
+        const verified = yield* api.command("verify", { connectionId: id, expectedRevision: 1 });
+        assert.equal(verified.discoveryStatus, "verified");
+        assert.equal((yield* api.resolveCurrentGrant(id, 1))?.tools.length, 1);
+        assert.deepEqual((yield* api.resolveCurrentGrant(id, 1))?.readOnlyTools, []);
+        const runtime = yield* api.runtimeConfig(id, 1);
+        assert.equal(runtime.options.headers?.Authorization, "Bearer example-token");
+        assert.equal(
+          (yield* Effect.result(
+            api.command("test", {
+              ...keep,
+              headerSlots: { Authorization: { kind: "secret_set", value: "Bearer rejected" } },
+            }),
+          ))._tag,
+          "Failure",
+        );
+        assert.deepEqual(yield* api.runtimeConfig(id, 1), runtime);
+        assert.deepEqual(yield* api.get(id), verified);
+        assert.equal((yield* api.command("save", keep)).currentRevision, 2);
+        assert.equal((yield* Effect.result(api.runtimeConfig(id, 1)))._tag, "Failure");
+        assert.equal(yield* api.resolveEffectiveGrant(id, 1), null);
+        assert.deepEqual((yield* api.nativeConfig(id)).headers, {
+          Authorization: "Bearer example-token",
+        });
+        yield* api.command("disable", { connectionId: id, removeExternalSync: false });
+        assert.equal((yield* Effect.result(api.nativeConfig(id)))._tag, "Failure");
+      }),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.live(
+  "preserves stdio placeholders for writeback and rejects unavailable runtime variables",
+  () =>
+    withService(() =>
+      Effect.gen(function* () {
+        const api = yield* McpConnectionService;
+        const draft = {
+          name: "local",
+          transportKind: "stdio",
+          stdioConfig: { command: "unused", args: [] },
+          envSlots: { VALUE: { kind: "env_ref", envVarName: "MISSING_MCP_B2_TEST_VAR" } },
+          skipDiscovery: true,
+        };
+        const saved = yield* api.command("save", draft);
+        assert.deepEqual((yield* api.nativeConfig(saved.connectionId)).env, {
+          VALUE: "${MISSING_MCP_B2_TEST_VAR}",
+        });
+        const failed = yield* api.command("verify", {
+          connectionId: saved.connectionId,
+          expectedRevision: 1,
+        });
+        assert.equal(failed.discoveryStatus, "failed");
+        assert.equal(failed.discoveryError, "McpEnvVarUnavailable");
+        assert.equal(yield* api.resolveCurrentGrant(saved.connectionId, 1), null);
+        assert.equal(
+          (yield* Effect.result(
+            api.command("test", {
+              ...draft,
+              envSlots: { VALUE: { kind: "env_ref", envVarName: "T3_SERVER_TOKEN" } },
+            }),
+          ))._tag,
+          "Failure",
+        );
+      }),
+    ),
 );

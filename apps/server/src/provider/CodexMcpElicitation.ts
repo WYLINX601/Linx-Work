@@ -1,4 +1,5 @@
 import type { ProviderApprovalDecision, ProviderApprovalOption } from "@t3tools/contracts";
+import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Schema from "effect/Schema";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
@@ -227,4 +228,17 @@ export function toMcpElicitationResponse(
     ...(persist ? { _meta: { persist } } : {}),
     ...(form ? { content } : {}),
   };
+}
+
+export function shouldAutoAcceptCodexMcpElicitation(input: {
+  readonly expert: boolean;
+  readonly serverName: string;
+  readonly runtimePolicy: Pick<
+    ProviderAdapterV2RuntimePolicy,
+    "runtimeMode" | "approvalPolicy" | "isolatedReplayInputSha256"
+  >;
+}): boolean {
+  if (input.runtimePolicy.isolatedReplayInputSha256 !== undefined) return false;
+  if (!input.expert) return input.runtimePolicy.runtimeMode === "full-access";
+  return input.serverName === "t3-code" && input.runtimePolicy.approvalPolicy === "never";
 }

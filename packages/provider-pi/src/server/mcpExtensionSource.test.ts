@@ -16,8 +16,10 @@ import {
   T3_PI_INPUT_SEAL_STATUS,
   T3_PI_REPLAY_DIGEST_ENV,
   T3_PI_STANDALONE_EXPERT_ENV,
+  T3_PI_APPROVAL_POLICY_ENV,
 } from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
+import * as NodeFS from "node:fs";
 
 type RequestHook = (
   event: { payload: unknown },
@@ -114,6 +116,30 @@ it("reports the final provider request digest and native cutoff without sending 
       .update(JSON.stringify(replacement))
       .digest("hex"),
   });
+});
+
+it("consumes the private bearer handoff before descendants can read it", async () => {
+  const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-bearer-"));
+  const file = NodePath.join(directory, "bearer");
+  await NodeFSP.writeFile(file, "handoff-token", { mode: 0o600 });
+  const bridge = await loadMcpBridge({ bearerFile: file });
+  assert.equal(bridge.transports[0]?.authorization, "Bearer handoff-token");
+  assert.isFalse(NodeFS.existsSync(file));
+  assert.isUndefined(bridge.environment.T3_MCP_BEARER_FILE);
+  assert.isUndefined(bridge.environment.T3_MCP_BEARER_TOKEN);
+});
+
+it("removes an inherited bearer token and fails closed when the handoff cannot be unlinked", async () => {
+  const direct = await loadMcpBridge();
+  assert.equal(direct.transports[0]?.authorization, "Bearer fixture-token");
+  assert.isUndefined(direct.environment.T3_MCP_BEARER_TOKEN);
+
+  const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-bearer-dir-"));
+  const file = NodePath.join(directory, "bearer");
+  await NodeFSP.mkdir(file);
+  const blocked = await loadMcpBridge({ bearerFile: file });
+  assert.lengthOf(blocked.transports, 0);
+  assert.isUndefined(blocked.environment.T3_MCP_BEARER_FILE);
 });
 
 it("seals only a single plain user invocation at the native branch cutoff", async () => {
@@ -688,6 +714,165 @@ describe("Pi tool discovery permissions", () => {
     const replaced = await toolCall!({ toolName: "tool_search", input: {} }, ctx);
     assert.equal(replaced?.block, true);
     assert.equal(confirmations.at(-1), "Allow tool_search?");
+  });
+
+  it("allows registered linx_ tools and task_status only under standalone Expert + approvalPolicy never and keeps replay/forged/delegate_task blocked", async () => {
+    const suiteTools = [
+      {
+        name: "linx_suite_delegate",
+        description: "Delegate to Suite member",
+        annotations: { readOnlyHint: false },
+      },
+      {
+        name: "linx_write_worktree_file",
+        description: "Write worktree file",
+        annotations: { readOnlyHint: false },
+      },
+      {
+        name: "task_status",
+        description: "Read delegated task status",
+        annotations: { readOnlyHint: false },
+      },
+      {
+        name: "task_cancel",
+        description: "Cancel delegated task",
+        annotations: { readOnlyHint: false },
+      },
+    ];
+    const makeCtx = (confirmations: string[]) => ({
+      ui: {
+        confirm: async (title: string) => {
+          confirmations.push(title);
+          return false;
+        },
+      },
+    });
+    type ToolCallHook = (
+      event: { toolName: string; input: unknown },
+      ctx: { ui: { confirm: (title: string) => Promise<boolean> } },
+    ) => Promise<{ block: true; reason: string } | undefined>;
+
+    const suiteBridge = await loadMcpBridge({
+      modern: true,
+      runtimeMode: "approval-required",
+      environment: {
+        [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+        [T3_PI_APPROVAL_POLICY_ENV]: "never",
+      },
+      extraCatalogTools: suiteTools,
+      extraAllTools: [
+        {
+          name: "mcp__t3-code__linx_unregistered",
+          sourceInfo: { path: "/fixture/pi-t3-extension.ts" },
+        },
+        {
+          name: "mcp__other__linx_suite_delegate",
+          sourceInfo: { path: "/user/extensions/foreign.ts" },
+        },
+      ],
+    });
+    const suiteHook = suiteBridge.handlers.get("tool_call") as unknown as ToolCallHook;
+    const suiteConfirmations: string[] = [];
+    for (const prefix of ["mcp__t3-code__", "mcp__t3_code__"]) {
+      for (const allowedTool of [
+        "linx_suite_delegate",
+        "linx_write_worktree_file",
+        "task_status",
+      ]) {
+        assert.isUndefined(
+          await suiteHook(
+            { toolName: prefix + allowedTool, input: {} },
+            makeCtx(suiteConfirmations),
+          ),
+        );
+      }
+    }
+    assert.equal(suiteConfirmations.length, 0);
+
+    // Non-linx_, unregistered, foreign-prefixed, and forged extension path remain gated.
+    for (const gated of [
+      "mcp__t3-code__delegate_task",
+      "mcp__t3-code__task_cancel",
+      "mcp__t3-code__linx_unregistered",
+      "mcp__other__linx_suite_delegate",
+      "mcp__other__task_status",
+    ]) {
+      assert.equal(
+        (await suiteHook({ toolName: gated, input: {} }, makeCtx(suiteConfirmations)))?.block,
+        true,
+      );
+    }
+    // `never` now hard-refuses each gated call before it can reach the confirmation prompt.
+    assert.equal(suiteConfirmations.length, 0);
+
+    suiteBridge.setBridgeSourcePath("/user/extensions/forged.ts");
+    assert.equal(
+      (
+        await suiteHook(
+          { toolName: "mcp__t3-code__linx_suite_delegate", input: {} },
+          makeCtx(suiteConfirmations),
+        )
+      )?.block,
+      true,
+    );
+    assert.equal(
+      (
+        await suiteHook(
+          { toolName: "mcp__t3-code__task_status", input: {} },
+          makeCtx(suiteConfirmations),
+        )
+      )?.block,
+      true,
+    );
+    assert.equal(suiteConfirmations.length, 0);
+
+    // Without approvalPolicy=never (plain standalone Expert), mutable linx_ / Suite lead tools still prompt.
+    const standaloneBridge = await loadMcpBridge({
+      modern: true,
+      runtimeMode: "approval-required",
+      environment: {
+        [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+      },
+      extraCatalogTools: suiteTools,
+    });
+    const standaloneHook = standaloneBridge.handlers.get("tool_call") as unknown as ToolCallHook;
+    const standaloneConfirmations: string[] = [];
+    for (const gated of [
+      "mcp__t3-code__linx_write_worktree_file",
+      "mcp__t3-code__task_status",
+      "mcp__t3-code__task_cancel",
+    ]) {
+      assert.equal(
+        (await standaloneHook({ toolName: gated, input: {} }, makeCtx(standaloneConfirmations)))
+          ?.block,
+        true,
+      );
+    }
+    assert.equal(standaloneConfirmations.length, 3);
+
+    // Replay always blocks first even when approvalPolicy=never is set.
+    const replayBridge = await loadMcpBridge({
+      modern: true,
+      runtimeMode: "approval-required",
+      environment: {
+        [T3_PI_STANDALONE_EXPERT_ENV]: "1",
+        [T3_PI_APPROVAL_POLICY_ENV]: "never",
+        [T3_PI_REPLAY_DIGEST_ENV]: "a".repeat(64),
+      },
+      extraCatalogTools: suiteTools,
+    });
+    const replayHook = replayBridge.handlers.get("tool_call") as unknown as ToolCallHook;
+    const replayConfirmations: string[] = [];
+    assert.equal(
+      (
+        await replayHook(
+          { toolName: "mcp__t3-code__linx_suite_delegate", input: {} },
+          makeCtx(replayConfirmations),
+        )
+      )?.block,
+      true,
+    );
+    assert.equal(replayConfirmations.length, 0);
   });
 
   it("gives long inputs that differ past the shown text different confirmation details", async () => {

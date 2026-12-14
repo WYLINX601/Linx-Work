@@ -86,11 +86,17 @@ export const readSuiteAdmissionManifest = Effect.fn("SuiteAdmission.readManifest
   path: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const exists = yield* fs.exists(path).pipe(Effect.orElseSucceed(() => false));
-  if (!exists) return Option.none<SuiteAdmissionManifest>();
-  const raw = yield* fs.readFileString(path).pipe(Effect.option);
-  if (Option.isNone(raw)) return Option.none<SuiteAdmissionManifest>();
-  return decodeManifest(raw.value);
+  // Only an absent file permits the platform default. An existing policy
+  // that cannot be read or decoded grants no sessions.
+  const denied = Option.some<SuiteAdmissionManifest>({ version: 1, records: [] });
+  return yield* fs.readFileString(path).pipe(
+    Effect.map((raw) => Option.orElse(decodeManifest(raw), () => denied)),
+    Effect.catch((error) =>
+      Effect.succeed(
+        error.reason._tag === "NotFound" ? Option.none<SuiteAdmissionManifest>() : denied,
+      ),
+    ),
+  );
 });
 
 export const suiteAdmissionSnapshot = (

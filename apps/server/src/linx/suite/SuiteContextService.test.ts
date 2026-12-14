@@ -123,6 +123,7 @@ const services = (suiteConfiguration: LinxSuiteV2Configuration) =>
         Layer.mock(ProjectionStoreV2)({
           getThreadRecords: () =>
             Effect.succeed({
+              runs: [],
               subagents: [
                 {
                   id: taskId,
@@ -407,6 +408,12 @@ it.effect(
       assert.deepEqual(
         (yield* contexts.getState(id, actor, false, parent, taskId)).delegations,
         [],
+      );
+      const withPending = yield* contexts.getState(id, actor, true, parent);
+      assert.equal(withPending.pendingDelegations, 1);
+      assert.equal(withPending.delegations?.length, 1);
+      assert.isTrue(
+        yield* Effect.isFailure(contexts.getState(id, { ...actor, actor: "other" }, true, parent)),
       );
       assert.isTrue(
         yield* Effect.isFailure(contexts.getState(id, { ...actor, actor: "other" }, false, parent)),

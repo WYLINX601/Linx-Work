@@ -1,3 +1,4 @@
+import * as Option from "effect/Option";
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -20,6 +21,7 @@ import {
   type OrchestrationV2ProviderTurn,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Schedule from "effect/Schedule";
 import * as PlatformError from "effect/PlatformError";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -2210,7 +2212,13 @@ describe("PiAdapterV2", () => {
       assert.isUndefined(spawn.env.PI_OFFLINE);
       assert.isTrue(extensions.some((path) => path?.endsWith("pi-t3-mcp-extension.ts")));
       assert.equal(spawn.env.T3_MCP_URL, "http://127.0.0.1:43123/mcp");
-      assert.equal(spawn.env.T3_MCP_BEARER_TOKEN, "secret-pi-token");
+      assert.isUndefined(spawn.env.T3_MCP_BEARER_TOKEN);
+      assert.isString(spawn.env.T3_MCP_BEARER_FILE);
+      const fs = yield* FileSystem.FileSystem;
+      assert.equal(
+        yield* fs.readFileString(spawn.env.T3_MCP_BEARER_FILE as string),
+        "secret-pi-token",
+      );
       assert.equal(spawn.env.T3_PI_RUNTIME_MODE, "full-access");
       assert.equal(spawn.env.T3CODE_THREAD_ID, THREAD_ID);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
@@ -4958,7 +4966,7 @@ describe("PiAdapterV2", () => {
           type: "tool_execution_start",
           toolCallId: "shell-call",
           toolName,
-          args: { command: "echo hello" },
+          args: { command: "echo hello", cwd: "/workspace" },
         });
         const running = yield* takeEvent(
           (event) =>
@@ -4968,7 +4976,9 @@ describe("PiAdapterV2", () => {
           running.type === "turn_item.updated" &&
             running.turnItem.type === "command_execution" &&
             running.turnItem.status === "running" &&
-            running.turnItem.input === "echo hello",
+            running.turnItem.input === "echo hello" &&
+            running.turnItem.cwd === "/workspace" &&
+            running.turnItem.cwdSource === "native",
         );
         // Pi resends the whole output so far every 100 ms; each snapshot item is a stored row.
         // Past its limit Pi sends only the tail, with the running total in details.truncation.
@@ -5015,6 +5025,8 @@ describe("PiAdapterV2", () => {
             completed.turnItem.type === "command_execution" &&
             completed.turnItem.title === toolName &&
             completed.turnItem.input === "echo hello" &&
+            completed.turnItem.cwd === "/workspace" &&
+            completed.turnItem.cwdSource === "native" &&
             completed.turnItem.output === "hello" &&
             completed.turnItem.exitCode === exitCode &&
             completed.turnItem.status === (exitCode === 0 ? "completed" : "failed"),
@@ -7387,6 +7399,52 @@ process.stdout.write('{"type":"ready"}\\n');
         yield* TestClock.adjust(Duration.seconds(1));
         yield* Fiber.join(closing);
         assert.isTrue(closedBeforeGrace);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "reaps a grandchild in the launched process group",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const directory = yield* fileSystem.makeTempDirectoryScoped();
+        const pidPath = `${directory}/grandchild.pid`;
+        const script = `
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const child = spawn(process.execPath, [
+  "-e",
+  "process.on('SIGTERM',()=>{});setInterval(()=>{},1000)",
+], { stdio: "ignore" });
+fs.writeFileSync(process.argv[1], String(child.pid));
+process.stdout.write('{"type":"ready"}\\n');
+setInterval(() => {}, 1000);
+`;
+        yield* Effect.gen(function* () {
+          const connection = yield* makePiRpcConnection({
+            command: process.execPath,
+            args: ["-e", script, pidPath],
+            cwd: undefined,
+            env: {},
+          });
+          assert.equal((yield* Queue.take(connection.events))["type"], "ready");
+        }).pipe(Effect.scoped);
+        const pid = Number((yield* fileSystem.readFileString(pidPath)).trim());
+        assert.isTrue(Number.isSafeInteger(pid) && pid > 1);
+        const probe = Effect.sync(() => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (error) {
+            return (error as NodeJS.ErrnoException).code === "ESRCH";
+          }
+        });
+        const reaped = yield* probe.pipe(
+          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- Polling the OS for ESRCH is the only termination signal available for this subprocess fixture.
+          Effect.repeat({ until: Boolean, schedule: Schedule.spaced("20 millis") }),
+          Effect.timeoutOption("5 seconds"),
+        );
+        assert.isTrue(Option.isSome(reaped), `grandchild ${pid} survived process-group teardown`);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

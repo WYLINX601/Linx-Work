@@ -86,7 +86,7 @@ const stack = (
   return launchLayer.pipe(
     Layer.provideMerge(launcher),
     Layer.provideMerge(linxSqliteLayer(":memory:")),
-    Layer.provide(NodeServices.layer),
+    Layer.provideMerge(NodeServices.layer),
   );
 };
 
@@ -528,8 +528,14 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
       );
     const next = yield* resume(thread);
     assert.include(next.standaloneExpertInstructions, "scripted");
-    assert.include(next.standaloneExpertInstructions, "full-access runtime policy");
-    assert.notInclude(next.standaloneExpertInstructions, "cannot execute");
+    // Without a W0 admission manifest this Expert stays on the authenticated read-only Toolkit,
+    // so the prompt reports the effective mode instead of the stored full-access value.
+    assert.include(next.standaloneExpertInstructions, "approval-required runtime policy");
+    assert.include(
+      next.standaloneExpertInstructions,
+      "limited to the authenticated read-only Toolkit",
+    );
+    assert.isUndefined(next.expertNativeExecution);
     assert.equal(
       (yield* Effect.flip(resume({ ...thread, projectId: "elsewhere" as typeof thread.projectId })))
         ._tag,

@@ -1,6 +1,13 @@
 // @effect-diagnostics abortControllerInEffect:off - revocation aborts calls from outside the calling fiber.
-// @effect-diagnostics nodeBuiltinImport:off globalJsonInEffect:off globalFetchInEffect:off - MCP needs manual redirects, bounded body reads, and typed parsing.
+// @effect-diagnostics nodeBuiltinImport:off globalJsonInEffect:off - MCP needs manual redirects, bounded body reads, and typed parsing.
 // @effect-diagnostics nodeBuiltinImport:off - schema hashes use node:crypto.
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeDnsPromises from "node:dns/promises";
+import * as NodeNet from "node:net";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { LinxStdioTransport } from "./LinxStdioTransport.ts";
+import { StdioMcpProcessPool } from "./StdioMcpProcessPool.ts";
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
@@ -89,6 +96,72 @@ const readLimited = async (response: Response): Promise<string> => {
   return new TextDecoder().decode(merged);
 };
 
+const privateNetworks = new NodeNet.BlockList();
+for (const [ip, bits] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["224.0.0.0", 3],
+] as const)
+  privateNetworks.addSubnet(ip, bits);
+const guardedFetch = (endpoint: string) => async (input: string | URL, init?: RequestInit) => {
+  const target = new URL(input);
+  if (target.origin !== new URL(endpoint).origin || target.username || target.password)
+    throw new Error("origin");
+  const host = target.hostname.replace(/^\[|\]$/g, "");
+  if (!["localhost", "127.0.0.1", "::1"].includes(host)) {
+    if (target.protocol !== "https:") throw new Error("https-required");
+    const addresses = await NodeDnsPromises.lookup(host, { all: true });
+    if (
+      !addresses.length ||
+      addresses.some(({ address, family }) =>
+        family === 6 ? !/^[23][a-f0-9]{3}:/i.test(address) : privateNetworks.check(address),
+      )
+    )
+      throw new Error("private-address");
+  } else if (!["http:", "https:"].includes(target.protocol)) throw new Error("protocol");
+  // @effect-diagnostics-next-line globalFetch:off -- SDK fetch callback requires a native Response with manual redirect handling.
+  const response = await fetch(target, { ...init, redirect: "manual" });
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel();
+    throw new Error("redirect");
+  }
+  if (!response.body) return response;
+  const events = response.headers.get("content-type")?.includes("text/event-stream");
+  let total = 0,
+    empty = true,
+    cr = false;
+  const stream = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        for (const byte of chunk) {
+          if (++total > MAX_BODY_BYTES) throw new Error("response-too-large");
+          if (!events) continue;
+          if (byte === 13 || byte === 10) {
+            if (!(cr && byte === 10)) {
+              if (empty) total = 0;
+              empty = true;
+            }
+          } else empty = false;
+          cr = byte === 13;
+        }
+        controller.enqueue(chunk);
+      },
+    }),
+  );
+  return new Response(stream, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+};
+
 interface RpcEnvelope {
   readonly result?: unknown;
   readonly error?: { readonly code: number; readonly message: string };
@@ -98,6 +171,20 @@ const asRecord = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+
+export interface ExternalMcpTransportOptions {
+  readonly transportKind: "stdio" | "sse" | "streamable_http";
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly stdio?: {
+    readonly command: string;
+    readonly args: readonly string[];
+    readonly cwd?: string;
+    readonly env?: Readonly<Record<string, string>>;
+  };
+  /** Environment/connection/revision identity. Omit for one-shot probes. */
+  readonly poolKey?: string;
+  readonly signal?: AbortSignal;
+}
 
 interface VerifiedMcpCall {
   readonly sessionId: string | null;
@@ -110,10 +197,12 @@ export class ExternalMcpClient extends Context.Service<
     readonly listTools: (
       endpoint: string,
       bearerToken?: string,
+      options?: ExternalMcpTransportOptions,
     ) => Effect.Effect<ReadonlyArray<ExternalMcpTool>, TransportError>;
     readonly listVerifiedTools: (
       endpoint: string,
       bearerToken?: string,
+      options?: ExternalMcpTransportOptions,
     ) => Effect.Effect<
       { readonly tools: ReadonlyArray<ExternalMcpTool>; readonly sessionId: string | null },
       TransportError
@@ -123,6 +212,7 @@ export class ExternalMcpClient extends Context.Service<
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
       readonly bearerToken?: string;
+      readonly options?: ExternalMcpTransportOptions;
       readonly verified?: VerifiedMcpCall;
     }) => Effect.Effect<ExternalMcpCallResult, TransportError>;
     readonly forget: (endpoint: string) => Effect.Effect<void>;
@@ -132,6 +222,61 @@ export class ExternalMcpClient extends Context.Service<
 export const layer = Layer.effect(
   ExternalMcpClient,
   Effect.gen(function* () {
+    const platform = yield* HostProcess.Platform;
+    const pool = new StdioMcpProcessPool();
+    yield* Effect.addFinalizer(() => Effect.promise(() => pool.close()));
+    const withClient = <T>(
+      endpoint: string,
+      token: string | undefined,
+      options: ExternalMcpTransportOptions,
+      expected: string | null | undefined,
+      work: (
+        client: import("@modelcontextprotocol/sdk/client/index.js").Client,
+        session: string,
+        signal: AbortSignal,
+      ) => Promise<T>,
+    ) =>
+      Effect.tryPromise({
+        try: (interrupt) => {
+          const signal = AbortSignal.any([
+            interrupt,
+            AbortSignal.timeout(expected === undefined ? 15000 : 60000),
+            ...(options.signal ? [options.signal] : []),
+          ]);
+          const key = options.poolKey
+            ? sha256(
+                canonicalJson([
+                  endpoint,
+                  token,
+                  options.poolKey,
+                  options.transportKind,
+                  options.headers,
+                  options.stdio,
+                ]),
+              )
+            : undefined;
+          return pool.run(
+            key,
+            endpoint,
+            options.transportKind === "stdio",
+            () => {
+              if (options.transportKind === "stdio") {
+                if (!options.stdio) throw new Error("missing-command");
+                return new LinxStdioTransport(options.stdio, platform);
+              }
+              const requestInit = { headers: { ...options.headers, ...authHeaders(token) } };
+              const opts = { fetch: guardedFetch(endpoint), requestInit };
+              return options.transportKind === "sse"
+                ? new SSEClientTransport(new URL(endpoint), opts)
+                : new StreamableHTTPClientTransport(new URL(endpoint), opts);
+            },
+            signal,
+            expected,
+            (client, session) => work(client, session, signal),
+          );
+        },
+        catch: () => transport(endpoint, "transport-failed"),
+      });
     const sessions = yield* Ref.make<ReadonlyMap<string, string | null>>(new Map());
     const activeCalls = yield* Ref.make<ReadonlyMap<string, ReadonlySet<AbortController>>>(
       new Map(),
@@ -176,7 +321,7 @@ export const layer = Layer.effect(
           if (authorize !== undefined) yield* authorize;
           const response = yield* Effect.tryPromise({
             try: (signal) =>
-              fetch(endpoint, {
+              guardedFetch(endpoint)(endpoint, {
                 method: "POST",
                 headers: {
                   accept: "application/json, text/event-stream",
@@ -298,9 +443,47 @@ export const layer = Layer.effect(
       endpoint: string,
       bearerToken: string | undefined,
       strict: boolean,
+      options?: ExternalMcpTransportOptions,
     ) {
       const tools: ExternalMcpTool[] = [];
       const seen = new Set<string>();
+      if (options)
+        return yield* withClient(
+          endpoint,
+          bearerToken,
+          options,
+          undefined,
+          async (client, sessionId, signal) => {
+            let cursor: string | undefined;
+            for (let page = 0; page < MAX_TOOL_PAGES; page++) {
+              const result = await client.listTools(cursor ? { cursor } : {}, {
+                signal,
+                timeout: 15000,
+              });
+              for (const item of result.tools) {
+                if (!TOOL_NAME_PATTERN.test(item.name)) continue;
+                if (seen.has(item.name)) {
+                  if (strict) throw new Error("duplicate");
+                  continue;
+                }
+                seen.add(item.name);
+                const schema = canonicalJson(item.inputSchema);
+                if (schema.length > 65536) continue;
+                tools.push({
+                  name: item.name,
+                  description: item.description?.slice(0, 4096) ?? "",
+                  inputSchema: item.inputSchema,
+                  schemaHash: sha256(schema),
+                });
+                if (tools.length >= MAX_TOOLS) break;
+              }
+              if (!result.nextCursor || result.nextCursor === cursor || tools.length >= MAX_TOOLS)
+                break;
+              cursor = result.nextCursor;
+            }
+            return { tools, sessionId: options.poolKey ? sessionId : null };
+          },
+        );
       let sessionId = yield* sessionFor(endpoint, bearerToken);
       let cursor: string | undefined;
       for (let page = 0; page < MAX_TOOL_PAGES; page += 1) {
@@ -377,15 +560,17 @@ export const layer = Layer.effect(
     const listTools = Effect.fn("ExternalMcpClient.listTools")(function* (
       endpoint: string,
       bearerToken?: string,
+      options?: ExternalMcpTransportOptions,
     ) {
-      return (yield* readCatalog(endpoint, bearerToken, false)).tools;
+      return (yield* readCatalog(endpoint, bearerToken, false, options)).tools;
     });
 
     const listVerifiedTools = Effect.fn("ExternalMcpClient.listVerifiedTools")(function* (
       endpoint: string,
       bearerToken?: string,
+      options?: ExternalMcpTransportOptions,
     ) {
-      return yield* readCatalog(endpoint, bearerToken, true);
+      return yield* readCatalog(endpoint, bearerToken, true, options);
     });
 
     const callTool = Effect.fn("ExternalMcpClient.callTool")(function* (input: {
@@ -393,8 +578,34 @@ export const layer = Layer.effect(
       readonly tool: string;
       readonly arguments: Record<string, unknown>;
       readonly bearerToken?: string;
+      readonly options?: ExternalMcpTransportOptions;
       readonly verified?: VerifiedMcpCall;
     }) {
+      if (input.options) {
+        if (input.verified) yield* input.verified.authorize;
+        return yield* withClient(
+          input.endpoint,
+          input.bearerToken,
+          input.options,
+          input.verified?.sessionId,
+          async (client, _session, signal) => {
+            const result = await client.callTool(
+              { name: input.tool, arguments: input.arguments },
+              undefined,
+              { signal, timeout: CALL_TIMEOUT_MS },
+            );
+            const parts = Array.isArray(result.content) ? result.content : [];
+            return {
+              text: parts
+                .map((part) => (typeof part.text === "string" ? part.text : ""))
+                .join("")
+                .slice(0, 256 * 1024),
+              structuredContent: result.structuredContent ?? null,
+              isError: result.isError === true,
+            };
+          },
+        );
+      }
       let sessionId =
         input.verified === undefined
           ? yield* sessionFor(input.endpoint, input.bearerToken)
@@ -450,6 +661,7 @@ export const layer = Layer.effect(
     });
 
     const forget = Effect.fn("ExternalMcpClient.forget")(function* (endpoint: string) {
+      yield* Effect.promise(() => pool.close(endpoint));
       const controllers = (yield* Ref.get(activeCalls)).get(endpoint);
       if (controllers !== undefined) {
         for (const controller of controllers) controller.abort();

@@ -582,6 +582,7 @@ it.effect.each([false, true])(
             ),
           ),
         ),
+        Effect.provide(NodeServices.layer),
       );
     }),
 );
@@ -741,6 +742,7 @@ it.effect(
             ),
           ),
         ),
+        Effect.provide(NodeServices.layer),
       );
     }),
 );
@@ -866,6 +868,7 @@ it.effect("fails closed for versioned Suite launches without an admission record
           ),
         ),
       ),
+      Effect.provide(NodeServices.layer),
     );
   }),
 );
@@ -916,6 +919,7 @@ it.effect.each([
           ),
         ),
         Effect.provideService(HostProcess.Platform, platform),
+        Effect.provide(NodeServices.layer),
       );
     }),
 );

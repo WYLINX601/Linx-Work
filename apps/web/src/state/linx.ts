@@ -1,4 +1,6 @@
+import { randomUUID } from "../lib/utils";
 import {
+  runStudioSync,
   archiveLinxExpert,
   archiveLinxSkill,
   archiveLinxSuite,
@@ -16,6 +18,8 @@ import {
 } from "@t3tools/client-runtime/operations";
 import {
   createEnvironmentCommand,
+  runAtomCommand,
+  squashAtomCommandFailure,
   createEnvironmentRpcCommand,
   createEnvironmentRpcQueryAtomFamily,
 } from "@t3tools/client-runtime/state/runtime";
@@ -206,3 +210,33 @@ export const disableConnection = createEnvironmentCommand(connectionAtomRuntime,
   label: "web:linx:disable-connection",
   execute: disableLinxConnection,
 });
+
+const syncCommand = createEnvironmentCommand(connectionAtomRuntime, {
+  label: "web:linx:studio-sync",
+  execute: runStudioSync,
+});
+export async function studioSync<T = unknown>(
+  environmentId: EnvironmentId,
+  method: string,
+  input: Record<string, unknown> = {},
+): Promise<T> {
+  const result = await runAtomCommand(
+    appAtomRegistry,
+    syncCommand,
+    {
+      environmentId,
+      input: {
+        method,
+        payload: {
+          ...input,
+          environmentId,
+          clientRequestId:
+            typeof input.clientRequestId === "string" ? input.clientRequestId : randomUUID(),
+        },
+      },
+    },
+    { reportFailure: false },
+  );
+  if (result._tag !== "Success") throw squashAtomCommandFailure(result);
+  return result.value as T;
+}

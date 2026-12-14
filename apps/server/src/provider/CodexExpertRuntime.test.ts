@@ -7,7 +7,13 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { prepareExpertCodex } from "./CodexExpertRuntime.ts";
+import {
+  expertCodexArgs,
+  expertCodexNativeArgs,
+  expertCodexRestrictedArgs,
+  prepareExpertCodex,
+  readCodexExpertGatewayConfig,
+} from "./CodexExpertRuntime.ts";
 
 const localSettings = Schema.decodeSync(CodexSettings)({});
 const managedSettings = Schema.decodeSync(CodexSettings)({ setupMode: "managed" });
@@ -81,6 +87,31 @@ it.effect("rejects hooks and instruction overrides introduced between managed tu
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
 
+it.effect("accepts only app-server project trust in the private Codex config", () =>
+  Effect.gen(function* () {
+    const { prepare, fs } = yield* fixture;
+    const first = yield* prepare();
+    const configPath = first.settings.homePath + "/config.toml";
+    yield* fs.writeFileString(
+      configPath,
+      ['[projects."/Volumes/LinxSpace/project"]', 'trust_level = "trusted"', ""].join("\n"),
+      { mode: 0o600 },
+    );
+    yield* first.verify;
+    yield* fs.writeFileString(
+      configPath,
+      [
+        '[projects."/Volumes/LinxSpace/project"]',
+        'trust_level = "trusted"',
+        'model = "foreign"',
+        "",
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteExecutionRefused");
+  }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
 it.effect("reuses CLI access only in memory, checks rotation, logout and account changes", () =>
   Effect.gen(function* () {
     const { fs, dir, digest } = yield* fixture;
@@ -116,4 +147,149 @@ it.effect("reuses CLI access only in memory, checks rotation, logout and account
     yield* fs.remove(dir + "/auth.json");
     assert.isTrue(yield* Effect.isFailure(profile.readLogin!));
   }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
+it.effect(
+  "reads only validated top-level Codex gateway URL and in-home JSON catalog into isolated extraArgs",
+  () =>
+    Effect.gen(function* () {
+      const { fs, dir, digest } = yield* fixture;
+      const home = dir + "/codex-home";
+      const outside = dir + "/outside";
+      yield* fs.makeDirectory(home + "/nested", { recursive: true });
+      yield* fs.makeDirectory(outside, { recursive: true });
+      yield* fs.writeFileString(
+        home + "/auth.json",
+        '{"auth_mode":"chatgpt","tokens":{"access_token":"tok","account_id":"acct"}}',
+        { mode: 0o600 },
+      );
+      yield* fs.writeFileString(home + "/nested/catalog.json", '{"models":[]}');
+      yield* fs.writeFileString(home + "/notes.txt", "not json");
+      yield* fs.writeFileString(outside + "/secret.json", '{"models":[]}');
+      yield* fs.symlink(outside + "/secret.json", home + "/symlink-out.json");
+      yield* fs.symlink(home + "/nested/catalog.json", home + "/symlink-in.json");
+      yield* fs.symlink(outside, home + "/linked-dir");
+
+      const realHome = yield* fs.realPath(home);
+      const expectedCatalog = realHome + "/nested/catalog.json";
+
+      // Missing config.toml yields empty config and no extraArgs.
+      assert.deepEqual(yield* readCodexExpertGatewayConfig(fs, home), {});
+
+      const local = {
+        home,
+        config: localSettings,
+        environment: { PATH: "/bin", OPENAI_BASE_URL: "https://ambient.invalid" },
+      };
+      const baseProfile = yield* prepareExpertCodex(
+        undefined,
+        dir,
+        "t1",
+        "codex",
+        fs,
+        digest,
+        local,
+      );
+      assert.deepEqual(baseProfile.extraArgs, []);
+
+      // Valid top-level HTTPS/loopback URL + in-home .json (after multi-line literal & array) are forwarded.
+      yield* fs.writeFileString(
+        home + "/config.toml",
+        [
+          'note = """',
+          "[not_a_section]",
+          '"""',
+          "tags = [",
+          '  "[also_not_a_section]"',
+          "]",
+          'openai_base_url = "https://gateway.example.com/v1" # inline comment',
+          "model_catalog_json = 'nested/catalog.json'",
+          "",
+          "[profiles.custom]",
+          'openai_base_url = "https://section-override.example.com/v1"',
+        ].join("\n"),
+      );
+      const validGateway = yield* readCodexExpertGatewayConfig(fs, home);
+      assert.deepEqual(validGateway, {
+        openaiBaseUrl: "https://gateway.example.com/v1",
+        modelCatalogJson: expectedCatalog,
+      });
+
+      const gwProfile = yield* prepareExpertCodex(undefined, dir, "t1", "codex", fs, digest, local);
+      assert.deepEqual(gwProfile.extraArgs, [
+        "-c",
+        'openai_base_url="https://gateway.example.com/v1"',
+        "-c",
+        `model_catalog_json=${JSON.stringify(expectedCatalog)}`,
+      ]);
+      // Disable ancestor .git/.agents discovery even when stateDir sits inside a git repo.
+      assert.include(expertCodexArgs, "project_root_markers=[]");
+      assert.include(expertCodexArgs, "project_doc_max_bytes=0");
+      assert.include(expertCodexArgs, "features.skip_host_skill_discovery=true");
+      // The private profile never inherits a blanket read-only/shell-off fallback; those stay
+      // available for Toolkit-only threads without weakening the resident isolation above.
+      assert.notInclude(expertCodexArgs, "sandbox_mode");
+      assert.notInclude(expertCodexArgs, "approval_policy");
+      assert.include(expertCodexRestrictedArgs, "features.shell_tool=false");
+      assert.include(expertCodexRestrictedArgs, "features.code_mode_host=false");
+      // Legacy sandbox_mode disables permission profiles for the whole app-server.
+      assert.notInclude(expertCodexRestrictedArgs, "sandbox_mode");
+      assert.include(expertCodexRestrictedArgs, 'approval_policy="never"');
+      // App-server runs the admitted Expert's native shell through the code-mode host.
+      assert.include(expertCodexNativeArgs, "features.code_mode_host=true");
+      assert.include(expertCodexNativeArgs, "features.shell_tool=true");
+      assert.notInclude(expertCodexNativeArgs, "sandbox_mode");
+      assert.notEqual(gwProfile.cwd, baseProfile.cwd);
+      assert.deepEqual(Object.keys(gwProfile.environment).sort(), ["CODEX_HOME", "HOME", "PATH"]);
+      assert.deepEqual(yield* fs.readDirectory(gwProfile.settings.homePath), []);
+
+      // Loopback HTTP URLs are allowed; non-loopback HTTP, userinfo URLs, section-only entries,
+      // non-.json paths, symlinks, symlinked parent directories, and ../ escapes are rejected.
+      for (const loopbackUrl of [
+        "http://127.0.0.1:4000/v1",
+        "http://localhost:4000/v1",
+        "http://[::1]:4000/v1",
+      ]) {
+        yield* fs.writeFileString(home + "/config.toml", `openai_base_url = "${loopbackUrl}"\n`);
+        assert.deepEqual(yield* readCodexExpertGatewayConfig(fs, home), {
+          openaiBaseUrl: loopbackUrl,
+        });
+      }
+
+      for (const unsafeUrl of [
+        "http://remote.example.com/v1",
+        "http://127.0.0.1.evil.test/v1",
+        "https://user:pass@gateway.example.com/v1",
+        "https://user@gateway.example.com/v1",
+        "file:///etc/passwd",
+        "not a url",
+      ]) {
+        yield* fs.writeFileString(home + "/config.toml", `openai_base_url = "${unsafeUrl}"\n`);
+        assert.deepEqual(yield* readCodexExpertGatewayConfig(fs, home), {});
+      }
+
+      yield* fs.writeFileString(
+        home + "/config.toml",
+        '[model_providers.custom]\nopenai_base_url = "https://section-only.example.com/v1"\nmodel_catalog_json = "nested/catalog.json"\n',
+      );
+      assert.deepEqual(yield* readCodexExpertGatewayConfig(fs, home), {});
+
+      for (const badCatalog of [
+        "notes.txt",
+        "symlink-out.json",
+        "symlink-in.json",
+        "linked-dir/secret.json",
+        "../outside/secret.json",
+        outside + "/secret.json",
+        "missing.json",
+      ]) {
+        yield* fs.writeFileString(
+          home + "/config.toml",
+          `openai_base_url = "https://gateway.example.com/v1"\nmodel_catalog_json = ${JSON.stringify(badCatalog)}\n`,
+        );
+        assert.deepEqual(yield* readCodexExpertGatewayConfig(fs, home), {
+          openaiBaseUrl: "https://gateway.example.com/v1",
+        });
+      }
+    }).pipe(Effect.scoped, Effect.provide(services)),
 );

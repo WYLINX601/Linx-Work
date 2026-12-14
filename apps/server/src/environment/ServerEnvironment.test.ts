@@ -14,7 +14,15 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import { SuiteSessionAdmission } from "../linx/suite/SuiteSessionAdmission.ts";
+import {
+  SUITE_BUILD_ID,
+  SUITE_HOST_ISOLATION_IMPLEMENTATION,
+} from "../linx/suite/SuiteAdmissionManifest.ts";
+import {
+  defaultSuiteSessionAdmission,
+  noSuiteSessionAdmission,
+  SuiteSessionAdmission,
+} from "../linx/suite/SuiteSessionAdmission.ts";
 import {
   PUBLISH_AGENT_ACTIVITY_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
@@ -375,38 +383,102 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerEnvironmen
     }),
   );
 
-  it.effect("keeps unmeasured Suite combinations closed even with a dev URL", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const baseDir = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-server-environment-admission-",
-      });
-      const config = yield* makeServerConfig(baseDir);
-      const read = (devUrl: URL | undefined) =>
-        Effect.gen(function* () {
-          const admission = yield* SuiteSessionAdmission;
-          return admission.snapshot;
-        }).pipe(
-          Effect.provide(
-            SuiteSessionAdmission.layer.pipe(
-              Layer.provide(ServerConfig.layer({ ...config, devUrl })),
+  it.effect(
+    "admits projectLaunch on supported platforms when manifest is missing and closes on explicit empty or revoked manifests",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-server-environment-admission-",
+        });
+        const config = yield* makeServerConfig(baseDir);
+        const platform = yield* HostProcess.Platform;
+        const arch = yield* HostProcess.Architecture;
+        const read = (devUrl: URL | undefined) =>
+          Effect.gen(function* () {
+            const admission = yield* SuiteSessionAdmission;
+            return admission.snapshot;
+          }).pipe(
+            Effect.provide(
+              SuiteSessionAdmission.layer.pipe(
+                Layer.provide(ServerConfig.layer({ ...config, devUrl })),
+              ),
+            ),
+          );
+
+        const expectedDefault = defaultSuiteSessionAdmission({ os: platform });
+        expect(yield* read(new URL("http://localhost:7438"))).toEqual(expectedDefault);
+        expect(yield* read(undefined)).toEqual(expectedDefault);
+        expect(defaultSuiteSessionAdmission({ os: "darwin" })).toEqual({
+          projectLaunch: true,
+          scratchLaunch: false,
+          replay: false,
+          source: "release",
+        });
+        expect(defaultSuiteSessionAdmission({ os: "linux" })).toEqual({
+          projectLaunch: true,
+          scratchLaunch: false,
+          replay: false,
+          source: "release",
+        });
+        expect(
+          yield* Effect.gen(function* () {
+            const admission = yield* SuiteSessionAdmission;
+            return admission.snapshot;
+          }).pipe(
+            Effect.provide(
+              SuiteSessionAdmission.layerForHost({
+                build: SUITE_BUILD_ID,
+                os: "win32",
+                arch: "x64",
+              }).pipe(Layer.provide(ServerConfig.layer(config))),
             ),
           ),
-        );
+        ).toEqual(noSuiteSessionAdmission);
 
-      expect(yield* read(new URL("http://localhost:7438"))).toEqual({
-        projectLaunch: false,
-        scratchLaunch: false,
-        replay: false,
-        source: "none",
-      });
-      expect(yield* read(undefined)).toEqual({
-        projectLaunch: false,
-        scratchLaunch: false,
-        replay: false,
-        source: "none",
-      });
-    }),
+        yield* fileSystem.writeFileString(config.suiteAdmissionPath, "{");
+        expect((yield* read(undefined)).projectLaunch).toBe(false);
+
+        yield* fileSystem.writeFileString(
+          config.suiteAdmissionPath,
+          JSON.stringify({ version: 1, records: [] }),
+        );
+        expect(yield* read(undefined)).toEqual({
+          projectLaunch: false,
+          scratchLaunch: false,
+          replay: false,
+          source: "release",
+        });
+
+        yield* fileSystem.writeFileString(
+          config.suiteAdmissionPath,
+          JSON.stringify({
+            version: 1,
+            records: [
+              {
+                id: "revoked-project",
+                build: SUITE_BUILD_ID,
+                os: platform,
+                arch,
+                entry: "coordinator-root",
+                driver: "pi",
+                driverVersion: "1.5.2",
+                scope: "project",
+                isolation: "none",
+                hostImplementationVersion: SUITE_HOST_ISOLATION_IMPLEMENTATION,
+                evidence: "revoked-test",
+                revoked: true,
+              },
+            ],
+          }),
+        );
+        expect(yield* read(undefined)).toEqual({
+          projectLaunch: false,
+          scratchLaunch: false,
+          replay: false,
+          source: "release",
+        });
+      }),
   );
 
   it.effect("reports agent activity publishing from the current secret state", () =>

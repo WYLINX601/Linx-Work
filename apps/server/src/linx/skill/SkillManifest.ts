@@ -132,8 +132,8 @@ export const readStandardSkillFrontmatter = (bytes: Uint8Array, directoryName: s
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text)?.[1];
     if (frontmatter === undefined) throw new Error("Missing frontmatter delimiters");
-    metadata = decodeFrontmatter(parseYaml(frontmatter, { logLevel: "silent" }));
-    if (metadata.name !== directoryName) throw new Error("Name mismatch");
+    const parsed = parseYaml(frontmatter, { logLevel: "silent" });
+    metadata = decodeFrontmatter({ ...parsed, name: parsed?.name ?? directoryName });
     for (const value of [
       metadata.name,
       metadata.description,
@@ -149,7 +149,7 @@ export const readStandardSkillFrontmatter = (bytes: Uint8Array, directoryName: s
     throw new LinxSkillInputError({
       location: `${ENTRY_FILE} frontmatter`,
       reason:
-        "expected valid YAML whose name matches the directory, a nonempty description, and optional version, metadata.version, license and compatibility strings",
+        "expected valid YAML with a nonempty description, and optional version, metadata.version, license and compatibility strings",
     });
   }
   return {

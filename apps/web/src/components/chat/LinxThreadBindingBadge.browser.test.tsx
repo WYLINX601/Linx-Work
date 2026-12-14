@@ -8,6 +8,7 @@ import { LinxThreadBindingBadge } from "./LinxThreadBindingBadge";
 const fixture = vi.hoisted(() => ({
   state: "loading" as "loading" | "bound" | "suite" | "unbound" | "error",
   suiteRole: "lead" as "lead" | "member",
+  execution: undefined as "native" | "toolkit" | undefined,
 }));
 vi.mock(import("../../state/session"), async (original) => ({
   ...(await original()),
@@ -26,6 +27,16 @@ vi.mock(import("../../state/query"), async (original) => ({
             expertIcon: null,
             revision: 12,
             contentHash: "b".repeat(64),
+            ...(fixture.execution === undefined
+              ? {}
+              : {
+                  execution: {
+                    mode: fixture.execution,
+                    requestedRuntimeMode: "full-access",
+                    effectiveRuntimeMode:
+                      fixture.execution === "native" ? "full-access" : "approval-required",
+                  },
+                }),
           }
         : query !== null && fixture.state === "suite"
           ? {
@@ -41,6 +52,16 @@ vi.mock(import("../../state/query"), async (original) => ({
                 ...(fixture.suiteRole === "member" ? { memberTitle: "Frozen Reviewer" } : {}),
                 icon: null,
               },
+              ...(fixture.execution === undefined
+                ? {}
+                : {
+                    execution: {
+                      mode: fixture.execution,
+                      requestedRuntimeMode: "full-access",
+                      effectiveRuntimeMode:
+                        fixture.execution === "native" ? "full-access" : "approval-required",
+                    },
+                  }),
             }
           : null,
   })) as never,
@@ -53,6 +74,7 @@ const threadRef = {
 
 it("keeps one header slot through loading, bound, unbound, and error states", async () => {
   fixture.state = "loading";
+  fixture.execution = undefined;
   await using screen = await render(<LinxThreadBindingBadge threadRef={threadRef} />);
   const slot = screen.container.querySelector("[data-linx-binding-slot]")!;
   const width = slot.getBoundingClientRect().width;
@@ -71,6 +93,20 @@ it("keeps one header slot through loading, bound, unbound, and error states", as
   await screen.rerender(<LinxThreadBindingBadge threadRef={threadRef} />);
   await expect.element(screen.getByText("Expert binding could not be read.")).toBeInTheDocument();
   expect(slot.getBoundingClientRect().width).toBe(width);
+});
+
+it("shows the read-only Toolkit state without hiding the Expert name", async () => {
+  fixture.state = "bound";
+  fixture.execution = "toolkit";
+  await using screen = await render(<LinxThreadBindingBadge threadRef={threadRef} />);
+  await expect.element(screen.getByText("Reviewer")).toBeVisible();
+  await expect.element(screen.getByText("Read-only")).toBeVisible();
+  expect(screen.container.querySelector("[data-expert-toolkit-only]")).not.toBeNull();
+
+  fixture.execution = "native";
+  await screen.rerender(<LinxThreadBindingBadge threadRef={threadRef} />);
+  await expect.element(screen.getByText("Reviewer")).toBeVisible();
+  await expect.element(screen.getByText("Read-only")).not.toBeInTheDocument();
 });
 
 it("names the Suite in a lead thread and the member expert in a member thread", async () => {

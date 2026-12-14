@@ -255,10 +255,70 @@ export const docReaderTests = (files: ReadonlyArray<string>) =>
     ? ["apps/server/src/cloud/ConnectReachability.test.ts"]
     : [];
 
+const LINX_E2E_PREFIXES = [
+  "apps/server/src/linx/",
+  "apps/server/src/mcp/toolkits/linx/",
+  "apps/server/src/provider/Drivers/Claude",
+  "apps/server/src/provider/Drivers/Codex",
+  "packages/provider-pi/src/",
+  "apps/web/src/components/chat/Linx",
+  "apps/web/src/components/studio/",
+  "scripts/linx/",
+] as const;
+
+const LINX_E2E_FILES = new Set([
+  "apps/server/src/provider/CodexMcpElicitation.ts",
+  "apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts",
+  "apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts",
+  "apps/server/src/environment/ServerEnvironment.ts",
+  "apps/server/src/provider/ExpertHost.ts",
+  "apps/server/src/provider/ClaudeExpertRuntime.ts",
+  "apps/server/src/provider/CodexExpertRuntime.ts",
+  "packages/contracts/src/linx.ts",
+  "packages/contracts/src/settings.ts",
+  "packages/contracts/src/providerInstance.ts",
+  "packages/contracts/src/modelSelection.ts",
+  "scripts/scenarios/linx-expert-suite.e2e.ts",
+]);
+
+const LINX_EXPERT_SUITE_TESTS = [
+  "scripts/linx/e2e-lib.test.ts",
+  "apps/server/src/linx/rpc.test.ts",
+  "apps/server/src/linx/thread/ExpertEngine.test.ts",
+  "apps/server/src/linx/thread/ExpertNativeExecutionAdmission.test.ts",
+  "apps/server/src/linx/thread/LinxLaunchService.test.ts",
+  "apps/server/src/linx/suite/SuiteAdmissionManifest.test.ts",
+  "apps/server/src/linx/suite/SuiteV2ExecutionPolicy.test.ts",
+  "apps/server/src/linx/suite/SuiteV2Service.test.ts",
+  "apps/server/src/linx/suite/SuiteV2DelegationService.test.ts",
+  "apps/server/src/linx/skill/SkillPackageService.test.ts",
+  "apps/server/src/linx/skill/FrozenSkillProjection.test.ts",
+  "apps/server/src/mcp/toolkits/linx/handlers.test.ts",
+  "apps/server/src/provider/ClaudeExpertRuntime.test.ts",
+  "apps/server/src/provider/CodexExpertRuntime.test.ts",
+  "packages/provider-pi/src/server/mcpInjection.test.ts",
+  "packages/provider-pi/src/server/mcpExtensionSource.test.ts",
+  "apps/web/src/components/chat/LinxRolePicker.browser.test.tsx",
+  "apps/web/src/components/chat/LinxThreadBindingBadge.browser.test.tsx",
+  "apps/web/src/components/studio/StudioSuiteV2Editor.browser.test.tsx",
+  "scripts/linx/w0-admission-manifest.test.ts",
+  "scripts/linx/w0-isolation-probe.test.ts",
+] as const;
+
+export const touchesLinxExpertSuite = (files: ReadonlyArray<string>): boolean =>
+  files.some(
+    (file) =>
+      LINX_E2E_FILES.has(file) || LINX_E2E_PREFIXES.some((prefix) => file.startsWith(prefix)),
+  );
+
+export const linxExpertSuiteTests = (files: ReadonlyArray<string>): ReadonlyArray<string> =>
+  touchesLinxExpertSuite(files) ? LINX_EXPERT_SUITE_TESTS : [];
+
 const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly ref: Option.Option<string>;
   readonly concurrency: Option.Option<number>;
   readonly timeout: Option.Option<number>;
+  readonly linxE2e: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -300,10 +360,15 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   // Include them in the key, but skip large ignored folders that no check reads.
   // Recompute after a passing run so edits made during it are never cached as passing.
   const ci = Option.getOrElse(yield* Config.option(Config.String("CI")), () => "");
+  const envLinxE2e = Option.match(yield* Config.option(Config.String("CHECK_CHANGED_LINX_E2E")), {
+    onNone: () => false,
+    onSome: (val) => val === "1" || val.toLowerCase() === "true",
+  });
+  const runLinxE2e = touchesLinxExpertSuite(files) || input.linxE2e || envLinxE2e;
   const inputKey = Effect.gen(function* () {
     const hash = NodeCrypto.createHash("sha256");
     // CI changes test behavior (vite.config.ts rejects .only under CI).
-    hash.update(`${process.version}\0${base}\0${ci}\0`);
+    hash.update(`${process.version}\0${base}\0${ci}\0${runLinxE2e}\0`);
     hash.update(
       yield* git(root, [
         "diff",
@@ -340,7 +405,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   const cached = yield* fs
     .readFileString(cachePath)
     .pipe(Effect.flatMap(decodeCacheEntry), Effect.option);
-  if (Option.isSome(cached) && cached.value.key === key) {
+  if (!runLinxE2e && Option.isSome(cached) && cached.value.key === key) {
     yield* Console.log("Nothing changed since the last passing run.\n");
     for (const line of cached.value.summary) yield* Console.log(line);
     return true;
@@ -364,6 +429,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     }
   }
   for (const test of docReaderTests(files)) tests.add(test);
+  for (const test of linxExpertSuiteTests(files)) {
+    if (yield* fs.exists(inRoot(test))) tests.add(test);
+  }
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
   const { vitestTests, nodeTests } = splitTests(tests);
@@ -577,6 +645,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           },
         ]
       : []),
+    ...(runLinxE2e
+      ? [{ ...command("linx expert/suite e2e", ["run", "test:e2e:linx"]), serial: true }]
+      : []),
   ];
 
   const results = yield* runSteps(steps, { concurrency, timeoutSeconds });
@@ -636,6 +707,12 @@ export const checkChangedCommand = Command.make(
         "Seconds before a step is killed; also CHECK_CHANGED_TIMEOUT. Defaults to 900.",
       ),
       Flag.optional,
+    ),
+    linxE2e: Flag.Boolean("linx-e2e").pipe(
+      Flag.withDescription(
+        "Force real-runtime Linx E2E even when no Expert/Suite paths changed; also CHECK_CHANGED_LINX_E2E=1.",
+      ),
+      Flag.withDefault(false),
     ),
   },
   (input) =>

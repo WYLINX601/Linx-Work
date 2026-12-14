@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 2,
+  "name": "e2e-unbound-skill",
+  "version": "1.0.0",
+  "category": "foundation",
+  "entry": "SKILL.md"
+}

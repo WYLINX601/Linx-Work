@@ -1417,3 +1417,10 @@ export const unlinkThreadPullRequest = Effect.fn("EnvironmentCommands.unlinkThre
     });
   },
 );
+
+export const runStudioSync = Effect.fn("EnvironmentCommands.studioSync")(function* (input: {
+  method: string;
+  payload: typeof import("@t3tools/contracts").StudioSyncInput.Type;
+}) {
+  return yield* request(input.method as typeof WS_METHODS.linxSkillsSyncMatrix, input.payload);
+});

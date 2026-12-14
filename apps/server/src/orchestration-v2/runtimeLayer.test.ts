@@ -107,6 +107,10 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
+import * as LinxMcpServices from "../linx/LinxMcpServices.ts";
+import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
+import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
+import { standaloneExpertThreadId } from "../linx/thread/StandaloneExpertPolicy.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerPlatformTest = Layer.mergeAll(
@@ -356,6 +360,7 @@ const layerProjectionReplayTest = ProjectionReplay.layer.pipe(
 
 const layerTest = Layer.mergeAll(
   RuntimeLayer.layer,
+  LinxMcpServices.layer,
   layerProjectionReplayTest,
   RuntimeLayer.layerEventSink,
   ProjectStore.layer,
@@ -3996,6 +4001,74 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.equal(projection.thread.modelSelection.model, "gpt-5.5");
       assert.isNotNull(projection.thread.archivedAt);
       assert.isNotNull(projection.thread.deletedAt);
+    }),
+  );
+
+  it.effect("unlocks a legacy Expert only after a fresh committed mode selection", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const bindings = yield* ThreadBindingRepository;
+      const snapshots = yield* ExpertSnapshotService;
+      const threadId = ThreadId.make(standaloneExpertThreadId("native-unlock-proof"));
+      const projectId = ProjectId.make("native-unlock-project");
+      yield* seedProject({
+        projectId,
+        title: "Native unlock",
+        workspaceRoot: "/workspace/native-unlock",
+        defaultModelSelection: null,
+        createdAt: "2026-12-14T00:00:00.000Z",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("native-unlock-create"),
+        threadId,
+        projectId,
+        title: "Native unlock",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const historicalSelection = {
+        type: "thread.runtime-mode.set" as const,
+        commandId: CommandId.make("native-unlock-historical"),
+        threadId,
+        runtimeMode: "approval-required" as const,
+      };
+      yield* orchestrator.dispatch(historicalSelection);
+      const snapshot = yield* snapshots.create({
+        expertId: "native-unlock-expert",
+        revision: 1,
+        persona: "Review the native unlock.",
+        references: [],
+        skillSelection: [],
+        mcpGrants: [],
+        connectionRevisions: {},
+      });
+      yield* bindings.bindAndEnqueue({
+        idempotencyKey: "native-unlock-binding",
+        kind: "launch",
+        requestHash: "native-unlock-request",
+        commandId: "native-unlock-binding",
+        threadId,
+        projectId,
+        snapshotId: snapshot.snapshotId,
+      });
+
+      const replay = yield* orchestrator.dispatch(historicalSelection);
+      assert.isTrue(replay.replayed);
+      assert.isNull((yield* bindings.getBinding(threadId))?.nativeExecutionUnlockedAt);
+
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("native-unlock-explicit"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      assert.isNotNull((yield* bindings.getBinding(threadId))?.nativeExecutionUnlockedAt);
     }),
   );
 

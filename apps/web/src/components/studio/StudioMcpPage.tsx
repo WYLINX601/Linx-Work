@@ -1,3 +1,4 @@
+import { StudioSync, StudioMcpWorkbench } from "./StudioSync";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -43,6 +44,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
 
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [matrix, setMatrix] = useState(false);
   const [creating, setCreating] = useState(false);
 
   const list = connections.data ?? [];
@@ -70,13 +72,14 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
       <StudioViewHeader
         title={gt("MCP connections")}
         description={gt(
-          "Only loopback or public HTTPS Streamable HTTP endpoints are accepted. Bearer tokens are stored in the server’s system credential store and never shown again.",
+          "Manage stdio, SSE and Streamable HTTP connections. Syncing a connection does not grant Expert access.",
         )}
         actions={
           <Button
             size="sm"
             disabled={!canManage}
             onClick={() => {
+              setMatrix(false);
               setCreating(true);
               setSelectedId(null);
             }}
@@ -86,150 +89,180 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
           </Button>
         }
       />
-      <StudioMasterDetailLayout
-        index={
-          <>
-            <div className="border-b border-border/60 p-3">
-              <div className="flex h-8 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
-                <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                <input
-                  type="text"
-                  aria-label={gt("Search MCP connections")}
-                  placeholder={gt("Search MCP connections")}
-                  value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
-                  className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
-                />
-                {searchQuery ? (
-                  <button
-                    type="button"
-                    aria-label={gt("Clear search")}
-                    onClick={() => setSearchQuery("")}
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    <XIcon className="size-3" />
-                  </button>
+      <div className="flex gap-2 border-b px-5 py-2">
+        <Button
+          size="sm"
+          variant={matrix ? "ghost" : "secondary"}
+          aria-pressed={!matrix}
+          onClick={() => setMatrix(false)}
+        >
+          {gt("MCP connections")}
+        </Button>
+        <Button
+          size="sm"
+          variant={matrix ? "secondary" : "ghost"}
+          aria-pressed={matrix}
+          onClick={() => setMatrix(true)}
+        >
+          {gt("Cross-agent sync")}
+        </Button>
+      </div>
+      {matrix && (
+        <div className="min-h-0 flex-1 overflow-auto p-5">
+          <StudioSync
+            kind="mcp"
+            environmentId={environmentId}
+            canManage={canManage}
+            refresh={connections.refresh}
+          />
+        </div>
+      )}
+      <div className={matrix ? "hidden" : "flex min-h-0 flex-1"}>
+        <StudioMasterDetailLayout
+          index={
+            <>
+              <div className="border-b border-border/60 p-3">
+                <div className="flex h-8 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
+                  <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                  <input
+                    type="text"
+                    aria-label={gt("Search MCP connections")}
+                    placeholder={gt("Search MCP connections")}
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                  />
+                  {searchQuery ? (
+                    <button
+                      type="button"
+                      aria-label={gt("Clear search")}
+                      onClick={() => setSearchQuery("")}
+                      className="text-muted-foreground hover:text-foreground"
+                    >
+                      <XIcon className="size-3" />
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto p-2">
+                {connections.isPending ? (
+                  <div className="flex items-center justify-center py-8">
+                    <Spinner />
+                  </div>
+                ) : null}
+                <ul className="space-y-1">
+                  {creating ? (
+                    <li className="list-none">
+                      <StudioIndexItem selected draft onClick={() => setCreating(true)}>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium">
+                            {gt("New connection")}
+                          </span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            {gt("Unsaved draft")}
+                          </span>
+                        </span>
+                        <Badge size="sm" variant="secondary">
+                          {gt("Draft")}
+                        </Badge>
+                      </StudioIndexItem>
+                    </li>
+                  ) : null}
+                  {visibleConnections.map((connection) => (
+                    <li key={connection.connectionId} className="list-none">
+                      <StudioIndexItem
+                        selected={!creating && effectiveSelectedId === connection.connectionId}
+                        onClick={() => {
+                          setCreating(false);
+                          setSelectedId(connection.connectionId);
+                        }}
+                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm font-medium">
+                            {connection.name}
+                          </span>
+                          <span className="block truncate text-xs text-muted-foreground">
+                            <T>
+                              v<Var>{connection.currentRevision}</Var> ·{" "}
+                              <Var>{connection.toolCount}</Var> tools ·{" "}
+                              <Var>
+                                {connection.authKind === "bearer" ? gt("Bearer") : gt("No auth")}
+                              </Var>
+                            </T>
+                          </span>
+                          <span className="block truncate font-mono text-2xs text-muted-foreground/80">
+                            {connection.endpoint}
+                          </span>
+                        </span>
+                        {connection.disabled ? (
+                          <Badge size="sm" variant="secondary">
+                            {gt("Disabled")}
+                          </Badge>
+                        ) : null}
+                      </StudioIndexItem>
+                    </li>
+                  ))}
+                </ul>
+                {!connections.isPending && !creating && visibleConnections.length === 0 ? (
+                  <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+                    {normalizedQuery
+                      ? gt("No matching MCP connections.")
+                      : gt("No MCP connections configured.")}
+                  </p>
                 ) : null}
               </div>
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-2">
-              {connections.isPending ? (
-                <div className="flex items-center justify-center py-8">
-                  <Spinner />
-                </div>
-              ) : null}
-              <ul className="space-y-1">
-                {creating ? (
-                  <li className="list-none">
-                    <StudioIndexItem selected draft onClick={() => setCreating(true)}>
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">
-                          {gt("New connection")}
-                        </span>
-                        <span className="block truncate text-xs text-muted-foreground">
-                          {gt("Unsaved draft")}
-                        </span>
-                      </span>
-                      <Badge size="sm" variant="secondary">
-                        {gt("Draft")}
-                      </Badge>
-                    </StudioIndexItem>
-                  </li>
-                ) : null}
-                {visibleConnections.map((connection) => (
-                  <li key={connection.connectionId} className="list-none">
-                    <StudioIndexItem
-                      selected={!creating && effectiveSelectedId === connection.connectionId}
-                      onClick={() => {
-                        setCreating(false);
-                        setSelectedId(connection.connectionId);
-                      }}
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">
-                          {connection.name}
-                        </span>
-                        <span className="block truncate text-xs text-muted-foreground">
-                          <T>
-                            v<Var>{connection.currentRevision}</Var> ·{" "}
-                            <Var>{connection.toolCount}</Var> tools ·{" "}
-                            <Var>
-                              {connection.authKind === "bearer" ? gt("Bearer") : gt("No auth")}
-                            </Var>
-                          </T>
-                        </span>
-                        <span className="block truncate font-mono text-2xs text-muted-foreground/80">
-                          {connection.endpoint}
-                        </span>
-                      </span>
-                      {connection.disabled ? (
-                        <Badge size="sm" variant="secondary">
-                          {gt("Disabled")}
-                        </Badge>
-                      ) : null}
-                    </StudioIndexItem>
-                  </li>
-                ))}
-              </ul>
-              {!connections.isPending && !creating && visibleConnections.length === 0 ? (
-                <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  {normalizedQuery
-                    ? gt("No matching MCP connections.")
-                    : gt("No MCP connections configured.")}
-                </p>
-              ) : null}
-            </div>
-          </>
-        }
-        editor={
-          !showEditor ? (
-            <Empty className="flex-1">
-              <EmptyMedia variant="icon">
-                <PlugIcon />
-              </EmptyMedia>
-              <EmptyHeader>
-                <EmptyTitle>{gt("No MCP connections yet")}</EmptyTitle>
-                <EmptyDescription>
-                  {gt(
-                    "Add a Streamable HTTP MCP connection to discover and grant tools to Experts.",
-                  )}
-                </EmptyDescription>
-              </EmptyHeader>
-              <Button
-                size="sm"
-                disabled={!canManage}
-                onClick={() => {
-                  setCreating(true);
-                  setSelectedId(null);
+            </>
+          }
+          editor={
+            !showEditor ? (
+              <Empty className="flex-1">
+                <EmptyMedia variant="icon">
+                  <PlugIcon />
+                </EmptyMedia>
+                <EmptyHeader>
+                  <EmptyTitle>{gt("No MCP connections yet")}</EmptyTitle>
+                  <EmptyDescription>
+                    {gt(
+                      "Add a Streamable HTTP MCP connection to discover and grant tools to Experts.",
+                    )}
+                  </EmptyDescription>
+                </EmptyHeader>
+                <Button
+                  size="sm"
+                  disabled={!canManage}
+                  onClick={() => {
+                    setCreating(true);
+                    setSelectedId(null);
+                  }}
+                >
+                  <PlusIcon className="size-3.5" />
+                  {gt("New connection")}
+                </Button>
+              </Empty>
+            ) : (
+              <StudioMcpEditor
+                key={
+                  creating
+                    ? "new"
+                    : `${selectedConnection?.connectionId}:${selectedConnection?.currentRevision}:${selectedConnection?.disabled ? "disabled" : "active"}`
+                }
+                environmentId={environmentId}
+                canManage={canManage}
+                initial={creating ? null : selectedConnection}
+                onSaved={(savedConnectionId) => {
+                  setCreating(false);
+                  if (savedConnectionId) setSelectedId(savedConnectionId);
+                  connections.refresh();
                 }}
-              >
-                <PlusIcon className="size-3.5" />
-                {gt("New connection")}
-              </Button>
-            </Empty>
-          ) : (
-            <StudioMcpEditor
-              key={
-                creating
-                  ? "new"
-                  : `${selectedConnection?.connectionId}:${selectedConnection?.currentRevision}:${selectedConnection?.disabled ? "disabled" : "active"}`
-              }
-              environmentId={environmentId}
-              canManage={canManage}
-              initial={creating ? null : selectedConnection}
-              onSaved={(savedConnectionId) => {
-                setCreating(false);
-                if (savedConnectionId) setSelectedId(savedConnectionId);
-                connections.refresh();
-              }}
-              onDisabled={() => {
-                connections.refresh();
-              }}
-              onCancel={creating ? () => setCreating(false) : undefined}
-            />
-          )
-        }
-      />
+                onDisabled={() => {
+                  connections.refresh();
+                }}
+                onCancel={creating ? () => setCreating(false) : undefined}
+              />
+            )
+          }
+        />
+      </div>
     </div>
   );
 }
@@ -386,6 +419,40 @@ function StudioMcpEditor({
   };
 
   const savedTools = detail.data?.tools ?? [];
+  if (!initial || initial.transportKind) {
+    return (
+      <div className="min-h-0 flex-1 scrollbar-gutter-both overflow-auto px-6 py-5">
+        <div className="mx-auto max-w-3xl space-y-4">
+          {!canManage && <StudioPermissionNotice />}
+          <h2 className="font-medium">{initial?.name ?? gt("New connection")}</h2>
+          {initial && (
+            <p className="text-xs">
+              {initial.transportKind} · v{initial.currentRevision} ·{" "}
+              {initial.disabled ? gt("Disabled") : initial.discoveryStatus}
+            </p>
+          )}
+          <StudioMcpWorkbench
+            kind="mcp"
+            environmentId={environmentId}
+            canManage={canManage}
+            connection={initial ? { ...initial, cells: [] } : undefined}
+            refresh={detail.refresh}
+            onSaved={onSaved}
+          />
+          {savedTools.map((t) => (
+            <p key={t.name} className="text-sm">
+              <strong>{t.name}</strong> {t.description}
+            </p>
+          ))}
+          {onCancel && (
+            <Button size="sm" variant="ghost" onClick={onCancel}>
+              {gt("Cancel")}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <>

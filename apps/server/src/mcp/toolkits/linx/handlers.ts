@@ -13,6 +13,7 @@ import {
   LinxMcpTransportError,
   type LinxSkillIntegrityError,
 } from "../../../linx/persistence/Errors.ts";
+import { containsCredential } from "../../../linx/mcp/McpSlots.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { isSuiteWorktreeFile } from "../../../linx/suite/SuiteWorktree.ts";
 import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
@@ -438,21 +439,23 @@ const privateMcpCredential = Effect.fn("linx.privateMcpCredential")(function* (
   return value;
 });
 
-const credentialPresent = (value: unknown, token: string | undefined): boolean => {
-  if (token === undefined) return false;
-  const pending = [value];
-  while (pending.length > 0) {
-    const item = pending.pop();
-    if (typeof item === "string" && item.includes(token)) return true;
-    if (item !== null && typeof item === "object") {
-      for (const [key, child] of Object.entries(item)) {
-        if (key.includes(token)) return true;
-        pending.push(child);
-      }
-    }
-  }
-  return false;
-};
+const runtimeAccess = Effect.fn("linx.runtimeAccess")(function* (
+  resolved: McpConnectionService.ResolvedMcpConnection,
+  revision: number,
+) {
+  const connections = yield* McpConnectionService.McpConnectionService;
+  const runtime = yield* connections
+    .runtimeConfig(resolved.connectionId, revision)
+    .pipe(Effect.mapError(() => invalid("The MCP configuration is unavailable.")));
+  const bearerToken = yield* privateMcpCredential(resolved);
+  const options =
+    resolved.authKind === "bearer" ||
+    (runtime.options.transportKind === "streamable_http" &&
+      Object.keys(runtime.options.headers ?? {}).length === 0)
+      ? undefined
+      : runtime.options;
+  return { bearerToken, options, protectedValues: runtime.protectedValues };
+});
 
 const effectivePolicy = Effect.fn("linx.effectiveMcpPolicy")(function* (grant: SnapshotMcpGrant) {
   const connections = yield* McpConnectionService.McpConnectionService;
@@ -496,13 +499,13 @@ const verifiedMcpTools = Effect.fn("linx.verifiedMcpTools")(function* (
     );
   }
   if (approved.length === 0) {
-    return { policy, bearerToken: undefined, tools: [], sessionId: null };
+    return { policy, runtime: undefined, tools: [], sessionId: null };
   }
-  const bearerToken = yield* privateMcpCredential(policy);
+  const runtime = yield* runtimeAccess(policy, policy.policyRevision);
   yield* confirmEffectivePolicy(grant, policy);
   const client = yield* ExternalMcpClient.ExternalMcpClient;
   const live = yield* client
-    .listVerifiedTools(policy.endpoint, bearerToken)
+    .listVerifiedTools(policy.endpoint, runtime.bearerToken, runtime.options)
     .pipe(Effect.mapError(() => invalid("The MCP tool catalog is currently unavailable.")));
   yield* confirmEffectivePolicy(grant, policy);
   const matching = live.tools.filter((tool) =>
@@ -513,7 +516,7 @@ const verifiedMcpTools = Effect.fn("linx.verifiedMcpTools")(function* (
       "The MCP tool is missing or its live schema no longer matches the approval.",
     );
   }
-  return { policy, bearerToken, tools: matching, sessionId: live.sessionId };
+  return { policy, runtime, tools: matching, sessionId: live.sessionId };
 });
 
 const listMcpTools = Effect.gen(function* () {
@@ -529,11 +532,14 @@ const listMcpTools = Effect.gen(function* () {
     if (snapshot.schemaVersion === 2) {
       const outcome = yield* Effect.result(verifiedMcpTools(grant, suite));
       if (outcome._tag === "Failure") continue;
-      const { policy, bearerToken, tools } = outcome.success;
+      const { policy, runtime, tools } = outcome.success;
       const sanitized = tools
         .map(({ name, description }) => ({ name, description }))
-        .filter((tool) => !credentialPresent(tool, bearerToken));
-      if (sanitized.length > 0 && !credentialPresent(policy.name, bearerToken)) {
+        .filter((tool) => !containsCredential(tool, runtime?.protectedValues ?? []));
+      if (
+        sanitized.length > 0 &&
+        !containsCredential(policy.name, runtime?.protectedValues ?? [])
+      ) {
         result.push({ connectionId: grant.connectionId, name: policy.name, tools: sanitized });
       }
       continue;
@@ -606,14 +612,15 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
   if (!validate(input.arguments)) {
     return yield* invalid("The MCP tool arguments do not match the approved schema.");
   }
-  const bearerToken =
-    access === undefined ? yield* privateMcpCredential(resolved) : access.bearerToken;
+  const { bearerToken, options, protectedValues } =
+    access?.runtime ?? (yield* runtimeAccess(resolved, resolved.revision));
   const client = yield* ExternalMcpClient.ExternalMcpClient;
   const result = yield* client
     .callTool({
       endpoint: resolved.endpoint,
       tool: tool.name,
       arguments: input.arguments,
+      ...(options ? { options } : {}),
       ...(bearerToken === undefined ? {} : { bearerToken }),
       ...(access === undefined
         ? {}
@@ -658,9 +665,9 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
     }
   }
   if (
-    credentialPresent(tool.name, bearerToken) ||
-    credentialPresent(result.text, bearerToken) ||
-    credentialPresent(result.structuredContent, bearerToken)
+    containsCredential(tool.name, protectedValues) ||
+    containsCredential(result.text, protectedValues) ||
+    containsCredential(result.structuredContent, protectedValues)
   ) {
     return yield* invalid("The MCP result contained a credential and was discarded.");
   }

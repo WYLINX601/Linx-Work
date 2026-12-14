@@ -3,7 +3,11 @@ import * as NodeAssert from "node:assert/strict";
 import { describe, it } from "vite-plus/test";
 import type * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { describeMcpElicitation, toMcpElicitationResponse } from "./CodexMcpElicitation.ts";
+import {
+  describeMcpElicitation,
+  shouldAutoAcceptCodexMcpElicitation,
+  toMcpElicitationResponse,
+} from "./CodexMcpElicitation.ts";
 
 describe("Codex MCP elicitation approvals", () => {
   const request = {
@@ -187,5 +191,71 @@ describe("Codex MCP elicitation approvals", () => {
       { decision: "decline", label: "Decline" },
       { decision: "accept", label: "Approve" },
     ]);
+  });
+
+  it("auto-accepts Expert t3-code elicitations only when approvalPolicy is never and replay is unset", () => {
+    NodeAssert.equal(
+      shouldAutoAcceptCodexMcpElicitation({
+        expert: true,
+        serverName: "t3-code",
+        runtimePolicy: { runtimeMode: "approval-required", approvalPolicy: "never" },
+      }),
+      true,
+    );
+    for (const denied of [
+      {
+        expert: true,
+        serverName: "t3-code",
+        runtimePolicy: { runtimeMode: "approval-required" as const },
+      },
+      {
+        expert: true,
+        serverName: "t3-code",
+        runtimePolicy: { runtimeMode: "full-access" as const },
+      },
+      {
+        expert: true,
+        serverName: "other-mcp",
+        runtimePolicy: {
+          runtimeMode: "approval-required" as const,
+          approvalPolicy: "never" as const,
+        },
+      },
+      {
+        expert: true,
+        serverName: "t3-code",
+        runtimePolicy: {
+          runtimeMode: "approval-required" as const,
+          approvalPolicy: "never" as const,
+          isolatedReplayInputSha256: "a".repeat(64),
+        },
+      },
+      {
+        expert: false,
+        serverName: "t3-code",
+        runtimePolicy: {
+          runtimeMode: "approval-required" as const,
+          approvalPolicy: "never" as const,
+        },
+      },
+      {
+        expert: false,
+        serverName: "browser",
+        runtimePolicy: {
+          runtimeMode: "full-access" as const,
+          isolatedReplayInputSha256: "a".repeat(64),
+        },
+      },
+    ]) {
+      NodeAssert.equal(shouldAutoAcceptCodexMcpElicitation(denied), false);
+    }
+    NodeAssert.equal(
+      shouldAutoAcceptCodexMcpElicitation({
+        expert: false,
+        serverName: "browser",
+        runtimePolicy: { runtimeMode: "full-access" },
+      }),
+      true,
+    );
   });
 });

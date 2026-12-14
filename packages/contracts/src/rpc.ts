@@ -125,6 +125,7 @@ import {
   LinxThreadBinding,
   LinxUploadAvatarInput,
   LinxUploadAvatarResult,
+  ExternalAgentId,
 } from "./linx.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
@@ -565,7 +566,58 @@ import {
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
+export const StudioSyncInput = Schema.StructWithRest(
+  Schema.Struct({
+    environmentId: TrimmedNonEmptyString,
+    clientRequestId: TrimmedNonEmptyString,
+    includeProjectDirs: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+    enabled: Schema.optionalKey(Schema.Boolean),
+    agentId: Schema.optionalKey(ExternalAgentId),
+  }),
+  [Schema.Record(Schema.String, Schema.Json)],
+);
 export const WS_METHODS = {
+  linxSkillsDiscoverLocal: "linx.skills.discoverLocal",
+  linxSkillsImportBatch: "linx.skills.importBatch",
+  linxSkillsSyncMatrix: "linx.skills.syncMatrix",
+  linxSkillsGetDetail: "linx.skills.getDetail",
+  linxSkillsCreate: "linx.skills.create",
+  linxSkillsUpdate: "linx.skills.update",
+  linxSkillsArchiveActive: "linx.skills.archiveActive",
+  linxSkillsGroupsList: "linx.skills.groups.list",
+  linxSkillsGroupsCreate: "linx.skills.groups.create",
+  linxSkillsGroupsUpdate: "linx.skills.groups.update",
+  linxSkillsGroupsDelete: "linx.skills.groups.delete",
+  linxSkillsAssignGroup: "linx.skills.assignGroup",
+  linxSkillsToggleSync: "linx.skills.toggleSync",
+  linxSkillsBatchToggleSync: "linx.skills.batchToggleSync",
+  linxSkillsResync: "linx.skills.resync",
+  linxSkillsRemoteSourcesList: "linx.skills.remoteSources.list",
+  linxSkillsRemoteSourcesSave: "linx.skills.remoteSources.save",
+  linxSkillsRemoteSourcesDelete: "linx.skills.remoteSources.delete",
+  linxSkillsRemoteSearch: "linx.skills.remoteSearch",
+  linxSkillsRemotePreview: "linx.skills.remotePreview",
+  linxSkillsRemoteInstall: "linx.skills.remoteInstall",
+  linxSkillsCheckUpdates: "linx.skills.checkUpdates",
+  linxSkillsApplyUpdate: "linx.skills.applyUpdate",
+  linxConnectionsVerify: "linx.connections.verify",
+  linxConnectionsImportBatch: "linx.connections.importBatch",
+  linxMcpDiscoverLocal: "linx.mcp.discoverLocal",
+  linxMcpImportDiscovered: "linx.mcp.importDiscovered",
+  linxMcpParsePaste: "linx.mcp.parsePaste",
+  linxMcpSyncMatrix: "linx.mcp.syncMatrix",
+  linxMcpToggleSync: "linx.mcp.toggleSync",
+  linxMcpBatchToggleSync: "linx.mcp.batchToggleSync",
+  linxMcpResync: "linx.mcp.resync",
+  linxMcpPreviewWriteback: "linx.mcp.previewWriteback",
+  linxSyncTargetsList: "linx.sync.targets.list",
+  linxSyncTargetsConfirm: "linx.sync.targets.confirm",
+  linxSyncGetConflictDiff: "linx.sync.getConflictDiff",
+  linxSyncBackupsList: "linx.sync.backups.list",
+  linxSyncBackupsPreview: "linx.sync.backups.preview",
+  linxSyncBackupsRestore: "linx.sync.backups.restore",
+  linxSyncBackupsDeleteBaseline: "linx.sync.backups.deleteBaseline",
+
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -2597,6 +2649,207 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
 ) {}
 
 export const LinxWsRpcGroup = RpcGroup.make(
+  Rpc.make(WS_METHODS.linxSkillsDiscoverLocal, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsImportBatch, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsSyncMatrix, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsGetDetail, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsCreate, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsUpdate, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsArchiveActive, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsGroupsList, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsGroupsCreate, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsGroupsUpdate, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsGroupsDelete, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsAssignGroup, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsToggleSync, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsBatchToggleSync, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsResync, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsRemoteSourcesList, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsRemoteSourcesSave, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsRemoteSourcesDelete, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsRemoteSearch, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsRemotePreview, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsRemoteInstall, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsCheckUpdates, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSkillsApplyUpdate, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxConnectionsVerify, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxConnectionsImportBatch, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpDiscoverLocal, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpImportDiscovered, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpParsePaste, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpSyncMatrix, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpToggleSync, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpBatchToggleSync, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpResync, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxMcpPreviewWriteback, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncTargetsList, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncTargetsConfirm, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncGetConflictDiff, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncBackupsList, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncBackupsPreview, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncBackupsRestore, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+  Rpc.make(WS_METHODS.linxSyncBackupsDeleteBaseline, {
+    payload: StudioSyncInput,
+    success: Schema.Json,
+    error: LinxFailure,
+  }),
+
   Rpc.make(WS_METHODS.linxExpertsCreateSnapshot, {
     payload: LinxCreateSnapshotInput,
     success: LinxExpertSnapshot,
@@ -2747,17 +3000,17 @@ export const LinxWsRpcGroup = RpcGroup.make(
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxConnectionsTest, {
-    payload: LinxTestMcpConnectionInput,
+    payload: Schema.Union([StudioSyncInput, LinxTestMcpConnectionInput]),
     success: LinxTestMcpConnectionResult,
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxConnectionsSave, {
-    payload: LinxSaveMcpConnectionInput,
+    payload: Schema.Union([StudioSyncInput, LinxSaveMcpConnectionInput]),
     success: LinxMcpConnectionDetail,
     error: LinxFailure,
   }),
   Rpc.make(WS_METHODS.linxConnectionsDisable, {
-    payload: LinxDisableMcpConnectionInput,
+    payload: Schema.Union([StudioSyncInput, LinxDisableMcpConnectionInput]),
     success: LinxMcpConnectionSummary,
     error: LinxFailure,
   }),

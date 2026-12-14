@@ -210,6 +210,7 @@ import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import {
   SuiteV2DelegationAuthority,
   matchesSuiteV2DelegationWorkspace,
@@ -17047,6 +17048,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         receiptThreadId: committed.receipt.threadId,
         commandThreadId: commandThreadId(command),
       });
+    }
+    // Only a newly committed user mode selection unlocks a pre-upgrade Expert binding. Recording
+    // after commit keeps a rejected command, an idempotent replay, or a history event from
+    // silently widening the thread. A receipt failure leaves the binding restricted.
+    if (command.type === "thread.runtime-mode.set" && isStandaloneExpertThread(command.threadId)) {
+      const expertBindings = yield* Effect.serviceOption(ThreadBindingRepository);
+      if (Option.isSome(expertBindings)) {
+        const unlockedAt = DateTime.formatIso(yield* DateTime.now);
+        yield* expertBindings.value
+          .unlockNativeExecution(command.threadId, unlockedAt)
+          .pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not record the Expert native-execution unlock.", cause).pipe(
+                Effect.as(false),
+              ),
+            ),
+          );
+      }
     }
     if (
       command.type === "queue.resume" ||

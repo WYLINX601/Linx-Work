@@ -87,6 +87,7 @@ import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "./SuiteWorktree.ts";
 import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
+import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 
 import { suiteV2ThreadRole, isSuiteIsolatedReplay, isMainListThread } from "./SuiteThreadRole.ts";
 export {
@@ -144,6 +145,71 @@ interface Actor {
 }
 
 type PolicyEffect<A> = Effect.Effect<A, SuiteV2ExecutionRefused>;
+
+export interface SuiteRuntimePolicyIntersectionInput {
+  readonly base: Pick<
+    ProviderAdapterV2RuntimePolicy,
+    "runtimeMode" | "interactionMode" | "maxRuntimeMode" | "approvalPolicy"
+  >;
+  readonly seat: {
+    readonly runtimeMode?: ProviderAdapterV2RuntimePolicy["runtimeMode"];
+    readonly interactionMode?: ProviderAdapterV2RuntimePolicy["interactionMode"];
+  };
+  readonly entry: "coordinator-root" | "direct-member-root" | "delegated-child" | undefined;
+  readonly verifiedWorktreeRoot?: string | undefined;
+  readonly replayFrozen: boolean;
+}
+
+/**
+ * The final Suite seat policy is an intersection, never a union. The target thread's own mode
+ * is a ceiling for the seat; Plan and replay force a read-only approval policy; and only a
+ * verified worktree can become the single writable root.
+ */
+export function intersectSuiteRuntimePolicy(
+  input: SuiteRuntimePolicyIntersectionInput,
+): Pick<
+  ProviderAdapterV2RuntimePolicy,
+  "runtimeMode" | "maxRuntimeMode" | "interactionMode" | "approvalPolicy" | "sandboxPolicy"
+> {
+  const interactionMode: ProviderAdapterV2RuntimePolicy["interactionMode"] =
+    input.base.interactionMode === "plan" || input.seat.interactionMode === "plan"
+      ? "plan"
+      : "default";
+  const seatMode = input.seat.runtimeMode ?? input.base.runtimeMode;
+  const requestedMode =
+    runtimeModeRank(seatMode) > runtimeModeRank(input.base.runtimeMode)
+      ? input.base.runtimeMode
+      : seatMode;
+  const runtimeMode: ProviderAdapterV2RuntimePolicy["runtimeMode"] =
+    input.replayFrozen || interactionMode === "plan"
+      ? "approval-required"
+      : input.entry === "delegated-child" &&
+          runtimeModeRank(requestedMode) >= runtimeModeRank("full-access")
+        ? "auto"
+        : requestedMode;
+  const writable =
+    !input.replayFrozen &&
+    interactionMode !== "plan" &&
+    runtimeModeRank(runtimeMode) >= runtimeModeRank("auto-accept-edits") &&
+    input.verifiedWorktreeRoot !== undefined;
+  return {
+    runtimeMode,
+    // Keep the managed ceiling. A seat may narrow the mode, but it may never raise this value.
+    ...(input.base.maxRuntimeMode === undefined
+      ? {}
+      : { maxRuntimeMode: input.base.maxRuntimeMode }),
+    interactionMode,
+    approvalPolicy:
+      input.replayFrozen || interactionMode === "plan" ? "never" : input.base.approvalPolicy,
+    sandboxPolicy: writable
+      ? {
+          type: "workspaceWrite" as const,
+          writableRoots: [input.verifiedWorktreeRoot!],
+          networkAccess: false,
+        }
+      : { type: "readOnly" as const, networkAccess: false },
+  };
+}
 
 export interface SuiteActiveCaller {
   readonly verifiedWorktree?:
@@ -644,7 +710,7 @@ export const layer = Layer.effect(
         binding.parentThreadId !== null ||
         binding.suiteSnapshotId !== null ||
         binding.memberKey !== null ||
-        binding.suiteContextId !== null ||
+        binding.suiteContextId != null ||
         thread.lineage.parentThreadId !== null ||
         thread.lineage.rootThreadId !== threadId ||
         thread.forkedFrom !== null ||
@@ -772,18 +838,31 @@ export const layer = Layer.effect(
       );
       if (access === null) return yield* workspaceUnavailable();
       const entry = suiteV2ThreadRole(threadId);
-      if (!entry || Option.isNone(manifest)) return yield* modelUnavailable();
+      if (!entry) return yield* modelUnavailable();
+      const scope = isSuiteIsolatedReplay(threadId)
+        ? "replay"
+        : identity.context.scope.kind === "scratch"
+          ? "scratch"
+          : "project";
+      const isolation = access === "root" ? "none" : access;
+      if (Option.isNone(manifest)) {
+        if (
+          scope === "project" &&
+          (host.os === "darwin" || host.os === "linux") &&
+          (isolation === "none" || isolation === "worktree") &&
+          admitsSuiteSessionScope(admittedSession, "project")
+        ) {
+          return;
+        }
+        return yield* modelUnavailable();
+      }
       const facts: SuiteAdmissionExecutionFacts = {
         ...host,
         entry,
         driver,
         driverVersion: version,
-        scope: isSuiteIsolatedReplay(threadId)
-          ? "replay"
-          : identity.context.scope.kind === "scratch"
-            ? "scratch"
-            : "project",
-        isolation: access === "root" ? "none" : access,
+        scope,
+        isolation,
       };
       if (!suiteAdmissionAllows(manifest.value, facts, yield* Clock.currentTimeMillis))
         return yield* modelUnavailable();
@@ -1718,16 +1797,20 @@ export const layer = Layer.effect(
           verifiedWorktree !== undefined)
       )
         return yield* workspaceUnavailable();
+      const entry = suiteV2ThreadRole(thread.id);
+      const replayFrozen = replay !== null;
+      const intersection = intersectSuiteRuntimePolicy({
+        base,
+        seat,
+        entry,
+        ...(verifiedWorktree === undefined ? {} : { verifiedWorktreeRoot: verifiedWorktree.root }),
+        replayFrozen,
+      });
       const { workspace: _workspace, ...restricted } = base;
       return {
         ...restricted,
         cwd,
-        runtimeMode: "approval-required",
-        maxRuntimeMode: "approval-required",
-        interactionMode:
-          seat.interactionMode === "plan" || base.interactionMode === "plan" ? "plan" : "default",
-        approvalPolicy: "never",
-        sandboxPolicy: { type: "readOnly", networkAccess: false },
+        ...intersection,
         standaloneExpertInstructions,
         recordProviderInputEvidence: true,
         ...(replay === null ? {} : { isolatedReplayInputSha256: replay.input_sha256 }),

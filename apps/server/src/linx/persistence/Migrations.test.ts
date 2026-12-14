@@ -82,7 +82,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 32);
+    assert.equal(rows[0]?.count, 35);
   }).pipe(Effect.provide(layer));
 });
 
@@ -423,3 +423,40 @@ it.effect("upgrades a 001–030 database through 031–032 without touching hist
     assert.isUndefined(expertDefinition);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("upgrades authenticated HTTP and enforces sync foreign keys after the 035 rename", () =>
+  Effect.gen(function* () {
+    const sql = yield* LinxSqlClient;
+    yield* Effect.provideService(
+      Migrator.make({})({
+        loader: migrationsThrough("033_ExpertNativeCommandPolicy"),
+        table: "linx_migrations",
+      }),
+      SqlClient.SqlClient,
+      sql,
+    );
+    yield* sql`INSERT INTO mcp_connections VALUES ('old','service','streamable-http',1,NULL,0,'a','b')`;
+    yield* sql`INSERT INTO mcp_connection_revisions VALUES ('old',1,'https://example.org','hash','[]','a','bearer','keychain:fixture')`;
+    yield* runLinxMigrations;
+    assert.equal((yield* sql`PRAGMA foreign_keys`)[0]?.foreign_keys, 1);
+    assert.deepEqual(
+      yield* sql`SELECT endpoint,secret_ref,transport_kind,discovery_status FROM mcp_connection_revisions`,
+      [
+        {
+          endpoint: "https://example.org",
+          secret_ref: "keychain:fixture",
+          transport_kind: "streamable_http",
+          discovery_status: "verified",
+        },
+      ],
+    );
+    const insert = (id: string) =>
+      sql`INSERT INTO mcp_sync_states(connection_id,agent_id,server_key,enabled,target_config_path) VALUES (${id},'codex',${id},1,'fixture')`;
+    yield* insert("old");
+    assert.isTrue(yield* Effect.isFailure(insert("orphan")));
+    assert.deepEqual(yield* sql`PRAGMA foreign_key_check`, []);
+    yield* sql`DELETE FROM mcp_connection_revisions WHERE connection_id='old'`;
+    yield* sql`DELETE FROM mcp_connections WHERE connection_id='old'`;
+    assert.deepEqual(yield* sql`SELECT * FROM mcp_sync_states`, []);
+  }).pipe(Effect.provide(linxSqliteLayer(":memory:").pipe(Layer.provide(NodeServices.layer)))),
+);

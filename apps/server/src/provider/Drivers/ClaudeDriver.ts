@@ -1,4 +1,4 @@
-import { claudeExpertAuth } from "../ClaudeExpertRuntime.ts";
+import { resolveClaudeExpertAuth } from "../ClaudeExpertRuntime.ts";
 import { ClaudeSettings, ProviderDriverKind } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
@@ -67,6 +67,7 @@ import {
 } from "./ClaudeHome.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeClaudeMaintenanceResolution } from "./ClaudeMaintenance.ts";
+import { readClaudeSettingsEnv } from "./ClaudeSkills.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
@@ -421,9 +422,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     return {
       instanceId,
       driverKind: DRIVER_KIND,
-      expertAuthAvailable: Effect.succeed(
-        !config.launchArgs.trim() && !!claudeExpertAuth(processEnv),
-      ),
+      expertAuthAvailable: config.launchArgs.trim()
+        ? Effect.succeed(false)
+        : readClaudeSettingsEnv(effectiveConfig, undefined, processEnv).pipe(
+            Effect.map((settingsEnv) => !!resolveClaudeExpertAuth(processEnv, settingsEnv)),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+          ),
       continuationIdentity: {
         ...fallbackContinuationIdentity,
         continuationKey: continuationGroupKey,

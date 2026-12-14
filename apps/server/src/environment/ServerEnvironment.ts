@@ -231,7 +231,9 @@ export const make = Effect.gen(function* () {
   const suiteSession = Option.match(suiteSessionAdmission, {
     onNone: () => noSuiteSessionAdmission,
     onSome: (admission) =>
-      hostAdmission !== undefined && hostAdmission.snapshot.source === "release"
+      admission.snapshot.source !== "test" &&
+      hostAdmission !== undefined &&
+      hostAdmission.snapshot.source === "release"
         ? hostAdmission.snapshot
         : admission.snapshot,
   });

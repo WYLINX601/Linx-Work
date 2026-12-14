@@ -1,3 +1,5 @@
+import { ExpertCapabilityManageDrawer } from "./StudioSync";
+import { canGrant, mergeRefs } from "./studioSyncModel";
 import {
   AuthProvidersManageScope,
   LinxExpertSkillFailure,
@@ -1136,80 +1138,97 @@ function ExpertEditor({
                               </Button>
                             }
                           >
-                            {v2Mode ? (
-                              <div className="flex flex-wrap items-center gap-3">
-                                <Input
-                                  aria-label={gt("Search skills")}
-                                  placeholder={gt("Search skills")}
-                                  value={skillFilter}
-                                  onChange={(event) => setSkillFilter(event.target.value)}
-                                />
-                                <label className="flex items-center gap-2 text-sm">
-                                  <Checkbox
-                                    checked={onlySelected}
-                                    onCheckedChange={(checked) => setOnlySelected(checked === true)}
+                            <ExpertCapabilityManageDrawer
+                              kind="skills"
+                              environmentId={environmentId}
+                              canManage={canEdit}
+                              refresh={skills.refresh}
+                              apply={(refs) =>
+                                setCapabilities((current) =>
+                                  current
+                                    ? { ...current, skills: mergeRefs(current.skills, refs) }
+                                    : null,
+                                )
+                              }
+                            >
+                              {v2Mode ? (
+                                <div className="flex flex-wrap items-center gap-3">
+                                  <Input
+                                    aria-label={gt("Search skills")}
+                                    placeholder={gt("Search skills")}
+                                    value={skillFilter}
+                                    onChange={(event) => setSkillFilter(event.target.value)}
                                   />
-                                  {gt("Selected only")}
-                                </label>
-                              </div>
-                            ) : null}
-                            {packages.length === 0 ? (
-                              <p className="text-sm text-muted-foreground">
-                                {gt("No skill packages imported yet.")}
-                              </p>
-                            ) : (
-                              <ul className="space-y-2">
-                                {filteredPackages.length === 0 ? (
-                                  <li className="text-sm text-muted-foreground">
-                                    {gt("No matches")}
-                                  </li>
-                                ) : null}
-                                {filteredPackages.map((installed) => {
-                                  const selected = form.skills.find(
-                                    (skill) => skill.packageId === installed.packageId,
-                                  );
-                                  return (
-                                    <li
-                                      key={installed.packageId}
-                                      className="flex items-center gap-2.5 text-sm"
-                                    >
-                                      <Checkbox
-                                        aria-label={installed.name}
-                                        checked={selected !== undefined}
-                                        disabled={
-                                          !canEdit || (installed.archived && selected === undefined)
-                                        }
-                                        onCheckedChange={(checked) =>
-                                          toggleSkill(installed.packageId, checked === true)
-                                        }
-                                      />
-                                      <span className="min-w-0 flex-1 truncate">
-                                        <span className="font-medium">{installed.name}</span>
-                                        <span className="ml-2 font-mono text-xs text-muted-foreground">
-                                          <T>
-                                            v<Var>{installed.currentRevision}</Var> ·{" "}
-                                            <Var>{installed.contentHash.slice(0, 8)}</Var>
-                                          </T>
-                                        </span>
-                                      </span>
-                                      {selected !== undefined &&
-                                      selected.revision !== installed.currentRevision ? (
-                                        <span className="shrink-0 text-xs text-muted-foreground">
-                                          <T>
-                                            frozen at v<Var>{selected.revision}</Var>
-                                          </T>
-                                        </span>
-                                      ) : null}
-                                      {installed.archived ? (
-                                        <Badge size="sm" variant="secondary">
-                                          {gt("Archived")}
-                                        </Badge>
-                                      ) : null}
+                                  <label className="flex items-center gap-2 text-sm">
+                                    <Checkbox
+                                      checked={onlySelected}
+                                      onCheckedChange={(checked) =>
+                                        setOnlySelected(checked === true)
+                                      }
+                                    />
+                                    {gt("Selected only")}
+                                  </label>
+                                </div>
+                              ) : null}
+                              {packages.length === 0 ? (
+                                <p className="text-sm text-muted-foreground">
+                                  {gt("No skill packages imported yet.")}
+                                </p>
+                              ) : (
+                                <ul className="space-y-2">
+                                  {filteredPackages.length === 0 ? (
+                                    <li className="text-sm text-muted-foreground">
+                                      {gt("No matches")}
                                     </li>
-                                  );
-                                })}
-                              </ul>
-                            )}
+                                  ) : null}
+                                  {filteredPackages.map((installed) => {
+                                    const selected = form.skills.find(
+                                      (skill) => skill.packageId === installed.packageId,
+                                    );
+                                    return (
+                                      <li
+                                        key={installed.packageId}
+                                        className="flex items-center gap-2.5 text-sm"
+                                      >
+                                        <Checkbox
+                                          aria-label={installed.name}
+                                          checked={selected !== undefined}
+                                          disabled={
+                                            !canEdit ||
+                                            (installed.archived && selected === undefined)
+                                          }
+                                          onCheckedChange={(checked) =>
+                                            toggleSkill(installed.packageId, checked === true)
+                                          }
+                                        />
+                                        <span className="min-w-0 flex-1 truncate">
+                                          <span className="font-medium">{installed.name}</span>
+                                          <span className="ml-2 font-mono text-xs text-muted-foreground">
+                                            <T>
+                                              v<Var>{installed.currentRevision}</Var> ·{" "}
+                                              <Var>{installed.contentHash.slice(0, 8)}</Var>
+                                            </T>
+                                          </span>
+                                        </span>
+                                        {selected !== undefined &&
+                                        selected.revision !== installed.currentRevision ? (
+                                          <span className="shrink-0 text-xs text-muted-foreground">
+                                            <T>
+                                              frozen at v<Var>{selected.revision}</Var>
+                                            </T>
+                                          </span>
+                                        ) : null}
+                                        {installed.archived ? (
+                                          <Badge size="sm" variant="secondary">
+                                            {gt("Archived")}
+                                          </Badge>
+                                        ) : null}
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              )}
+                            </ExpertCapabilityManageDrawer>
                           </CapabilityPanel>
 
                           <CapabilityPanel
@@ -1237,45 +1256,53 @@ function ExpertEditor({
                               </Button>
                             }
                           >
-                            {mcpConnections.length === 0 ? (
-                              <p className="text-sm text-muted-foreground">
-                                {gt(
-                                  "No MCP connections yet. Add one in MCP connections to grant tools.",
-                                )}
-                              </p>
-                            ) : (
-                              <ul className="space-y-3">
-                                {mcpConnections.map((connection) => (
-                                  <StudioMcpGrantPicker
-                                    key={connection.connectionId}
-                                    environmentId={environmentId}
-                                    connection={connection}
-                                    grant={form.grants.find(
-                                      (grant) => grant.connectionId === connection.connectionId,
-                                    )}
-                                    disabled={!canEdit}
-                                    onChange={(next) =>
-                                      updateForm((current) => ({
-                                        ...current,
-                                        grants:
-                                          next === null
-                                            ? current.grants.filter(
-                                                (grant) =>
-                                                  grant.connectionId !== connection.connectionId,
-                                              )
-                                            : [
-                                                ...current.grants.filter(
+                            <ExpertCapabilityManageDrawer
+                              kind="mcp"
+                              environmentId={environmentId}
+                              canManage={canEdit}
+                              refresh={connections.refresh}
+                            >
+                              {mcpConnections.length === 0 ? (
+                                <p className="text-sm text-muted-foreground">
+                                  {gt(
+                                    "No MCP connections yet. Add one in MCP connections to grant tools.",
+                                  )}
+                                </p>
+                              ) : (
+                                <ul className="space-y-3">
+                                  {mcpConnections.map((connection) => (
+                                    <StudioMcpGrantPicker
+                                      key={connection.connectionId}
+                                      environmentId={environmentId}
+                                      connection={connection}
+                                      grant={form.grants.find(
+                                        (grant) => grant.connectionId === connection.connectionId,
+                                      )}
+                                      disabled={!canEdit}
+                                      onChange={(next) =>
+                                        updateForm((current) => ({
+                                          ...current,
+                                          grants:
+                                            next === null
+                                              ? current.grants.filter(
                                                   (grant) =>
                                                     grant.connectionId !== connection.connectionId,
-                                                ),
-                                                next,
-                                              ],
-                                      }))
-                                    }
-                                  />
-                                ))}
-                              </ul>
-                            )}
+                                                )
+                                              : [
+                                                  ...current.grants.filter(
+                                                    (grant) =>
+                                                      grant.connectionId !==
+                                                      connection.connectionId,
+                                                  ),
+                                                  next,
+                                                ],
+                                        }))
+                                      }
+                                    />
+                                  ))}
+                                </ul>
+                              )}
+                            </ExpertCapabilityManageDrawer>
                           </CapabilityPanel>
                         </div>
                       </div>
@@ -1590,14 +1617,14 @@ function StudioMcpGrantPicker({
         }),
   );
   const tools = detail.data?.tools ?? [];
-  const unavailable = disabled || connection.disabled;
+  const unavailable = disabled || !canGrant(connection);
   return (
     <li className="space-y-1.5 text-sm">
       <div className="flex items-center gap-2">
         <Checkbox
           aria-label={connection.name}
           checked={grant !== undefined}
-          disabled={unavailable}
+          disabled={disabled || (!grant && unavailable)}
           onCheckedChange={(checked) =>
             onChange(
               checked === true
@@ -1618,6 +1645,11 @@ function StudioMcpGrantPicker({
             </T>
           </span>
         </span>
+        {connection.discoveryStatus && connection.discoveryStatus !== "verified" && (
+          <Badge size="sm" variant="secondary">
+            {gt("Verification required")}
+          </Badge>
+        )}
         {connection.disabled ? (
           <Badge size="sm" variant="secondary">
             {gt("Disabled")}
@@ -1642,7 +1674,7 @@ function StudioMcpGrantPicker({
               <Checkbox
                 aria-label={tool.name}
                 checked={grant.tools.includes(tool.name)}
-                disabled={unavailable}
+                disabled={unavailable || grant.revision !== connection.currentRevision}
                 onCheckedChange={(checked) =>
                   onChange({
                     ...grant,

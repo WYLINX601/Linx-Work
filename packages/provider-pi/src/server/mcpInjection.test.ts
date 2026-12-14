@@ -7,6 +7,8 @@ import {
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
   T3_PI_STANDALONE_EXPERT_ENV,
+  T3_PI_APPROVAL_POLICY_ENV,
+  T3_PI_MCP_BEARER_FILE_ENV,
 } from "./mcpExtensionSource.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -37,7 +39,10 @@ describe("pi T3 MCP injection", () => {
   it("isolates Expert tools and prompt sources when Pi opens a persisted session", () => {
     const launch = buildPiRpcLaunch({
       launchArgs: ["--extension", "/host/untrusted.ts", "--approve", "--skill", "/host/skill"],
-      environment: { [T3_MCP_BEARER_ENV]: "stale-token" },
+      environment: {
+        [T3_MCP_BEARER_ENV]: "stale-token",
+        [T3_PI_APPROVAL_POLICY_ENV]: "never",
+      },
       mcpSession,
       extensionPath: "/cache/t3-bridge.ts",
       sessionPath: "/sessions/expert.jsonl",
@@ -64,6 +69,48 @@ describe("pi T3 MCP injection", () => {
     assert.equal(launch.env[T3_MCP_BEARER_ENV], "secret-pi-token");
     assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
     assert.equal(launch.env[T3_PI_STANDALONE_EXPERT_ENV], "1");
+    assert.isUndefined(launch.env[T3_PI_APPROVAL_POLICY_ENV]);
+
+    const suiteLaunch = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: { [T3_PI_APPROVAL_POLICY_ENV]: "never" },
+      mcpSession,
+      extensionPath: "/cache/t3-bridge.ts",
+      sessionPath: "/sessions/suite.jsonl",
+      standaloneExpertPromptPath: "/run/suite/SYSTEM.md",
+      approvalPolicy: "never",
+      runtimeMode: "approval-required",
+    });
+    assert.equal(suiteLaunch.env[T3_PI_APPROVAL_POLICY_ENV], "never");
+
+    const regularLaunch = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: { [T3_PI_APPROVAL_POLICY_ENV]: "never" },
+      mcpSession,
+      extensionPath: "/cache/t3-bridge.ts",
+      approvalPolicy: "never",
+      runtimeMode: "approval-required",
+    });
+    assert.isUndefined(regularLaunch.env[T3_PI_APPROVAL_POLICY_ENV]);
+  });
+
+  it("exposes the bearer only through a private file for an admitted native Expert", () => {
+    const launch = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: { PATH: "/usr/bin" },
+      mcpSession,
+      extensionPath: "/cache/t3-bridge.ts",
+      standaloneExpertPromptPath: "/run/expert/SYSTEM.md",
+      mcpBearerFilePath: "/private/handoff/bearer",
+      approvalPolicy: "never",
+      nativeExecution: true,
+      runtimeMode: "auto-accept-edits",
+    });
+    assert.notInclude(launch.args, "--no-builtin-tools");
+    assert.isUndefined(launch.env[T3_MCP_BEARER_ENV]);
+    assert.equal(launch.env[T3_PI_MCP_BEARER_FILE_ENV], "/private/handoff/bearer");
+    assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "auto-accept-edits");
+    assert.equal(launch.env[T3_PI_APPROVAL_POLICY_ENV], "never");
   });
 
   it("always adds the permission bridge and configures MCP when available", () => {

@@ -75,6 +75,7 @@ import {
   type PiRpcRecord,
 } from "./rpc.ts";
 import {
+  bearerTokenFromAuthorizationHeader,
   buildPiRpcLaunch,
   materializePiT3McpExtension,
   supportsPiExpert,
@@ -513,6 +514,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
       const expertInstructions = input.runtimePolicy.standaloneExpertInstructions;
+      // A native Expert's builtin shell can leave descendants behind. Its Stop must reap the
+      // whole process group instead of only asking Pi's agent loop to abort.
+      const nativeExpertExecution = input.runtimePolicy.expertNativeExecution === true;
       if (
         input.runtimePolicy.isolatedReplayInputSha256 !== undefined &&
         (input.initialNativeThreadId !== undefined || expertInstructions === undefined)
@@ -568,6 +572,20 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
           let expertPromptPath: string | undefined;
+          let mcpBearerFilePath: string | undefined;
+          if (mcpSession !== undefined) {
+            // Every Pi session, not only a native Expert, gets the bearer through a private
+            // one-shot file. The extension unlinks it before builtin tools can run.
+            const bearerDirectory = yield* fileSystem.makeTempDirectoryScoped({
+              prefix: "t3-pi-mcp-",
+            });
+            mcpBearerFilePath = path.join(bearerDirectory, "bearer");
+            yield* fileSystem.writeFileString(
+              mcpBearerFilePath,
+              bearerTokenFromAuthorizationHeader(mcpSession.authorizationHeader),
+              { mode: 0o600 },
+            );
+          }
           if (expertInstructions !== undefined) {
             const version = yield* runPiVersionCommand(
               options.settings,
@@ -614,6 +632,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             extensionPath,
             sessionPath,
             runtimeMode: input.runtimePolicy.runtimeMode,
+            approvalPolicy: input.runtimePolicy.approvalPolicy,
+            nativeExecution: input.runtimePolicy.expertNativeExecution === true,
+            readOnly:
+              typeof input.runtimePolicy.sandboxPolicy === "object" &&
+              input.runtimePolicy.sandboxPolicy !== null &&
+              "type" in input.runtimePolicy.sandboxPolicy &&
+              input.runtimePolicy.sandboxPolicy.type === "readOnly",
+            ...(mcpBearerFilePath === undefined ? {} : { mcpBearerFilePath }),
             standaloneExpertPromptPath: expertPromptPath,
           });
           const scopedLaunch = yield* agentScope.wrap({
@@ -1518,6 +1544,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const exitCode =
             recordNumber(recordField(resultRecord, "structuredContent"), "exit_code") ??
             recordNumber(recordField(resultRecord, "details"), "exitCode");
+          const toolCwd = recordString(args, "cwd") ?? recordString(args, "workdir");
+          const cwd = toolCwd ?? turn.turnInput.runtimePolicy.cwd ?? undefined;
+          const cwdSource =
+            toolCwd !== undefined
+              ? ("native" as const)
+              : cwd !== undefined
+                ? ("policy" as const)
+                : undefined;
           yield* emit({
             type: "turn_item.updated",
             driver: PI_PROVIDER,
@@ -1526,6 +1560,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               title: toolName,
               type: "command_execution",
               input: recordString(args, "command") ?? "",
+              ...(cwd === undefined ? {} : { cwd }),
+              ...(cwdSource === undefined ? {} : { cwdSource }),
               ...(outputText.length > 0 ? { output: outputText } : {}),
               ...(exitCode === undefined ? {} : { exitCode }),
             },
@@ -3815,6 +3851,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             turn.interrupted = true;
             if (
               interruptInput.requestRuntimeRestart === true ||
+              nativeExpertExecution ||
               turn.settleWhenIdle ||
               turn.activeCompaction !== null ||
               turn.manualCompactInFlight ||

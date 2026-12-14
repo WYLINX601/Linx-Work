@@ -29,6 +29,18 @@ export const noSuiteSessionAdmission: SuiteSessionAdmissionValue = {
   source: "none",
 };
 
+export const defaultSuiteSessionAdmission = (
+  host: Pick<SuiteAdmissionHost, "os">,
+): SuiteSessionAdmissionValue =>
+  host.os === "darwin" || host.os === "linux"
+    ? {
+        projectLaunch: true,
+        scratchLaunch: false,
+        replay: false,
+        source: "release",
+      }
+    : noSuiteSessionAdmission;
+
 export const admitsSuiteSessionScope = (
   value: SuiteSessionAdmissionValue,
   scope: SuiteSessionScope,
@@ -43,10 +55,8 @@ const releaseAdmission = Effect.fn("SuiteSessionAdmission.releaseAdmission")(fun
   host: SuiteAdmissionHost,
 ) {
   const config = yield* ServerConfig.ServerConfig;
-  const manifest = yield* readSuiteAdmissionManifest(config.suiteAdmissionPath).pipe(
-    Effect.orElseSucceed(() => Option.none()),
-  );
-  if (Option.isNone(manifest)) return noSuiteSessionAdmission;
+  const manifest = yield* readSuiteAdmissionManifest(config.suiteAdmissionPath);
+  if (Option.isNone(manifest)) return defaultSuiteSessionAdmission(host);
   const now = yield* Clock.currentTimeMillis;
   return {
     ...suiteAdmissionSnapshot(manifest.value, host, now),
@@ -65,8 +75,8 @@ export class SuiteSessionAdmission extends Context.Service<
     Layer.succeed(SuiteSessionAdmission, makeAdmission(value));
 
   /**
-   * A release build admits only exact manifest records for the host. Without a
-   * manifest, nothing is admitted, so a missing file fails closed.
+   * When an admission manifest exists, only exact matching records are admitted.
+   * When missing, supported hosts admit project-scoped sessions only, keeping scratch and replay closed.
    */
   static readonly layerForHost = (host: SuiteAdmissionHost) =>
     Layer.effect(

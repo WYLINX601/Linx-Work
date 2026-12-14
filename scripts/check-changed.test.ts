@@ -21,8 +21,10 @@ import {
   docReaderTests,
   gitLines,
   ignoredCheckInputs,
+  linxExpertSuiteTests,
   runSteps,
   splitTests,
+  touchesLinxExpertSuite,
   type Step,
 } from "./check-changed.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
@@ -47,6 +49,36 @@ describe("check:changed", () => {
       "apps/server/src/cloud/ConnectReachability.test.ts",
     ]);
     assert.deepStrictEqual(decide(["docs/user/install.md"], packages, false).affected, []);
+  });
+
+  it("detects Expert, Suite, Skill, and provider runtime changes for Linx E2E gating", () => {
+    assert.isTrue(touchesLinxExpertSuite(["apps/server/src/provider/CodexMcpElicitation.ts"]));
+    assert.isTrue(
+      touchesLinxExpertSuite(["apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts"]),
+    );
+    assert.isTrue(
+      touchesLinxExpertSuite(["apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts"]),
+    );
+    assert.isTrue(touchesLinxExpertSuite(["apps/server/src/environment/ServerEnvironment.ts"]));
+    assert.isTrue(touchesLinxExpertSuite(["apps/server/src/linx/suite/SuiteV2Service.ts"]));
+    assert.isTrue(touchesLinxExpertSuite(["apps/server/src/provider/ClaudeExpertRuntime.ts"]));
+    assert.isTrue(touchesLinxExpertSuite(["packages/provider-pi/src/server/mcpInjection.ts"]));
+    assert.isTrue(touchesLinxExpertSuite(["packages/contracts/src/linx.ts"]));
+    assert.isTrue(touchesLinxExpertSuite(["apps/web/src/components/chat/LinxRolePicker.tsx"]));
+    assert.isTrue(touchesLinxExpertSuite(["scripts/linx/e2e-suite-expert.ts"]));
+
+    assert.isFalse(touchesLinxExpertSuite(["docs/user/install.md", "apps/web/src/main.tsx"]));
+    assert.deepStrictEqual(linxExpertSuiteTests(["docs/user/install.md"]), []);
+    assert.isTrue(
+      linxExpertSuiteTests(["apps/server/src/linx/rpc.ts"]).includes(
+        "scripts/linx/e2e-lib.test.ts",
+      ),
+    );
+    assert.isTrue(
+      linxExpertSuiteTests(["apps/server/src/linx/rpc.ts"]).includes(
+        "apps/server/src/linx/suite/SuiteV2DelegationService.test.ts",
+      ),
+    );
   });
 
   it.effect(

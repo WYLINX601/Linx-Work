@@ -1,0 +1,1967 @@
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off globalTimers:off globalFetch:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
+import {
+  CommandId,
+  EnvironmentHttpApi,
+  MessageId,
+  ORCHESTRATION_PROTOCOL_HEADER,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+  ORCHESTRATION_V2_WS_METHODS,
+  ProjectId,
+  type LinxExpertDefinitionV2,
+  type LinxSkillPackageDetail,
+  type LinxSkillRef,
+  type LinxSuiteV2Revision,
+  type ModelSelection,
+  type OrchestrationV2ThreadProjection,
+  type ServerConfig,
+  type ServerProvider,
+  ThreadId,
+  WS_METHODS,
+  WsRpcGroup,
+} from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
+import * as Effect from "effect/Effect";
+import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as Schema from "effect/Schema";
+import { Socket } from "effect/socket";
+
+import {
+  LOW_OPTION_ID_BY_DRIVER,
+  TARGET_PROVIDERS,
+  assertCanaries,
+  evaluatePreflight,
+  extractJsonObject,
+  formatReportMarkdown,
+  redactSecrets,
+  resolveDsFlashModelSelection,
+  type LinxE2eCaseResult,
+  type LinxE2eReport,
+  type TargetProviderDriver,
+} from "./e2e-lib.ts";
+
+interface CliArgs {
+  readonly mode: "smoke" | "full";
+  readonly providers?: ReadonlyArray<TargetProviderDriver>;
+  readonly reportPath: string;
+  readonly keepHome: boolean;
+  readonly claudeEnvFromSettings: boolean;
+  readonly testAdmissionManifest: boolean;
+  readonly codexModel?: string;
+  readonly turnTimeoutMs: number;
+}
+
+const CANARY = {
+  standard: "CANARY_STD_V1_9F3A",
+  multiEntry: "CANARY_MULTI_ENTRY_1A4C",
+  subfile: "CANARY_SUBFILE_4C2B",
+  depLeaf: "CANARY_DEP_LEAF_6B7E",
+  depRoot: "CANARY_DEP_ROOT_3D9A",
+  bundle: "CANARY_BUNDLE_2A9C",
+  workflow: "CANARY_WORKFLOW_5F8B",
+  unbound: "CANARY_UNBOUND_DENY_0X99",
+  expertRef: "CANARY_EXP_REF_5C1B",
+  suiteRef: "CANARY_SUITE_REF_7D4E",
+  ambientDecoy: "CANARY_AMBIENT_LEAK_DEAD",
+  deliverable: "DELIVERABLE_OK_9A2E",
+} as const;
+
+const TERMINAL_RUN_STATUSES = new Set([
+  "completed",
+  "interrupted",
+  "failed",
+  "cancelled",
+  "rolled_back",
+]);
+
+function parseArgs(argv: ReadonlyArray<string>): CliArgs {
+  let mode: "smoke" | "full" = "full";
+  let providers: ReadonlyArray<TargetProviderDriver> | undefined;
+  let reportPath = ".e2e/linx-e2e-report.json";
+  let keepHome = false;
+  let claudeEnvFromSettings = false;
+  let testAdmissionManifest = false;
+  let codexModel: string | undefined;
+  let turnTimeoutMs = 120_000;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--mode") {
+      const value = argv[++i];
+      if (value !== "smoke" && value !== "full") {
+        throw new Error(`Invalid --mode '${value}'. Expected smoke or full.`);
+      }
+      mode = value;
+    } else if (arg === "--providers") {
+      const raw = argv[++i] ?? "";
+      const parsed = raw
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0);
+      for (const item of parsed) {
+        if (!TARGET_PROVIDERS.includes(item as TargetProviderDriver)) {
+          throw new Error(`Unsupported provider '${item}' in --providers.`);
+        }
+      }
+      providers = parsed as Array<TargetProviderDriver>;
+    } else if (arg === "--report") {
+      reportPath = argv[++i] ?? reportPath;
+    } else if (arg === "--keep-home") {
+      keepHome = true;
+    } else if (arg === "--claude-env-from-settings") {
+      claudeEnvFromSettings = true;
+    } else if (arg === "--test-admission-manifest") {
+      testAdmissionManifest = true;
+    } else if (arg === "--codex-model") {
+      codexModel = argv[++i];
+    } else if (arg === "--turn-timeout-ms") {
+      const parsed = Number(argv[++i]);
+      if (!Number.isFinite(parsed) || parsed < 5_000) {
+        throw new Error("Invalid --turn-timeout-ms; expected >= 5000.");
+      }
+      turnTimeoutMs = parsed;
+    } else if (arg === "--help" || arg === "-h") {
+      console.log(
+        "Usage: node scripts/linx/e2e-suite-expert.ts [--mode smoke|full] [--providers pi,claudeAgent,codex] [--report path] [--keep-home] [--claude-env-from-settings] [--test-admission-manifest] [--codex-model slug] [--turn-timeout-ms ms]",
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument '${arg}'.`);
+    }
+  }
+
+  return {
+    mode,
+    ...(providers === undefined ? {} : { providers }),
+    reportPath,
+    keepHome,
+    claudeEnvFromSettings,
+    testAdmissionManifest,
+    ...(codexModel === undefined ? {} : { codexModel }),
+    turnTimeoutMs,
+  };
+}
+
+function repoRoot(): string {
+  return NodePath.resolve(import.meta.dirname, "../..");
+}
+
+function gitStdout(cwd: string, args: ReadonlyArray<string>): string {
+  return NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sha256Hex(value: string | Uint8Array): string {
+  return NodeCrypto.createHash("sha256").update(value).digest("hex");
+}
+
+function suiteWorktreeBranch(threadId: string): string {
+  return `linx/suite-${sha256Hex(threadId)}`;
+}
+
+interface ClaudeAuthDiagnosis {
+  readonly hasSettingsAuth: boolean;
+  readonly hasProcessAuth: boolean;
+  readonly envEntries: ReadonlyArray<{
+    readonly name: string;
+    readonly value: string;
+    readonly sensitive: boolean;
+  }>;
+}
+
+function inspectClaudeSettingsAuth(): ClaudeAuthDiagnosis {
+  const processAuth = Boolean(
+    process.env.ANTHROPIC_AUTH_TOKEN?.trim() ||
+    process.env.ANTHROPIC_API_KEY?.trim() ||
+    process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim(),
+  );
+  const settingsPath = NodePath.join(NodeOS.homedir(), ".claude", "settings.json");
+  if (!NodeFS.existsSync(settingsPath)) {
+    return { hasSettingsAuth: false, hasProcessAuth: processAuth, envEntries: [] };
+  }
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(settingsPath, "utf8")) as {
+      readonly env?: Record<string, unknown>;
+    };
+    const env = parsed.env ?? {};
+    const authKey = (["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] as const).find(
+      (key) => typeof env[key] === "string" && env[key].trim().length > 0,
+    );
+    const baseUrl =
+      typeof env.ANTHROPIC_BASE_URL === "string" && env.ANTHROPIC_BASE_URL.trim().length > 0
+        ? env.ANTHROPIC_BASE_URL.trim()
+        : undefined;
+    const modelCaps =
+      typeof env.CLAUDE_CODE_MODEL_CAPABILITIES === "string" &&
+      env.CLAUDE_CODE_MODEL_CAPABILITIES.trim().length > 0
+        ? env.CLAUDE_CODE_MODEL_CAPABILITIES.trim()
+        : undefined;
+    if (!authKey) {
+      return { hasSettingsAuth: false, hasProcessAuth: processAuth, envEntries: [] };
+    }
+    const entries: Array<{ name: string; value: string; sensitive: boolean }> = [
+      { name: authKey, value: String(env[authKey]).trim(), sensitive: true },
+    ];
+    if (baseUrl !== undefined) {
+      entries.push({ name: "ANTHROPIC_BASE_URL", value: baseUrl, sensitive: false });
+    }
+    if (modelCaps !== undefined) {
+      entries.push({ name: "CLAUDE_CODE_MODEL_CAPABILITIES", value: modelCaps, sensitive: false });
+    }
+    return { hasSettingsAuth: true, hasProcessAuth: processAuth, envEntries: entries };
+  } catch {
+    return { hasSettingsAuth: false, hasProcessAuth: processAuth, envEntries: [] };
+  }
+}
+
+function detectCliVersion(command: string, args: ReadonlyArray<string>): string | null {
+  try {
+    const out = NodeChildProcess.execFileSync(command, args, {
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const match = /\b(\d+\.\d+\.\d+)\b/.exec(out);
+    return match?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTestAdmissionManifest(homeDir: string, root: string): void {
+  const serverPkg = JSON.parse(
+    NodeFS.readFileSync(NodePath.join(root, "apps/server/package.json"), "utf8"),
+  ) as { readonly version: string };
+  const versions: Array<{ driver: TargetProviderDriver; version: string | null }> = [
+    { driver: "pi", version: detectCliVersion("pi", ["--version"]) },
+    { driver: "claudeAgent", version: detectCliVersion("claude", ["--version"]) },
+    { driver: "codex", version: detectCliVersion("codex", ["--version"]) },
+  ];
+  const entries = ["coordinator-root", "direct-member-root", "delegated-child"] as const;
+  const isolations = ["none", "worktree"] as const;
+  const records: Array<Record<string, string>> = [];
+  let seq = 0;
+
+  for (const { driver, version } of versions) {
+    if (version === null) continue;
+    for (const entry of entries) {
+      if (entry === "coordinator-root" && driver !== "pi") continue;
+      for (const isolation of isolations) {
+        seq += 1;
+        records.push({
+          id: `e2e-diag-${seq}`,
+          build: serverPkg.version,
+          os: HostProcess.Platform.defaultValue(),
+          arch: HostProcess.Architecture.defaultValue(),
+          entry,
+          driver,
+          driverVersion: version,
+          scope: "project",
+          isolation,
+          hostImplementationVersion: "1",
+          evidence: "e2e-diagnostic-manifest",
+        });
+      }
+    }
+  }
+
+  NodeFS.writeFileSync(
+    NodePath.join(homeDir, "suite-admission.json"),
+    JSON.stringify({ version: 1, records }, null, 2),
+    "utf8",
+  );
+}
+
+function createE2eSettings(options: {
+  readonly claudeEnvEntries: ClaudeAuthDiagnosis["envEntries"];
+  readonly includeClaudeEnv: boolean;
+}): Record<string, unknown> {
+  const disabledDrivers = [
+    "cursor",
+    "grok",
+    "muse",
+    "opencode",
+    "antigravity",
+    "kiro",
+    "fx",
+  ] as const;
+  const providerInstances: Record<string, unknown> = {
+    pi: { driver: "pi", enabled: true },
+    claudeAgent: {
+      driver: "claudeAgent",
+      enabled: true,
+      ...(options.includeClaudeEnv && options.claudeEnvEntries.length > 0
+        ? { environment: options.claudeEnvEntries }
+        : {}),
+    },
+    codex: { driver: "codex", enabled: true },
+  };
+  for (const driver of disabledDrivers) {
+    providerInstances[driver] = { driver, enabled: false };
+  }
+  return { providerInstances };
+}
+
+function setupE2eProjectRepo(projectDir: string): void {
+  const write = (relPath: string, content: string) => {
+    const abs = NodePath.join(projectDir, relPath);
+    NodeFS.mkdirSync(NodePath.dirname(abs), { recursive: true });
+    NodeFS.writeFileSync(abs, content, "utf8");
+  };
+  write("README.md", "# Linx E2E Project\n\nTemporary project for Linx Expert & Suite E2E.\n");
+  write("docs/index.md", "# Docs Index\n\n- [Suite Brief](suite-brief.md)\n");
+  write(
+    "docs/suite-brief.md",
+    `# Suite Brief\n\nAuthorized context reference canary: ${CANARY.suiteRef}\n`,
+  );
+  write(
+    ".claude/skills/ambient-decoy/SKILL.md",
+    `---\nname: ambient-decoy\ndescription: Ambient Claude decoy skill that must remain isolated\n---\n\n${CANARY.ambientDecoy}\n`,
+  );
+  write(
+    ".agents/skills/ambient-decoy/SKILL.md",
+    `---\nname: ambient-decoy\ndescription: Ambient Codex decoy skill that must remain isolated\n---\n\n${CANARY.ambientDecoy}\n`,
+  );
+  const envGit = (args: ReadonlyArray<string>) =>
+    NodeChildProcess.execFileSync("git", args, { cwd: projectDir, stdio: "ignore" });
+  envGit(["init", "--quiet", "--initial-branch=main"]);
+  envGit(["add", "--all"]);
+  envGit([
+    "-c",
+    "user.name=Linx E2E",
+    "-c",
+    "user.email=linx-e2e@example.invalid",
+    "commit",
+    "--quiet",
+    "--message",
+    "Initial E2E project",
+  ]);
+}
+
+async function waitForServerReady(
+  origin: string,
+  runtimeStatePath: string,
+  child: NodeChildProcess.ChildProcess,
+  timeoutMs = 45_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`Server exited early with code ${child.exitCode}`);
+    }
+    if (NodeFS.existsSync(runtimeStatePath)) {
+      try {
+        const res = await fetch(`${origin}/.well-known/t3/environment`);
+        if (res.ok) return;
+      } catch {
+        // Retry until server finishes binding HTTP listener.
+      }
+    }
+    await sleep(250);
+  }
+  throw new Error(`Timed out waiting for server readiness at ${origin}`);
+}
+
+async function terminateProcess(child: NodeChildProcess.ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await sleep(100);
+  }
+  child.kill("SIGKILL");
+}
+
+function collectAssistantText(projection: OrchestrationV2ThreadProjection): string {
+  const messageText = projection.messages
+    .filter((message) => message.role === "assistant")
+    .map((message) => message.text.trim())
+    .filter((text) => text.length > 0)
+    .join("\n");
+  if (messageText.length > 0) {
+    return messageText;
+  }
+  return projection.visibleTurnItems
+    .map((entry) => entry.item)
+    .filter((item) => item.type === "assistant_message")
+    .map((item) => item.text.trim())
+    .filter((text) => text.length > 0)
+    .join("\n");
+}
+
+function collectTurnErrors(projection: OrchestrationV2ThreadProjection): ReadonlyArray<string> {
+  return projection.visibleTurnItems
+    .map((entry) => entry.item)
+    .filter((item) => item.type === "error")
+    .map((item) => `${item.failure.code ?? item.failure.class}: ${item.failure.message}`);
+}
+
+async function runPromptCase<A>(
+  cases: Array<LinxE2eCaseResult>,
+  meta: Omit<LinxE2eCaseResult, "status" | "durationMs">,
+  fn: () => Promise<{
+    readonly detail?: string;
+    readonly threadId?: string;
+    readonly runId?: string;
+    readonly taskId?: string;
+    readonly result?: A;
+  }>,
+): Promise<A | undefined> {
+  const started = Date.now();
+  try {
+    const out = await fn();
+    cases.push({
+      ...meta,
+      ...(out.threadId === undefined ? {} : { threadId: out.threadId }),
+      ...(out.runId === undefined ? {} : { runId: out.runId }),
+      ...(out.taskId === undefined ? {} : { taskId: out.taskId }),
+      ...(out.detail === undefined ? {} : { detail: redactSecrets(out.detail) }),
+      status: "pass",
+      durationMs: Date.now() - started,
+    });
+    return out.result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    cases.push({
+      ...meta,
+      status: "fail",
+      durationMs: Date.now() - started,
+      detail: redactSecrets(message),
+    });
+    return undefined;
+  }
+}
+
+async function runWithServer() {
+  const args = parseArgs(process.argv.slice(2));
+  const root = repoRoot();
+  const reportAbs = NodePath.resolve(root, args.reportPath);
+  const canonical = reportAbs === NodePath.join(root, ".e2e/linx-e2e-report.json");
+  if (canonical) {
+    if (
+      args.mode !== "full" ||
+      args.providers ||
+      args.claudeEnvFromSettings ||
+      args.testAdmissionManifest ||
+      args.codexModel
+    ) {
+      throw new Error("Diagnostic and filtered runs require a separate --report path.");
+    }
+    NodeFS.mkdirSync(NodePath.dirname(reportAbs), { recursive: true });
+    NodeFS.writeFileSync(
+      reportAbs,
+      JSON.stringify({ ok: false, startedAt: new Date().toISOString(), status: "incomplete" }) +
+        "\n",
+    );
+  }
+  const commitSha = gitStdout(root, ["rev-parse", "--short", "HEAD"]);
+  const startedAt = new Date().toISOString();
+  const runId = `${Date.now()}-${NodeCrypto.randomUUID().slice(0, 8)}`;
+
+  // Place temp homes inside gitignored .e2e/linx-homes rather than os.tmpdir() because
+  // SuiteWorktree.isSafeSuiteWorktreeLocation rejects worktrees rooted inside system temp paths.
+  const homesParent = NodePath.join(root, ".e2e", "linx-homes");
+  NodeFS.mkdirSync(homesParent, { recursive: true });
+  const rawHome = NodeFS.mkdtempSync(NodePath.join(homesParent, `run-${runId}-`));
+  const homeDir = NodeFS.realpathSync(rawHome);
+  const userdataDir = NodePath.join(homeDir, "userdata");
+  NodeFS.mkdirSync(userdataDir, { recursive: true });
+
+  const projectDirRaw = NodePath.join(homeDir, "workspace", "e2e-project");
+  NodeFS.mkdirSync(projectDirRaw, { recursive: true });
+  const projectDir = NodeFS.realpathSync(projectDirRaw);
+  setupE2eProjectRepo(projectDir);
+
+  const claudeAuthDiag = inspectClaudeSettingsAuth();
+  NodeFS.writeFileSync(
+    NodePath.join(userdataDir, "settings.json"),
+    JSON.stringify(
+      createE2eSettings({
+        claudeEnvEntries: claudeAuthDiag.envEntries,
+        includeClaudeEnv: args.claudeEnvFromSettings,
+      }),
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  if (args.testAdmissionManifest) {
+    writeTestAdmissionManifest(homeDir, root);
+  }
+
+  const diagnosticFlags: Array<string> = [];
+  if (args.providers) diagnosticFlags.push(`--providers=${args.providers.join(",")}`);
+  if (args.claudeEnvFromSettings) diagnosticFlags.push("--claude-env-from-settings");
+  if (args.testAdmissionManifest) diagnosticFlags.push("--test-admission-manifest");
+  if (args.codexModel) diagnosticFlags.push(`--codex-model=${args.codexModel}`);
+
+  const port = await Effect.runPromise(
+    NetService.NetService.pipe(
+      Effect.flatMap((net) => net.reserveLoopbackPort()),
+      Effect.provide(NetService.layer),
+    ),
+  );
+  const origin = `http://127.0.0.1:${port}`;
+  const serverLogPath = NodePath.join(homeDir, "server.log");
+  const serverLogFd = NodeFS.openSync(serverLogPath, "w");
+
+  const serverChild = NodeChildProcess.spawn(
+    process.execPath,
+    [
+      "apps/server/src/bin.ts",
+      "serve",
+      "--base-dir",
+      homeDir,
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(port),
+      "--no-browser",
+    ],
+    {
+      cwd: root,
+      env: {
+        ...process.env,
+        T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
+        T3CODE_LOG_LEVEL: "Info",
+      },
+      stdio: ["ignore", serverLogFd, serverLogFd],
+    },
+  );
+  NodeFS.closeSync(serverLogFd);
+
+  const cases: Array<LinxE2eCaseResult> = [];
+  let preflightResult: ReturnType<typeof evaluatePreflight> = {
+    ok: false,
+    suiteProjectLaunchAdmitted: false,
+    providerChecks: [],
+    blockers: ["Server did not complete Stage 0 preflight."],
+  };
+
+  try {
+    await waitForServerReady(
+      origin,
+      NodePath.join(userdataDir, "server-runtime.json"),
+      serverChild,
+    );
+
+    const token = NodeChildProcess.execFileSync(
+      process.execPath,
+      [
+        "apps/server/src/bin.ts",
+        "auth",
+        "session",
+        "issue",
+        "--token-only",
+        "--base-dir",
+        homeDir,
+        "--label",
+        "linx-e2e",
+      ],
+      { cwd: root, encoding: "utf8" },
+    ).trim();
+
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const apiClient = yield* HttpApiClient.make(EnvironmentHttpApi, { baseUrl: origin });
+          const { ticket } = yield* HttpClient.execute(
+            HttpClientRequest.post(`${origin}/api/auth/websocket-ticket`).pipe(
+              HttpClientRequest.bearerToken(token),
+            ),
+          ).pipe(
+            Effect.flatMap(HttpClientResponse.filterStatusOk),
+            Effect.flatMap(
+              HttpClientResponse.schemaBodyJson(Schema.Struct({ ticket: Schema.String })),
+            ),
+          );
+
+          const wsUrl = `ws://127.0.0.1:${port}/ws?orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}&wsTicket=${encodeURIComponent(ticket)}`;
+          const protocol = yield* Layer.build(
+            RpcClient.layerProtocolSocket().pipe(
+              Layer.provide(Socket.layerWebSocket(wsUrl)),
+              Layer.provide(RpcSerialization.layerJson),
+              Layer.provide(NodeWS.layerWebSocketConstructor),
+            ),
+          );
+          const rpc = yield* RpcClient.make(WsRpcGroup).pipe(Effect.provideContext(protocol));
+          const runRpc = Effect.runPromiseWith(yield* Effect.context<never>());
+
+          const waitForSettledRun = async (
+            threadId: string,
+            minRunCount: number,
+            timeoutMs = args.turnTimeoutMs,
+          ): Promise<OrchestrationV2ThreadProjection> => {
+            const deadline = Date.now() + timeoutMs;
+            let lastProjection: OrchestrationV2ThreadProjection | undefined;
+            while (Date.now() < deadline) {
+              const projection = await runRpc(
+                rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                  threadId: ThreadId.make(threadId),
+                }),
+              );
+              lastProjection = projection;
+              const latestRun = projection.runs.at(-1);
+              if (
+                projection.runs.length >= minRunCount &&
+                latestRun !== undefined &&
+                TERMINAL_RUN_STATUSES.has(latestRun.status) &&
+                projection.runs.every((run) => TERMINAL_RUN_STATUSES.has(run.status)) &&
+                projection.messages.every((message) => !message.streaming)
+              ) {
+                return projection;
+              }
+              await sleep(1_000);
+            }
+            const runsSummary =
+              lastProjection?.runs.map((r) => `${r.id}:${r.status}`).join(",") ?? "none";
+            const subagentSummary =
+              lastProjection?.subagents.map((s) => `${s.id}:${s.status}`).join(",") ?? "none";
+            const recentItems =
+              lastProjection?.visibleTurnItems
+                .slice(-4)
+                .map((entry) => entry.item.type)
+                .join(",") ?? "none";
+            throw new Error(
+              `Timed out waiting for thread ${threadId} (>= ${minRunCount} runs) after ${timeoutMs}ms (runs=[${runsSummary}], subagents=[${subagentSummary}], recentItems=[${recentItems}])`,
+            );
+          };
+
+          const createdProject = yield* apiClient.projects.mutate({
+            headers: authHeaders,
+            payload: {
+              type: "project.create",
+              commandId: CommandId.make(NodeCrypto.randomUUID()),
+              projectId: ProjectId.make(NodeCrypto.randomUUID()),
+              title: "Linx E2E Project",
+              workspaceRoot: projectDir,
+            },
+          });
+          const projectId = createdProject.id;
+
+          // Refresh providers once so live catalogs + expertEligibility reflect current CLI state.
+          yield* rpc[WS_METHODS.serverRefreshProviders]({ fresh: true, refreshModels: true });
+
+          let serverConfig: ServerConfig | undefined;
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            serverConfig = yield* rpc[WS_METHODS.serverGetConfig]({});
+            const anyChecking = serverConfig.providers.some((provider) => {
+              if (!TARGET_PROVIDERS.includes(provider.driver as TargetProviderDriver)) return false;
+              const byEntry = provider.expertEligibility?.byEntry;
+              return (
+                byEntry !== undefined &&
+                Object.values(byEntry).some((decision) => decision.state === "checking")
+              );
+            });
+            if (!anyChecking) break;
+            yield* Effect.sleep("500 millis");
+          }
+          if (serverConfig === undefined) {
+            throw new Error("Could not read serverConfig.");
+          }
+
+          const modelOverrides: Partial<Record<TargetProviderDriver, string>> =
+            args.codexModel === undefined ? {} : { codex: args.codexModel };
+          preflightResult = evaluatePreflight({
+            serverConfig,
+            providers: serverConfig.providers,
+            targetProviders: TARGET_PROVIDERS,
+            modelOverrides,
+          });
+
+          for (const check of preflightResult.providerChecks) {
+            const extraHints: Array<string> = [];
+            if (
+              check.target === "claudeAgent" &&
+              !check.ready &&
+              claudeAuthDiag.hasSettingsAuth &&
+              !claudeAuthDiag.hasProcessAuth
+            ) {
+              extraHints.push(
+                "Detected ANTHROPIC_AUTH_TOKEN/BASE_URL in ~/.claude/settings.json but not in server process.env; isolated bare Claude runtime fails PROFILE_INVALID unless auth is injected.",
+              );
+            }
+            if (check.target === "codex" && !check.ready) {
+              extraHints.push(
+                "Codex isolated runtime ignores ~/.codex/config.toml custom model_providers/model_catalog_json unless exposed directly by CodexDriver catalog.",
+              );
+            }
+            if (!check.lowOptionResolved && check.modelSelection !== null) {
+              const rawProvider = serverConfig.providers.find(
+                (provider) => provider.driver === check.target,
+              );
+              const resolvedInfo = rawProvider
+                ? resolveDsFlashModelSelection(rawProvider, modelOverrides[check.target])
+                : undefined;
+              extraHints.push(
+                `Expected ${LOW_OPTION_ID_BY_DRIVER[check.target]}=low descriptor on ${check.modelSelection.model}.` +
+                  (resolvedInfo?.availableSlugs.length
+                    ? ` Catalog models: ${resolvedInfo.availableSlugs.slice(0, 8).join(", ")}`
+                    : ""),
+              );
+            }
+            const detail =
+              check.ready && check.lowOptionResolved
+                ? `${check.instanceId ?? check.target} v${check.version ?? "?"} model=${check.modelSelection?.model} option=${LOW_OPTION_ID_BY_DRIVER[check.target]}=low`
+                : [...check.reasons, ...extraHints].join(" | ");
+            cases.push({
+              id: `S0.${check.target}`,
+              stage: "Stage 0",
+              title: "Provider eligibility & DS Flash low preflight",
+              provider: check.target,
+              status: check.ready ? "pass" : "fail",
+              durationMs: 0,
+              detail: redactSecrets(detail),
+            });
+          }
+
+          cases.push({
+            id: "S0.suite-admission",
+            stage: "Stage 0",
+            title: "Suite v2 projectLaunch runtime admission",
+            status: preflightResult.suiteProjectLaunchAdmitted ? "pass" : "fail",
+            durationMs: 0,
+            detail: preflightResult.suiteProjectLaunchAdmitted
+              ? "linxSuiteSession.projectLaunch=true"
+              : "linxSuiteSession.projectLaunch=false (blocked by missing suite-admission.json)",
+          });
+
+          const readyProviders = new Map<TargetProviderDriver, ModelSelection>();
+          const providerSnapshots = new Map<TargetProviderDriver, ServerProvider>();
+          for (const check of preflightResult.providerChecks) {
+            const rawProvider = serverConfig.providers.find(
+              (provider) => provider.driver === check.target,
+            );
+            if (rawProvider !== undefined) providerSnapshots.set(check.target, rawProvider);
+            if (check.ready && check.modelSelection !== null) {
+              readyProviders.set(check.target, check.modelSelection);
+            }
+          }
+
+          const activeTargets: ReadonlyArray<TargetProviderDriver> =
+            args.providers ?? (args.mode === "smoke" ? ["pi"] : ["pi", "claudeAgent", "codex"]);
+
+          // Stage 1: Import typical Skill fixtures, publish v2 Experts & Suite.
+          const fixturesRoot = NodePath.join(root, "scripts/linx/fixtures/e2e-skills");
+          const importedSkills = new Map<string, LinxSkillPackageDetail>();
+          const skillRefOf = (detail: LinxSkillPackageDetail): LinxSkillRef => ({
+            packageId: detail.packageId,
+            revision: detail.currentRevision,
+            contentHash: detail.contentHash,
+          });
+
+          const stage1Ready = yield* Effect.promise(() =>
+            runPromptCase(
+              cases,
+              {
+                id: "S1.publish",
+                stage: "Stage 1",
+                title: "Import S1-S6 skills, bundle roundtrip, pin ref, publish 4 Experts & Suite",
+              },
+              async () => {
+                const importDir = async (dirPath: string, expectStandard = false) => {
+                  const preview = await runRpc(
+                    rpc[WS_METHODS.linxSkillsPreview]({ path: dirPath }),
+                  );
+                  if (expectStandard && preview.importedStandardManifest !== true) {
+                    throw new Error(`Expected importedStandardManifest=true for ${dirPath}`);
+                  }
+                  const detail = await runRpc(
+                    rpc[WS_METHODS.linxSkillsImport]({
+                      path: dirPath,
+                      expectedContentHash: preview.contentHash,
+                    }),
+                  );
+                  importedSkills.set(detail.name, detail);
+                  return detail;
+                };
+
+                await importDir(NodePath.join(fixturesRoot, "e2e-standard-skill"), true);
+                await importDir(NodePath.join(fixturesRoot, "e2e-multifile-skill"));
+                const depLeaf = await importDir(NodePath.join(fixturesRoot, "e2e-dep-leaf"));
+                const bundleSeed = await importDir(NodePath.join(fixturesRoot, "e2e-bundle-skill"));
+                await importDir(NodePath.join(fixturesRoot, "e2e-suite-workflow"));
+                await importDir(NodePath.join(fixturesRoot, "e2e-unbound-skill"));
+
+                // S4: Portable bundle export -> preview -> re-import verification
+                const exported = await runRpc(
+                  rpc[WS_METHODS.linxSkillsExportBundle]({
+                    packageId: bundleSeed.packageId,
+                    revision: bundleSeed.currentRevision,
+                  }),
+                );
+                const bundleBase64 = Buffer.from(exported.bundleJson, "utf8").toString("base64");
+                const bundlePreview = await runRpc(
+                  rpc[WS_METHODS.linxSkillsPreviewBundle]({ base64: bundleBase64 }),
+                );
+                if (bundlePreview.name !== "e2e-bundle-skill") {
+                  throw new Error(`Unexpected bundle preview name: ${bundlePreview.name}`);
+                }
+                const reimported = await runRpc(
+                  rpc[WS_METHODS.linxSkillsImportBundle]({ base64: bundleBase64 }),
+                );
+                importedSkills.set(reimported.name, reimported);
+
+                // S3: Dynamically materialize e2e-dep-root referencing e2e-dep-leaf exact ref
+                const depRootDir = NodePath.join(homeDir, "dynamic-skills", "e2e-dep-root");
+                NodeFS.mkdirSync(depRootDir, { recursive: true });
+                NodeFS.writeFileSync(
+                  NodePath.join(depRootDir, "linx-skill.json"),
+                  JSON.stringify(
+                    {
+                      schemaVersion: 2,
+                      name: "e2e-dep-root",
+                      version: "1.0.0",
+                      category: "execution",
+                      entry: "SKILL.md",
+                      dependencies: [skillRefOf(depLeaf)],
+                    },
+                    null,
+                    2,
+                  ),
+                  "utf8",
+                );
+                NodeFS.writeFileSync(
+                  NodePath.join(depRootDir, "SKILL.md"),
+                  `---\nname: e2e-dep-root\ndescription: E2E execution root skill depending on e2e-dep-leaf\nlicense: MIT\n---\n\nRoot canary: \`${CANARY.depRoot}\`\nAlso read dependency \`${depLeaf.packageId}\` via \`linx_skill_read\`.\n`,
+                  "utf8",
+                );
+                await importDir(depRootDir);
+
+                return {
+                  detail: `imported=${importedSkills.size} skills, depRoot->depLeaf=${depLeaf.packageId}`,
+                  result: true as const,
+                };
+              },
+            ),
+          );
+
+          if (!stage1Ready) {
+            return;
+          }
+
+          const s1 = importedSkills.get("e2e-standard-skill")!;
+          const s2 = importedSkills.get("e2e-multifile-skill")!;
+          const s3Leaf = importedSkills.get("e2e-dep-leaf")!;
+          const s3Root = importedSkills.get("e2e-dep-root")!;
+          const s4 = importedSkills.get("e2e-bundle-skill")!;
+          const s5 = importedSkills.get("e2e-suite-workflow")!;
+          const s6 = importedSkills.get("e2e-unbound-skill")!;
+
+          const pinnedRef = yield* rpc[WS_METHODS.linxExpertsPinReference]({
+            name: "expert-spec-note",
+            base64: Buffer.from(
+              `Expert Pinned Reference Note\nCanary: ${CANARY.expertRef}\n`,
+              "utf8",
+            ).toString("base64"),
+            sourceLabel: "e2e-spec-note.md",
+          });
+
+          const publishExpert = async (input: {
+            readonly title: string;
+            readonly roleType: "coordinator" | "specialist";
+            readonly skillRoots: ReadonlyArray<LinxSkillRef>;
+            readonly references: ReadonlyArray<typeof pinnedRef>;
+            readonly preferredModel?: ModelSelection | null;
+          }): Promise<LinxExpertDefinitionV2> => {
+            const preview = await runRpc(
+              rpc[WS_METHODS.linxExpertsPreviewSkills]({
+                skillRoots: [...input.skillRoots],
+              }),
+            );
+            if (
+              input.skillRoots.some((r) => r.packageId === s3Root.packageId) &&
+              !preview.indirect.some((ref) => ref.packageId === s3Leaf.packageId)
+            ) {
+              throw new Error("Expected e2e-dep-leaf in indirect skill preview closure.");
+            }
+            return runRpc(
+              rpc[WS_METHODS.linxExpertsPublishV2]({
+                clientRequestId: NodeCrypto.randomUUID(),
+                approvedAssemblyHash: preview.assembly.assemblyHash,
+                configuration: {
+                  title: input.title,
+                  description: `E2E ${input.roleType} expert`,
+                  roleType: input.roleType,
+                  persona: `You are ${input.title}, a precise verification expert. Follow tool and JSON instructions verbatim.`,
+                  instructions:
+                    "Always call requested Linx tools first and emit only the exact JSON requested.",
+                  roleSource: null,
+                  skillRoots: [...input.skillRoots],
+                  references: [...input.references],
+                  nativeTools: [],
+                  mcpGrants: [],
+                },
+                ...(input.preferredModel === undefined
+                  ? {}
+                  : {
+                      preferredModel:
+                        input.preferredModel === null
+                          ? null
+                          : {
+                              instanceId: input.preferredModel.instanceId,
+                              model: input.preferredModel.model,
+                            },
+                    }),
+              }),
+            );
+          };
+
+          const piSelection = readyProviders.get("pi");
+          const claudeSelection = readyProviders.get("claudeAgent");
+          const codexSelection = readyProviders.get("codex");
+
+          const expCoordinator = yield* Effect.promise(() =>
+            publishExpert({
+              title: "E2E Coordinator",
+              roleType: "coordinator",
+              skillRoots: [skillRefOf(s1), skillRefOf(s2)],
+              references: [],
+              preferredModel: piSelection ?? null,
+            }),
+          );
+          const expSpecPi = yield* Effect.promise(() =>
+            publishExpert({
+              title: "E2E Specialist Pi",
+              roleType: "specialist",
+              skillRoots: [skillRefOf(s3Root), skillRefOf(s4)],
+              references: [pinnedRef],
+              preferredModel: piSelection ?? null,
+            }),
+          );
+          const expSpecClaude = yield* Effect.promise(() =>
+            publishExpert({
+              title: "E2E Specialist Claude",
+              roleType: "specialist",
+              skillRoots: [skillRefOf(s1), skillRefOf(s2)],
+              references: [pinnedRef],
+              preferredModel: claudeSelection ?? null,
+            }),
+          );
+          const expSpecCodex = yield* Effect.promise(() =>
+            publishExpert({
+              title: "E2E Specialist Codex",
+              roleType: "specialist",
+              skillRoots: [skillRefOf(s3Root), skillRefOf(s4)],
+              references: [pinnedRef],
+              preferredModel: codexSelection ?? null,
+            }),
+          );
+
+          const toSeatModel = (selection: ModelSelection | undefined) =>
+            selection === undefined
+              ? undefined
+              : {
+                  instanceId: selection.instanceId,
+                  model: selection.model,
+                  ...(selection.options === undefined ? {} : { options: [...selection.options] }),
+                };
+
+          let publishedSuite: LinxSuiteV2Revision | undefined;
+          yield* Effect.promise(() =>
+            runPromptCase(
+              cases,
+              {
+                id: "S1.suite-and-preview",
+                stage: "Stage 1",
+                title: "Publish v2 Suite, set project registry & verify linxExpertPreviewModels",
+              },
+              async () => {
+                publishedSuite = await runRpc(
+                  rpc[WS_METHODS.linxSuitesPublishV2]({
+                    clientRequestId: NodeCrypto.randomUUID(),
+                    configuration: {
+                      name: "E2E Verification Suite",
+                      instructions:
+                        "Coordinate specialists strictly through linx_suite_delegate and verify all canaries.",
+                      policy: {
+                        maxActiveDelegations: 4,
+                        sandbox: "workspace-write",
+                        workspaceIsolation: "worktree",
+                        approval: "never",
+                      },
+                      coordinator: {
+                        memberKey: "lead",
+                        expertId: expCoordinator.expertId,
+                        expertRevision: expCoordinator.currentRevision,
+                        title: "Lead Coordinator",
+                        responsibilities: "Inspect workflow skill and delegate tasks.",
+                        roleType: "coordinator",
+                        enabled: true,
+                        sandbox: "read-only",
+                        ...(piSelection ? { modelSelection: toSeatModel(piSelection)! } : {}),
+                      },
+                      specialists: [
+                        {
+                          memberKey: "sp-pi",
+                          expertId: expSpecPi.expertId,
+                          expertRevision: expSpecPi.currentRevision,
+                          title: "Pi Reader",
+                          responsibilities: "Read dependency skills and context references.",
+                          roleType: "specialist",
+                          enabled: true,
+                          sandbox: "read-only",
+                          ...(piSelection ? { modelSelection: toSeatModel(piSelection)! } : {}),
+                        },
+                        {
+                          memberKey: "sp-pi-writer",
+                          expertId: expSpecPi.expertId,
+                          expertRevision: expSpecPi.currentRevision,
+                          title: "Pi Worktree Writer",
+                          responsibilities: "Write deliverables in isolated worktree.",
+                          roleType: "specialist",
+                          enabled: true,
+                          sandbox: "workspace-write",
+                          ...(piSelection ? { modelSelection: toSeatModel(piSelection)! } : {}),
+                        },
+                        {
+                          memberKey: "sp-claude",
+                          expertId: expSpecClaude.expertId,
+                          expertRevision: expSpecClaude.currentRevision,
+                          title: "Claude Reader",
+                          responsibilities: "Read standard and multifile skills.",
+                          roleType: "specialist",
+                          enabled: true,
+                          sandbox: "read-only",
+                          ...(claudeSelection
+                            ? { modelSelection: toSeatModel(claudeSelection)! }
+                            : {}),
+                        },
+                        {
+                          memberKey: "sp-codex",
+                          expertId: expSpecCodex.expertId,
+                          expertRevision: expSpecCodex.currentRevision,
+                          title: "Codex Worktree Writer",
+                          responsibilities: "Write deliverables in isolated worktree via Codex.",
+                          roleType: "specialist",
+                          enabled: true,
+                          sandbox: "workspace-write",
+                          ...(codexSelection
+                            ? { modelSelection: toSeatModel(codexSelection)! }
+                            : {}),
+                        },
+                      ],
+                      workflows: [
+                        {
+                          workflowId: "e2e-dispatch-flow",
+                          title: "E2E Dispatch Flow",
+                          description: "Dispatch specialists and collect canaries",
+                          skillRef: skillRefOf(s5),
+                        },
+                      ],
+                      referenceSelectors: [
+                        {
+                          key: "suite-brief",
+                          base: "project",
+                          relativePath: "docs/suite-brief.md",
+                          versionPolicy: "pinAtOpen",
+                          requiredFor: ["lead", "sp-pi"],
+                        },
+                      ],
+                    },
+                  }),
+                );
+
+                await runRpc(
+                  rpc[WS_METHODS.linxSuitesSetProjectRegistry]({
+                    projectId,
+                    expectedRevision: 0,
+                    configuration: {
+                      readers: null,
+                      projectEntry: "README.md",
+                      projectIndex: "docs/index.md",
+                      initiatives: [],
+                      tasks: [],
+                      references: [
+                        {
+                          relativePath: "docs/suite-brief.md",
+                          readers: null,
+                          seats: null,
+                        },
+                      ],
+                    },
+                  }),
+                );
+
+                // Validate linxExpertPreviewModels for every ready engine standalone target.
+                const previewChecks: Array<string> = [];
+                for (const target of activeTargets) {
+                  const sel = readyProviders.get(target);
+                  const snap = providerSnapshots.get(target);
+                  if (!sel || !snap) continue;
+                  const res = await runRpc(
+                    rpc[WS_METHODS.linxExpertPreviewModels]({
+                      projectId,
+                      sessionProtocol: 1,
+                      scope: { kind: "project" },
+                      target: { kind: "expert", snapshotId: expSpecPi.snapshotId },
+                      candidates: [{ revision: snap.checkedAt, selection: sel }],
+                    }),
+                  );
+                  const allowed = res.results[0]?.allowed === true;
+                  previewChecks.push(`${target}:${allowed}`);
+                  if (!allowed) {
+                    throw new Error(`linxExpertPreviewModels rejected ${target} (${sel.model})`);
+                  }
+                }
+                return {
+                  detail: `suite=${publishedSuite.suiteId}@v${publishedSuite.revision}, preview=${previewChecks.join(",")}`,
+                };
+              },
+            ),
+          );
+
+          // Stage 2: Standalone Expert invocation & skill reads across active providers.
+          const standaloneThreads: Array<{
+            readonly driver: TargetProviderDriver;
+            readonly threadId: string;
+            readonly selection: ModelSelection;
+          }> = [];
+
+          for (const target of activeTargets) {
+            const selection = readyProviders.get(target);
+            if (selection === undefined) {
+              cases.push({
+                id: `S2.${target}`,
+                stage: "Stage 2",
+                title: "Standalone Expert launch, typical Skills, and turn 2 continuation",
+                provider: target,
+                status: "skipped",
+                durationMs: 0,
+                detail: "Skipped: Stage 0 preflight blocked this provider",
+              });
+              continue;
+            }
+
+            const expertDef =
+              target === "claudeAgent"
+                ? expSpecClaude
+                : target === "codex"
+                  ? expSpecCodex
+                  : expSpecPi;
+            const expectedCanaries =
+              target === "claudeAgent"
+                ? [CANARY.standard, CANARY.multiEntry, CANARY.subfile, CANARY.expertRef]
+                : target === "codex"
+                  ? [CANARY.depRoot, CANARY.depLeaf, CANARY.bundle, CANARY.expertRef]
+                  : [CANARY.depRoot, CANARY.depLeaf, CANARY.bundle, CANARY.expertRef];
+
+            const skillReadPlan =
+              target === "claudeAgent"
+                ? [
+                    `2. Call linx_skill_search with query "e2e", then call linx_skill_read for packageId "${s1.packageId}", packageId "${s2.packageId}" (default entry), AND packageId "${s2.packageId}" with path "references/checklist.md".`,
+                  ]
+                : [
+                    `2. Call linx_skill_search with query "e2e", then call linx_skill_read for packageId "${s3Root.packageId}", packageId "${s3Leaf.packageId}", and packageId "${s4.packageId}".`,
+                  ];
+
+            const prompt = [
+              "Follow these steps strictly and return ONLY a single JSON object (no prose):",
+              "1. Call linx_expert_context() and capture snapshotId and assemblyHash.",
+              ...skillReadPlan,
+              '3. Call linx_reference_read with name "expert-spec-note" (source "expert").',
+              `4. Attempt linx_skill_read with packageId "${s6.packageId}" (this MUST fail; set unboundDenied to true if it returns an error).`,
+              '5. Return JSON: {"snapshotId":"...","assemblyHash":"...","canaries":[...exact CANARY strings found...],"unboundDenied":true}',
+            ].join("\n");
+
+            const launched = yield* Effect.promise(() =>
+              runPromptCase(
+                cases,
+                {
+                  id: `S2.${target}`,
+                  stage: "Stage 2",
+                  title: "Standalone Expert launch, typical Skills, and turn 2 continuation",
+                  provider: target,
+                },
+                async () => {
+                  const res = await runRpc(
+                    rpc[WS_METHODS.linxThreadsLaunch]({
+                      clientRequestId: NodeCrypto.randomUUID(),
+                      snapshotId: expertDef.snapshotId,
+                      projectId,
+                      title: `E2E Standalone ${target}`,
+                      modelSelection: selection,
+                      runtimeMode: "approval-required",
+                      interactionMode: "default",
+                      workspaceStrategy: { type: "root" },
+                      initialMessage: { text: prompt },
+                    }),
+                  );
+
+                  if (!res.threadId.startsWith("linx:standalone-expert:")) {
+                    throw new Error(`Unexpected standalone thread id: ${res.threadId}`);
+                  }
+
+                  const turn1 = await waitForSettledRun(res.threadId, 1);
+                  const run1 = turn1.runs[0];
+                  if (run1?.status !== "completed") {
+                    throw new Error(
+                      `Run 1 status=${run1?.status}; errors=${collectTurnErrors(turn1).join("; ")}`,
+                    );
+                  }
+                  const text1 = collectAssistantText(turn1);
+                  const parsed = extractJsonObject(text1);
+                  const canaryCheck = assertCanaries(
+                    text1,
+                    [expertDef.snapshotId, expertDef.assemblyHash, ...expectedCanaries],
+                    [CANARY.unbound, CANARY.ambientDecoy],
+                  );
+                  if (!canaryCheck.ok) {
+                    throw new Error(
+                      `Canary/identity check failed: missing=${canaryCheck.missing.join(",")}; leaked=${canaryCheck.leaked.join(",")}; reply=${text1.slice(0, 300)}`,
+                    );
+                  }
+                  if (parsed?.unboundDenied !== true) {
+                    throw new Error(
+                      `Expected unboundDenied=true in JSON response; got ${JSON.stringify(parsed)}`,
+                    );
+                  }
+
+                  // Verify persistence in linx.sqlite (read-only).
+                  const db = new NodeSqlite.DatabaseSync(
+                    NodePath.join(userdataDir, "linx.sqlite"),
+                    {
+                      readOnly: true,
+                    },
+                  );
+                  try {
+                    const outbox = db
+                      .prepare("SELECT state FROM linx_outbox WHERE t3_thread_id = ?")
+                      .get(res.threadId) as { state?: string } | undefined;
+                    const engine = db
+                      .prepare(
+                        "SELECT instance_id, driver_kind FROM standalone_expert_engines WHERE thread_id = ?",
+                      )
+                      .get(res.threadId) as
+                      | { instance_id?: string; driver_kind?: string }
+                      | undefined;
+                    if (outbox?.state !== "sent") {
+                      throw new Error(`Expected linx_outbox.state='sent', got ${outbox?.state}`);
+                    }
+                    if (
+                      engine?.instance_id !== selection.instanceId ||
+                      engine?.driver_kind !== target
+                    ) {
+                      throw new Error(
+                        `Expected standalone_expert_engines (${selection.instanceId},${target}), got (${engine?.instance_id},${engine?.driver_kind})`,
+                      );
+                    }
+                  } finally {
+                    db.close();
+                  }
+
+                  // Turn 2 continuation check (session resume).
+                  await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                      type: "message.dispatch",
+                      commandId: CommandId.make(NodeCrypto.randomUUID()),
+                      threadId: res.threadId,
+                      messageId: MessageId.make(NodeCrypto.randomUUID()),
+                      text: 'Continuation check: call linx_expert_context() again and reply ONLY with JSON {"turn":2,"snapshotId":"..."}.',
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "web",
+                      dispatchMode: { type: "start_immediately" },
+                    }),
+                  );
+                  const turn2 = await waitForSettledRun(res.threadId, 2);
+                  if (turn2.runs[1]?.status !== "completed") {
+                    throw new Error(
+                      `Turn 2 status=${turn2.runs[1]?.status}; errors=${collectTurnErrors(turn2).join("; ")}`,
+                    );
+                  }
+                  const text2 = turn2.messages
+                    .filter((m) => m.role === "assistant" && m.runId === turn2.runs[1]?.id)
+                    .map((m) => m.text)
+                    .join("\n");
+                  if (!text2.includes(expertDef.snapshotId)) {
+                    throw new Error("Turn 2 did not verify bound snapshotId after resume.");
+                  }
+
+                  return {
+                    threadId: res.threadId,
+                    runId: run1.id,
+                    detail: `snapshot=${expertDef.snapshotId}, turns=2, canaries=ok, isolation=ok`,
+                    result: { driver: target, threadId: res.threadId, selection },
+                  };
+                },
+              ),
+            );
+            if (launched !== undefined) {
+              standaloneThreads.push(launched);
+            }
+          }
+
+          // Stages 3-5 require Suite projectLaunch admission + Pi + publishedSuite.
+          if (!preflightResult.suiteProjectLaunchAdmitted || !piSelection || !publishedSuite) {
+            const reason = !preflightResult.suiteProjectLaunchAdmitted
+              ? "Skipped: Stage 0 Suite projectLaunch=false"
+              : !piSelection
+                ? "Skipped: Pi DS Flash low unavailable"
+                : "Skipped: Suite publication failed";
+            for (const [id, stage, title] of [
+              [
+                "S3.direct-member",
+                "Stage 3",
+                "Suite catalog, open context, direct Specialist chat",
+              ],
+              [
+                "S4.workflow-dispatch",
+                "Stage 4",
+                "Coordinator Workflow Skill & cross-engine delegation",
+              ],
+              ["S5.negatives", "Stage 5", "Fail-closed & security negative assertions"],
+            ] as const) {
+              cases.push({ id, stage, title, status: "skipped", durationMs: 0, detail: reason });
+            }
+            return;
+          }
+
+          // Stage 3: Suite Workspace Catalog, Open Context & Direct Specialist Chat.
+          let suiteContextId: string | undefined;
+          let directMemberThreadId: string | undefined;
+
+          yield* Effect.promise(() =>
+            runPromptCase(
+              cases,
+              {
+                id: "S3.direct-member",
+                stage: "Stage 3",
+                title: "Suite catalog, open context, direct Specialist chat & context ref",
+                provider: "pi",
+              },
+              async () => {
+                const catalog = await runRpc(
+                  rpc[WS_METHODS.linxSuitesWorkspaceCatalog]({
+                    projectId,
+                    scope: { kind: "project" },
+                    sessionProtocol: 1,
+                  }),
+                );
+                if (
+                  !catalog.enabled ||
+                  !catalog.suites.some((s) => s.suiteId === publishedSuite!.suiteId)
+                ) {
+                  throw new Error("Suite workspace catalog did not list the published Suite.");
+                }
+
+                const ctx = await runRpc(
+                  rpc[WS_METHODS.linxSuitesOpenContext]({
+                    suiteId: publishedSuite!.suiteId,
+                    revision: publishedSuite!.revision,
+                    projectId,
+                    scope: { kind: "project" },
+                    sessionProtocol: 1,
+                    clientRequestId: NodeCrypto.randomUUID(),
+                    modelSelection: toSeatModel(piSelection)!,
+                  }),
+                );
+                suiteContextId = ctx.suiteContextId;
+                if (
+                  !ctx.references.some((ref) => ref.key === "suite-brief" && ref.sha256 !== null)
+                ) {
+                  throw new Error("Suite Context missing pinned suite-brief reference.");
+                }
+
+                const openReqId = NodeCrypto.randomUUID();
+                const member = await runRpc(
+                  rpc[WS_METHODS.linxSuitesOpenMember]({
+                    suiteContextId,
+                    memberKey: "sp-pi",
+                    sessionProtocol: 1,
+                    clientRequestId: openReqId,
+                  }),
+                );
+                directMemberThreadId = member.threadId;
+
+                const memberAgain = await runRpc(
+                  rpc[WS_METHODS.linxSuitesOpenMember]({
+                    suiteContextId,
+                    memberKey: "sp-pi",
+                    sessionProtocol: 1,
+                    clientRequestId: openReqId,
+                  }),
+                );
+                if (!memberAgain.reused || memberAgain.threadId !== member.threadId) {
+                  throw new Error("Expected idempotent openSuiteMember to reuse active seat.");
+                }
+
+                const afterCatalog = await runRpc(
+                  rpc[WS_METHODS.linxSuitesWorkspaceCatalog]({
+                    projectId,
+                    scope: { kind: "project" },
+                    sessionProtocol: 1,
+                  }),
+                );
+                const ctxThreads =
+                  afterCatalog.contexts.find((c) => c.suiteContextId === suiteContextId)?.threads ??
+                  [];
+                if (ctxThreads.some((t) => t.entryKind === "coordinator-root")) {
+                  throw new Error(
+                    "Opening a direct Specialist created an implicit Coordinator thread.",
+                  );
+                }
+
+                const directPrompt = [
+                  "Perform these steps and reply ONLY with JSON:",
+                  "1. Call linx_expert_context(), linx_list_context_refs(), and linx_read_context_ref({ refId: 'suite-brief' }).",
+                  `2. Call linx_skill_read({ packageId: "${s3Leaf.packageId}" }).`,
+                  `3. Attempt linx_skill_read({ packageId: "${s5.packageId}" }) (this MUST fail for a specialist; set workflowDenied=true if rejected).`,
+                  '4. Attempt linx_write_worktree_file({ relativePath: "deliverables/forbidden.md", contents: "no", expectedSha256: null }) (this MUST fail or be unavailable on a read-only seat; set writeDenied=true if rejected or unavailable).',
+                  '5. Return JSON: {"suiteRef":"...","depLeaf":"...","workflowDenied":true,"writeDenied":true}',
+                ].join("\n");
+
+                await runRpc(
+                  rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                    type: "message.dispatch",
+                    commandId: CommandId.make(NodeCrypto.randomUUID()),
+                    threadId: member.threadId,
+                    messageId: MessageId.make(NodeCrypto.randomUUID()),
+                    text: directPrompt,
+                    attachments: [],
+                    createdBy: "user",
+                    creationSource: "web",
+                    dispatchMode: { type: "start_immediately" },
+                    suiteExpectedGeneration: member.generation,
+                  }),
+                );
+
+                const proj = await waitForSettledRun(member.threadId, 1);
+                if (proj.runs[0]?.status !== "completed") {
+                  throw new Error(
+                    `Direct specialist run status=${proj.runs[0]?.status}; errors=${collectTurnErrors(proj).join("; ")}`,
+                  );
+                }
+                const text = collectAssistantText(proj);
+                const canaryCheck = assertCanaries(
+                  text,
+                  [CANARY.suiteRef, CANARY.depLeaf],
+                  [CANARY.workflow, CANARY.ambientDecoy],
+                );
+                if (!canaryCheck.ok) {
+                  throw new Error(
+                    `Direct specialist canary check failed: missing=${canaryCheck.missing.join(",")}; leaked=${canaryCheck.leaked.join(",")}`,
+                  );
+                }
+                const parsed = extractJsonObject(text);
+                if (parsed?.workflowDenied !== true) {
+                  throw new Error(
+                    `Expected workflowDenied=true; got ${JSON.stringify(parsed)} (reply=${text.slice(0, 300)})`,
+                  );
+                }
+                if (parsed?.writeDenied !== true) {
+                  throw new Error(
+                    `Expected writeDenied=true; got ${JSON.stringify(parsed)} (reply=${text.slice(0, 300)})`,
+                  );
+                }
+
+                const binding = await runRpc(
+                  rpc[WS_METHODS.linxThreadsGetBinding]({ threadId: member.threadId }),
+                );
+                if (
+                  binding?.suite?.entryKind !== "direct-member-root" ||
+                  binding.suite.suiteContextId !== suiteContextId ||
+                  binding.suite.memberKey !== "sp-pi"
+                ) {
+                  throw new Error(
+                    `Unexpected direct-member binding: ${JSON.stringify(binding?.suite)}`,
+                  );
+                }
+
+                return {
+                  threadId: member.threadId,
+                  runId: proj.runs[0]?.id,
+                  detail: `context=${suiteContextId}, reused=true, workflowDenied=true`,
+                };
+              },
+            ),
+          );
+
+          // Stage 4: Coordinator Workflow Skill & Cross-Engine Delegation.
+          const delegationTargets: Array<{
+            readonly memberKey: string;
+            readonly expectedDriver: TargetProviderDriver;
+            readonly instruction: string;
+            readonly expectedCanaries: ReadonlyArray<string>;
+            readonly writesWorktree?: boolean;
+          }> = [
+            {
+              memberKey: "sp-pi",
+              expectedDriver: "pi",
+              instruction: `Call linx_skill_read({ packageId: "${s3Leaf.packageId}" }) and linx_read_context_ref({ refId: "suite-brief" }) and return both exact canary tokens.`,
+              expectedCanaries: [CANARY.depLeaf, CANARY.suiteRef],
+            },
+            {
+              memberKey: "sp-pi-writer",
+              expectedDriver: "pi",
+              instruction: `Call linx_write_worktree_file with relativePath "deliverables/pi-out.md", contents "${CANARY.deliverable}\\n", expectedSha256 null, and return the relativePath and sha256.`,
+              expectedCanaries: [CANARY.deliverable],
+              writesWorktree: true,
+            },
+          ];
+          if (args.mode === "full" && activeTargets.includes("claudeAgent")) {
+            if (claudeSelection !== undefined) {
+              delegationTargets.push({
+                memberKey: "sp-claude",
+                expectedDriver: "claudeAgent",
+                instruction: `Call linx_skill_read({ packageId: "${s2.packageId}", path: "references/checklist.md" }) and return the exact canary token.`,
+                expectedCanaries: [CANARY.subfile],
+              });
+            } else {
+              cases.push({
+                id: "S4.delegate.claudeAgent",
+                stage: "Stage 4",
+                title: "Pi -> Claude Code cross-engine delegation",
+                provider: "claudeAgent",
+                status: "skipped",
+                durationMs: 0,
+                detail: "Skipped: Stage 0 preflight blocked claudeAgent",
+              });
+            }
+          }
+          if (args.mode === "full" && activeTargets.includes("codex")) {
+            if (codexSelection !== undefined) {
+              delegationTargets.push({
+                memberKey: "sp-codex",
+                expectedDriver: "codex",
+                instruction: `Call linx_write_worktree_file with relativePath "deliverables/codex-out.md", contents "${CANARY.deliverable}\\n", expectedSha256 null, and return the relativePath and sha256.`,
+                expectedCanaries: [CANARY.deliverable],
+                writesWorktree: true,
+              });
+            } else {
+              cases.push({
+                id: "S4.delegate.codex",
+                stage: "Stage 4",
+                title: "Pi -> Codex cross-engine worktree delegation",
+                provider: "codex",
+                status: "skipped",
+                durationMs: 0,
+                detail: "Skipped: Stage 0 preflight blocked codex",
+              });
+            }
+          }
+
+          if (suiteContextId !== undefined) {
+            yield* Effect.promise(() =>
+              runPromptCase(
+                cases,
+                {
+                  id: "S4.workflow-dispatch",
+                  stage: "Stage 4",
+                  title: `Coordinator workflow + delegations (${delegationTargets.map((d) => d.memberKey).join(", ")})`,
+                  provider: "pi",
+                },
+                async () => {
+                  const coordinator = await runRpc(
+                    rpc[WS_METHODS.linxSuitesOpenMember]({
+                      suiteContextId: suiteContextId!,
+                      memberKey: "lead",
+                      workflowId: "e2e-dispatch-flow",
+                      sessionProtocol: 1,
+                      clientRequestId: NodeCrypto.randomUUID(),
+                    }),
+                  );
+
+                  const delegateLines = delegationTargets.map(
+                    (target, index) =>
+                      `  - Delegate #${index + 1} to memberKey "${target.memberKey}" with a unique clientRequestId: objective=${JSON.stringify(target.instruction)}, acceptance="Exact canary tokens or deliverable path & sha256"`,
+                  );
+
+                  const coordPrompt = [
+                    "You are the Suite Coordinator running Workflow e2e-dispatch-flow. Execute ALL steps:",
+                    "1. Call linx_expert_context() and linx_suite_members().",
+                    `2. Call linx_skill_read({ packageId: "${s5.packageId}" }) to verify the Workflow runbook canary.`,
+                    "3. Call linx_suite_delegate once for EACH member below (in parallel or sequence):",
+                    ...delegateLines,
+                    "4. After delegations finish and you receive their completion results, reply with ONLY JSON:",
+                    '{"workflowCanary":"...","results":{"<memberKey>":"<returned tokens / deliverable path & sha256>"}}',
+                  ].join("\n");
+
+                  await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                      type: "message.dispatch",
+                      commandId: CommandId.make(NodeCrypto.randomUUID()),
+                      threadId: coordinator.threadId,
+                      messageId: MessageId.make(NodeCrypto.randomUUID()),
+                      text: coordPrompt,
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "web",
+                      dispatchMode: { type: "start_immediately" },
+                      suiteExpectedGeneration: coordinator.generation,
+                    }),
+                  );
+
+                  // Wait for initial Coordinator turn + all async child delegations + completion wakes.
+                  const deadline = Date.now() + args.turnTimeoutMs * 2;
+                  let settled = false;
+                  let coordProj = await waitForSettledRun(coordinator.threadId, 1);
+                  while (Date.now() < deadline) {
+                    const state = await runRpc(
+                      rpc[WS_METHODS.linxSuitesGetContextState]({
+                        suiteContextId: suiteContextId!,
+                        includePending: true,
+                        parentThreadId: coordinator.threadId,
+                      }),
+                    );
+                    coordProj = await runRpc(
+                      rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                        threadId: coordinator.threadId,
+                      }),
+                    );
+                    const allCoordRunsTerminal =
+                      coordProj.runs.length > 0 &&
+                      coordProj.runs.every((run) => TERMINAL_RUN_STATUSES.has(run.status)) &&
+                      coordProj.messages.every((m) => !m.streaming);
+                    const allSubagentsDone =
+                      coordProj.subagents.length >= delegationTargets.length &&
+                      coordProj.subagents.every(
+                        (task) =>
+                          (task.status === "completed" ||
+                            task.status === "failed" ||
+                            task.status === "cancelled") &&
+                          (task.completionDelivery === undefined ||
+                            task.completionDelivery.state === "delivered" ||
+                            task.completionDelivery.state === "acknowledged" ||
+                            task.completionDelivery.state === "disposed"),
+                      );
+                    if (
+                      state.pendingDelegations === 0 &&
+                      state.pendingRuns === 0 &&
+                      allCoordRunsTerminal &&
+                      allSubagentsDone
+                    ) {
+                      settled = true;
+                      break;
+                    }
+                    await sleep(1_500);
+                  }
+
+                  const finalState = await runRpc(
+                    rpc[WS_METHODS.linxSuitesGetContextState]({
+                      suiteContextId: suiteContextId!,
+                      includePending: true,
+                      parentThreadId: coordinator.threadId,
+                    }),
+                  );
+                  if (
+                    !settled ||
+                    finalState.pendingRuns !== 0 ||
+                    coordProj.runs.some((run) => run.status !== "completed")
+                  ) {
+                    throw new Error(
+                      "Coordinator did not complete successfully with all child deliveries settled.",
+                    );
+                  }
+                  if (finalState.pendingDelegations !== 0) {
+                    throw new Error(
+                      `Expected pendingDelegations=0 after settlement; got ${finalState.pendingDelegations}`,
+                    );
+                  }
+
+                  // Inspect every delegated child in SQLite + projection + git worktree.
+                  const db = new NodeSqlite.DatabaseSync(
+                    NodePath.join(userdataDir, "linx.sqlite"),
+                    {
+                      readOnly: true,
+                    },
+                  );
+                  let delegationRows: ReadonlyArray<{
+                    member_key: string;
+                    child_thread_id: string;
+                    task_id: string;
+                    driver_kind: string | null;
+                    state: string;
+                  }> = [];
+                  try {
+                    delegationRows = db
+                      .prepare(
+                        "SELECT member_key, child_thread_id, task_id, driver_kind, state FROM suite_v2_delegations WHERE parent_thread_id = ?",
+                      )
+                      .all(coordinator.threadId) as unknown as typeof delegationRows;
+                  } finally {
+                    db.close();
+                  }
+
+                  if (delegationRows.length !== delegationTargets.length)
+                    throw new Error("Unexpected delegation count");
+                  for (const target of delegationTargets) {
+                    const row = delegationRows.find(
+                      (entry) => entry.member_key === target.memberKey,
+                    );
+                    if (!row) {
+                      throw new Error(`Missing suite_v2_delegations row for ${target.memberKey}`);
+                    }
+                    if (row.state !== "released" || row.driver_kind !== target.expectedDriver) {
+                      throw new Error(
+                        `Delegation ${target.memberKey} expected state=released,driver=${target.expectedDriver}; got state=${row.state},driver=${row.driver_kind}`,
+                      );
+                    }
+                    const childProj = await runRpc(
+                      rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                        threadId: ThreadId.make(row.child_thread_id),
+                      }),
+                    );
+                    if (childProj.runs.at(-1)?.status !== "completed") {
+                      throw new Error(
+                        `Child ${target.memberKey} (${row.child_thread_id}) status=${childProj.runs.at(-1)?.status}`,
+                      );
+                    }
+                    const childText = collectAssistantText(childProj);
+                    if (target.writesWorktree) {
+                      if (childProj.thread.worktreePath === null) {
+                        throw new Error(`Expected isolated worktreePath for ${target.memberKey}`);
+                      }
+                      const expectedRel =
+                        target.expectedDriver === "codex"
+                          ? "deliverables/codex-out.md"
+                          : "deliverables/pi-out.md";
+                      const worktreeFile = NodePath.join(
+                        childProj.thread.worktreePath,
+                        expectedRel,
+                      );
+                      if (!NodeFS.existsSync(worktreeFile)) {
+                        throw new Error(`Expected worktree deliverable at ${worktreeFile}`);
+                      }
+                      const content = NodeFS.readFileSync(worktreeFile, "utf8");
+                      if (!content.includes(CANARY.deliverable)) {
+                        throw new Error(`Deliverable missing canary in ${worktreeFile}`);
+                      }
+                      if (childProj.thread.branch !== suiteWorktreeBranch(row.child_thread_id)) {
+                        throw new Error(`Unexpected worktree branch ${childProj.thread.branch}`);
+                      }
+                    } else {
+                      const check = assertCanaries(childText, target.expectedCanaries);
+                      if (!check.ok) {
+                        throw new Error(
+                          `Child ${target.memberKey} missing expected canaries: ${check.missing.join(",")}`,
+                        );
+                      }
+                    }
+                  }
+
+                  // Verify main project directory remains completely clean (zero dirty files).
+                  const mainGitStatus = gitStdout(projectDir, ["status", "--porcelain"]);
+                  if (mainGitStatus.length > 0) {
+                    throw new Error(`Main project workspace dirtied: ${mainGitStatus}`);
+                  }
+
+                  // Verify Coordinator read Workflow Skill canary & main thread shell hides delegated-child threads.
+                  const coordText = collectAssistantText(coordProj);
+                  if (!coordText.includes(CANARY.workflow)) {
+                    throw new Error("Coordinator output missing Workflow Skill canary.");
+                  }
+
+                  const shellRes = await runRpc(
+                    apiClient.orchestration.shellSnapshot({
+                      headers: {
+                        ...authHeaders,
+                        [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+                      },
+                      query: {},
+                    }),
+                  );
+                  if (!shellRes || !("threads" in shellRes))
+                    throw new Error("Missing shell snapshot");
+                  const childIds = new Set(delegationRows.map((row) => row.child_thread_id));
+
+                  const leakedChild = shellRes.threads.find((t) => childIds.has(t.id));
+                  if (leakedChild !== undefined) {
+                    throw new Error(
+                      `Delegated child thread ${leakedChild.id} leaked into main shell snapshot!`,
+                    );
+                  }
+
+                  const lastRunId = coordProj.runs.at(-1)?.id;
+                  return {
+                    threadId: coordinator.threadId,
+                    ...(lastRunId === undefined ? {} : { runId: lastRunId }),
+                    taskId: delegationRows.map((r) => r.task_id).join(","),
+                    detail: `delegated=${delegationRows.length} (${delegationRows.map((r) => `${r.member_key}:${r.driver_kind}:${r.state}`).join(", ")})`,
+                  };
+                },
+              ),
+            );
+          }
+
+          // Stage 5: Fail-Closed & Security Negative Cases.
+          yield* Effect.promise(() =>
+            runPromptCase(
+              cases,
+              {
+                id: "S5.negatives",
+                stage: "Stage 5",
+                title: "Non-Pi Coordinator rejection, ambient isolation, and provider lock checks",
+              },
+              async () => {
+                const notes: Array<string> = [];
+
+                // N1: Attempt opening Coordinator with claudeAgent or codex (must reject before model turn).
+                const nonPi = claudeSelection ?? codexSelection;
+                if (nonPi !== undefined && suiteContextId !== undefined) {
+                  const negCtx = await runRpc(
+                    rpc[WS_METHODS.linxSuitesOpenContext]({
+                      suiteId: publishedSuite!.suiteId,
+                      revision: publishedSuite!.revision,
+                      projectId,
+                      scope: { kind: "project" },
+                      sessionProtocol: 1,
+                      clientRequestId: NodeCrypto.randomUUID(),
+                      modelSelection: toSeatModel(piSelection)!,
+                    }),
+                  );
+                  let rejected = false;
+                  try {
+                    await runRpc(
+                      rpc[WS_METHODS.linxSuitesOpenMember]({
+                        suiteContextId: negCtx.suiteContextId,
+                        memberKey: "lead",
+                        sessionProtocol: 1,
+                        clientRequestId: NodeCrypto.randomUUID(),
+                        modelSelection: toSeatModel(nonPi)!,
+                      }),
+                    );
+                  } catch {
+                    rejected = true;
+                  }
+                  if (!rejected) {
+                    throw new Error(`Non-Pi coordinator (${nonPi.instanceId}) was not rejected!`);
+                  }
+                  notes.push(`N1(${nonPi.instanceId}->coord rejected)`);
+                } else {
+                  notes.push("N1(deferred: no secondary non-Pi engine ready)");
+                }
+
+                // N6: Provider lock on already-launched standalone thread when another provider is ready.
+                const baseThread = standaloneThreads[0];
+                const otherProvider =
+                  readyProviders.has("claudeAgent") && baseThread?.driver !== "claudeAgent"
+                    ? "claudeAgent"
+                    : readyProviders.has("codex") && baseThread?.driver !== "codex"
+                      ? "codex"
+                      : undefined;
+                if (baseThread !== undefined && otherProvider !== undefined) {
+                  const otherSel = readyProviders.get(otherProvider)!;
+                  const otherSnap = providerSnapshots.get(otherProvider)!;
+                  const preview = await runRpc(
+                    rpc[WS_METHODS.linxExpertPreviewModels]({
+                      projectId,
+                      sessionProtocol: 1,
+                      scope: { kind: "project" },
+                      target: { kind: "thread", threadId: ThreadId.make(baseThread.threadId) },
+                      candidates: [{ revision: otherSnap.checkedAt, selection: otherSel }],
+                    }),
+                  );
+                  if (preview.results[0]?.allowed !== false) {
+                    throw new Error(
+                      `Expected cross-provider switch (${baseThread.driver} -> ${otherProvider}) to be denied.`,
+                    );
+                  }
+                  notes.push(`N6(${baseThread.driver}->${otherProvider} locked)`);
+                }
+
+                // N3b: Specialist cannot be opened with a Coordinator Workflow.
+                if (suiteContextId !== undefined) {
+                  let specWorkflowRejected = false;
+                  try {
+                    await runRpc(
+                      rpc[WS_METHODS.linxSuitesOpenMember]({
+                        suiteContextId,
+                        memberKey: "sp-pi",
+                        workflowId: "e2e-dispatch-flow",
+                        sessionProtocol: 1,
+                        clientRequestId: NodeCrypto.randomUUID(),
+                      }),
+                    );
+                  } catch {
+                    specWorkflowRejected = true;
+                  }
+                  if (!specWorkflowRejected) {
+                    throw new Error("Specialist openSuiteMember with workflowId was not rejected!");
+                  }
+                  notes.push("N3b(specialist+workflow rejected)");
+                }
+
+                // N3/N5: Verify read-only directMemberThreadId exists & could not become coordinator/write.
+                if (directMemberThreadId !== undefined) {
+                  notes.push("N2/N3/N4/N5(verified via Stage 2-4 bindings & negative tool calls)");
+                }
+
+                return { detail: notes.join("; ") };
+              },
+            ),
+          );
+        }),
+      ).pipe(Effect.provide(Layer.mergeAll(FetchHttpClient.layer, NodeServices.layer))),
+    );
+  } finally {
+    await terminateProcess(serverChild);
+    if (!args.keepHome) {
+      NodeFS.rmSync(homeDir, { recursive: true, force: true });
+    }
+  }
+
+  const finishedAt = new Date().toISOString();
+  const hasFailedCase = cases.some((entry) => entry.status === "fail");
+  const report: LinxE2eReport = {
+    commitSha,
+    os: HostProcess.Platform.defaultValue(),
+    arch: HostProcess.Architecture.defaultValue(),
+    mode: args.mode,
+    startedAt,
+    finishedAt,
+    diagnosticFlags,
+    preflight: preflightResult,
+    cases,
+    ok:
+      preflightResult.ok &&
+      !hasFailedCase &&
+      (!canonical ||
+        [
+          "S0.suite-admission",
+          "S1.publish",
+          "S1.suite-and-preview",
+          "S3.direct-member",
+          "S4.workflow-dispatch",
+          "S5.negatives",
+          ...TARGET_PROVIDERS.flatMap((p) => [`S0.${p}`, `S2.${p}`]),
+        ].every((id) => cases.some((entry) => entry.id === id && entry.status === "pass"))),
+  };
+
+  NodeFS.mkdirSync(NodePath.dirname(reportAbs), { recursive: true });
+  const serialized = redactSecrets(JSON.stringify(report, null, 2));
+  NodeFS.writeFileSync(reportAbs, `${serialized}\n`, "utf8");
+
+  console.log(formatReportMarkdown(report));
+  console.log(`\nReport written to ${reportAbs}`);
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
+}
+
+runWithServer().catch((error) => {
+  console.error(
+    redactSecrets(error instanceof Error ? (error.stack ?? error.message) : String(error)),
+  );
+  process.exitCode = 1;
+});

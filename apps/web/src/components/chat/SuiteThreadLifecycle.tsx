@@ -213,6 +213,59 @@ export function SuiteRunAudit({
               </div>
             ))}
           </dl>
+          {result.artifactEvidence !== undefined ? (
+            <section className="space-y-1 border-t border-border pt-2">
+              <p className="font-medium">
+                {result.artifactEvidence.deliveryClassification === "frozenSkillDelivery"
+                  ? gt("Verified frozen Skill delivery")
+                  : result.artifactEvidence.deliveryClassification === "commandResult"
+                    ? gt("Command result only")
+                    : gt("Artifact delivery not verified")}
+              </p>
+              <p className="text-muted-foreground">
+                {gt("{verified} of {total} native calls bound", {
+                  verified: result.artifactEvidence.calls.filter(
+                    ({ binding }) => binding === "verified",
+                  ).length,
+                  total: result.artifactEvidence.calls.length,
+                })}
+              </p>
+              {result.artifactEvidence.artifacts.length > 0 ? (
+                <ul className="space-y-1">
+                  {result.artifactEvidence.artifacts.map((artifact) => (
+                    <li key={artifact.nativeCallId}>
+                      <code className="break-all">{artifact.relativePath}</code>
+                      <span className="text-muted-foreground">
+                        {" · "}
+                        {artifact.verification === "verified"
+                          ? gt("Verified")
+                          : artifact.verification === "mismatch"
+                            ? gt("Mismatch")
+                            : artifact.verification === "rejected"
+                              ? gt("Rejected")
+                              : gt("Unavailable")}
+                      </span>
+                      <code className="block break-all text-muted-foreground">
+                        {artifact.observedSha256 ?? artifact.recordedSha256}
+                      </code>
+                      {artifact.sprintStatus !== undefined ? (
+                        <span className="block text-muted-foreground">
+                          {artifact.sprintStatus.projectName ?? gt("Project unavailable")}
+                          {" · "}
+                          {artifact.sprintStatus.storyKeys.join(", ")}
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {result.artifactEvidence.reasons.length > 0 ? (
+                <p className="break-words text-muted-foreground">
+                  {result.artifactEvidence.reasons.join(", ")}
+                </p>
+              ) : null}
+            </section>
+          ) : null}
           {result.gaps.includes("reference_evidence_unavailable") ? (
             <p className="text-muted-foreground" role="status">
               {gt("Some reference evidence is unavailable with the current access.")}

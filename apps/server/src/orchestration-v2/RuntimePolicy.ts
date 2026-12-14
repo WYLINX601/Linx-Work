@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -156,6 +157,7 @@ export const layerFromProjectStore: Layer.Layer<
   | ProviderInstanceRegistry.ProviderInstanceRegistry
   | ServerSettings.ServerSettingsService
   | WorkspaceFolders.WorkspaceFolders
+  | FileSystem.FileSystem
 > = Layer.effect(
   RuntimePolicyV2,
   Effect.gen(function* () {
@@ -169,6 +171,7 @@ export const layerFromProjectStore: Layer.Layer<
     const expertBindings = yield* Effect.serviceOption(ThreadBindingRepository);
     const expertSnapshots = yield* Effect.serviceOption(ExpertSnapshotService);
     const expertSkills = yield* Effect.serviceOption(SkillPackageService);
+    const fileSystem = yield* FileSystem.FileSystem;
     const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
     return RuntimePolicyV2.of({
       resolve: Effect.fn("RuntimePolicyV2.resolve")(function* (input) {
@@ -233,15 +236,19 @@ export const layerFromProjectStore: Layer.Layer<
               message: "The standalone Expert policy is unavailable.",
             });
           }
+          const expertDriverVersion =
+            instance === undefined ? undefined : (yield* instance.snapshot.getSnapshot).version;
           return yield* resolveStandaloneExpertPolicy(
             providerInstances,
             input.thread,
             input.modelSelection,
             base,
+            { driverVersion: expertDriverVersion ?? null },
           ).pipe(
             Effect.provideService(ThreadBindingRepository, expertBindings.value),
             Effect.provideService(ExpertSnapshotService, expertSnapshots.value),
             Effect.provideService(SkillPackageService, expertSkills.value),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
           );
         }
         if (suiteV2ThreadRole(input.thread.id) !== undefined) {

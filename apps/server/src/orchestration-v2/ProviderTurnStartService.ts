@@ -2066,6 +2066,16 @@ export const layer: Layer.Layer<
           runtimeMode: projection.thread.runtimeMode,
           interactionMode: projection.thread.interactionMode,
         },
+        ...(isStandaloneExpertThread(projection.thread.id) ||
+        suiteV2ThreadRole(projection.thread.id) !== undefined
+          ? {
+              effectiveModes: {
+                runtimeMode: resolvedRuntimePolicy.runtimeMode,
+                interactionMode: resolvedRuntimePolicy.interactionMode,
+                nativeExecution: resolvedRuntimePolicy.expertNativeExecution === true,
+              },
+            }
+          : {}),
       };
       const runningRootNode: OrchestrationV2ExecutionNode = {
         ...rootNode,

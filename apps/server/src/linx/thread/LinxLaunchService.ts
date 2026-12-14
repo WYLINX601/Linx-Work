@@ -279,6 +279,9 @@ export const layer = Layer.effect(
           threadId,
           projectId: input.projectId,
           snapshotId: snapshot.snapshotId,
+          // A binding created under the native-command policy may execute once its host and
+          // driver are admitted. Pre-upgrade rows keep the migration default of 1.
+          ...(snapshot.schemaVersion === 2 ? { commandPolicyVersion: 2 } : {}),
         })
         .pipe(
           Effect.mapError((error) =>

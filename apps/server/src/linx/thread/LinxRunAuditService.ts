@@ -13,14 +13,18 @@ import {
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
+import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import { suiteReplayTextHash, verifySuiteReplayBranch } from "../suite/SuiteReplayInput.ts";
+import { deriveSuiteArtifactEvidence } from "../suite/SuiteArtifactEvidenceAudit.ts";
 import { SuiteV2LaunchAuthority } from "../suite/SuiteV2LaunchAuthority.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
@@ -105,7 +109,10 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const sql = yield* LinxSqlClient;
     const environment = yield* ServerEnvironmentIdentity;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const native = yield* ProjectionStoreV2;
+    const projects = yield* ProjectStoreV2;
     const members = yield* SuiteMemberService;
     const bindings = yield* ThreadBindingRepository;
     const experts = yield* ExpertSnapshotService;
@@ -370,6 +377,46 @@ export const layer = Layer.effect(
           : []),
         ...(replayable ? [] : ["ordered_provider_input_unavailable"]),
       ];
+      const standaloneWorkspaceRoot =
+        suite === null
+          ? Option.match(
+              yield* projects
+                .get(ProjectId.make(binding.projectId))
+                .pipe(Effect.mapError(() => unavailable)),
+              {
+                onNone: () => null,
+                onSome: (project) => project.workspaceRoot,
+              },
+            )
+          : null;
+      const artifactEvidence =
+        identityConflict || references.withheld
+          ? undefined
+          : yield* deriveSuiteArtifactEvidence({
+              threadId,
+              runId,
+              worktreePath: thread.worktreePath,
+              workspaceRoot: context?.workspaceRoot ?? standaloneWorkspaceRoot,
+              turnItems,
+              turns,
+              expected: {
+                driver: receipt?.driver_kind ?? null,
+                providerInstanceId: modelSelection?.instanceId ?? null,
+                model: modelSelection?.model ?? null,
+              },
+              replay: isSuiteIsolatedReplay(threadId),
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            );
+      const finalGaps = [
+        ...gaps,
+        ...(artifactEvidence !== undefined &&
+        artifactEvidence.deliveryClassification !== "frozenSkillDelivery" &&
+        (artifactEvidence.calls.length > 0 || artifactEvidence.artifacts.length > 0)
+          ? ["frozen_skill_delivery_unproven"]
+          : []),
+      ];
       return {
         sourcePath,
         audit: {
@@ -416,7 +463,8 @@ export const layer = Layer.effect(
                 },
               }
             : {}),
-          gaps,
+          ...(artifactEvidence === undefined ? {} : { artifactEvidence }),
+          gaps: finalGaps,
         } satisfies LinxRunAudit,
       };
     });
