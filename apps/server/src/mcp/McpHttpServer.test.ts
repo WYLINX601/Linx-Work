@@ -164,6 +164,19 @@ it.effect("hides external MCP tools from Scratch Suite callers", () =>
     expect(
       yield* allowed(ThreadId.make("linx:suite:v2:member:project"), "linx_mcp_list_tools"),
     ).toBe(true);
+
+    // Suite worktree coordinator tools are allowed for coordinator-root only, denied for direct members and standalone experts.
+    for (const wtTool of [
+      "linx_suite_worktree_status",
+      "linx_suite_merge_worktree",
+      "linx_suite_discard_worktree",
+    ]) {
+      expect(yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), wtTool)).toBe(true);
+      expect(yield* allowed(ThreadId.make("linx:suite:v2:member:project"), wtTool)).toBe(false);
+      expect(yield* allowed(ThreadId.make("linx:standalone-expert:linx:launch:test"), wtTool)).toBe(
+        false,
+      );
+    }
   }),
 );
 

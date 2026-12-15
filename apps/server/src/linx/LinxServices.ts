@@ -19,6 +19,7 @@ import {
   layer as suiteResourceRetentionLayer,
 } from "./suite/SuiteResourceRetention.ts";
 import { layer as suiteScratchReservationsLayer } from "./suite/SuiteScratchReservations.ts";
+import { layer as suiteWorktreeManagerLayer } from "./suite/SuiteWorktreeManager.ts";
 import { layer as auditLayer } from "./thread/LinxRunAuditService.ts";
 import { layer as launchLayer } from "./thread/LinxLaunchService.ts";
 
@@ -34,6 +35,9 @@ export const layerSuiteContext = suiteContextLayer.pipe(Layer.provide(storageLay
 export const layerSuiteScratchReservations = suiteScratchReservationsLayer.pipe(
   Layer.provide(storageLayer),
 );
+export const layerSuiteWorktreeManager = suiteWorktreeManagerLayer.pipe(
+  Layer.provide(storageLayer),
+);
 const suiteDelegation = Layer.effectDiscard(
   Effect.gen(function* () {
     const service = yield* SuiteV2DelegationService;
@@ -45,7 +49,7 @@ const suiteDelegation = Layer.effectDiscard(
         Effect.forkScoped,
       );
   }),
-).pipe(Layer.provideMerge(suiteV2DelegationLayer));
+).pipe(Layer.provideMerge(suiteV2DelegationLayer), Layer.provide(layerSuiteWorktreeManager));
 
 const reconcileClosedContexts = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -77,6 +81,7 @@ const reconcileFrontstage = Layer.effectDiscard(
   Layer.provide(t3ThreadLauncherLayer),
   Layer.provide(definitions),
   Layer.provideMerge(layerSuiteContext),
+  Layer.provide(layerSuiteWorktreeManager),
   Layer.provide(storageLayer),
 );
 
@@ -96,6 +101,7 @@ const sweepSuiteResources = Layer.effectDiscard(
 export const layerProduction = Layer.mergeAll(
   layer,
   layerSuiteScratchReservations,
+  layerSuiteWorktreeManager,
   reconcileClosedContexts,
   sweepSuiteResources,
   suiteDelegation.pipe(

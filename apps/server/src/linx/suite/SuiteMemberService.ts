@@ -48,6 +48,7 @@ import { SuiteV2LaunchAuthority } from "./SuiteV2LaunchAuthority.ts";
 import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
+import { SuiteWorktreeManager } from "./SuiteWorktreeManager.ts";
 
 interface FrontstageSlot {
   readonly generation: number;
@@ -114,6 +115,7 @@ export const layer = Layer.effect(
     const executionPolicy = yield* SuiteV2ExecutionPolicy;
     const receipts = yield* CommandReceiptStoreV2;
     const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
+    const worktreeManager = yield* Effect.serviceOption(SuiteWorktreeManager);
     const sessions = yield* SessionStore;
     const environment = yield* ServerEnvironmentIdentity;
     const deliveries = yield* KeyedLock.make<ThreadId>();
@@ -317,6 +319,27 @@ export const layer = Layer.effect(
                 failure("incompatible", "The Suite Scratch folder is unavailable."),
               );
             }
+            const workspaceStrategy = yield* Effect.gen(function* () {
+              if (!dedicatedWorktree) {
+                return Option.isSome(scratchFolder)
+                  ? ({ type: "existing_worktree", worktreePath: scratchFolder.value } as const)
+                  : ({ type: "root" } as const);
+              }
+              if (Option.isSome(worktreeManager) && context.workspaceRoot !== null) {
+                const ctxWt = yield* worktreeManager.value
+                  .ensureContextWorktree({
+                    suiteContextId: context.suiteContextId,
+                    projectRoot: context.workspaceRoot,
+                  })
+                  .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
+                return {
+                  type: "existing_worktree" as const,
+                  worktreePath: ctxWt.worktreePath,
+                  branch: ctxWt.branch,
+                };
+              }
+              return suiteWorktreeStrategy(threadId);
+            });
             yield* launches
               .launch({
                 threadId,
@@ -327,11 +350,7 @@ export const layer = Layer.effect(
                 modelSelection: model.value,
                 runtimeMode: "approval-required",
                 interactionMode: seat.interactionMode ?? "default",
-                workspaceStrategy: dedicatedWorktree
-                  ? suiteWorktreeStrategy(threadId)
-                  : Option.isSome(scratchFolder)
-                    ? { type: "existing_worktree", worktreePath: scratchFolder.value }
-                    : { type: "root" },
+                workspaceStrategy,
                 createdBy: "user",
                 creationSource: "web",
               })

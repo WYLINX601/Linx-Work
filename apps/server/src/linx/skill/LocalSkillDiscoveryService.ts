@@ -5,9 +5,14 @@ import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
 import type { LinxSkillImportPreview } from "@t3tools/contracts";
-import { digestFiles, logicalKey, resolveSkillRoot } from "./UnifiedSkillDirectoryService.ts";
+import {
+  digestFiles,
+  logicalKey,
+  resolveSkillRoot,
+  slugify,
+} from "./UnifiedSkillDirectoryService.ts";
 
-type Source = { agentId: string; path: string; scope: string };
+type Source = { agentId: string; path: string; scope: string; importOnly?: boolean };
 type Ref = { packageId: string; revision: number; contentHash: string };
 type Candidate = {
   name: string;
@@ -41,7 +46,7 @@ export const discoverLocal = Effect.fn("Skills.discoverLocal")(function* <E>(
   const managed = yield* Effect.promise(() =>
     NodeFSP.realpath(root).catch(() => NodePath.resolve(root)),
   );
-  const roots = [
+  const roots: Source[] = [
     ...(input.skillDirs ?? []).map((d) => ({ ...d, scope: "global" })),
     {
       agentId: "common",
@@ -81,7 +86,7 @@ export const discoverLocal = Effect.fn("Skills.discoverLocal")(function* <E>(
                 }),
               });
               if (canonical === managed || canonical.startsWith(managed + NodePath.sep)) return;
-              return yield* scan(canonical);
+              return { ...(yield* scan(canonical)), canonical };
             }),
           );
           if (result._tag === "Failure") {
@@ -125,15 +130,19 @@ export const discoverLocal = Effect.fn("Skills.discoverLocal")(function* <E>(
                 }
               : {}),
           };
-          candidate.sources.push({ ...source, path: dir });
+          // Never replace an existing link (e.g. CC Switch) or another directory
+          // merely because its manifest has the same logical name.
+          const importOnly =
+            source.scope === "project" ||
+            result.success.canonical !== dir ||
+            name !== slugify(key) ||
+            source.importOnly;
+          candidate.sources.push({ ...source, path: dir, ...(importOnly && { importOnly: true }) });
           grouped.set(id, candidate);
         }),
       { concurrency: 6, discard: true },
     );
   }
   const groups = [...grouped.values()].sort((a, b) => a.path.localeCompare(b.path));
-  for (const item of groups)
-    if (groups.some((g) => g !== item && g.logicalNameKey === item.logicalNameKey))
-      item.conflict = true;
   return { groups, warnings };
 });

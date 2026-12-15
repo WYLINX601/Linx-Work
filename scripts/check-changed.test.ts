@@ -66,6 +66,16 @@ describe("check:changed", () => {
     assert.isTrue(touchesLinxExpertSuite(["packages/contracts/src/linx.ts"]));
     assert.isTrue(touchesLinxExpertSuite(["apps/web/src/components/chat/LinxRolePicker.tsx"]));
     assert.isTrue(touchesLinxExpertSuite(["scripts/linx/e2e-suite-expert.ts"]));
+    for (const changed of [
+      "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
+      "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+      "apps/server/src/mcp/OrchestratorMcpService.ts",
+      "apps/web/src/components/chat/SuiteThreadLifecycle.tsx",
+    ]) {
+      const tests = linxExpertSuiteTests([changed]);
+      assert.include(tests, "apps/server/src/linx/suite/SuiteWorktreeManager.test.ts");
+      assert.include(tests, "apps/web/src/components/ChatView.linxLaunch.browser.test.tsx");
+    }
 
     assert.isFalse(touchesLinxExpertSuite(["docs/user/install.md", "apps/web/src/main.tsx"]));
     assert.deepStrictEqual(linxExpertSuiteTests(["docs/user/install.md"]), []);

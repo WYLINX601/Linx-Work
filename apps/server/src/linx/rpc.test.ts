@@ -4,6 +4,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
+  EnvironmentId,
   LinxExpertSkillFailure,
   LinxImportSkillInput,
   LinxSkillPackageDetail,
@@ -42,6 +43,7 @@ import { runLinxMigrations } from "./persistence/Migrations.ts";
 import * as LinxRpc from "./rpc.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
+import { SuiteWorktreeManager } from "./suite/SuiteWorktreeManager.ts";
 import * as SkillPackageService from "./skill/SkillPackageService.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
@@ -576,13 +578,15 @@ it.effect.each([false, true])(
               Layer.merge(
                 services,
                 ConfigProvider.layer(
-                  ConfigProvider.fromEnv({ env: { LINX_ENABLE_SUITE_EXECUTION: String(enabled) } }),
+                  ConfigProvider.fromEnv({
+                    env: { LINX_ENABLE_SUITE_EXECUTION: String(enabled) },
+                  }),
                 ),
               ),
             ),
+            Layer.provideMerge(NodeServices.layer),
           ),
         ),
-        Effect.provide(NodeServices.layer),
       );
     }),
 );
@@ -740,9 +744,9 @@ it.effect(
                 ),
               ),
             ),
+            Layer.provideMerge(NodeServices.layer),
           ),
         ),
-        Effect.provide(NodeServices.layer),
       );
     }),
 );
@@ -866,9 +870,9 @@ it.effect("fails closed for versioned Suite launches without an admission record
               ),
             ),
           ),
+          Layer.provideMerge(NodeServices.layer),
         ),
       ),
-      Effect.provide(NodeServices.layer),
     );
   }),
 );
@@ -921,5 +925,118 @@ it.effect.each([
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provide(NodeServices.layer),
       );
+    }),
+);
+
+it.effect(
+  "enforces owner + write permission on linxSuitesMergeContextToMain and delegates to SuiteWorktreeManager",
+  () =>
+    Effect.gen(function* () {
+      const mergeCalls: Array<{
+        readonly suiteContextId: string;
+        readonly projectRoot: string;
+        readonly strategy?: "squash" | "merge";
+      }> = [];
+      const services = Layer.mergeAll(
+        Layer.mock(ExpertDefinitionService)({}),
+        Layer.mock(ExpertSnapshotService)({}),
+        Layer.mock(ThreadBindingRepository)({}),
+        Layer.mock(LinxResourceStore.LinxResourceStore)({}),
+        Layer.mock(SkillPackageService.SkillPackageService)({}),
+        Layer.mock(SuiteService)({}),
+        Layer.mock(SuiteLaunchService)({}),
+        Layer.mock(McpConnectionService)({}),
+        Layer.mock(LinxLaunchService)({}),
+        Layer.mock(WorkspaceAssetImport)({}),
+        Layer.mock(SuiteContextService)({
+          authorizeOpenMember: () =>
+            Effect.succeed({
+              suiteContextId: "ctx-merge-rpc",
+              environmentId: EnvironmentId.make("rpc-test-environment"),
+              ownerActor: "owner-actor",
+              projectId: ProjectId.make("proj-1"),
+              suiteSnapshotId: "snap-1",
+              scope: { kind: "project" as const },
+              scopeRoot: "/workspace/repo",
+              workspaceRoot: "/workspace/repo",
+              modelSelection: null,
+              contextRevision: 1,
+              snapshot: {} as never,
+            }),
+        }),
+        Layer.mock(SuiteWorktreeManager)({
+          mergeContextToMain: (input) =>
+            Effect.sync(() => {
+              mergeCalls.push(input);
+              return {
+                status: "merged" as const,
+                targetBranch: "main",
+                sourceBranch: "linx/suite-ctx-1",
+                commitSha: "a".repeat(40),
+                conflictingFiles: [],
+                summary: "Merged cleanly.",
+              };
+            }),
+        }),
+      );
+      const client = yield* RpcTest.makeClient(LinxWsRpcGroup).pipe(
+        Effect.provide(
+          Layer.merge(
+            LinxRpc.layer.pipe(Layer.provide(services)),
+            RpcAuthorization.layer([AuthOrchestrationOperateScope]),
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      );
+
+      // Non-owner or missing write access is forbidden.
+      const nonOwnerErr = yield* Effect.flip(
+        client[WS_METHODS.linxSuitesMergeContextToMain]({
+          suiteContextId: "ctx-merge-rpc",
+          strategy: "squash",
+        }).pipe(
+          Effect.provideService(LinxRpc.ExpertRpcActor, {
+            environmentId: "rpc-test-environment",
+            actor: "other-actor",
+            canManageExperts: false,
+            canReadProjectFiles: true,
+            canWriteProjectFiles: true,
+          }),
+        ),
+      );
+      assert.propertyVal(nonOwnerErr, "code", "forbidden");
+
+      const readOnlyOwnerErr = yield* Effect.flip(
+        client[WS_METHODS.linxSuitesMergeContextToMain]({
+          suiteContextId: "ctx-merge-rpc",
+        }).pipe(
+          Effect.provideService(LinxRpc.ExpertRpcActor, {
+            environmentId: "rpc-test-environment",
+            actor: "owner-actor",
+            canManageExperts: false,
+            canReadProjectFiles: true,
+            canWriteProjectFiles: false,
+          }),
+        ),
+      );
+      assert.propertyVal(readOnlyOwnerErr, "code", "forbidden");
+      assert.equal(mergeCalls.length, 0);
+
+      // Authenticated owner with write permission succeeds.
+      const res = yield* client[WS_METHODS.linxSuitesMergeContextToMain]({
+        suiteContextId: "ctx-merge-rpc",
+        strategy: "squash",
+      }).pipe(
+        Effect.provideService(LinxRpc.ExpertRpcActor, {
+          environmentId: "rpc-test-environment",
+          actor: "owner-actor",
+          canManageExperts: false,
+          canReadProjectFiles: true,
+          canWriteProjectFiles: true,
+        }),
+      );
+      assert.equal(res.status, "merged");
+      assert.deepEqual(mergeCalls, [
+        { suiteContextId: "ctx-merge-rpc", projectRoot: "/workspace/repo", strategy: "squash" },
+      ]);
     }),
 );

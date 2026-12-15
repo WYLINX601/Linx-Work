@@ -6,6 +6,8 @@ import {
   mergeRefs,
   mcpCandidate,
   origins,
+  groupSkills,
+  studioInput,
   verificationError,
 } from "./studioSyncModel";
 describe("Studio sync boundaries", () => {
@@ -23,6 +25,25 @@ describe("Studio sync boundaries", () => {
     const updated = { ...first, revision: 2, contentHash: "next" };
     expect(mergeRefs([first, second], [updated, updated])).toEqual([updated, second]);
     expect(first.revision).toBe(1);
+  });
+  it("groups variants by the server key or the normalized name", () => {
+    const a = { name: "Demo", logicalNameKey: "demo", dirDigest: "a" };
+    const b = { name: " DEMO ", dirDigest: "b" };
+    const c = { name: "other", dirDigest: "a" };
+    expect(groupSkills([a, c, b])).toEqual([[a, b], [c]]);
+  });
+  it("omits only undefined object fields from nested Studio inputs", () => {
+    const item = { name: "demo", newName: undefined, extra: { unset: undefined, value: null } };
+    expect(
+      studioInput({ items: [item], enabled: false, count: 0, text: "", cursor: undefined }),
+    ).toStrictEqual({
+      items: [{ name: "demo", extra: { value: null } }],
+      enabled: false,
+      count: 0,
+      text: "",
+    });
+    expect(item).toHaveProperty("newName");
+    expect(studioInput({ invalid: [undefined] })).toStrictEqual({ invalid: [undefined] });
   });
   it("retains every discovery origin for filtering", () => {
     const sources = [

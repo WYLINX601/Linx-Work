@@ -582,7 +582,12 @@ const make = Effect.gen(function* () {
       const refused = mapError(input, "provision-worktree", threadId);
       if (
         input.workspaceStrategy.branch !== suiteWorktreeBranch(threadId) ||
-        input.workspaceStrategy.baseRef !== "HEAD" ||
+        (input.workspaceStrategy.baseRef !== "HEAD" &&
+          !(
+            suiteV2ThreadRole(threadId) === "delegated-child" &&
+            input.workspaceStrategy.startFromOrigin === false &&
+            /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(input.workspaceStrategy.baseRef)
+          )) ||
         input.workspaceStrategy.startFromOrigin === true ||
         (input.workspaceStrategy.repositories?.length ?? 0) !== 0 ||
         Option.isNone(config) ||
@@ -978,7 +983,7 @@ const make = Effect.gen(function* () {
       }
 
       // Do not rewrite reused worktrees; that could undo the original branch rename.
-      if (reused === undefined) {
+      if (reused === undefined && !(restrictedSuite && input.workspaceStrategy.type === "root")) {
         yield* threads
           .dispatch({
             type: "thread.metadata.update",

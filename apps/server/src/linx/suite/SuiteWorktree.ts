@@ -14,11 +14,40 @@ export function suiteWorktreeBranch(threadId: ThreadId): string {
   return `linx/suite-${NodeCrypto.createHash("sha256").update(threadId).digest("hex")}`;
 }
 
+export function suiteContextWorktreeBranch(suiteContextId: string): string {
+  return `linx/suite-ctx-${NodeCrypto.createHash("sha256").update(suiteContextId).digest("hex")}`;
+}
+
+export function suiteContextWorktreeFolderName(suiteContextId: string): string {
+  return `linx-suite-ctx-${NodeCrypto.createHash("sha256").update(suiteContextId).digest("hex").slice(0, 16)}`;
+}
+
+export function isAllowedSuiteWorktreeBranch(
+  branch: string | null | undefined,
+  threadId: ThreadId,
+  contextBranch: string | null | undefined,
+): boolean {
+  if (branch == null || branch === "") return false;
+  return (
+    branch === suiteWorktreeBranch(threadId) || (contextBranch != null && branch === contextBranch)
+  );
+}
+
 export function suiteWorktreeStrategy(threadId: ThreadId) {
   return {
     type: "worktree" as const,
     baseRef: "HEAD",
     branch: suiteWorktreeBranch(threadId),
+    repositories: [],
+  };
+}
+
+export function suiteParallelWorktreeStrategy(threadId: ThreadId, baseRef: string) {
+  return {
+    type: "worktree" as const,
+    baseRef,
+    branch: suiteWorktreeBranch(threadId),
+    startFromOrigin: false as const,
     repositories: [],
   };
 }

@@ -193,12 +193,20 @@ describe("Codex MCP elicitation approvals", () => {
     ]);
   });
 
-  it("auto-accepts Expert t3-code elicitations only when approvalPolicy is never and replay is unset", () => {
+  it("auto-accepts Expert t3-code elicitations for approvalPolicy never or full-access and rejects replay", () => {
     NodeAssert.equal(
       shouldAutoAcceptCodexMcpElicitation({
         expert: true,
         serverName: "t3-code",
         runtimePolicy: { runtimeMode: "approval-required", approvalPolicy: "never" },
+      }),
+      true,
+    );
+    NodeAssert.equal(
+      shouldAutoAcceptCodexMcpElicitation({
+        expert: true,
+        serverName: "t3-code",
+        runtimePolicy: { runtimeMode: "full-access" },
       }),
       true,
     );
@@ -210,14 +218,9 @@ describe("Codex MCP elicitation approvals", () => {
       },
       {
         expert: true,
-        serverName: "t3-code",
-        runtimePolicy: { runtimeMode: "full-access" as const },
-      },
-      {
-        expert: true,
         serverName: "other-mcp",
         runtimePolicy: {
-          runtimeMode: "approval-required" as const,
+          runtimeMode: "full-access" as const,
           approvalPolicy: "never" as const,
         },
       },
@@ -225,7 +228,7 @@ describe("Codex MCP elicitation approvals", () => {
         expert: true,
         serverName: "t3-code",
         runtimePolicy: {
-          runtimeMode: "approval-required" as const,
+          runtimeMode: "full-access" as const,
           approvalPolicy: "never" as const,
           isolatedReplayInputSha256: "a".repeat(64),
         },

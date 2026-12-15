@@ -183,6 +183,8 @@ const changeSkill = Effect.fn("StudioSync.changeSkill")(function* (input: Row) {
   yield* io(() => checkTarget(file, stateDir));
   const asset: Asset = { type: "skill", agent, key, file };
   const info = yield* io(() => stat(file));
+  if (input.reviewedPath !== undefined && (file !== input.reviewedPath || !info?.isDirectory()))
+    return yield* fail("SyncContentConflict");
   const managedLink =
     info?.isSymbolicLink() &&
     prior?.projection_mode === "symlink" &&
@@ -192,6 +194,8 @@ const changeSkill = Effect.fn("StudioSync.changeSkill")(function* (input: Row) {
         row.materialized_path,
     ));
   const actual = info && !managedLink ? yield* io(() => digestDirectory(file)) : null;
+  if (input.reviewedPath !== undefined && actual !== input.reviewedDigest)
+    return yield* fail("SyncContentConflict");
   const markedCopy =
     prior?.projection_mode === "copy" &&
     info?.isDirectory() &&
@@ -360,7 +364,8 @@ const change = Effect.fn("StudioSync.change")(function* <A, E, R>(
 ) {
   const sql = yield* LinxSqlClient;
   const agent = input.agentId;
-  if (!agentIds.some((id) => id === agent)) return yield* fail("Invalid agent");
+  if (!(skill && agent === "common") && !agentIds.some((id) => id === agent))
+    return yield* fail("Invalid agent");
   const paths = pathsFor(agent);
   const key = skill ? input.logicalNameKey : input.connectionId;
   return yield* sql.withTransaction(

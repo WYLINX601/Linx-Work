@@ -41,8 +41,6 @@ export interface ServerDerivedPaths {
   readonly dbPath: string;
   readonly linxDbPath: string;
   readonly suiteAdmissionPath: string;
-  /** W0 evidence for standalone Expert native execution; absent means read-only Toolkit. */
-  readonly expertNativeExecutionAdmissionPath: string;
   readonly linxResourceDir: string;
   /** Server-owned read-only projection root; never inside a worktree or writable root. */
   readonly linxSkillProjectionDir: string;
@@ -169,7 +167,6 @@ export const deriveServerPaths = Effect.fn(function* (
     dbPath,
     linxDbPath: join(stateDir, "linx.sqlite"),
     suiteAdmissionPath: join(baseDir, "suite-admission.json"),
-    expertNativeExecutionAdmissionPath: join(baseDir, "expert-native-execution.json"),
     linxResourceDir: join(stateDir, "linx-resources"),
     linxSkillProjectionDir: join(stateDir, "linx-skill-projections"),
     keybindingsConfigPath: join(stateDir, "keybindings.json"),

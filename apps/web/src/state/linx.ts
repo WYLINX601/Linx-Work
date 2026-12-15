@@ -78,6 +78,11 @@ export const linxSuiteContextState = createEnvironmentRpcQueryAtomFamily(connect
   staleTimeMs: 0,
 });
 
+export const mergeLinxSuiteContextToMain = createEnvironmentRpcCommand(connectionAtomRuntime, {
+  label: "web:linx:merge-suite-context-to-main",
+  tag: WS_METHODS.linxSuitesMergeContextToMain,
+});
+
 export const replayLinxRun = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "web:linx:replay-run",
   tag: WS_METHODS.linxThreadsReplayRun,

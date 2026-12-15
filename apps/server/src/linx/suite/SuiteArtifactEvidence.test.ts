@@ -12,9 +12,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   evaluateSuiteArtifactEvidence,
-  inspectSprintStatusArtifact,
   sha256Hex,
-  SUITE_ARTIFACT_EVIDENCE_MAX_STORY_KEYS,
   suiteWriteArtifactFromTurnItem,
   type SuiteArtifactEvidenceInput,
 } from "./SuiteArtifactEvidence.ts";
@@ -22,7 +20,7 @@ import {
 const digest = (value: string) => sha256Hex(value);
 
 const valid = (): SuiteArtifactEvidenceInput => {
-  const after = digest("sprint-status.yaml\n");
+  const after = digest("deliverable.md\n");
   return {
     call: {
       kind: "command",
@@ -59,13 +57,12 @@ const valid = (): SuiteArtifactEvidenceInput => {
       argumentsSha256Matches: true,
     },
     artifact: {
-      relativePath: "sprint-status.yaml",
+      relativePath: "deliverable.md",
       expectedBeforeSha256: null,
       recordedAfterSha256: after,
       observedAfterSha256: after,
       withinAuthorizedRoot: true,
       producedOrUpdated: true,
-      sprintStatus: { projectKey: "john", storyKeys: ["1-1", "1-2"] },
       validationReasons: [],
     },
   };
@@ -124,7 +121,7 @@ it("reports a verified command result when frozen-delivery proof is unavailable"
       ...valid(),
       artifact: {
         ...valid().artifact!,
-        validationReasons: ["sprint-status-project-key-mismatch"],
+        validationReasons: ["artifact-validation-failed"],
       },
     },
   ];
@@ -140,79 +137,6 @@ it("reports a verified command result when frozen-delivery proof is unavailable"
     }).classification,
     "not_verified",
   );
-});
-
-it("parses and compares sprint-status project and story keys", () => {
-  const document = [
-    "valid: true",
-    "project:",
-    "  key: john",
-    "stories:",
-    "  - key: '1-1'",
-    "  - key: '1-2'",
-  ].join("\n");
-  const matching = inspectSprintStatusArtifact(document, {
-    projectKey: "john",
-    storyKeys: ["1-2", "1-1"],
-  });
-  assert.deepEqual(matching.reasons, []);
-  assert.deepEqual(matching.artifact, {
-    valid: true,
-    projectName: "john",
-    projectKey: "john",
-    storyKeys: ["1-1", "1-2"],
-  });
-  assert.deepEqual(
-    inspectSprintStatusArtifact(document, {
-      projectKey: "other",
-      storyKeys: ["1-1"],
-    }).reasons,
-    ["sprint-status-project-key-mismatch", "sprint-status-story-keys-mismatch"],
-  );
-  assert.deepEqual(inspectSprintStatusArtifact("valid: false\n").reasons, [
-    "sprint-status-invalid",
-    "sprint-status-project-name-missing",
-    "sprint-status-story-keys-missing",
-  ]);
-  const bmad = [
-    "generated: 12-14-2026 20:00",
-    "last_updated: 12-14-2026 20:00",
-    "project: LinxWorkOS",
-    "project_key: NOKEY",
-    "development_status:",
-    "  epic-1: in-progress",
-    "  1-1-foundation: review",
-    "  1-2-runtime: in-progress",
-    "  epic-1-retrospective: optional",
-  ].join("\n");
-  assert.deepEqual(
-    inspectSprintStatusArtifact(bmad, {
-      projectName: "LinxWorkOS",
-      projectKey: "NOKEY",
-      storyKeys: ["1-1-foundation", "1-2-runtime"],
-    }),
-    {
-      artifact: {
-        valid: true,
-        projectName: "LinxWorkOS",
-        projectKey: "NOKEY",
-        storyKeys: ["1-1-foundation", "1-2-runtime"],
-      },
-      reasons: [],
-    },
-  );
-  const oversizedStoryList = [
-    "valid: true",
-    "project: LinxWorkOS",
-    "development_status:",
-    ...Array.from(
-      { length: SUITE_ARTIFACT_EVIDENCE_MAX_STORY_KEYS + 1 },
-      (_, index) => `  ${index}-1-story: todo`,
-    ),
-  ].join("\n");
-  const oversized = inspectSprintStatusArtifact(oversizedStoryList);
-  assert.lengthOf(oversized.artifact?.storyKeys ?? [], SUITE_ARTIFACT_EVIDENCE_MAX_STORY_KEYS);
-  assert.include(oversized.reasons, "sprint-status-story-keys-too-many");
 });
 
 it("extracts only a strong completed Suite artifact write result", () => {

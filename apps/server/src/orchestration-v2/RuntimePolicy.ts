@@ -236,14 +236,11 @@ export const layerFromProjectStore: Layer.Layer<
               message: "The standalone Expert policy is unavailable.",
             });
           }
-          const expertDriverVersion =
-            instance === undefined ? undefined : (yield* instance.snapshot.getSnapshot).version;
           return yield* resolveStandaloneExpertPolicy(
             providerInstances,
             input.thread,
             input.modelSelection,
             base,
-            { driverVersion: expertDriverVersion ?? null },
           ).pipe(
             Effect.provideService(ThreadBindingRepository, expertBindings.value),
             Effect.provideService(ExpertSnapshotService, expertSnapshots.value),

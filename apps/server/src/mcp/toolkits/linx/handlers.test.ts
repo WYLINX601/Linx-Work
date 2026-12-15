@@ -6,7 +6,9 @@ import * as NodeHttp from "node:http";
 import {
   EnvironmentId,
   OrchestratorMcpFailure,
+  ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import { NodeHttpServer } from "@effect/platform-node";
@@ -16,6 +18,15 @@ import * as Layer from "effect/Layer";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../../../config.ts";
+import { SuiteContextService } from "../../../linx/suite/SuiteContextService.ts";
+import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
+import { SuiteDelegationService } from "../../../linx/suite/SuiteDelegationService.ts";
+import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
+import {
+  SuiteV2ExecutionPolicy,
+  type SuiteActiveCaller,
+} from "../../../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { SuiteWorktreeManager } from "../../../linx/suite/SuiteWorktreeManager.ts";
 import { ExpertSnapshotService } from "../../../linx/expert/ExpertSnapshotService.ts";
 import { pinExpertReference } from "../../../linx/expert/ExpertReference.ts";
 import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
@@ -30,7 +41,10 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import type { McpThreadInvocationScope } from "../../McpInvocationContext.ts";
 import * as McpSessionRegistry from "../../McpSessionRegistry.ts";
+import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
+import * as LinxExpertContextHandlers from "./handlers.ts";
+import { LinxSuiteToolkit } from "./tools.ts";
 
 it.effect(
   "uses only the authenticated thread binding and hides the tool from outside clients",
@@ -904,4 +918,226 @@ it.effect("discards credential echoes and fails closed after the connection is d
       ),
     ),
   ),
+);
+
+it.effect(
+  "exposes Suite worktree status/merge/discard tools strictly to coordinator-root callers",
+  () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("linx-wt-mcp");
+      const coordThreadId = ThreadId.make("linx:suite:v2:coordinator:wt-tools");
+      const memberThreadId = ThreadId.make("linx:suite:v2:member:wt-tools");
+      const instanceId = ProviderInstanceId.make("codex");
+      const calls: Array<string> = [];
+
+      const activeCaller: SuiteActiveCaller = {
+        runId: RunId.make("run-coord-1"),
+        frontstageGeneration: 1,
+        thread: { id: coordThreadId, providerInstanceId: instanceId } as never,
+        role: "coordinator-root",
+        memberKey: "lead",
+        expertId: "lead-exp",
+        actor: {
+          environmentId,
+          actor: "owner",
+          canReadProjectFiles: true,
+          canWriteProjectFiles: true,
+        },
+        context: {
+          suiteContextId: "ctx-wt-tools",
+          environmentId,
+          ownerActor: "owner",
+          projectId: ProjectId.make("proj-wt"),
+          suiteSnapshotId: "snap-1",
+          scope: { kind: "project" },
+          scopeRoot: "/workspace/repo",
+          workspaceRoot: "/workspace/repo",
+          modelSelection: null,
+          contextRevision: 1,
+          snapshot: {} as never,
+        },
+      };
+
+      const coordinatorScope: McpThreadInvocationScope = {
+        environmentId,
+        requestNamespace: "coord",
+        thread: {
+          threadId: coordThreadId,
+          providerInstanceId: instanceId,
+          providerSessionId: "s-coord",
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 0,
+      };
+      const memberScope: McpThreadInvocationScope = {
+        ...coordinatorScope,
+        requestNamespace: "member",
+        thread: {
+          threadId: memberThreadId,
+          providerInstanceId: instanceId,
+          providerSessionId: "s-member",
+        },
+      };
+
+      const mockDeps = Layer.mergeAll(
+        Layer.mock(SuiteV2ExecutionPolicy)({
+          validateCaller: () => Effect.void,
+          allowsExternalMcp: () => Effect.succeed(false),
+          canWriteWorktree: () => Effect.succeed(true),
+          activeCaller: (threadId) =>
+            threadId === coordThreadId
+              ? Effect.succeed(activeCaller)
+              : Effect.fail({ _tag: "SuiteV2ExecutionRefused", message: "Forbidden" } as never),
+        }),
+        Layer.mock(SuiteWorktreeManager)({
+          getWorktreeStatus: (ctxId) => {
+            calls.push(`status:${ctxId}`);
+            return Effect.succeed({
+              suiteContextId: ctxId,
+              contextWorktreePath: "/worktrees/repo/ctx",
+              contextBranch: "linx/suite-ctx-wt",
+              contextHeadSha: "a".repeat(40),
+              writeLeaseThreadId: null,
+              mainWorkspaceDirty: false,
+              delegations: [],
+            });
+          },
+          mergeParallelWorktree: ({ suiteContextId, projectRoot, taskId, strategy }) => {
+            calls.push(`merge:${suiteContextId}:${projectRoot}:${taskId}:${strategy ?? "merge"}`);
+            return Effect.succeed({
+              status: "merged" as const,
+              taskId,
+              targetBranch: "linx/suite-ctx-wt",
+              commitSha: "b".repeat(40),
+              conflictingFiles: [],
+              summary: "Merged cleanly.",
+            });
+          },
+          discardParallelWorktree: ({ suiteContextId, projectRoot, taskId }) => {
+            calls.push(`discard:${suiteContextId}:${projectRoot}:${taskId}`);
+            return Effect.succeed({ taskId, discarded: true });
+          },
+        }),
+        Layer.mock(SuiteDelegationService)({}),
+        Layer.mock(SuiteV2DelegationService)({
+          reconcile: (ctxId) => {
+            calls.push(`reconcile:${ctxId}`);
+            return Effect.void;
+          },
+        }),
+        Layer.mock(OrchestratorMcpService)({}),
+        Layer.mock(SuiteDelegationRecovery)({}),
+        Layer.mock(SuiteContextService)({}),
+        LinxStorage.layerWithSecrets(SecretStore.layerMemory).pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "linx-mcp-wt-tools-" }),
+          ),
+        ),
+      );
+
+      yield* Layer.build(
+        HttpRouter.serve(
+          McpHttpServer.layerMcpTransport(
+            McpHttpServer.toolkitRegistration(
+              LinxSuiteToolkit,
+              LinxExpertContextHandlers.suiteLayer,
+            ),
+          ).pipe(
+            Layer.provide(mockDeps),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(liveThreadsLayer),
+            Layer.provide(
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (value) =>
+                  Effect.succeed(
+                    value === "auth-coord"
+                      ? coordinatorScope
+                      : value === "auth-member"
+                        ? memberScope
+                        : undefined,
+                  ),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(McpHttpServer.McpClientAuthenticator)({
+                authenticate: () => Effect.succeed(coordinatorScope),
+              }),
+            ),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ),
+      );
+
+      const http = yield* HttpClient.HttpClient;
+      const callAs = Effect.fn("LinxWtToolsTest.callAs")(function* (
+        token: string,
+        name: string,
+        args: object,
+      ) {
+        const headers = {
+          accept: "application/json, text/event-stream",
+          authorization: `Bearer ${token}`,
+        };
+        const init = yield* http.post("/mcp", {
+          headers,
+          body: HttpBody.jsonUnsafe({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "linx-test", version: "1" },
+            },
+          }),
+        });
+        const response = yield* http.post("/mcp", {
+          headers: {
+            ...headers,
+            "mcp-session-id": init.headers["mcp-session-id"]!,
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: HttpBody.jsonUnsafe({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        return (yield* response.json) as {
+          result?: { isError?: boolean; structuredContent?: unknown };
+          error?: unknown;
+        };
+      });
+
+      const statusRes = yield* callAs("auth-coord", "linx_suite_worktree_status", {});
+      expect(statusRes.error).toBeUndefined();
+      expect(statusRes.result?.isError).toBe(false);
+
+      const mergeRes = yield* callAs("auth-coord", "linx_suite_merge_worktree", {
+        taskId: "task-1",
+        strategy: "squash",
+      });
+      expect(mergeRes.error).toBeUndefined();
+      expect(mergeRes.result?.isError).toBe(false);
+
+      const discardRes = yield* callAs("auth-coord", "linx_suite_discard_worktree", {
+        taskId: "task-2",
+      });
+      expect(discardRes.error).toBeUndefined();
+      expect(discardRes.result?.isError).toBe(false);
+
+      const deniedRes = yield* callAs("auth-member", "linx_suite_worktree_status", {});
+      expect(deniedRes.error ?? deniedRes.result?.isError).toBeTruthy();
+
+      expect(calls).toEqual([
+        "reconcile:ctx-wt-tools",
+        "status:ctx-wt-tools",
+        "reconcile:ctx-wt-tools",
+        "merge:ctx-wt-tools:/workspace/repo:task-1:squash",
+        "reconcile:ctx-wt-tools",
+        "discard:ctx-wt-tools:/workspace/repo:task-2",
+      ]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

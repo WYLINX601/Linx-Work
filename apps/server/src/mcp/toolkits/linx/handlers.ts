@@ -1,5 +1,10 @@
 // @effect-diagnostics globalJsonInEffect:off - structuredContent came from JSON.parse and cannot cycle.
-import { OrchestratorMcpFailure, type LinxSuiteDelegateInput } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  type LinxSuiteDelegateInput,
+  type LinxSuiteDiscardWorktreeInput,
+  type LinxSuiteMergeWorktreeInput,
+} from "@t3tools/contracts";
 import { Ajv } from "ajv";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -16,6 +21,7 @@ import {
 import { containsCredential } from "../../../linx/mcp/McpSlots.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { isSuiteWorktreeFile } from "../../../linx/suite/SuiteWorktree.ts";
+import { SuiteWorktreeManager } from "../../../linx/suite/SuiteWorktreeManager.ts";
 import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
 import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
 import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
@@ -827,7 +833,78 @@ const suiteDelegate = Effect.fn("linx.suiteDelegate")(function* (input: LinxSuit
   });
 });
 
+const activeSuiteCoordinatorWorktreeCaller = Effect.gen(function* () {
+  const scope = yield* McpInvocationContext.McpInvocationContext;
+  if (
+    scope.thread === undefined ||
+    scope.client !== undefined ||
+    !scope.capabilities.has("orchestration") ||
+    suiteV2ThreadRole(scope.thread.threadId) !== "coordinator-root"
+  ) {
+    return yield* invalid("This tool requires an authorized Suite Coordinator thread.");
+  }
+  const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+  const worktreeManager = yield* Effect.serviceOption(SuiteWorktreeManager);
+  if (Option.isNone(policy) || Option.isNone(worktreeManager)) {
+    return yield* invalid("The Suite worktree manager is unavailable.");
+  }
+  const caller = yield* policy.value
+    .activeCaller(scope.thread.threadId, scope.thread.providerInstanceId)
+    .pipe(Effect.mapError(() => invalid("The Suite seat is unavailable.")));
+  if (caller.role !== "coordinator-root" || caller.context.workspaceRoot === null) {
+    return yield* invalid("This Suite Context has no project worktree root.");
+  }
+  const delegations = yield* Effect.serviceOption(SuiteV2DelegationService);
+  if (Option.isSome(delegations)) {
+    yield* delegations.value.reconcile(caller.context.suiteContextId).pipe(Effect.ignore);
+  }
+  return {
+    worktreeManager: worktreeManager.value,
+    suiteContextId: caller.context.suiteContextId,
+    projectRoot: caller.context.workspaceRoot,
+  };
+});
+
+const suiteWorktreeStatus = Effect.fn("linx.suiteWorktreeStatus")(function* () {
+  const { worktreeManager, suiteContextId } = yield* activeSuiteCoordinatorWorktreeCaller;
+  return yield* worktreeManager
+    .getWorktreeStatus(suiteContextId)
+    .pipe(Effect.mapError(toMcpFailure));
+});
+
+const suiteMergeWorktree = Effect.fn("linx.suiteMergeWorktree")(function* (
+  input: LinxSuiteMergeWorktreeInput,
+) {
+  const { worktreeManager, suiteContextId, projectRoot } =
+    yield* activeSuiteCoordinatorWorktreeCaller;
+  return yield* worktreeManager
+    .mergeParallelWorktree({
+      suiteContextId,
+      projectRoot,
+      taskId: input.taskId,
+      ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
+    })
+    .pipe(Effect.mapError(toMcpFailure));
+});
+
+const suiteDiscardWorktree = Effect.fn("linx.suiteDiscardWorktree")(function* (
+  input: LinxSuiteDiscardWorktreeInput,
+) {
+  const { worktreeManager, suiteContextId, projectRoot } =
+    yield* activeSuiteCoordinatorWorktreeCaller;
+  return yield* worktreeManager
+    .discardParallelWorktree({
+      suiteContextId,
+      projectRoot,
+      taskId: input.taskId,
+    })
+    .pipe(Effect.mapError(toMcpFailure));
+});
+
 export const suiteLayer = McpToolAccess.toLayer(LinxSuiteToolkit, {
   linx_suite_members: McpToolAccess.readsAsCaller(() => suiteMembers),
   linx_suite_delegate: McpToolAccess.actsAsCaller((input) => suiteDelegate(input)),
+  linx_suite_worktree_status: McpToolAccess.readsAsCaller(() => suiteWorktreeStatus()),
+  linx_suite_merge_worktree: McpToolAccess.actsAsCaller((input) => suiteMergeWorktree(input)),
+  linx_suite_discard_worktree: McpToolAccess.actsAsCaller((input) => suiteDiscardWorktree(input)),
 });

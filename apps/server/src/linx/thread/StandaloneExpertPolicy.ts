@@ -2,7 +2,6 @@ import { StandaloneExpertRefused, assertStandaloneExpertProvider } from "./Exper
 export { StandaloneExpertRefused, assertStandaloneExpertProvider };
 import { type ModelSelection, type OrchestrationV2AppThread, ThreadId } from "@t3tools/contracts";
 import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -41,7 +40,6 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
     thread: OrchestrationV2AppThread,
     model: ModelSelection,
     base: ProviderAdapterV2RuntimePolicy,
-    options?: { readonly driverVersion?: string | null },
   ) {
     const bindings = yield* ThreadBindingRepository;
     const snapshots = yield* ExpertSnapshotService;
@@ -62,30 +60,10 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
       .getById(binding.snapshotId)
       .pipe(Effect.mapError(unavailable));
     if (snapshot?.schemaVersion !== 2) return yield* unavailable();
-    const instance = yield* providers.getInstance(model.instanceId);
-    const driverVersion =
-      options?.driverVersion ??
-      (instance === undefined ? undefined : (yield* instance.snapshot.getSnapshot).version);
     const nativeExecution = yield* resolveExpertNativeExecution({
       binding,
-      driver: instance?.driverKind ?? "",
-      driverVersion: driverVersion ?? "",
-      entry: "standalone",
-      scope: "project",
       policy: base,
-      now: yield* Clock.currentTimeMillis,
     });
-    if (nativeExecution.mode === "toolkit") {
-      // Operators need to know why an Expert kept the read-only Toolkit: the thread, driver and
-      // exact admission reason are the only way to tell a missing record from a revoked one.
-      yield* Effect.logWarning("Standalone Expert kept the read-only Toolkit.", {
-        threadId: thread.id,
-        snapshotId: binding.snapshotId,
-        driver: instance?.driverKind ?? "",
-        driverVersion: driverVersion ?? "",
-        reason: nativeExecution.reason,
-      });
-    }
     const config = yield* Effect.serviceOption(ServerConfig);
     const projectionRoot =
       nativeExecution.mode === "native" &&

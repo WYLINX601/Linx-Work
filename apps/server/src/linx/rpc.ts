@@ -12,7 +12,6 @@ import {
   type LinxWorkspaceImportAttachmentFailure,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -41,6 +40,7 @@ import { SuiteService } from "./suite/SuiteService.ts";
 import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
+import { SuiteWorktreeManager } from "./suite/SuiteWorktreeManager.ts";
 import {
   admitsSuiteSessionScope,
   noSuiteSessionAdmission,
@@ -84,6 +84,7 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxSuitesSetProjectRegistry ||
     value.tag === WS_METHODS.linxSuitesOpenContext ||
     value.tag === WS_METHODS.linxSuitesCloseContext ||
+    value.tag === WS_METHODS.linxSuitesMergeContextToMain ||
     value.tag === WS_METHODS.linxSuitesOpenMember ||
     value.tag === WS_METHODS.linxThreadsReplayRun ||
     value.tag === WS_METHODS.linxSuitesLaunch);
@@ -322,6 +323,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
       const execution = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
       const suiteContexts = yield* Effect.serviceOption(SuiteContextService);
       const suiteMembers = yield* Effect.serviceOption(SuiteMemberService);
+      const suiteWorktrees = yield* Effect.serviceOption(SuiteWorktreeManager);
       const suiteSessionAdmission = yield* Effect.serviceOption(SuiteSessionAdmission);
       const admittedSession = Option.match(suiteSessionAdmission, {
         onNone: () => noSuiteSessionAdmission,
@@ -372,28 +374,18 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
         threadId: string,
         binding: LinxThreadBinding,
       ) {
-        if (Option.isNone(projections) || Option.isNone(providers)) return undefined;
+        if (Option.isNone(projections)) return undefined;
         const projection = yield* projections.value
           .getThreadProjection(ThreadId.make(threadId))
           .pipe(Effect.option);
         if (Option.isNone(projection)) return undefined;
-        const instance = yield* providers.value.getInstance(
-          projection.value.thread.modelSelection.instanceId,
-        );
-        if (instance === undefined) return undefined;
-        const provider = yield* instance.snapshot.getSnapshot;
         const decision = yield* resolveExpertNativeExecution({
           binding,
-          driver: instance.driverKind,
-          driverVersion: provider.version ?? "",
-          entry: suiteV2ThreadRole(ThreadId.make(threadId)) ?? "standalone",
-          scope: "project",
           policy: {
             runtimeMode: projection.value.thread.runtimeMode,
             interactionMode: projection.value.thread.interactionMode,
             cwd: projection.value.thread.worktreePath,
           },
-          now: yield* Clock.currentTimeMillis,
         });
         return {
           mode: decision.mode,
@@ -1001,6 +993,41 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
               parentThreadId,
               cursor,
             );
+          },
+        ),
+        [WS_METHODS.linxSuitesMergeContextToMain]: Effect.fn("LinxRpc.mergeSuiteContextToMain")(
+          function* (input) {
+            if (Option.isNone(suiteContexts) || Option.isNone(suiteWorktrees)) {
+              return yield* Effect.fail(suiteUnavailable);
+            }
+            const actor = yield* suiteActor;
+            if (actor === undefined) {
+              return yield* Effect.fail(failure("forbidden", "Authenticated access is required."));
+            }
+            const context = yield* suiteContexts.value.authorizeOpenMember(
+              input.suiteContextId,
+              actor,
+            );
+            if (context.ownerActor !== actor.actor) {
+              return yield* Effect.fail(
+                failure("forbidden", "Only the Suite Context owner can merge changes to main."),
+              );
+            }
+            if (!actor.canWriteProjectFiles) {
+              return yield* Effect.fail(
+                failure("forbidden", "Write access is required to merge Suite changes to main."),
+              );
+            }
+            if (context.workspaceRoot === null) {
+              return yield* Effect.fail(
+                failure("incompatible", "This Suite Context has no mergeable project workspace."),
+              );
+            }
+            return yield* suiteWorktrees.value.mergeContextToMain({
+              suiteContextId: input.suiteContextId,
+              projectRoot: context.workspaceRoot,
+              ...(input.strategy === undefined ? {} : { strategy: input.strategy }),
+            });
           },
         ),
         [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {

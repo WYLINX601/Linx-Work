@@ -16,6 +16,9 @@ export function pathsFor(agentId: string) {
     mcpConfigPaths: [...new Set(dirs.map((d) => NodePath.join(d, file)))],
   });
   switch (agentId) {
+    // Opt-in shared Skill target. Keep it out of the external Agent matrix.
+    case "common":
+      return { skillDirs: [NodePath.join(home, ".agents", "skills")], mcpConfigPaths: [] };
     case "claude_code":
       return {
         skillDirs: [

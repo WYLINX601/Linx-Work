@@ -146,6 +146,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.linxSuitesLaunch]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxSuitesGetBinding]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesGetContextState]: AuthOrchestrationReadScope,
+  [WS_METHODS.linxSuitesMergeContextToMain]: AuthOrchestrationOperateScope,
   [WS_METHODS.linxExpertPreviewModels]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesWorkspaceCatalog]: AuthOrchestrationReadScope,
   [WS_METHODS.linxSuitesPreviewSuiteManuals]: AuthProvidersManageScope,

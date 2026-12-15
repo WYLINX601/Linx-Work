@@ -422,13 +422,11 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     return {
       instanceId,
       driverKind: DRIVER_KIND,
-      expertAuthAvailable: config.launchArgs.trim()
-        ? Effect.succeed(false)
-        : readClaudeSettingsEnv(effectiveConfig, undefined, processEnv).pipe(
-            Effect.map((settingsEnv) => !!resolveClaudeExpertAuth(processEnv, settingsEnv)),
-            Effect.provideService(FileSystem.FileSystem, fileSystem),
-            Effect.provideService(Path.Path, path),
-          ),
+      expertAuthAvailable: readClaudeSettingsEnv(effectiveConfig, undefined, processEnv).pipe(
+        Effect.map((settingsEnv) => !!resolveClaudeExpertAuth(processEnv, settingsEnv)),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      ),
       continuationIdentity: {
         ...fallbackContinuationIdentity,
         continuationKey: continuationGroupKey,

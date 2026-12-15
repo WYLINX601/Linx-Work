@@ -15,6 +15,8 @@ import {
   type LinxSetSuiteProjectRegistryInput,
   type LinxSuiteProjectRegistryRecord,
   type LinxSuiteContextState,
+  type LinxSuiteDelegationMergeStatus,
+  type LinxSuiteDelegationWorkspaceMode,
   type LinxRunAudit,
   type LinxSuiteWorkspaceCatalog,
   type LinxSuiteV2Configuration,
@@ -43,6 +45,7 @@ import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
+import { parseChangedFilesJson } from "./SuiteWorktreeManager.ts";
 import {
   canReadSuiteReference,
   incomingSuiteReferenceGrant,
@@ -574,10 +577,34 @@ export const layer = Layer.effect(
       if (includePending === true && context.ownerActor !== actor?.actor) {
         return yield* Effect.fail(unavailable);
       }
-      const [row] = yield* sql<{ closed_at: string | null; drained_at: string | null }>`
-        SELECT closed_at, drained_at FROM suite_contexts WHERE suite_context_id = ${id}
+      const [row] = yield* sql<{
+        readonly closed_at: string | null;
+        readonly drained_at: string | null;
+        readonly context_worktree_path: string | null;
+        readonly context_branch: string | null;
+        readonly context_head_sha: string | null;
+        readonly write_lease_thread_id: string | null;
+        readonly main_workspace_dirty: 0 | 1;
+        readonly pending_parallel_merges: number;
+      }>`
+        SELECT closed_at, drained_at, context_worktree_path, context_branch,
+               context_head_sha, write_lease_thread_id, main_workspace_dirty,
+               (SELECT COUNT(*) FROM suite_v2_delegations
+                WHERE suite_context_id = ${id} AND workspace_mode = 'parallel'
+                  AND merge_status IN ('pending', 'conflict') AND result_commit_sha IS NOT NULL
+               ) AS pending_parallel_merges
+        FROM suite_contexts WHERE suite_context_id = ${id}
       `.pipe(Effect.mapError(() => storageFailure));
       if (row === undefined) return yield* Effect.fail(unavailable);
+      const worktreeFields = {
+        contextWorktreePath: row.context_worktree_path,
+        contextBranch: row.context_branch,
+        contextHeadSha: row.context_head_sha,
+        writeLeaseThreadId:
+          row.write_lease_thread_id === null ? null : ThreadId.make(row.write_lease_thread_id),
+        mainWorkspaceDirty: row.main_workspace_dirty === 1,
+        pendingParallelMerges: row.pending_parallel_merges,
+      };
       if (parentThreadId !== undefined) {
         if (!actor || !isMainListThread(parentThreadId)) return yield* Effect.fail(unavailable);
         const native = yield* Effect.fromOption(projection, () => storageFailure);
@@ -602,8 +629,14 @@ export const layer = Layer.effect(
           member_key: string;
           command_id: string;
           snapshot_id: string | null;
+          workspace_mode: LinxSuiteDelegationWorkspaceMode;
+          base_commit_sha: string | null;
+          result_commit_sha: string | null;
+          changed_files_json: string | null;
+          merge_status: LinxSuiteDelegationMergeStatus;
         }>`
-          SELECT d.task_id,d.parent_run_id,d.child_thread_id,d.member_key,d.command_id,b.snapshot_id
+          SELECT d.task_id,d.parent_run_id,d.child_thread_id,d.member_key,d.command_id,b.snapshot_id,
+                 d.workspace_mode,d.base_commit_sha,d.result_commit_sha,d.changed_files_json,d.merge_status
           FROM suite_v2_delegations d LEFT JOIN thread_expert_bindings b
             ON b.t3_thread_id=d.child_thread_id AND b.parent_thread_id=d.parent_thread_id
             AND b.suite_context_id=d.suite_context_id AND b.member_key=d.member_key
@@ -647,7 +680,13 @@ export const layer = Layer.effect(
             memberKey: d.member_key,
             status: task.status,
             updatedAt: DateTime.formatIso(task.updatedAt),
+            childThreadId: ThreadId.make(d.child_thread_id),
             ...(task.completionDelivery ? { delivery: task.completionDelivery.state } : {}),
+            workspaceMode: d.workspace_mode,
+            baseCommitSha: d.base_commit_sha,
+            resultCommitSha: d.result_commit_sha,
+            mergeStatus: d.merge_status,
+            changedFiles: [...parseChangedFilesJson(d.changed_files_json)],
           });
         }
         yield* authorizeHistory(id, actor);
@@ -665,6 +704,7 @@ export const layer = Layer.effect(
           status: row.closed_at === null ? "open" : row.drained_at === null ? "draining" : "closed",
           pendingRuns: pendingSummary.pendingRuns,
           pendingDelegations: pendingSummary.pendingDelegations,
+          ...worktreeFields,
           delegations,
           ...(rows.length > 50 ? { nextCursor: page[49]!.task_id } : {}),
         } satisfies LinxSuiteContextState;
@@ -675,6 +715,7 @@ export const layer = Layer.effect(
           status: row.closed_at === null ? "open" : "closed",
           pendingRuns: 0,
           pendingDelegations: 0,
+          ...worktreeFields,
         } satisfies LinxSuiteContextState;
       }
       const { threads, pendingDelegations } = yield* contextWork(id);
@@ -683,6 +724,7 @@ export const layer = Layer.effect(
         status: row.closed_at === null ? "open" : "draining",
         pendingRuns: threads.reduce((total, thread) => total + thread.runs.length, 0),
         pendingDelegations,
+        ...worktreeFields,
       } satisfies LinxSuiteContextState;
     });
 

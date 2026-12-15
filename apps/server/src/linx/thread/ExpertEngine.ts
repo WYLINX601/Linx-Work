@@ -10,7 +10,7 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import type { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
-import { claudeExpertBuild, supportsCodexExpert } from "../../provider/ExpertHost.ts";
+import { supportsClaudeExpert, supportsCodexExpert } from "../../provider/ExpertHost.ts";
 // New host combinations stay out of general standalone use until product sign-off.
 // The Suite switch does not control standalone threads.
 export const expertEngineProbesEnabled = Config.Boolean("LINX_ENABLE_EXPERT_ENGINE_PROBES").pipe(
@@ -76,8 +76,7 @@ export function expertEngineReason(
     if (!supportsCodexExpert(platform, architecture, version)) return "VERSION_UNSUPPORTED";
     if (!profileAvailable) return "PROFILE_INVALID";
   } else if (driver === "claudeAgent") {
-    if (!version || claudeExpertBuild(platform, architecture)?.version !== version)
-      return "VERSION_UNSUPPORTED";
+    if (!supportsClaudeExpert(platform, architecture, version)) return "VERSION_UNSUPPORTED";
     if (!profileAvailable) return "PROFILE_INVALID";
   } else if (!supportsPiExpert(platform, architecture, version, entry === "isolated-replay"))
     return "VERSION_UNSUPPORTED";

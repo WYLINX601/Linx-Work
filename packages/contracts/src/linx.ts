@@ -1121,6 +1121,22 @@ export const LinxOpenSuiteContextResult = Schema.Struct({
 });
 export type LinxOpenSuiteContextResult = typeof LinxOpenSuiteContextResult.Type;
 
+export const LinxSuiteDelegationWorkspaceMode = Schema.Literals([
+  "read-only",
+  "serial",
+  "parallel",
+]);
+export type LinxSuiteDelegationWorkspaceMode = typeof LinxSuiteDelegationWorkspaceMode.Type;
+
+export const LinxSuiteDelegationMergeStatus = Schema.Literals([
+  "none",
+  "pending",
+  "merged",
+  "conflict",
+  "discarded",
+]);
+export type LinxSuiteDelegationMergeStatus = typeof LinxSuiteDelegationMergeStatus.Type;
+
 export const LinxSuiteContextStateInput = Schema.Struct({
   suiteContextId: LinxExpertV2Identifier,
 });
@@ -1131,6 +1147,12 @@ export const LinxSuiteContextState = Schema.Struct({
   status: Schema.Literals(["open", "draining", "closed"]),
   pendingRuns: NonNegativeInt,
   pendingDelegations: NonNegativeInt,
+  contextWorktreePath: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  contextBranch: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  contextHeadSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  writeLeaseThreadId: Schema.optionalKey(Schema.NullOr(ThreadId)),
+  mainWorkspaceDirty: Schema.optionalKey(Schema.Boolean),
+  pendingParallelMerges: Schema.optionalKey(NonNegativeInt),
   delegations: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -1141,6 +1163,11 @@ export const LinxSuiteContextState = Schema.Struct({
         updatedAt: Schema.String,
         childThreadId: Schema.optionalKey(ThreadId),
         delivery: Schema.optionalKey(Schema.String),
+        workspaceMode: Schema.optionalKey(LinxSuiteDelegationWorkspaceMode),
+        baseCommitSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        resultCommitSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        mergeStatus: Schema.optionalKey(LinxSuiteDelegationMergeStatus),
+        changedFiles: Schema.optionalKey(Schema.Array(Schema.String)),
       }),
     ),
   ),
@@ -1316,6 +1343,7 @@ export const LinxSuiteDelegateInput = Schema.Struct({
   clientRequestId: TrimmedNonEmptyString,
   objective: TrimmedNonEmptyString,
   acceptance: Schema.String,
+  workspaceMode: Schema.optionalKey(LinxSuiteDelegationWorkspaceMode),
   references: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -1336,8 +1364,77 @@ export type LinxSuiteDelegateInput = typeof LinxSuiteDelegateInput.Type;
 export const LinxSuiteDelegateResult = Schema.Struct({
   memberKey: TrimmedNonEmptyString,
   taskId: TrimmedNonEmptyString,
+  workspaceMode: Schema.optionalKey(LinxSuiteDelegationWorkspaceMode),
 });
 export type LinxSuiteDelegateResult = typeof LinxSuiteDelegateResult.Type;
+
+export const LinxSuiteWorktreeStatusResult = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  contextWorktreePath: Schema.NullOr(Schema.String),
+  contextBranch: Schema.NullOr(Schema.String),
+  contextHeadSha: Schema.NullOr(Schema.String),
+  writeLeaseThreadId: Schema.NullOr(ThreadId),
+  mainWorkspaceDirty: Schema.Boolean,
+  delegations: Schema.Array(
+    Schema.Struct({
+      taskId: Schema.String,
+      childThreadId: ThreadId,
+      memberKey: Schema.String,
+      state: Schema.String,
+      workspaceMode: LinxSuiteDelegationWorkspaceMode,
+      baseCommitSha: Schema.NullOr(Schema.String),
+      resultCommitSha: Schema.NullOr(Schema.String),
+      mergeStatus: LinxSuiteDelegationMergeStatus,
+      changedFiles: Schema.Array(Schema.String),
+      worktreePath: Schema.NullOr(Schema.String),
+      worktreeBranch: Schema.NullOr(Schema.String),
+    }),
+  ),
+});
+export type LinxSuiteWorktreeStatusResult = typeof LinxSuiteWorktreeStatusResult.Type;
+
+export const LinxSuiteMergeWorktreeInput = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+  strategy: Schema.optionalKey(Schema.Literals(["merge", "squash"])),
+});
+export type LinxSuiteMergeWorktreeInput = typeof LinxSuiteMergeWorktreeInput.Type;
+
+export const LinxSuiteMergeWorktreeResult = Schema.Struct({
+  status: Schema.Literals(["merged", "noop", "conflict"]),
+  taskId: TrimmedNonEmptyString,
+  targetBranch: Schema.NullOr(Schema.String),
+  commitSha: Schema.NullOr(Schema.String),
+  conflictingFiles: Schema.Array(Schema.String),
+  summary: Schema.String,
+});
+export type LinxSuiteMergeWorktreeResult = typeof LinxSuiteMergeWorktreeResult.Type;
+
+export const LinxSuiteDiscardWorktreeInput = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+});
+export type LinxSuiteDiscardWorktreeInput = typeof LinxSuiteDiscardWorktreeInput.Type;
+
+export const LinxSuiteDiscardWorktreeResult = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+  discarded: Schema.Boolean,
+});
+export type LinxSuiteDiscardWorktreeResult = typeof LinxSuiteDiscardWorktreeResult.Type;
+
+export const LinxSuiteMergeContextToMainInput = Schema.Struct({
+  suiteContextId: LinxExpertV2Identifier,
+  strategy: Schema.optionalKey(Schema.Literals(["squash", "merge"])),
+});
+export type LinxSuiteMergeContextToMainInput = typeof LinxSuiteMergeContextToMainInput.Type;
+
+export const LinxSuiteMergeContextToMainResult = Schema.Struct({
+  status: Schema.Literals(["merged", "noop", "conflict", "dirty-main"]),
+  targetBranch: Schema.NullOr(Schema.String),
+  sourceBranch: Schema.NullOr(Schema.String),
+  commitSha: Schema.NullOr(Schema.String),
+  conflictingFiles: Schema.Array(Schema.String),
+  summary: Schema.String,
+});
+export type LinxSuiteMergeContextToMainResult = typeof LinxSuiteMergeContextToMainResult.Type;
 
 export const LinxLaunchThreadInput = Schema.Struct({
   clientRequestId: TrimmedNonEmptyString,
@@ -1445,14 +1542,6 @@ export const LinxRunArtifactEvidence = Schema.Struct({
   producedOrUpdated: Schema.Boolean,
   verification: Schema.Literals(["verified", "unavailable", "mismatch", "rejected"]),
   classification: Schema.Literals(["not_verified", "commandResult", "frozenSkillDelivery"]),
-  sprintStatus: Schema.optionalKey(
-    Schema.Struct({
-      valid: Schema.Boolean,
-      projectName: Schema.NullOr(Schema.String),
-      projectKey: Schema.NullOr(Schema.String),
-      storyKeys: Schema.Array(Schema.String),
-    }),
-  ),
   reasons: Schema.Array(Schema.String),
 });
 export type LinxRunArtifactEvidence = typeof LinxRunArtifactEvidence.Type;

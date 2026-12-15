@@ -111,6 +111,17 @@ describe("pi T3 MCP injection", () => {
     assert.equal(launch.env[T3_PI_MCP_BEARER_FILE_ENV], "/private/handoff/bearer");
     assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "auto-accept-edits");
     assert.equal(launch.env[T3_PI_APPROVAL_POLICY_ENV], "never");
+
+    const autoNativeLaunch = buildPiRpcLaunch({
+      launchArgs: [],
+      environment: { PATH: "/usr/bin" },
+      mcpSession,
+      extensionPath: "/cache/t3-bridge.ts",
+      standaloneExpertPromptPath: "/run/expert/SYSTEM.md",
+      nativeExecution: true,
+      runtimeMode: "auto",
+    });
+    assert.equal(autoNativeLaunch.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
   });
 
   it("always adds the permission bridge and configures MCP when available", () => {
@@ -287,12 +298,14 @@ describe("materializePiT3McpExtension", () => {
   );
 });
 
-it("admits only the isolated Pi CLI verified on each host", async () => {
+it("accepts Pi CLI versions >= 1.5.2 on darwin and linux", async () => {
   const { supportsPiExpert } = await import("./mcpInjection.ts");
   expect(supportsPiExpert("linux", "x64", "1.10.0")).toBe(true);
-  expect(supportsPiExpert("linux", "x64", "1.10.0", true)).toBe(false);
+  expect(supportsPiExpert("linux", "x64", "1.10.0", true)).toBe(true);
   expect(supportsPiExpert("darwin", "arm64", "1.5.2")).toBe(true);
-  expect(supportsPiExpert("linux", "arm64", "1.10.0")).toBe(false);
-  expect(supportsPiExpert("linux", "x64", "1.5.2")).toBe(false);
+  expect(supportsPiExpert("darwin", "arm64", "1.6.0")).toBe(true);
+  expect(supportsPiExpert("linux", "arm64", "1.10.0")).toBe(true);
+  expect(supportsPiExpert("linux", "x64", "1.5.2")).toBe(true);
+  expect(supportsPiExpert("darwin", "arm64", "1.5.1")).toBe(false);
   expect(supportsPiExpert("win32", "x64", "1.10.0")).toBe(false);
 });

@@ -1,7 +1,12 @@
 import {
   LinxSuiteDelegateInput,
   LinxSuiteDelegateResult,
+  LinxSuiteDiscardWorktreeInput,
+  LinxSuiteDiscardWorktreeResult,
+  LinxSuiteMergeWorktreeInput,
+  LinxSuiteMergeWorktreeResult,
   LinxSuiteProjectRelativePath,
+  LinxSuiteWorktreeStatusResult,
   Sha256Hex,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts";
@@ -325,6 +330,48 @@ export const LinxSuiteToolkit = Toolkit.make(
       SuiteDelegationService.SuiteDelegationService,
       OrchestratorMcpService,
       SuiteDelegationRecovery,
+      ThreadManagementService.ThreadManagementService,
+    ],
+  })
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("linx_suite_worktree_status", {
+    description:
+      "Suite Coordinator only: inspect the shared Suite integration worktree branch, write lease, and parallel task branches.",
+    parameters: Schema.Struct({}),
+    success: LinxSuiteWorktreeStatusResult,
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+    dependencies: [McpInvocationContext.McpInvocationContext],
+  })
+    .annotate(Tool.Readonly, true)
+    .annotate(Tool.Idempotent, true)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("linx_suite_merge_worktree", {
+    description:
+      "Suite Coordinator only: merge a settled parallel task worktree branch back into the shared Suite integration worktree and clean it up.",
+    parameters: LinxSuiteMergeWorktreeInput,
+    success: LinxSuiteMergeWorktreeResult,
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
+      ThreadManagementService.ThreadManagementService,
+    ],
+  })
+    .annotate(Tool.Readonly, false)
+    .annotate(Tool.Idempotent, true)
+    .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+  Tool.make("linx_suite_discard_worktree", {
+    description:
+      "Suite Coordinator only: discard a settled or conflicted parallel task worktree branch without merging it.",
+    parameters: LinxSuiteDiscardWorktreeInput,
+    success: LinxSuiteDiscardWorktreeResult,
+    failure: OrchestratorMcpFailure,
+    failureMode: "return",
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
       ThreadManagementService.ThreadManagementService,
     ],
   })

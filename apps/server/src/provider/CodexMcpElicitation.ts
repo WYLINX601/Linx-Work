@@ -240,5 +240,9 @@ export function shouldAutoAcceptCodexMcpElicitation(input: {
 }): boolean {
   if (input.runtimePolicy.isolatedReplayInputSha256 !== undefined) return false;
   if (!input.expert) return input.runtimePolicy.runtimeMode === "full-access";
-  return input.serverName === "t3-code" && input.runtimePolicy.approvalPolicy === "never";
+  return (
+    input.serverName === "t3-code" &&
+    (input.runtimePolicy.approvalPolicy === "never" ||
+      input.runtimePolicy.runtimeMode === "full-access")
+  );
 }

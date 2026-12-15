@@ -1,5 +1,6 @@
 export type SkillRef = { packageId: string; revision: number; contentHash: string };
 export type Origin = {
+  importOnly?: boolean;
   agentId?: string;
   sourceAgent?: string;
   sourceLocator?: string;
@@ -7,6 +8,7 @@ export type Origin = {
   scope?: string;
 };
 export type Candidate = Origin & {
+  logicalNameKey?: string;
   conflict?: boolean;
   dirDigest?: string;
   status?: string;
@@ -35,12 +37,16 @@ export type Cell = {
 export type Row = {
   authKind?: string;
   logicalNameKey?: string;
+  activePackageId?: string;
+  activeRevision?: number;
   connectionId?: string;
   name: string;
   description?: string;
-  category?: string;
+  category?: string | null;
   groupId?: string;
   sourceKind?: string;
+  materializedPath?: string;
+  remoteSourceId?: string;
   sourceLocator?: string;
   endpoint?: string;
   transportKind?: string;
@@ -96,6 +102,36 @@ export function blocked(row: Row, cell: Cell) {
 export function origins(item: Candidate) {
   return item.sources?.length ? item.sources : [item];
 }
+// Discovery already combines byte-identical copies. Each remaining variant
+// represents one distinct directory that can supply this logical skill.
+export function groupSkills(items: Candidate[]) {
+  const groups = new Map<string | Candidate, [Candidate, ...Candidate[]]>();
+  for (const item of items) {
+    const key = item.logicalNameKey || item.name?.trim().normalize("NFC").toLowerCase() || item;
+    const variants = groups.get(key);
+    if (variants) variants.push(item);
+    else groups.set(key, [item]);
+  }
+  return Array.from(groups.values());
+}
+
+// StudioSyncInput requires JSON even for nested optional fields. Only omit
+// absent object properties, leaving invalid array elements for the schema.
+export function studioInput(input: Record<string, unknown>): Record<string, unknown> {
+  function clean(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(clean);
+    if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+      return studioInput(value as Record<string, unknown>);
+    }
+    return value;
+  }
+  return Object.fromEntries(
+    Object.entries(input)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [key, clean(value)]),
+  );
+}
+
 export function mergeRefs(current: readonly SkillRef[], incoming: SkillRef[]) {
   const refs = new Map(current.map((ref) => [ref.packageId, ref]));
   for (const ref of incoming) refs.set(ref.packageId, ref);

@@ -5955,6 +5955,19 @@ it.effect(
         });
         assert.equal((yield* Ref.get(state)).openCount, 2);
         assert.equal((yield* Ref.get(state)).closeCount, 1);
+
+        // An automatic wake can overlap a serial child's lease. Reuse only
+        // when the same Expert policy was installed at session startup.
+        for (const instructions of ["writer", "reader", "reader", "writer"]) {
+          yield* manager.open({
+            threadId: firstThreadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy: { ...runtimePolicy, standaloneExpertInstructions: instructions },
+          });
+        }
+        assert.equal((yield* Ref.get(state)).openCount, 5);
+        assert.equal((yield* Ref.get(state)).closeCount, 4);
       });
 
       yield* effect.pipe(

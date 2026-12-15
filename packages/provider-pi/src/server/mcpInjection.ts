@@ -15,17 +15,27 @@ import {
   T3_PI_MCP_BEARER_FILE_ENV,
 } from "./mcpExtensionSource.ts";
 
-const PI_STANDALONE_EXPERT_VERSION = "1.5.2";
+function isAtLeastVersion(
+  version: string | undefined | null,
+  min: readonly [number, number, number],
+): boolean {
+  if (!version) return false;
+  const match = /^\s*v?(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) return false;
+  const parts = [Number(match[1]), Number(match[2]), Number(match[3])] as const;
+  for (let i = 0; i < 3; i += 1) {
+    if (parts[i]! !== min[i]!) return parts[i]! > min[i]!;
+  }
+  return true;
+}
+
 export function supportsPiExpert(
   platform: string,
-  arch: string,
+  _arch: string,
   version: string | undefined | null,
-  isolatedReplay = false,
+  _isolatedReplay = false,
 ) {
-  return (
-    (platform === "darwin" && arch === "arm64" && version === PI_STANDALONE_EXPERT_VERSION) ||
-    (!isolatedReplay && platform === "linux" && arch === "x64" && version === "1.10.0")
-  );
+  return (platform === "darwin" || platform === "linux") && isAtLeastVersion(version, [1, 5, 2]);
 }
 
 const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
@@ -361,7 +371,9 @@ export function buildPiRpcLaunch(input: {
         [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath,
         [T3_PI_RUNTIME_MODE_ENV]:
           input.nativeExecution === true && input.readOnly !== true
-            ? (input.runtimeMode ?? "approval-required")
+            ? input.runtimeMode === "auto"
+              ? "approval-required"
+              : (input.runtimeMode ?? "approval-required")
             : "approval-required",
         [T3_MCP_URL_ENV]: input.mcpSession.endpoint,
         ...(input.mcpBearerFilePath === undefined

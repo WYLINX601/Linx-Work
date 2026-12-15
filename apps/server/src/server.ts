@@ -663,6 +663,12 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provideMerge(
     SuiteV2ExecutionPolicy.layer.pipe(
+      Layer.provide(
+        LinxServices.layerSuiteWorktreeManager.pipe(
+          Layer.provide(GitVcsDriver.layer),
+          Layer.provide(LinxMcpServices.layer),
+        ),
+      ),
       Layer.provide(GitVcsDriver.layer),
       Layer.provide(LinxServices.layerSuiteContext.pipe(Layer.provide(ProjectionStoreV2.layer))),
       Layer.provideMerge(LinxServices.layerSuiteScratchReservations),
@@ -999,7 +1005,12 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(ServerHttp.layerHttpCompression),
   // Merged, not just provided: route handlers resolve services from the request context,
   // which carries the served app layer's outputs (the asset route reads LinxResourceStore).
-  Layer.provideMerge(LinxServices.layerProduction.pipe(Layer.provide(ProjectionStoreV2.layer))),
+  Layer.provideMerge(
+    LinxServices.layerProduction.pipe(
+      Layer.provide(ProjectionStoreV2.layer),
+      Layer.provide(GitVcsDriver.layer),
+    ),
+  ),
 );
 
 const layerMakeServer = Layer.unwrap(

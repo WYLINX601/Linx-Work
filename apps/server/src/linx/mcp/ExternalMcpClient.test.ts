@@ -1,6 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Native fixture for transport or filesystem integration tests.
 import * as NodeHttp from "node:http";
-import * as NodeEvents from "node:events";
 import { it } from "@effect/vitest";
 import { expect } from "vite-plus/test";
 import * as Effect from "effect/Effect";
@@ -16,8 +15,18 @@ it.live(
         escaped++;
         res.end();
       });
-      foreign.listen(0, "127.0.0.1");
-      yield* Effect.promise(() => NodeEvents.once(foreign, "listening"));
+      const listen = (server: NodeHttp.Server) =>
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              server.once("error", reject);
+              server.listen(0, "127.0.0.1", () => {
+                server.off("error", reject);
+                resolve();
+              });
+            }),
+        );
+      yield* listen(foreign);
       const url = (server: typeof foreign) => {
         const address = server.address();
         if (!address || typeof address === "string") throw new Error("address");
@@ -59,8 +68,7 @@ it.live(
           res.writeHead(202).end();
         } else res.writeHead(200, { "content-type": "application/json" }).end(data);
       });
-      server.listen(0, "127.0.0.1");
-      yield* Effect.promise(() => NodeEvents.once(server, "listening"));
+      yield* listen(server);
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
           for (const item of [foreign, server]) {

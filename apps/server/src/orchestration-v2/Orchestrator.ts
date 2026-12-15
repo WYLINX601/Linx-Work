@@ -223,7 +223,7 @@ import {
 } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { replayRootCommands } from "../linx/suite/SuiteReplayInput.ts";
 import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
-import { suiteWorktreeBranch } from "../linx/suite/SuiteWorktree.ts";
+import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import {
   SuiteDelegationAuthority,
   SuiteProvisioningThread,
@@ -4841,6 +4841,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
+    const commandSuiteV2Role =
+      command.type === "thread.runtime-mode.set" ? suiteV2ThreadRole(command.threadId) : undefined;
+    const attachedSuiteWorktree =
+      command.type === "thread.runtime-mode.set" &&
+      (commandSuiteV2Role === "coordinator-root" || commandSuiteV2Role === "direct-member-root") &&
+      !isSuiteIsolatedReplay(command.threadId) &&
+      runtimeModeRank(command.runtimeMode) >= runtimeModeRank("auto-accept-edits") &&
+      thread.worktreePath === null
+        ? Option.isSome(suiteV2Policy)
+          ? yield* suiteV2Policy.value
+              .ensureWritableWorktreeForThread(command.threadId)
+              .pipe(mapDispatchError(command))
+          : yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "The Suite workspace manager is unavailable for writable escalation.",
+            })
+        : null;
+
     const needsProviderState =
       command.type === "thread.runtime-mode.set" ||
       command.type === "thread.model-selection.set" ||
@@ -4904,11 +4923,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.worktreePath !== thread.worktreePath
           ? (providerContext?.providerSessions ?? []).map((session) => session.id)
           : command.type === "thread.runtime-mode.set"
-            ? (providerContext?.providerSessions ?? [])
-                .filter(
-                  (session) => !session.capabilities.sessions.supportsRuntimeModeSwitchInSession,
-                )
-                .map((session) => session.id)
+            ? attachedSuiteWorktree !== null &&
+              attachedSuiteWorktree.worktreePath !== thread.worktreePath
+              ? (providerContext?.providerSessions ?? []).map((session) => session.id)
+              : (providerContext?.providerSessions ?? [])
+                  .filter(
+                    (session) => !session.capabilities.sessions.supportsRuntimeModeSwitchInSession,
+                  )
+                  .map((session) => session.id)
             : (providerSwitchPlan?.releaseProviderSessionIds ?? []),
     );
     const liveSessions = (providerContext?.providerSessions ?? []).filter(
@@ -5609,7 +5631,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
             : thread;
         case "thread.runtime-mode.set":
-          return { ...thread, runtimeMode: command.runtimeMode, updatedAt: now };
+          return {
+            ...thread,
+            runtimeMode: command.runtimeMode,
+            ...(attachedSuiteWorktree === null
+              ? {}
+              : {
+                  worktreePath: attachedSuiteWorktree.worktreePath,
+                  branch: attachedSuiteWorktree.branch,
+                }),
+            updatedAt: now,
+          };
         case "thread.interaction-mode.set":
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
         case "thread.model-selection.set":
@@ -5909,7 +5941,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ? "Thread archived."
                     : command.type === "thread.settle"
                       ? "Thread settled."
-                      : command.type === "thread.metadata.update"
+                      : command.type === "thread.metadata.update" || attachedSuiteWorktree !== null
                         ? "Workspace changed."
                         : command.type === "thread.runtime-mode.set"
                           ? "Runtime mode changed."
@@ -5928,7 +5960,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ? "Thread archived."
                     : command.type === "thread.settle"
                       ? "Thread settled."
-                      : command.type === "thread.metadata.update"
+                      : command.type === "thread.metadata.update" || attachedSuiteWorktree !== null
                         ? "Workspace changed."
                         : command.type === "thread.runtime-mode.set"
                           ? "Runtime mode changed."
@@ -15586,7 +15618,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const now = yield* DateTime.now;
       const result =
         suiteV2ThreadRole(childThreadId) === "delegated-child"
-          ? { text: suiteV2TaskOutcome(terminalStatus), turnItemId: null }
+          ? {
+              text: Option.isSome(suiteV2Policy)
+                ? yield* suiteV2Policy.value
+                    .onDelegatedTaskSettled(childThreadId, terminalStatus)
+                    .pipe(Effect.orElseSucceed(() => suiteV2TaskOutcome(terminalStatus)))
+                : suiteV2TaskOutcome(terminalStatus),
+              turnItemId: null,
+            }
           : subagentResultForRun(childProjection, { ...childRun, status: outcome });
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
@@ -16661,7 +16700,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         authority.childThreadId !==
           idAllocator.derive.delegatedTaskThread({ commandId: command.commandId }) ||
         !modelSelectionsEqual(authority.modelSelection, command.modelSelection) ||
-        command.runtimeMode !== "approval-required" ||
+        runtimeModeRank(command.runtimeMode) > runtimeModeRank(authority.runtimeMode) ||
         !matchesSuiteV2DelegationWorkspace(
           authority.workspaceStrategy,
           command.workspaceStrategy,
@@ -16677,6 +16716,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "queue.resume" ||
         command.type === "queued-run.start" ||
         command.type === "queued-run.edit" ||
+        command.type === "thread.runtime-mode.set" ||
         command.type === "delegated_task.request" ||
         command.type === "message.dispatch"
       ) {
@@ -16718,7 +16758,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "thread.project.adopt-folder" ||
         (command.type === "thread.metadata.update" && command.expectedEmpty === true) ||
         (command.type === "thread.runtime-mode.set" &&
-          command.runtimeMode !== "approval-required") ||
+          (suiteV2Role === "delegated-child" || isSuiteIsolatedReplay(threadId))) ||
         (command.type === "message.dispatch" &&
           command.dispatchMode.type === "defer_start" &&
           command.dispatchMode.workspaceStrategy !== undefined)
@@ -16729,7 +16769,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "thread.metadata.update" &&
         (command.worktreePath !== undefined || command.branch !== undefined) &&
         ((yield* SuiteProvisioningThread) !== threadId ||
-          (command.worktreePath != null && command.branch !== suiteWorktreeBranch(threadId)))
+          (command.worktreePath != null &&
+            (Option.isNone(suiteV2Policy) ||
+              !(yield* suiteV2Policy.value
+                .isAllowedWorktreeBranch(threadId, command.branch)
+                .pipe(mapDispatchError(command))))))
       )
         return yield* suiteRefusal();
 

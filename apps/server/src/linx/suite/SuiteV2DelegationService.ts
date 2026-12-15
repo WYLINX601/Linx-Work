@@ -3,10 +3,12 @@ import { seatAccess } from "./SuiteSeatAccess.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
+  type LinxSuiteDelegationWorkspaceMode,
   ModelSelection,
   NodeId,
   ProviderDriverKind,
   RunId,
+  type RuntimeMode,
   ThreadId,
   type LinxFailure,
   type LinxSuiteDelegateInput,
@@ -32,8 +34,10 @@ import { SuiteContextService } from "./SuiteContextService.ts";
 import { SuiteV2DelegationAuthority } from "./SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
+import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
-import { suiteWorktreeStrategy } from "./SuiteWorktree.ts";
+import { suiteParallelWorktreeStrategy, suiteWorktreeStrategy } from "./SuiteWorktree.ts";
+import { SuiteWorktreeManager } from "./SuiteWorktreeManager.ts";
 
 interface Reservation {
   readonly environment_id: string;
@@ -55,6 +59,13 @@ interface Reservation {
   readonly model_json: string;
   readonly handoff_evidence_json: string | null;
   readonly handoff: "accepted" | "returned" | "needs-deliverable" | null;
+  readonly workspace_mode: LinxSuiteDelegationWorkspaceMode;
+  readonly base_commit_sha: string | null;
+  readonly result_commit_sha: string | null;
+  readonly changed_files_json: string | null;
+  readonly merge_status: string;
+  readonly worktree_path: string | null;
+  readonly worktree_branch: string | null;
 }
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 const missing = failure("not_found", "The Suite delegation is unavailable.");
@@ -85,7 +96,11 @@ export class SuiteV2DelegationService extends Context.Service<
       scope: McpInvocationScope,
       input: LinxSuiteDelegateInput,
     ) => Effect.Effect<
-      { readonly memberKey: string; readonly taskId: string },
+      {
+        readonly memberKey: string;
+        readonly taskId: string;
+        readonly workspaceMode?: LinxSuiteDelegationWorkspaceMode;
+      },
       LinxFailure,
       OrchestratorMcpService
     >;
@@ -105,9 +120,14 @@ export const layer = Layer.effect(
     const policy = yield* SuiteV2ExecutionPolicy;
     const experts = yield* ExpertSnapshotService;
     const scratchReservations = yield* Effect.serviceOption(SuiteScratchReservations);
+    const worktreeManager = yield* Effect.serviceOption(SuiteWorktreeManager);
     const releaseScratch = (threadId: ThreadId) =>
       Option.isSome(scratchReservations)
         ? scratchReservations.value.release(threadId).pipe(Effect.ignore)
+        : Effect.void;
+    const releaseWriteLease = (childThreadId: ThreadId) =>
+      Option.isSome(worktreeManager)
+        ? worktreeManager.value.releaseWriteLeaseForChild(childThreadId).pipe(Effect.ignore)
         : Effect.void;
 
     const nativeTask = Effect.fn("SuiteV2Delegation.nativeTask")(function* (row: Reservation) {
@@ -163,7 +183,11 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.mapError(() => storage));
-      if (failed) yield* releaseScratch(ThreadId.make(row.child_thread_id));
+      if (failed) {
+        const childId = ThreadId.make(row.child_thread_id);
+        yield* releaseScratch(childId);
+        yield* releaseWriteLease(childId);
+      }
     });
 
     const reconcileReservation = Effect.fn("SuiteV2Delegation.reconcileReservation")(function* (
@@ -300,6 +324,12 @@ export const layer = Layer.effect(
           return;
         }
       } else {
+        if (child.worktreePath !== null && row.worktree_path === null) {
+          yield* sql`
+            UPDATE suite_v2_delegations SET worktree_path = ${child.worktreePath}
+            WHERE command_id = ${row.command_id}
+          `.pipe(Effect.ignore);
+        }
         if (
           child.projectId !== parent.projectId ||
           child.lineage.parentThreadId !== parentId ||
@@ -358,6 +388,9 @@ export const layer = Layer.effect(
           }),
         )
         .pipe(Effect.mapError(() => storage));
+      if (released) {
+        yield* releaseWriteLease(childId);
+      }
     });
 
     const reconcile = Effect.fn("SuiteV2Delegation.reconcile")(function* (suiteContextId?: string) {
@@ -404,6 +437,16 @@ export const layer = Layer.effect(
         ({ child_thread_id }) => releaseScratch(ThreadId.make(child_thread_id)),
         { discard: true },
       );
+      if (Option.isSome(worktreeManager)) {
+        yield* sql`
+          UPDATE suite_contexts SET write_lease_thread_id = NULL
+          WHERE write_lease_thread_id IN (
+            SELECT child_thread_id FROM suite_v2_delegations
+            WHERE state IN ('released', 'failed')
+              AND (${suiteContextId ?? null} IS NULL OR suite_context_id = ${suiteContextId ?? null})
+          )
+        `.pipe(Effect.ignore);
+      }
     });
 
     const delegate = Effect.fn("SuiteV2Delegation.delegate")(function* (
@@ -448,15 +491,36 @@ export const layer = Layer.effect(
         context.scope.kind,
         actor.canWriteProjectFiles,
       );
-      if (
-        access === null ||
-        parentAccess === null ||
-        (parentAccess === "worktree") !== (caller.verifiedWorktree !== undefined)
-      )
+      if (access === null || parentAccess === null) {
         return yield* Effect.fail(
           failure("incompatible", "The Suite workspace cannot delegate safely."),
         );
-      const dedicatedWorktree = access === "worktree";
+      }
+      const callerEscalatedWritable =
+        caller.verifiedWorktree !== undefined &&
+        context.scope.kind !== "scratch" &&
+        actor.canWriteProjectFiles === true &&
+        runtimeModeRank(caller.thread.runtimeMode) >= runtimeModeRank("auto-accept-edits") &&
+        seat.sandbox !== "read-only";
+      const seatIsWritable = access === "worktree" || callerEscalatedWritable;
+      const workspaceMode: LinxSuiteDelegationWorkspaceMode =
+        input.workspaceMode === "read-only"
+          ? "read-only"
+          : input.workspaceMode === "serial" || input.workspaceMode === "parallel"
+            ? seatIsWritable
+              ? input.workspaceMode
+              : yield* Effect.fail(
+                  failure("incompatible", "The target Suite seat cannot write to a worktree."),
+                )
+            : seatIsWritable
+              ? "serial"
+              : "read-only";
+      const childRuntimeMode: RuntimeMode =
+        workspaceMode === "read-only"
+          ? "approval-required"
+          : runtimeModeRank(caller.thread.runtimeMode) >= runtimeModeRank("auto")
+            ? "auto"
+            : caller.thread.runtimeMode;
       const requestHash = digest(input);
       const commandId = CommandId.make(
         IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX +
@@ -494,7 +558,11 @@ export const layer = Layer.effect(
         if (current.state === "failed") {
           return yield* Effect.fail(storage);
         }
-        return { memberKey: existing.member_key, taskId: existing.task_id };
+        return {
+          memberKey: existing.member_key,
+          taskId: existing.task_id,
+          workspaceMode: existing.workspace_mode,
+        };
       });
       yield* reconcile(context.suiteContextId);
       const [prior] = yield* select.pipe(Effect.mapError(() => storage));
@@ -673,14 +741,166 @@ export const layer = Layer.effect(
       if (context.scope.kind === "scratch" && Option.isNone(scratchFolder)) {
         return yield* Effect.fail(blocked);
       }
-      const workspaceStrategy = dedicatedWorktree
-        ? suiteWorktreeStrategy(childThreadId)
-        : Option.isSome(scratchFolder)
-          ? { type: "existing_worktree" as const, worktreePath: scratchFolder.value }
-          : { type: "root" as const };
+      const workspaceStrategy: Extract<
+        | ReturnType<typeof suiteWorktreeStrategy>
+        | { type: "existing_worktree"; worktreePath: string; branch?: string }
+        | { type: "root" },
+        { type: "root" | "worktree" | "existing_worktree" }
+      > = yield* Effect.gen(function* () {
+        if (workspaceMode === "read-only") {
+          if (Option.isSome(scratchFolder)) {
+            return { type: "existing_worktree" as const, worktreePath: scratchFolder.value };
+          }
+          const [ctxRow] = yield* sql<{
+            readonly context_worktree_path: string | null;
+            readonly context_branch: string | null;
+          }>`
+            SELECT context_worktree_path, context_branch
+            FROM suite_contexts WHERE suite_context_id = ${context.suiteContextId}
+              AND write_lease_thread_id IS NULL
+          `.pipe(Effect.orElseSucceed(() => []));
+          if (ctxRow?.context_worktree_path != null && ctxRow.context_branch != null) {
+            return {
+              type: "existing_worktree" as const,
+              worktreePath: ctxRow.context_worktree_path,
+              branch: ctxRow.context_branch,
+            };
+          }
+          return { type: "root" as const };
+        }
+        if (Option.isNone(worktreeManager) || context.workspaceRoot === null) {
+          const [reserved] = yield* select.pipe(Effect.orElseSucceed(() => []));
+          if (reserved !== undefined) {
+            yield* failReservation(reserved, "worktree_manager_unavailable", true).pipe(
+              Effect.ignore,
+            );
+          }
+          return yield* Effect.fail(blocked);
+        }
+        const mgr = worktreeManager.value;
+        const ctxWt = yield* mgr
+          .ensureContextWorktree({
+            suiteContextId: context.suiteContextId,
+            projectRoot: context.workspaceRoot,
+          })
+          .pipe(
+            Effect.tapError(() =>
+              select.pipe(
+                Effect.flatMap(([reserved]) =>
+                  reserved !== undefined
+                    ? failReservation(reserved, "worktree_preparation_failed", true)
+                    : Effect.void,
+                ),
+                Effect.ignore,
+              ),
+            ),
+          );
+        if (workspaceMode === "serial") {
+          const lease = yield* mgr.acquireWriteLease({
+            suiteContextId: context.suiteContextId,
+            threadId: childThreadId,
+          });
+          if (!lease.acquired) {
+            const [reserved] = yield* select.pipe(Effect.orElseSucceed(() => []));
+            if (reserved !== undefined) {
+              yield* failReservation(reserved, "write_lease_busy", true).pipe(Effect.ignore);
+            }
+            return yield* Effect.fail(
+              failure(
+                "revision_conflict",
+                `Shared Suite worktree is currently leased to active task ${lease.holderThreadId}. Wait for it to finish or delegate with workspaceMode="parallel".`,
+              ),
+            );
+          }
+          const pre = yield* mgr
+            .checkpointWorktree({
+              worktreePath: ctxWt.worktreePath,
+              message: `linx(suite): checkpoint before serial ${seat.memberKey}`,
+            })
+            .pipe(
+              Effect.tapError(() =>
+                releaseWriteLease(childThreadId).pipe(
+                  Effect.andThen(
+                    select.pipe(
+                      Effect.flatMap(([reserved]) =>
+                        reserved !== undefined
+                          ? failReservation(reserved, "worktree_checkpoint_failed", true)
+                          : Effect.void,
+                      ),
+                      Effect.ignore,
+                    ),
+                  ),
+                ),
+              ),
+            );
+          if (pre.committed) {
+            yield* sql`
+              UPDATE suite_contexts SET context_head_sha = ${pre.commitSha}
+              WHERE suite_context_id = ${context.suiteContextId}
+            `.pipe(Effect.mapError(() => storage));
+          }
+          return {
+            type: "existing_worktree" as const,
+            worktreePath: ctxWt.worktreePath,
+            branch: ctxWt.branch,
+          };
+        }
+        // Pin an immutable base without staging another writer's in-progress changes.
+        const snapshotLease = { suiteContextId: context.suiteContextId, threadId: childThreadId };
+        const lease = yield* mgr.acquireWriteLease(snapshotLease);
+        let baseRef = ctxWt.headSha;
+        if (lease.acquired) {
+          const pre = yield* mgr
+            .checkpointWorktree({
+              worktreePath: ctxWt.worktreePath,
+              message: `linx(suite): checkpoint before parallel ${seat.memberKey}`,
+            })
+            .pipe(
+              Effect.tap((checkpoint) =>
+                sql`
+              UPDATE suite_contexts SET context_head_sha = ${checkpoint.commitSha}
+              WHERE suite_context_id = ${context.suiteContextId}
+            `.pipe(Effect.mapError(() => storage)),
+              ),
+              Effect.ensuring(mgr.releaseWriteLease(snapshotLease).pipe(Effect.ignore)),
+              Effect.tapError(() =>
+                select.pipe(
+                  Effect.flatMap(([reserved]) =>
+                    reserved
+                      ? failReservation(reserved, "worktree_checkpoint_failed", true)
+                      : Effect.void,
+                  ),
+                  Effect.ignore,
+                ),
+              ),
+            );
+          baseRef = pre.commitSha;
+        }
+        return suiteParallelWorktreeStrategy(childThreadId, baseRef);
+      });
+
+      const baseCommitSha =
+        workspaceMode === "parallel" && workspaceStrategy.type === "worktree"
+          ? workspaceStrategy.baseRef
+          : workspaceMode === "serial" && Option.isSome(worktreeManager) && context.workspaceRoot
+            ? ((yield* sql<{ readonly context_head_sha: string | null }>`
+                SELECT context_head_sha FROM suite_contexts WHERE suite_context_id = ${context.suiteContextId}
+              `.pipe(Effect.orElseSucceed(() => [])))[0]?.context_head_sha ?? null)
+            : null;
+      const persistedWorktreePath =
+        workspaceStrategy.type === "existing_worktree" ? workspaceStrategy.worktreePath : null;
+      const persistedWorktreeBranch =
+        workspaceStrategy.type !== "root" ? (workspaceStrategy.branch ?? null) : null;
+      const mergeStatus = workspaceMode === "parallel" ? "pending" : "none";
 
       // Zero is durable proof that the request never crossed this boundary.
-      const submitted = yield* sql`UPDATE suite_v2_delegations SET native_submission_started = 1
+      const submitted = yield* sql`UPDATE suite_v2_delegations
+        SET native_submission_started = 1,
+            workspace_mode = ${workspaceMode},
+            base_commit_sha = ${baseCommitSha},
+            merge_status = ${mergeStatus},
+            worktree_path = ${persistedWorktreePath},
+            worktree_branch = ${persistedWorktreeBranch}
         WHERE command_id = ${commandId} AND state = 'pending' AND native_submission_started = 0
           AND recovery_diagnostic IS NULL AND driver_kind = ${driver}
           AND EXISTS (SELECT 1 FROM suite_frontstage_slots s JOIN suite_contexts c
@@ -696,10 +916,12 @@ export const layer = Layer.effect(
           yield* failReservation(current, "dispatch_authorization_lost", true);
           return yield* Effect.fail(blocked);
         }
+        yield* releaseWriteLease(childThreadId);
         if (current !== undefined) return yield* replay(current);
         return yield* Effect.fail(storage);
       }
-      yield* orchestrator
+      let dispatchStarted = false;
+      const submission = yield* orchestrator
         .delegateTaskWithCommand(
           scope,
           {
@@ -714,8 +936,8 @@ export const layer = Layer.effect(
             ].join("\n"),
             title: seat.title,
             mode: "async",
-            isolation: dedicatedWorktree ? "worktree" : "shared",
-            runtimeMode: "approval-required",
+            isolation: workspaceMode === "parallel" ? "worktree" : "shared",
+            runtimeMode: childRuntimeMode,
             interactionMode: seat.interactionMode ?? "default",
             target: {
               providerInstanceId: model.instanceId,
@@ -729,6 +951,9 @@ export const layer = Layer.effect(
         )
         .pipe(
           Effect.provideService(SuiteV2DelegationAuthority, {
+            onDispatchStart: () => {
+              dispatchStarted = true;
+            },
             commandId,
             parentThreadId: caller.thread.id,
             parentRunId,
@@ -737,10 +962,20 @@ export const layer = Layer.effect(
             projectId: context.projectId,
             environmentId: scope.environmentId,
             modelSelection: model,
+            runtimeMode: childRuntimeMode,
             workspaceStrategy,
           }),
-          Effect.ignore,
+          Effect.result,
         );
+      // Local validation can fail before T3 ever creates a command receipt.
+      // Once dispatch starts, only native reconciliation may release the lease.
+      if (submission._tag === "Failure" && !dispatchStarted) {
+        const [reserved] = yield* select.pipe(Effect.mapError(() => storage));
+        if (reserved !== undefined) {
+          yield* failReservation(reserved, "native_preflight_rejected", false);
+        }
+        return yield* Effect.fail(failure("launch_failed", submission.failure.message));
+      }
       yield* reconcile(context.suiteContextId);
       const [recorded] = yield* select.pipe(Effect.mapError(() => storage));
       if (recorded !== undefined) return yield* replay(recorded);

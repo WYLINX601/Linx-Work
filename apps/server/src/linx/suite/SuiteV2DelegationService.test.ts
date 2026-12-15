@@ -1,4 +1,5 @@
 import { hasWorkflowConflict } from "./SuiteCoordinatorSelection.ts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -18,22 +19,34 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 
-import { OrchestratorMcpService } from "../../mcp/OrchestratorMcpService.ts";
+import * as ServerConfig from "../../config.ts";
+import {
+  OrchestratorMcpService,
+  type OrchestratorMcpServiceShape,
+} from "../../mcp/OrchestratorMcpService.ts";
 import * as Receipts from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as Projections from "../../orchestration-v2/ProjectionStore.ts";
 import * as T3Sqlite from "../../persistence/Sqlite.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import * as LinxSqlite from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import * as Bindings from "../thread/ThreadBindingRepository.ts";
-import { SuiteContextService } from "./SuiteContextService.ts";
+import { SuiteContextService, type ResolvedSuiteContext } from "./SuiteContextService.ts";
 import * as Delegation from "./SuiteV2DelegationService.ts";
 import { SuiteV2ExecutionPolicy, type SuiteActiveCaller } from "./SuiteV2ExecutionPolicy.ts";
+import { SuiteV2DelegationAuthority } from "./SuiteV2DelegationAuthority.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
+import { suiteContextWorktreeBranch, suiteWorktreeBranch } from "./SuiteWorktree.ts";
+import { layer as suiteWorktreeManagerLayer } from "./SuiteWorktreeManager.ts";
 
 const native = Layer.mergeAll(Receipts.layer, Projections.layer).pipe(
   Layer.provide(T3Sqlite.layerMemory),
@@ -550,4 +563,463 @@ it.effect("preserves coordinator selection including null across released genera
     assert.isTrue(yield* conflicts(null));
     assert.isTrue(yield* conflicts("other"));
   }).pipe(Effect.provide(services)),
+);
+
+it.live(
+  "defaults writable delegation to serial ctx-wt lease, rejects busy serial, supports parallel, and releases lease on reconcile",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const unitWtBase = path.resolve(import.meta.dirname, "../../../../../.e2e/unit-wt");
+        yield* fs.makeDirectory(unitWtBase, { recursive: true });
+        const tmp = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ directory: unitWtBase, prefix: "t3-suite-del-wt-" }),
+        );
+        const repoRoot = path.join(tmp, "repo");
+        const worktreesDir = path.join(tmp, "worktrees");
+
+        const baseDeps = Layer.mergeAll(
+          NodeCrypto.layer,
+          ServerSettings.layerTest({}),
+          ServerConfig.layerTest(process.cwd(), worktreesDir),
+          LinxSqlite.layer(":memory:").pipe(Layer.provide(NodeServices.layer)),
+        ).pipe(Layer.provideMerge(NodeServices.layer));
+        const gitLayer = GitVcsDriver.layer.pipe(
+          Layer.provideMerge(VcsProcess.layer),
+          Layer.provideMerge(baseDeps),
+        );
+        const wtLayer = suiteWorktreeManagerLayer.pipe(Layer.provideMerge(gitLayer));
+
+        const recordedPermits: Array<{
+          readonly commandId: CommandId;
+          readonly runtimeMode: string;
+          readonly isolation: string;
+          readonly workspaceStrategy: unknown;
+        }> = [];
+        const environmentId = EnvironmentId.make("env");
+        const seat = {
+          memberKey: "writer",
+          roleType: "specialist" as const,
+          expertId: "writer-exp",
+          expertRevision: 1,
+          enabled: true,
+          title: "Writer",
+          responsibilities: "Write files",
+          sandbox: "workspace-write" as const,
+        };
+
+        let caller!: SuiteActiveCaller;
+        const dispatchLayer = Delegation.layer.pipe(
+          Layer.provideMerge(wtLayer),
+          Layer.provideMerge(Layer.mergeAll(native, expertLayer, Bindings.layer)),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(SuiteContextService)({
+                authorizeOpenMember: () => Effect.succeed(caller.context),
+                assertRequiredReferencesAvailable: () => Effect.void,
+                listSeatReferences: () => Effect.succeed([]),
+              }),
+              Layer.mock(SuiteV2ExecutionPolicy)({
+                activeCaller: () => Effect.succeed(caller),
+                validateModel: () => Effect.succeed(driver),
+              }),
+              Layer.mock(SuiteV2Service)({
+                assertActiveSeat: () => Effect.void,
+              }),
+            ),
+          ),
+          Layer.provideMerge(gitLayer),
+        );
+
+        return yield* Effect.gen(function* () {
+          yield* runLinxMigrations;
+          const git = yield* GitVcsDriver.GitVcsDriver;
+          const sql = yield* LinxSqlite.LinxSqlClient;
+          const experts = yield* ExpertSnapshotService;
+          const bindings = yield* Bindings.ThreadBindingRepository;
+          const projections = yield* Projections.ProjectionStoreV2;
+
+          yield* fs.makeDirectory(repoRoot, { recursive: true });
+          const runGit = (cwd: string, ...args: ReadonlyArray<string>) =>
+            git.execute({ operation: "test.git", cwd, args });
+          yield* runGit(repoRoot, "init", "-b", "main");
+          yield* fs.writeFileString(path.join(repoRoot, "README.md"), "base\n");
+          yield* runGit(repoRoot, "add", ".");
+          yield* runGit(
+            repoRoot,
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=tester@local",
+            "commit",
+            "-m",
+            "init",
+          );
+
+          yield* projectThread(parent);
+          const parentThread = {
+            ...(yield* projections.getThread(parent)),
+            runtimeMode: "auto" as const,
+          };
+          const expert = yield* experts.createV2({
+            expertId: seat.expertId,
+            revision: 1,
+            assemblyHash: "c".repeat(64),
+            configuration: {
+              title: seat.title,
+              description: "",
+              roleType: seat.roleType,
+              persona: "Write",
+              instructions: "",
+              roleSource: null,
+              skillRoots: [],
+              references: [],
+              nativeTools: [],
+              mcpGrants: [],
+            },
+          });
+
+          const context: ResolvedSuiteContext = {
+            suiteContextId: "context",
+            environmentId,
+            ownerActor: "actor",
+            projectId,
+            suiteSnapshotId: "suite-snapshot",
+            scope: { kind: "project" },
+            scopeRoot: repoRoot,
+            workspaceRoot: repoRoot,
+            modelSelection,
+            contextRevision: 1,
+            snapshot: {
+              version: 2,
+              suiteId: "suite",
+              suiteRevision: 1,
+              resolvedWorkflows: [],
+              resolvedSeats: [
+                {
+                  memberKey: seat.memberKey,
+                  expertId: expert.expertId,
+                  snapshotId: expert.snapshotId,
+                  revision: 1,
+                  contentHash: expert.contentHash,
+                  assemblyHash: expert.assemblyHash,
+                },
+              ],
+              configuration: {
+                name: "Suite",
+                coordinator: {
+                  ...seat,
+                  memberKey: "lead",
+                  expertId: "lead",
+                  roleType: "coordinator" as const,
+                  enabled: true as const,
+                  sandbox: "read-only" as const,
+                },
+                specialists: [seat],
+                instructions: "",
+                workflows: [],
+                referenceSelectors: [],
+                policy: {
+                  sandbox: "workspace-write",
+                  workspaceIsolation: "worktree",
+                  approval: "never",
+                  maxActiveDelegations: 4,
+                },
+              },
+            },
+          };
+          caller = {
+            frontstageGeneration: 1,
+            runId: parentRun,
+            thread: parentThread,
+            role: "coordinator-root",
+            memberKey: "lead",
+            expertId: "lead",
+            actor: {
+              environmentId,
+              actor: "actor",
+              canReadProjectFiles: true,
+              canWriteProjectFiles: true,
+            },
+            context,
+          };
+
+          yield* sql`
+            INSERT INTO suite_definitions (suite_id, name, current_revision, created_at, updated_at)
+            VALUES ('suite', 'Suite', 1, '2026-01-01', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO suite_snapshots (suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at)
+            VALUES ('suite-snapshot', 'suite', 1, '{}', 'hash', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO suite_contexts
+            (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id, scope_json, created_at)
+            VALUES ('context', ${environmentId}, ${projectId}, 'actor', 'suite-snapshot', '{"kind":"project"}', '2026-01-01')
+          `;
+          yield* bindings.bindAndEnqueue({
+            idempotencyKey: parent,
+            commandId: parent,
+            kind: "suite-member",
+            requestHash: "h-parent",
+            threadId: parent,
+            projectId,
+            snapshotId: expert.snapshotId,
+            suiteSnapshotId: "suite-snapshot",
+            suiteContextId: "context",
+            memberKey: "lead",
+          });
+          yield* sql`
+            INSERT INTO suite_frontstage_slots
+            (suite_context_id, environment_id, actor, member_key, generation, thread_id, instance_id,
+              driver_kind, can_read_project_files, launch_model_json)
+            VALUES ('context', ${environmentId}, 'actor', 'lead', 1, ${parent}, ${providerInstanceId},
+              'pi', 1, ${canonicalExpertV2Json(modelSelection)})
+          `;
+
+          const service = yield* Delegation.SuiteV2DelegationService;
+          const mcpMock = Layer.mock(OrchestratorMcpService)({
+            resolveSuiteV2ParentRun: () => Effect.succeed(parentRun),
+            delegateTaskWithCommand: ((
+              _scope: Parameters<OrchestratorMcpServiceShape["delegateTaskWithCommand"]>[0],
+              nativeInput: Parameters<OrchestratorMcpServiceShape["delegateTaskWithCommand"]>[1],
+              commandId: Parameters<OrchestratorMcpServiceShape["delegateTaskWithCommand"]>[2],
+            ) =>
+              Effect.gen(function* () {
+                const permit = yield* SuiteV2DelegationAuthority;
+                if (nativeInput.task.includes("reject before dispatch")) {
+                  return yield* Effect.fail({ message: "Provider rejected runtime mode" });
+                }
+                permit?.onDispatchStart?.();
+                const runtimeMode =
+                  nativeInput.runtimeMode === "inherit" || nativeInput.runtimeMode === undefined
+                    ? "approval-required"
+                    : nativeInput.runtimeMode;
+                recordedPermits.push({
+                  commandId,
+                  runtimeMode,
+                  isolation: nativeInput.isolation ?? "shared",
+                  workspaceStrategy: permit?.workspaceStrategy,
+                });
+                const derivedChildId = IdAllocator.derive.delegatedTaskThread({ commandId });
+                const derivedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId });
+                const derivedMsgId = IdAllocator.derive.delegatedTaskMessage({ commandId });
+                const derivedRunId = RunId.make(`run:${commandId}`);
+                const now = yield* DateTime.now;
+                yield* projections
+                  .apply({
+                    id: EventId.make(`${commandId}:child`),
+                    type: "thread.created",
+                    threadId: derivedChildId,
+                    occurredAt: now,
+                    payload: {
+                      id: derivedChildId,
+                      projectId,
+                      title: nativeInput.title ?? derivedChildId,
+                      providerInstanceId,
+                      modelSelection,
+                      runtimeMode,
+                      interactionMode: "default",
+                      branch:
+                        permit?.workspaceStrategy.type === "root"
+                          ? null
+                          : (permit?.workspaceStrategy.branch ?? null),
+                      worktreePath:
+                        permit?.workspaceStrategy.type === "existing_worktree"
+                          ? permit.workspaceStrategy.worktreePath
+                          : null,
+                      activeProviderThreadId: null,
+                      lineage: {
+                        parentThreadId: parent,
+                        relationshipToParent: "subagent",
+                        rootThreadId: parent,
+                      },
+                      forkedFrom: { type: "node", nodeId: derivedTaskId },
+                      createdAt: now,
+                      updatedAt: now,
+                      archivedAt: null,
+                      settledOverride: null,
+                      settledAt: null,
+                      lastVisitedAt: null,
+                      deletedAt: null,
+                      createdBy: "user",
+                      creationSource: "web",
+                    },
+                  })
+                  .pipe(Effect.orDie);
+                yield* projections
+                  .apply({
+                    id: EventId.make(`${commandId}:run`),
+                    type: "run.created",
+                    threadId: derivedChildId,
+                    runId: derivedRunId,
+                    nodeId: NodeId.make(`${derivedRunId}:root`),
+                    driver,
+                    providerInstanceId,
+                    occurredAt: now,
+                    payload: {
+                      id: derivedRunId,
+                      threadId: derivedChildId,
+                      ordinal: 1,
+                      providerInstanceId,
+                      modelSelection,
+                      providerThreadId: null,
+                      userMessageId: derivedMsgId,
+                      rootNodeId: NodeId.make(`${derivedRunId}:root`),
+                      activeAttemptId: null,
+                      status: "running",
+                      requestedAt: now,
+                      startedAt: null,
+                      completedAt: null,
+                      checkpointId: null,
+                      contextHandoffId: null,
+                    },
+                  })
+                  .pipe(Effect.orDie);
+                yield* projections
+                  .apply({
+                    id: EventId.make(`${commandId}:task`),
+                    type: "subagent.updated",
+                    threadId: parent,
+                    runId: parentRun,
+                    nodeId: derivedTaskId,
+                    occurredAt: now,
+                    payload: {
+                      id: derivedTaskId,
+                      threadId: parent,
+                      runId: parentRun,
+                      parentNodeId: NodeId.make("parent-root"),
+                      origin: "app_owned",
+                      createdBy: "agent",
+                      driver,
+                      providerInstanceId,
+                      providerThreadId: null,
+                      childThreadId: derivedChildId,
+                      nativeTaskRef: null,
+                      prompt: nativeInput.task,
+                      title: nativeInput.title ?? derivedTaskId,
+                      model: modelSelection.model,
+                      modelSelection,
+                      status: "running",
+                      result: null,
+                      startedAt: now,
+                      completedAt: null,
+                      updatedAt: now,
+                    },
+                  })
+                  .pipe(Effect.orDie);
+                return { taskId: derivedTaskId } as never;
+              })) as unknown as OrchestratorMcpServiceShape["delegateTaskWithCommand"],
+          });
+
+          const mcpScope = {
+            environmentId,
+            capabilities: new Set<"orchestration">(["orchestration"]),
+            issuedAt: 0,
+            requestNamespace: "test",
+            client: undefined,
+            thread: { threadId: parent, providerSessionId: "session", providerInstanceId },
+          };
+
+          // 1. Default writable delegation chooses serial, creates ctx-wt, and acquires write lease.
+          const firstRes = yield* service
+            .delegate(mcpScope, {
+              memberKey: seat.memberKey,
+              clientRequestId: "serial-1",
+              objective: "Step 1",
+              acceptance: "ok",
+            })
+            .pipe(Effect.provide(mcpMock));
+          assert.equal(firstRes.workspaceMode, "serial");
+          assert.equal(recordedPermits.length, 1);
+          assert.equal(recordedPermits[0]!.runtimeMode, "auto");
+          assert.equal(recordedPermits[0]!.isolation, "shared");
+          const serialStrategy = recordedPermits[0]!.workspaceStrategy as {
+            type: string;
+            branch?: string;
+            worktreePath?: string;
+          };
+          assert.equal(serialStrategy.type, "existing_worktree");
+          assert.equal(serialStrategy.branch, suiteContextWorktreeBranch("context"));
+
+          const child1Id = IdAllocator.derive.delegatedTaskThread({
+            commandId: recordedPermits[0]!.commandId,
+          });
+          const [ctxRow1] = yield* sql<{ readonly write_lease_thread_id: string | null }>`
+            SELECT write_lease_thread_id FROM suite_contexts WHERE suite_context_id = 'context'
+          `;
+          assert.equal(ctxRow1?.write_lease_thread_id, child1Id);
+
+          // 2. Second serial delegation while child1 holds lease fails with conflict.
+          const conflictErr = yield* Effect.flip(
+            service
+              .delegate(mcpScope, {
+                memberKey: seat.memberKey,
+                clientRequestId: "serial-2",
+                workspaceMode: "serial",
+                objective: "Step 2",
+                acceptance: "ok",
+              })
+              .pipe(Effect.provide(mcpMock)),
+          );
+          assert.equal(conflictErr.code, "revision_conflict");
+
+          // 3. Parallel delegation succeeds even while serial child1 holds write lease.
+          const parallelRes = yield* service
+            .delegate(mcpScope, {
+              memberKey: seat.memberKey,
+              clientRequestId: "parallel-1",
+              workspaceMode: "parallel",
+              objective: "Parallel branch",
+              acceptance: "ok",
+            })
+            .pipe(Effect.provide(mcpMock));
+          assert.equal(parallelRes.workspaceMode, "parallel");
+          assert.equal(recordedPermits.length, 2);
+          assert.equal(recordedPermits[1]!.isolation, "worktree");
+          const parCmdId = recordedPermits[1]!.commandId;
+          const parChildId = IdAllocator.derive.delegatedTaskThread({ commandId: parCmdId });
+          const parStrategy = recordedPermits[1]!.workspaceStrategy as {
+            type: string;
+            branch?: string;
+          };
+          assert.equal(parStrategy.type, "worktree");
+          assert.equal(parStrategy.branch, suiteWorktreeBranch(parChildId));
+          const [parRow] = yield* sql<{
+            readonly workspace_mode: string;
+            readonly merge_status: string;
+          }>`SELECT workspace_mode, merge_status FROM suite_v2_delegations WHERE command_id = ${parCmdId}`;
+          assert.equal(parRow?.workspace_mode, "parallel");
+          assert.equal(parRow?.merge_status, "pending");
+
+          // 4. Settling serial row clears stale write lease during reconcile.
+          yield* sql`UPDATE suite_v2_delegations SET state = 'released' WHERE child_thread_id = ${child1Id}`;
+          yield* sql`UPDATE suite_v2_delegations SET state = 'released' WHERE child_thread_id = ${parChildId}`;
+          yield* service.reconcile("context");
+          const [ctxRowAfter] = yield* sql<{ readonly write_lease_thread_id: string | null }>`
+            SELECT write_lease_thread_id FROM suite_contexts WHERE suite_context_id = 'context'
+          `;
+          assert.isNull(ctxRowAfter?.write_lease_thread_id);
+          const rejected = yield* service
+            .delegate(mcpScope, {
+              memberKey: seat.memberKey,
+              clientRequestId: "serial-rejected",
+              workspaceMode: "serial",
+              objective: "reject before dispatch",
+              acceptance: "ok",
+            })
+            .pipe(Effect.provide(mcpMock), Effect.flip);
+          assert.equal(rejected.code, "launch_failed");
+          const [afterReject] = yield* sql<{ state: string; write_lease_thread_id: string | null }>`
+            SELECT d.state, c.write_lease_thread_id FROM suite_v2_delegations d
+            JOIN suite_contexts c ON d.suite_context_id=c.suite_context_id
+            WHERE d.client_request_id = 'serial-rejected'
+          `;
+          assert.equal(afterReject?.state, "failed");
+          assert.isNull(afterReject?.write_lease_thread_id);
+        }).pipe(Effect.provide(dispatchLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    ),
 );

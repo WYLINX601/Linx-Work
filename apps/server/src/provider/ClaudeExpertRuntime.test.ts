@@ -5,11 +5,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import {
   claudeExpertAuth,
-  claudeNativeExecutionEnvironmentSafe,
   controlledClaudeOptions,
   resolveClaudeExpertAuth,
   resolveClaudeExpertEnv,
   verifiedClaudeToolkit,
+  verifyClaudeExpertBinary,
 } from "./ClaudeExpertRuntime.ts";
 import { readClaudeSettingsEnv } from "./Drivers/ClaudeSkills.ts";
 it("uses just the frozen identity, a private profile and authenticated T3 on resume", () => {
@@ -76,33 +76,28 @@ it("admits native Claude execution only with tools and approvals intact and no i
   assert.equal(controlled.permissionMode, "acceptEdits");
   assert.deepEqual(controlled.allowedTools, ["Bash(git status)"]);
   assert.equal(controlled.cwd, "/project");
-  assert.isFalse(
-    claudeNativeExecutionEnvironmentSafe({
-      ENVIRONMENT: "x",
-      ANTHROPIC_API_KEY: "leaked",
-      CLAUDE_CONFIG_DIR: "/private/.claude",
-    }),
-  );
-  assert.isFalse(
-    claudeNativeExecutionEnvironmentSafe({
-      ANTHROPIC_AUTH_TOKEN: "leaked",
-      CLAUDE_CONFIG_DIR: "/private/.claude",
-    }),
-  );
-  assert.isFalse(
-    claudeNativeExecutionEnvironmentSafe({
-      CLAUDE_CODE_OAUTH_TOKEN: "leaked",
-      CLAUDE_CONFIG_DIR: "/private/.claude",
-    }),
-  );
-  assert.isFalse(
-    claudeNativeExecutionEnvironmentSafe({
-      CLAUDE_CONFIG_DIR: "/private/.claude",
-      ENABLE_TOOL_SEARCH: "true",
-    }),
-  );
-  assert.isTrue(claudeNativeExecutionEnvironmentSafe({ CLAUDE_CONFIG_DIR: "/private/.claude" }));
 });
+
+it.effect("verifies the Claude CLI is an executable file on supported hosts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const executable = path.join(dir, "claude");
+    const nonExecutable = path.join(dir, "plain.txt");
+    yield* fs.writeFileString(executable, "#!/bin/sh\nexit 0\n");
+    yield* fs.chmod(executable, 0o755);
+    yield* fs.writeFileString(nonExecutable, "not executable");
+    yield* fs.chmod(nonExecutable, 0o644);
+
+    assert.isTrue(yield* verifyClaudeExpertBinary(executable, "darwin", "arm64"));
+    assert.isTrue(yield* verifyClaudeExpertBinary(executable, "linux", "x64"));
+    assert.isFalse(yield* verifyClaudeExpertBinary(nonExecutable, "darwin", "arm64"));
+    assert.isFalse(yield* verifyClaudeExpertBinary(path.join(dir, "missing"), "darwin", "arm64"));
+    assert.isFalse(yield* verifyClaudeExpertBinary(dir, "darwin", "arm64"));
+    assert.isFalse(yield* verifyClaudeExpertBinary(executable, "win32", "x64"));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 it("denies a foreign MCP server, nested delegation and missing frozen tools", () => {
   const trusted = {
     name: "t3-code",

@@ -5,12 +5,15 @@ import type {
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   ProjectId,
   RunId,
+  RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 
 /** Supplied by the server-side reservation owner after authorizing native submission. */
 export interface SuiteV2DelegationPermit {
+  /** After this point a failed call may still have a durable native receipt. */
+  readonly onDispatchStart?: () => void;
   readonly commandId: CommandId;
   readonly parentThreadId: ThreadId;
   readonly parentRunId: RunId;
@@ -19,6 +22,7 @@ export interface SuiteV2DelegationPermit {
   readonly projectId: ProjectId;
   readonly environmentId: EnvironmentId;
   readonly modelSelection: ModelSelection;
+  readonly runtimeMode: RuntimeMode;
   readonly workspaceStrategy: Extract<
     OrchestrationV2ThreadLaunchWorkspaceStrategy,
     { type: "root" | "worktree" | "existing_worktree" }

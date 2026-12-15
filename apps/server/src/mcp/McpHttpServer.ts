@@ -1590,6 +1590,9 @@ export const layerInProcessMcpServer = McpServer.middleware<{
 const suiteLeadTools = {
   linx_suite_members: true,
   linx_suite_delegate: true,
+  linx_suite_worktree_status: true,
+  linx_suite_merge_worktree: true,
+  linx_suite_discard_worktree: true,
   task_status: true,
   task_cancel: true,
 };

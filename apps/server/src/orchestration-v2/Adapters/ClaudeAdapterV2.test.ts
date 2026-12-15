@@ -763,6 +763,30 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.isFalse(overrides.allowedTools?.includes(ClaudeAdapterV2.CLAUDE_T3_MCP_TOOL_WILDCARD));
   });
 
+  it("includes read-only Linx Expert tools for read-only standalone/Suite seats without granting write or wildcard tools", () => {
+    const threadId = ThreadId.make("thread-claude-mcp-expert-read-only");
+    const mcpSession = mcpSessionFor(threadId);
+    const overrides = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession,
+      readOnlySandbox: true,
+      standaloneExpert: true,
+      allowedTools: [...ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS],
+    });
+
+    assert.deepEqual(overrides, {
+      allowedTools: [
+        ...ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS,
+        ...ClaudeAdapterV2.CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS,
+        ...ClaudeAdapterV2.CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS,
+      ],
+      mcpServers: T3_MCP_SERVERS,
+    });
+    assert.isTrue(overrides.allowedTools?.includes("mcp__t3-code__linx_skill_read"));
+    assert.isFalse(overrides.allowedTools?.includes(ClaudeAdapterV2.CLAUDE_T3_MCP_TOOL_WILDCARD));
+    assert.isFalse(overrides.allowedTools?.includes("mcp__t3-code__linx_mcp_call"));
+    assert.isFalse(overrides.allowedTools?.includes("mcp__t3-code__linx_write_worktree_file"));
+  });
+
   it("invalidates live-query reuse when MCP credentials rotate or tracked folders change", () => {
     const threadId = ThreadId.make("thread-claude-mcp-credential-rotation");
     const mcpSession = mcpSessionFor(threadId);
@@ -26686,3 +26710,141 @@ it("uses the target thread's native tools for an admitted Claude Expert", () => 
   assert.isTrue(policy.installPermissionCallback);
   assert.isUndefined(policy.tools);
 });
+
+it.effect("ignores provider launchArgs when opening a frozen Claude Expert session", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-expert-launchargs-",
+      });
+      const attachmentsDir = path.join(stateDir, "attachments");
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-expert-cwd-",
+      });
+      const executable = path.join(stateDir, "claude");
+      yield* fileSystem.writeFileString(executable, "#!/bin/sh\nexit 0\n");
+      yield* fileSystem.chmod(executable, 0o755);
+
+      const opened: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
+      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          binaryPath: executable,
+          launchArgs:
+            '--chrome --plugin-dir /foreign --add-dir /extra --append-system-prompt "evil-override"',
+        },
+        environment: {
+          ANTHROPIC_API_KEY: "test-expert-key",
+        },
+        attachmentsDir,
+        fileSystem,
+        path,
+        random: yield* SecureRandom.SecureRandom,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        queryRunner: {
+          allocateSessionId: Effect.succeed("native-thread-claude-expert-launchargs"),
+          open: (input) =>
+            Effect.sync(() => {
+              opened.push(input.options);
+              return {
+                messages: Stream.never,
+                offer: () => Effect.void,
+                setModel: () => Effect.void,
+                applyFlagSettings: () => Effect.void,
+                setPermissionMode: () => Effect.void,
+                renameSession: () => Effect.void,
+                backgroundTasks: () => Effect.succeed(false),
+                mcpServerStatus: Effect.succeed([
+                  {
+                    name: "t3-code",
+                    status: "connected",
+                    tools: [{ name: "linx_expert_context" }, { name: "linx_skill_read" }],
+                  },
+                ]),
+                readMcpResource: () => Effect.die("unexpected MCP resource read"),
+                callMcpTool: () => Effect.die("unexpected MCP tool call"),
+                mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
+                mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
+                reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
+                listPermissionRules: Effect.die("unexpected permission rules read"),
+                stopTask: () => Effect.void,
+                interrupt: Effect.void,
+                close: Effect.void,
+              };
+            }),
+          forkSession: () => Effect.die("unused"),
+          subagentLaunchToolUseId: () => Effect.succeed(null),
+          subagentModel: () => Effect.succeed(null),
+          assertComplete: Effect.void,
+        },
+      });
+
+      const threadId = ThreadId.make("thread-claude-expert-launchargs");
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment-claude-expert-launchargs"),
+        threadId,
+        providerSessionId: "provider-session-claude-expert-launchargs",
+        providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorizationHeader: "Bearer expert-token",
+        browserToolsAvailable: false,
+      });
+
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd,
+        standaloneExpertInstructions: "frozen expert instructions",
+        expertNativeExecution: true,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-claude-expert-launchargs"),
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy,
+      });
+      const exit = yield* runtime
+        .startTurn(
+          makeClaudeTestTurnInput({
+            threadId,
+            providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-expert-launchargs"),
+            text: "Confirm Expert start",
+            attachments: [],
+            runtimePolicy,
+          }),
+        )
+        .pipe(Effect.exit);
+
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.lengthOf(opened, 1);
+      const options = opened[0]!;
+      assert.isUndefined(options.extraArgs?.chrome);
+      assert.isUndefined(options.extraArgs?.["plugin-dir"]);
+      assert.isUndefined(options.plugins);
+      assert.isFalse((options.additionalDirectories ?? []).includes("/extra"));
+      assert.equal(options.systemPrompt, "frozen expert instructions");
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  ),
+);

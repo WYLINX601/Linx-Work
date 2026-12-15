@@ -418,9 +418,7 @@ export const CodexDriver: ProviderDriver<
     return {
       instanceId,
       driverKind: DRIVER_KIND,
-      expertAuthAvailable: config.launchArgs.trim()
-        ? Effect.succeed(false)
-        : readCodexExpertLogin(fileSystem, accountKey).pipe(Effect.isSuccess),
+      expertAuthAvailable: readCodexExpertLogin(fileSystem, accountKey).pipe(Effect.isSuccess),
       continuationIdentity,
       displayName,
       accentColor,

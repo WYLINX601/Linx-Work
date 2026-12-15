@@ -446,6 +446,83 @@ it.layer(layerTest)("CodexDriver", (it) => {
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
   );
 
+  it.effect("ignores provider launchArgs on Codex Expert eligibility and session launch", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-expert-launchargs-" });
+      const sharedHome = NodePath.join(tempDir, "codex home");
+      yield* fs.makeDirectory(sharedHome, { recursive: true, mode: 0o700 });
+      yield* fs.writeFileString(
+        NodePath.join(sharedHome, "auth.json"),
+        JSON.stringify({
+          auth_mode: "chatgpt",
+          tokens: {
+            access_token: "tok-expert-launchargs",
+            account_id: "acct-expert-launchargs",
+            refresh_token: "ref-expert-launchargs",
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const launches: Array<
+        Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
+      > = [];
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("codex-expert-launchargs"),
+        displayName: "Codex test",
+        enabled: false,
+        environment: [],
+        config: {
+          ...CodexDriver.defaultConfig(),
+          homePath: sharedHome,
+          launchArgs: "-c model_auto_compact_token_limit=250000",
+        },
+      }).pipe(
+        Effect.provideService(
+          CodexAdapterV2.CodexAppServerClientFactory,
+          CodexAdapterV2.CodexAppServerClientFactory.of({
+            open: (launch) =>
+              Effect.sync(() => launches.push(launch)).pipe(
+                Effect.andThen(Effect.die("The fixture stops after recording the launch")),
+              ),
+          }),
+        ),
+      );
+
+      expect(yield* instance.expertAuthAvailable!).toBe(true);
+
+      const threadId = ThreadId.make("codex-expert-launchargs-thread");
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("00000000-0000-4000-8000-000000000001"),
+        threadId,
+        providerSessionId: "codex-expert-launchargs-session",
+        providerInstanceId: instance.instanceId,
+        endpoint: "http://127.0.0.1:1/mcp",
+        authorizationHeader: "Bearer expert-token",
+        browserToolsAvailable: false,
+      });
+
+      yield* instance.orchestrationAdapter
+        .openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("codex-expert-launchargs-session"),
+          modelSelection: { instanceId: instance.instanceId, model: "gpt-5.4" },
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: tempDir,
+            standaloneExpertInstructions: "frozen expert instructions",
+            expertNativeExecution: true,
+          }),
+        })
+        .pipe(Effect.scoped, Effect.exit);
+
+      expect(launches).toHaveLength(1);
+      expect(launches[0]!.settings.launchArgs).toBe("");
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn), Effect.scoped),
+  );
+
   it.effect.skipIf(windowsHost)(
     "runs the standalone updater against the home that holds a shared install",
     () =>

@@ -35,6 +35,11 @@ type QueryTag =
   | { readonly kind: "v2"; readonly environmentId: EnvironmentId; readonly id: string }
   | { readonly kind: "experts"; readonly environmentId: EnvironmentId }
   | { readonly kind: "expertDetail"; readonly environmentId: EnvironmentId; readonly id: string }
+  | {
+      readonly kind: "catalog";
+      readonly environmentId: EnvironmentId;
+      readonly includeArchived: boolean;
+    }
   | { readonly kind: "skills"; readonly environmentId: EnvironmentId }
   | { readonly kind: "mcp"; readonly environmentId: EnvironmentId }
   | { readonly kind: "mcpDetail"; readonly environmentId: EnvironmentId; readonly id: string }
@@ -92,6 +97,20 @@ vi.mock(import("../../state/session"), async (original) => ({
 }));
 vi.mock(import("../../state/linx"), async (original) => ({
   ...(await original()),
+  studioSync: (async (environmentId: string, method: string) => {
+    if (method === "linx.skills.syncMatrix")
+      return {
+        rows: (fixture.skillsByEnv[environmentId] ?? [])
+          .filter((pkg) => !pkg.archived)
+          .map((pkg) => ({
+            name: pkg.name,
+            logicalNameKey: pkg.name,
+            activePackageId: pkg.packageId,
+            cells: [],
+          })),
+      };
+    return { rows: [], items: [] };
+  }) as never,
   linxExpertDefinitions: (({ environmentId }: { environmentId: EnvironmentId }) => ({
     kind: "experts",
     environmentId,
@@ -107,8 +126,15 @@ vi.mock(import("../../state/linx"), async (original) => ({
     environmentId,
     id: input.expertId,
   })) as never,
-  linxSkillCatalog: (({ environmentId }: { environmentId: EnvironmentId }) => ({
-    kind: "skills",
+  linxSkillCatalog: (({
+    environmentId,
+    input,
+  }: {
+    environmentId: EnvironmentId;
+    input: { includeArchived?: boolean };
+  }) => ({
+    kind: "catalog",
+    includeArchived: input.includeArchived === true,
     environmentId,
   })) as never,
   linxSkillPackages: (({ environmentId }: { environmentId: EnvironmentId }) => ({
@@ -252,6 +278,22 @@ vi.mock(import("../../state/query"), async (original) => ({
         return {
           isPending: false,
           data: fixture.expertDetailByKey[`${query.environmentId}:${query.id}`] ?? null,
+          refresh,
+        };
+      case "catalog":
+        return {
+          isPending: false,
+          data: (fixture.skillsByEnv[query.environmentId] ?? [])
+            .filter((pkg) => query.includeArchived || !pkg.archived)
+            .map((pkg) => ({
+              name: pkg.name,
+              archived: pkg.archived,
+              ref: {
+                packageId: pkg.packageId,
+                revision: pkg.currentRevision,
+                contentHash: pkg.contentHash,
+              },
+            })),
           refresh,
         };
       case "skills":
@@ -671,9 +713,75 @@ describe("AI Studio domain", () => {
     await userEvent.click(screen.getByRole("link", { name: "Skills", exact: true }));
     await vi.waitFor(() => expect(router.state.location.pathname).toBe("/studio/skills"));
     await expect.element(screen.getByText("OWASP Checklist")).toBeVisible();
+    const actions = screen.getByRole("combobox", { name: "Actions OWASP Checklist" });
+    await expect.element(actions).toBeVisible();
+    await actions.selectOptions("archive");
     await expect
-      .element(screen.getByRole("button", { name: "Archive", exact: true }))
+      .element(page.getByRole("button", { name: "Remove projections and archive" }))
       .toBeVisible();
+  });
+
+  it("keeps imports in New skill and excludes active packages from history", async () => {
+    using _state = setupShellState();
+    await page.viewport(1280, 800);
+    const router = createStudioRouter("/studio/skills");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await expect.element(screen.getByRole("button", { name: "OWASP Checklist" })).toBeVisible();
+    const heading = screen.getByRole("heading", { name: "Skills", exact: true }).element();
+    const header = heading.closest("main header");
+    expect(header).not.toBeNull();
+    expect(header?.contains(screen.getByRole("button", { name: "Add skill" }).element())).toBe(
+      true,
+    );
+    const installed = screen.getByRole("button", { name: /Installed/ }).element();
+    expect(header?.parentElement?.contains(installed)).toBe(true);
+    expect(heading.getBoundingClientRect().bottom).toBeLessThan(
+      installed.getBoundingClientRect().top,
+    );
+    expect(screen.container.querySelectorAll("table")).toHaveLength(1);
+    expect(screen.container.querySelectorAll('input[type="file"]')).toHaveLength(0);
+    await screen.getByRole("button", { name: "Add skill" }).click();
+    await page.getByRole("menuitem", { name: "Portable skill bundle" }).click();
+    await expect.element(page.getByLabelText("Linx skill bundle")).toBeVisible();
+    await page.getByRole("button", { name: "Local directory" }).click();
+    fixture.command.mockImplementationOnce(async () => {
+      const existing = fixture.skillsByEnv[ENV_1]![0]!;
+      fixture.skillsByEnv[ENV_1] = [
+        existing,
+        { ...existing, packageId: "skill-2", name: "Imported fixture" },
+      ];
+      return { _tag: "Success", value: {} };
+    });
+    await page.getByLabelText("Skill package directory").fill(" /fixture/skill ");
+    await page.getByRole("button", { name: "Import", exact: true }).click();
+    expect(fixture.command).toHaveBeenCalledWith({
+      environmentId: ENV_1,
+      input: { path: "/fixture/skill" },
+    });
+    await expect.element(screen.getByRole("button", { name: "Imported fixture" })).toBeVisible();
+    await screen.getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Package history" }).click();
+    await expect.element(page.getByText("No matching skill packages.")).toBeVisible();
+  });
+
+  it("shows archived V2 packages only in history and keeps active rows out", async () => {
+    using _state = setupShellState();
+    fixture.studioV2 = true;
+    const current = fixture.skillsByEnv[ENV_1]![0]!;
+    fixture.skillsByEnv[ENV_1] = [
+      current,
+      { ...current, name: "Previous checklist", packageId: "previous", archived: true },
+    ];
+    const router = createStudioRouter("/studio/skills");
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+    await expect.element(screen.getByRole("button", { name: current.name })).toBeVisible();
+    await expect.element(screen.getByText("Previous checklist")).not.toBeInTheDocument();
+    await screen.getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Package history" }).click();
+    const history = page.getByRole("dialog");
+    await expect.element(history.getByText("Previous checklist")).toBeVisible();
+    await expect.element(history.getByText(current.name)).not.toBeInTheDocument();
+    await expect.element(history.getByText("Archived")).toBeVisible();
   });
 
   it("remounts and wipes in-flight MCP bearer secret when switching Studio environments", async () => {

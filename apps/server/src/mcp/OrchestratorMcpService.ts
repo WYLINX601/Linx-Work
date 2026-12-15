@@ -2688,14 +2688,15 @@ const make = Effect.gen(function* () {
       frozenOptions: trusted !== undefined,
       skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
     });
-    const runtimeMode = yield* resolveRuntimeMode(
-      parent.thread.runtimeMode,
-      input.runtimeMode,
-      target,
-    );
+    const runtimeMode =
+      v2Permit === undefined
+        ? yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target)
+        : yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode).pipe(
+            Effect.flatMap((ceiling) => resolveRuntimeMode(ceiling, "inherit", target)),
+          );
     if (
       v2Permit !== undefined &&
-      (runtimeMode !== "approval-required" ||
+      (runtimeModeRank(runtimeMode) > runtimeModeRank(v2Permit.runtimeMode) ||
         !modelSelectionsEqual(target.modelSelection, v2Permit.modelSelection))
     ) {
       return yield* failure("capability_denied", "The Suite delegation target changed.");
@@ -2775,6 +2776,7 @@ const make = Effect.gen(function* () {
             })
             .pipe(Effect.mapError((error) => failure("capability_denied", error.message)));
         }
+        v2Permit?.onDispatchStart?.();
         const result = yield* threadManagement
           .dispatch({
             type: "delegated_task.request",

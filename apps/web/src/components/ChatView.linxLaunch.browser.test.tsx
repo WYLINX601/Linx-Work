@@ -15,6 +15,7 @@ import {
   type LinxLaunchThreadInput,
   type LinxOpenSuiteContextInput,
   type LinxOpenSuiteMemberInput,
+  type LinxSuiteMergeContextToMainInput,
   type LinxThreadBinding,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -25,7 +26,7 @@ import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
-import { SuiteRunAudit } from "~/components/chat/SuiteThreadLifecycle";
+import { SuiteRunAudit, SuiteThreadLifecycle } from "~/components/chat/SuiteThreadLifecycle";
 import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -644,19 +645,13 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
         artifacts: [
           {
             nativeCallId: "artifact-call",
-            relativePath: "sprint-status.yaml",
+            relativePath: "deliverables/output.md",
             expectedSha256: null,
             recordedSha256: "b".repeat(64),
             observedSha256: "b".repeat(64),
             producedOrUpdated: true,
             verification: "verified" as const,
             classification: "commandResult" as const,
-            sprintStatus: {
-              valid: true,
-              projectName: "LinxWorkOS",
-              projectKey: "NOKEY",
-              storyKeys: ["1-1-foundation"],
-            },
             reasons: [],
           },
         ],
@@ -681,8 +676,7 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
   await expect.element(screen.getByText("frozen-suite")).toBeVisible();
   await expect.element(screen.getByText("Command result only")).toBeVisible();
   await expect.element(screen.getByText("1 of 1 native calls bound")).toBeVisible();
-  await expect.element(screen.getByText("sprint-status.yaml")).toBeVisible();
-  await expect.element(screen.getByText("LinxWorkOS · 1-1-foundation")).toBeVisible();
+  await expect.element(screen.getByText("deliverables/output.md")).toBeVisible();
   await expect
     .element(screen.getByText("Some reference evidence is unavailable with the current access."))
     .toBeVisible();
@@ -705,4 +699,88 @@ it("loads the selected historical Suite Run through the read RPC", async () => {
     runId: earlier,
     clientRequestId: expect.any(String),
   });
+});
+
+it("displays the open Suite worktree status strip and merges changes to main", async () => {
+  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
+  const merge = vi.fn((input: LinxSuiteMergeContextToMainInput) =>
+    Effect.succeed(
+      input.suiteContextId === "ctx-conflict"
+        ? {
+            status: "conflict" as const,
+            targetBranch: "main",
+            sourceBranch: "linx/suite-ctx-1",
+            commitSha: null,
+            conflictingFiles: ["README.md"],
+            summary: "Conflict in README.md",
+          }
+        : {
+            status: "merged" as const,
+            targetBranch: "main",
+            sourceBranch: "linx/suite-ctx-1",
+            commitSha: "1234567890abcdef".repeat(2) + "12345678",
+            conflictingFiles: [],
+            summary: "Merged cleanly.",
+          },
+    ),
+  );
+  using _merge = answerRpc(WS_METHODS.linxSuitesMergeContextToMain, merge);
+
+  await using mergedScreen = await render(
+    <SuiteThreadLifecycle
+      environmentId={ENVIRONMENT_ID}
+      readOnly={false}
+      worktreePath="/worktrees/repo/linx-suite-ctx-1"
+      replay={false}
+      state={{
+        suiteContextId: "ctx-open-wt",
+        status: "open",
+        pendingRuns: 0,
+        pendingDelegations: 0,
+        contextWorktreePath: "/worktrees/repo/linx-suite-ctx-1",
+        contextBranch: "linx/suite-ctx-1",
+        contextHeadSha: "abcdef1234567890",
+        writeLeaseThreadId: null,
+        mainWorkspaceDirty: true,
+        pendingParallelMerges: 1,
+      }}
+    />,
+  );
+  await expect.element(mergedScreen.getByText("Shared serial worktree")).toBeVisible();
+  await expect.element(mergedScreen.getByText("linx/suite-ctx-1")).toBeVisible();
+  await expect.element(mergedScreen.getByText("abcdef12")).toBeVisible();
+  await expect
+    .element(
+      mergedScreen.getByText("Created from clean HEAD: main workspace had uncommitted changes"),
+    )
+    .toBeVisible();
+  await expect.element(mergedScreen.getByText("1 parallel branches pending merge")).toBeVisible();
+  await mergedScreen.getByRole("button", { name: "Merge to main" }).click();
+  await expect.element(mergedScreen.getByText("Merged into main (12345678)")).toBeVisible();
+  expect(merge).toHaveBeenCalledExactlyOnceWith({
+    suiteContextId: "ctx-open-wt",
+    strategy: "squash",
+  });
+
+  await using conflictScreen = await render(
+    <SuiteThreadLifecycle
+      environmentId={ENVIRONMENT_ID}
+      readOnly={true}
+      worktreePath="/worktrees/repo/linx-suite-ctx-conflict"
+      replay={false}
+      state={{
+        suiteContextId: "ctx-conflict",
+        status: "open",
+        pendingRuns: 0,
+        pendingDelegations: 0,
+        contextWorktreePath: "/worktrees/repo/linx-suite-ctx-conflict",
+        contextBranch: "linx/suite-ctx-conflict",
+        contextHeadSha: "fedcba9876543210",
+        writeLeaseThreadId: null,
+        mainWorkspaceDirty: false,
+      }}
+    />,
+  );
+  await conflictScreen.getByRole("button", { name: "Merge to main" }).click();
+  await expect.element(conflictScreen.getByText("Merge conflict in: README.md")).toBeVisible();
 });

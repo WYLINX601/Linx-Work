@@ -170,9 +170,19 @@ const dispatch = Effect.fn("Studio.dispatch")(function* (
       : result;
   }
   if (action === "discoverLocal" || action === "importBatch") {
-    const skillDirs = agentIds.flatMap((agentId) =>
-      pathsFor(agentId).skillDirs.map((path) => ({ path, agentId })),
-    );
+    const configured = yield* sql<{
+      agent_id: string;
+      skill_dir: string | null;
+    }>`SELECT agent_id,skill_dir FROM agent_sync_targets`;
+    const skillDirs = agentIds.flatMap((agentId) => {
+      const { skillDirs: paths } = pathsFor(agentId);
+      const selected = configured.find((row) => row.agent_id === agentId)?.skill_dir;
+      return paths.map((path) => ({
+        path,
+        agentId,
+        ...(paths.length > 1 && path !== selected && { importOnly: true }),
+      }));
+    });
     const scan = yield* skills.command("discoverLocal", {
       skillDirs,
       includeProjectDirs: dirs.flatMap((d) => [
@@ -193,6 +203,38 @@ const dispatch = Effect.fn("Studio.dispatch")(function* (
         );
         if (!candidate) return { error: "invalid_source" };
         const source = candidate.sources.find((s: Input) => s.path === item.path);
+        // Bind takeovers to the exact sources reviewed in this batch. Never
+        // apply a user's overwrite decision to newly discovered or edited files.
+        const takeovers: { agentId: string; path: string; dirDigest: string }[] = [];
+        if (input.takeoverMatchingAgents === true && !item.newName) {
+          const requested =
+            item.takeoverTargets ??
+            candidate.sources
+              .filter((s: Input) => s.scope === "global" && !s.importOnly)
+              .map((s: Input) => ({
+                agentId: s.agentId,
+                path: s.path,
+                dirDigest: candidate.dirDigest,
+              }));
+          if (!Array.isArray(requested)) return { error: "invalid_source" };
+          for (const target of requested) {
+            const reviewed = scan.groups.find(
+              (g: Input) =>
+                g.logicalNameKey === candidate.logicalNameKey &&
+                g.dirDigest === target?.dirDigest &&
+                g.sources.some(
+                  (o: Input) =>
+                    !o.importOnly &&
+                    o.scope !== "project" &&
+                    o.agentId === target.agentId &&
+                    o.path === target.path,
+                ),
+            );
+            if (!reviewed || takeovers.some((t) => t.path === target.path))
+              return { error: "invalid_source" };
+            takeovers.push(target);
+          }
+        }
         const batch = yield* skills.command("importBatch", {
           items: [
             {
@@ -207,14 +249,25 @@ const dispatch = Effect.fn("Studio.dispatch")(function* (
             },
           ],
         });
-        return yield* distribute(
-          batch.results[0],
-          input.takeoverMatchingAgents
-            ? candidate.sources
-                .filter((s: Input) => s.scope === "global")
-                .map((s: Input) => s.agentId)
-            : (item.syncToAgents ?? input.syncToAgents ?? []),
+        const result = batch.results[0];
+        if (!input.takeoverMatchingAgents)
+          return yield* distribute(result, item.syncToAgents ?? input.syncToAgents ?? []);
+        if (!result.ref) return result;
+        const syncResults = yield* Effect.forEach(takeovers, (target) =>
+          isolated(
+            toggleSkill({
+              logicalNameKey: result.logicalNameKey,
+              agentId: target.agentId,
+              enabled: true,
+              reviewedPath: target.path,
+              reviewedDigest: target.dirDigest,
+              ...(target.dirDigest !== candidate.dirDigest && {
+                conflictResolution: "overwrite_with_backup",
+              }),
+            }),
+          ),
         );
+        return { ...result, syncResults };
       });
       results.push(yield* isolated(withReceipt(method, input, actor, "import:" + index, job)));
     }

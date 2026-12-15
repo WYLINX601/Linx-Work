@@ -2850,7 +2850,7 @@ export const CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__t3-code__t3_submit_output",
 ];
 
-const CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS: ReadonlySet<string> = new Set([
+export const CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS: ReadonlySet<string> = new Set([
   "mcp__t3-code__linx_expert_context",
   "mcp__t3-code__linx_skill_search",
   "mcp__t3-code__linx_skill_read",
@@ -2859,11 +2859,14 @@ const CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS: ReadonlySet<string> = new Set([
   "mcp__t3-code__linx_list_context_refs",
   "mcp__t3-code__linx_read_context_ref",
   "mcp__t3-code__linx_suite_members",
+  "mcp__t3-code__linx_suite_worktree_status",
 ]);
 
 const CLAUDE_EXPERT_AUTO_SUITE_TOOLS: ReadonlySet<string> = new Set([
   "mcp__t3-code__linx_write_worktree_file",
   "mcp__t3-code__linx_suite_delegate",
+  "mcp__t3-code__linx_suite_merge_worktree",
+  "mcp__t3-code__linx_suite_discard_worktree",
 ]);
 
 // request_secret can wait an hour; exceed Claude's default 60 s timeout.
@@ -2875,6 +2878,7 @@ export const CLAUDE_T3_MCP_TOOL_TIMEOUT_MS = 65 * 60 * 1_000;
 export function claudeMcpQueryOverrides(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly readOnlySandbox: boolean;
+  readonly standaloneExpert?: boolean;
   readonly allowedTools?: ReadonlyArray<string>;
 }): {
   readonly allowedTools?: ReadonlyArray<string>;
@@ -2885,7 +2889,9 @@ export function claudeMcpQueryOverrides(input: {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
   }
   const mcpAllowedTools = input.readOnlySandbox
-    ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
+    ? input.standaloneExpert === true
+      ? [...CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS, ...CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS]
+      : CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
   return {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
@@ -6322,7 +6328,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             !frozen.trim() ||
             !expertEnv ||
-            adapterOptions.settings.launchArgs.trim() ||
             input.runtimePolicy.isolatedReplayInputSha256 !== undefined
           )
             return yield* incompatible();
@@ -13150,9 +13155,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           if (
             frozen !== undefined &&
+            context.input.runtimePolicy.isolatedReplayInputSha256 === undefined &&
             (CLAUDE_EXPERT_READ_ONLY_LINX_TOOLS.has(toolName) ||
-              (CLAUDE_EXPERT_AUTO_SUITE_TOOLS.has(toolName) &&
-                context.input.runtimePolicy.approvalPolicy === "never"))
+              CLAUDE_EXPERT_AUTO_SUITE_TOOLS.has(toolName))
           ) {
             return {
               behavior: "allow",
@@ -13647,6 +13652,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             mcpSession,
             readOnlySandbox:
               sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
+            standaloneExpert:
+              frozen !== undefined &&
+              turnInput.runtimePolicy.isolatedReplayInputSha256 === undefined,
             ...(queryPolicy.allowedTools === undefined
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
@@ -13847,7 +13855,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { workspace: turnInput.runtimePolicy.workspace }),
             attachmentsDir,
-            settings: adapterOptions.settings,
+            settings:
+              frozen === undefined
+                ? adapterOptions.settings
+                : { ...adapterOptions.settings, launchArgs: "" },
             // Delegated threads have no one typing, so they never ask for suggestions.
             promptSuggestions:
               !isDelegatedAppThread(turnInput.appThread) && (yield* promptSuggestionsEnabled),

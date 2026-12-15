@@ -157,12 +157,6 @@ it.effect("re-reads and binds a server-owned Suite artifact to its native call",
     assert.lengthOf(result.artifacts, 1);
     assert.equal(result.calls[0]?.binding, "verified");
     assert.equal(result.artifacts[0]?.verification, "verified");
-    assert.deepEqual(result.artifacts[0]?.sprintStatus, {
-      valid: true,
-      projectName: "LinxWorkOS",
-      projectKey: "NOKEY",
-      storyKeys: ["1-1-foundation", "1-2-runtime"],
-    });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

@@ -396,9 +396,15 @@ it.effect(
         {
           taskId,
           parentThreadId: parent,
+          childThreadId: child,
           memberKey: producer.memberKey,
           status: "completed",
           updatedAt: "1970-01-01T00:00:00.000Z",
+          workspaceMode: "read-only",
+          baseCommitSha: null,
+          resultCommitSha: null,
+          mergeStatus: "none",
+          changedFiles: [],
         },
       ]);
       assert.deepEqual(
@@ -409,6 +415,12 @@ it.effect(
         (yield* contexts.getState(id, actor, false, parent, taskId)).delegations,
         [],
       );
+      assert.equal((yield* contexts.getState(id, actor)).pendingParallelMerges, 0);
+      yield* sql`UPDATE suite_v2_delegations SET workspace_mode = 'parallel',
+        merge_status = 'conflict', result_commit_sha = ${"a".repeat(40)} WHERE task_id = ${taskId}`;
+      const summary = yield* contexts.getState(id, actor);
+      assert.equal(summary.pendingParallelMerges, 1);
+      assert.isUndefined(summary.delegations);
       const withPending = yield* contexts.getState(id, actor, true, parent);
       assert.equal(withPending.pendingDelegations, 1);
       assert.equal(withPending.delegations?.length, 1);

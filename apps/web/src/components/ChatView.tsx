@@ -4182,6 +4182,12 @@ export default function ChatView(props: ChatViewProps) {
                   >
                     {suiteContextId !== undefined ? (
                       <SuiteThreadLifecycle
+                        environmentId={activeThreadRef?.environmentId}
+                        worktreePath={activeThread?.worktreePath ?? null}
+                        readOnly={
+                          runtimeMode === "approval-required" ||
+                          activeThread?.interactionMode === "plan"
+                        }
                         state={suiteContext}
                         replay={suiteEntryKind === "isolated-replay"}
                       />

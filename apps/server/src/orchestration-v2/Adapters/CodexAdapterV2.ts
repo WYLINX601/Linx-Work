@@ -1777,9 +1777,22 @@ function codexThreadRuntimeParams(input: {
       developerInstructions: input.runtimePolicy.standaloneExpertInstructions,
       ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
       config: {
-        "mcp_servers.t3-code": { ...t3Server, required: true },
+        "mcp_servers.t3-code": {
+          ...t3Server,
+          required: true,
+          ...(input.runtimePolicy.isolatedReplayInputSha256 === undefined
+            ? {
+                tools: {
+                  linx_write_worktree_file: { approval_mode: "approve" },
+                },
+              }
+            : {}),
+        },
         mcp_optional_startup_grace_ms: 10_000,
         ...input.expertPermissionProfile?.config,
+        ...Object.fromEntries(
+          input.disabledMcpServers?.map((name) => [`mcp_servers.${name}.enabled`, false]) ?? [],
+        ),
       },
     };
   }
@@ -1838,6 +1851,9 @@ function codexThreadRuntimeParams(input: {
                     // The Suite gateway checks native lineage and the frozen and live tool grants.
                     tools: {
                       linx_suite_delegate: { approval_mode: "approve" },
+                      linx_suite_worktree_status: { approval_mode: "approve" },
+                      linx_suite_merge_worktree: { approval_mode: "approve" },
+                      linx_suite_discard_worktree: { approval_mode: "approve" },
                       task_cancel: { approval_mode: "approve" },
                       task_status: { approval_mode: "approve" },
                       ...(input.runtimePolicy.approvalPolicy === "never"
@@ -2199,9 +2215,7 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
     instanceId,
     settings,
     environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
-    expertLoginHome: config.launchArgs.trim()
-      ? undefined
-      : (homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath),
+    expertLoginHome: homeLayout.effectiveHomePath ?? homeLayout.sharedHomePath,
     clientFactory,
     digest,
     fileSystem,
@@ -2452,7 +2466,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           }),
         );
         // A failed open is discarded, so the next turn spawns the updated binary.
-        const nativeExpert = input.runtimePolicy.expertNativeExecution === true;
         if (adapterOptions.compatibility !== undefined || expert) yield* ensureInitialized;
         let activeLogin: string | undefined;
         const verifyExpert = Effect.fn("CodexAdapterV2.verifyExpert")(function* (
@@ -2487,13 +2500,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               activeLogin = login.accessToken;
             }
           }
-          const verifiedCwd = nativeExpert ? (policy?.cwd ?? expert.cwd) : expert.cwd;
+          // Private CODEX_HOME/HOME stays free of ambient MCP servers and bundled/global skills;
+          // project-level MCP servers in `policy.cwd` are read and disabled per-thread separately.
           const { config } = yield* client
-            .request("config/read", { cwd: verifiedCwd, includeLayers: false })
+            .request("config/read", { cwd: expert.cwd, includeLayers: false })
             .pipe(withAppServerDeadline("config/read"));
           if (Object.keys(config.mcp_servers ?? {}).length > 0) return yield* isolationFailure();
           const catalog = yield* client
-            .request("skills/list", { cwds: [verifiedCwd], forceReload: true })
+            .request("skills/list", { cwds: [expert.cwd], forceReload: true })
             .pipe(withAppServerDeadline("skills/list"));
           if (
             catalog.data.length !== 1 ||
@@ -2556,7 +2570,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const readSuiteMcpServers = (
           policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | undefined,
         ) => {
-          if (policy?.suiteIsolation !== true) return Effect.succeed([]);
+          if (policy?.suiteIsolation !== true && policy?.expertNativeExecution !== true)
+            return Effect.succeed([]);
           return client
             .request("config/read", {
               ...(policy.cwd == null ? {} : { cwd: policy.cwd }),
@@ -8348,10 +8363,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       turnInput.runtimePolicy.expertNativeExecution === true
                         ? turnInput.runtimePolicy.cwd
                         : expert.cwd,
-                    workspace: undefined,
                     ...(turnInput.runtimePolicy.expertNativeExecution === true
                       ? {}
                       : {
+                          workspace: undefined,
                           runtimeMode: "approval-required" as const,
                           sandboxPolicy: { type: "readOnly" as const, networkAccess: false },
                           // Keep filesystem and permission escalation disabled. T3 owns MCP decisions.
@@ -8609,24 +8624,34 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ) {
                     return isolationFailure();
                   }
-                  const resumed = resumeNativeThread(threadId, {
-                    excludeTurns: true,
-                    ...codexThreadRuntimeParams({
-                      threadId: providerThread.appThreadId,
-                      mcpSession,
-                      stdioMcpServers,
-                      expertCwd: expert?.cwd,
-                      threadCwd: expertPermission?.cwd,
-                      expertPermissionProfile: expertPermission,
-                      ...(expertPolicy === undefined ? {} : { runtimePolicy: expertPolicy }),
+                  return readSuiteMcpServers(expertPolicy).pipe(
+                    Effect.flatMap((disabledMcpServers) => {
+                      const resumed = resumeNativeThread(threadId, {
+                        excludeTurns: true,
+                        ...codexThreadRuntimeParams({
+                          threadId: providerThread.appThreadId,
+                          mcpSession,
+                          stdioMcpServers,
+                          disabledMcpServers,
+                          expertCwd: expert?.cwd,
+                          threadCwd: expertPermission?.cwd,
+                          expertPermissionProfile: expertPermission,
+                          ...(expertPolicy === undefined ? {} : { runtimePolicy: expertPolicy }),
+                        }),
+                      });
+                      if (expertPermission === undefined) return resumed;
+                      if (expertPolicy === undefined) return isolationFailure();
+                      return resumed.pipe(
+                        Effect.tap((raw) =>
+                          verifyExpertPermissionProfile(
+                            raw,
+                            threadId,
+                            expertPermission,
+                            expertPolicy,
+                          ),
+                        ),
+                      );
                     }),
-                  });
-                  if (expertPermission === undefined) return resumed;
-                  if (expertPolicy === undefined) return isolationFailure();
-                  return resumed.pipe(
-                    Effect.tap((raw) =>
-                      verifyExpertPermissionProfile(raw, threadId, expertPermission, expertPolicy),
-                    ),
                   );
                 }),
                 Effect.andThen(request),

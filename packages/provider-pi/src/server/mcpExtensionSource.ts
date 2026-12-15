@@ -480,15 +480,22 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       : name.startsWith(ALIAS_PREFIX)
         ? name.slice(ALIAS_PREFIX.length)
         : undefined;
+  const SUITE_ORCHESTRATION_TOOLS = new Set([
+    "linx_suite_delegate",
+    "linx_suite_worktree_status",
+    "linx_suite_merge_worktree",
+    "linx_suite_discard_worktree",
+    "linx_write_worktree_file",
+    "task_status",
+  ]);
   const isAuthorizedLinxSuiteTool = (name: string) => {
-    if (!standaloneExpert || env(APPROVAL_POLICY_ENV) !== "never" || !registeredT3McpTools.has(name)) {
+    if (!standaloneExpert || !registeredT3McpTools.has(name)) {
       return false;
     }
     const rawName = stripT3McpPrefix(name);
     return (
       rawName !== undefined &&
-      // The coordinator consumes its own delivered results through task_status.
-      (rawName.startsWith("linx_") || rawName === "task_status") &&
+      SUITE_ORCHESTRATION_TOOLS.has(rawName) &&
       isRegisteredT3McpBridgeTool(name)
     );
   };
@@ -497,9 +504,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     if (replayDigest !== undefined) return { block: true, reason: "Historical replay cannot execute tools." };
     const mode = runtimeMode();
     const approvalPolicy = env(APPROVAL_POLICY_ENV);
-    // Native Expert execution is the only case where Pi's own policy may bypass this gate.
-    // Replay and read-only still win, including against a stale full-access environment.
-    if (mode === "full-access" && standaloneExpert) return;
+    // Replay and explicit \`never\` approval refusal always win over \`full-access\`.
+    if (mode === "full-access" && approvalPolicy !== "never") return;
     if (
       (event.toolName === "tool_search" ? hasBuiltinToolSearch() : READ_ONLY_TOOLS.has(event.toolName)) ||
       isReadOnlyMcpTool(event.toolName) ||

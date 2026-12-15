@@ -14,7 +14,6 @@ import * as Schema from "effect/Schema";
 import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
 import {
   evaluateSuiteArtifactEvidence,
-  inspectSprintStatusArtifact,
   isSafeArtifactRelativePath,
   sha256Hex,
   suiteWriteArtifactFromTurnItem,
@@ -104,14 +103,6 @@ export const deriveSuiteArtifactEvidence = Effect.fn("SuiteArtifactEvidence.deri
       let observedSha256: string | null = null;
       let withinAuthorizedRoot = false;
       const reasons: string[] = [];
-      let sprintStatus:
-        | {
-            readonly valid: boolean;
-            readonly projectName: string | null;
-            readonly projectKey: string | null;
-            readonly storyKeys: ReadonlyArray<string>;
-          }
-        | undefined;
 
       if (authorizedRoot === null) {
         reasons.push("artifact-root-unavailable");
@@ -140,11 +131,6 @@ export const deriveSuiteArtifactEvidence = Effect.fn("SuiteArtifactEvidence.deri
                 reasons.push("artifact-file-unreadable");
               } else {
                 observedSha256 = sha256Hex(bytes.value);
-                if (path.basename(writeArtifact.relativePath) === "sprint-status.yaml") {
-                  const inspected = inspectSprintStatusArtifact(bytes.value);
-                  sprintStatus = inspected.artifact ?? undefined;
-                  reasons.push(...inspected.reasons);
-                }
               }
             }
           }
@@ -183,7 +169,6 @@ export const deriveSuiteArtifactEvidence = Effect.fn("SuiteArtifactEvidence.deri
         producedOrUpdated: writeArtifact.producedOrUpdated,
         verification,
         classification: "not_verified",
-        ...(sprintStatus === undefined ? {} : { sprintStatus }),
         reasons,
       };
     }

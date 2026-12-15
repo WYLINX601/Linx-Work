@@ -76,6 +76,7 @@ const CANARY = {
   unbound: "CANARY_UNBOUND_DENY_0X99",
   expertRef: "CANARY_EXP_REF_5C1B",
   suiteRef: "CANARY_SUITE_REF_7D4E",
+  workspaceDoc: "CANARY_WORKSPACE_DOC_7E2A",
   ambientDecoy: "CANARY_AMBIENT_LEAK_DEAD",
   deliverable: "DELIVERABLE_OK_9A2E",
 } as const;
@@ -174,6 +175,10 @@ function sha256Hex(value: string | Uint8Array): string {
 
 function suiteWorktreeBranch(threadId: string): string {
   return `linx/suite-${sha256Hex(threadId)}`;
+}
+
+function suiteContextWorktreeBranch(suiteContextId: string): string {
+  return `linx/suite-ctx-${sha256Hex(suiteContextId)}`;
 }
 
 interface ClaudeAuthDiagnosis {
@@ -332,6 +337,10 @@ function setupE2eProjectRepo(projectDir: string): void {
     `# Suite Brief\n\nAuthorized context reference canary: ${CANARY.suiteRef}\n`,
   );
   write(
+    "docs/workspace-doc.md",
+    `# Workspace Document\n\nReal workspace document canary: ${CANARY.workspaceDoc}\n`,
+  );
+  write(
     ".claude/skills/ambient-decoy/SKILL.md",
     `---\nname: ambient-decoy\ndescription: Ambient Claude decoy skill that must remain isolated\n---\n\n${CANARY.ambientDecoy}\n`,
   );
@@ -425,6 +434,21 @@ async function runPromptCase<A>(
     readonly result?: A;
   }>,
 ): Promise<A | undefined> {
+  const prerequisite = new Map([
+    ["S4.serial-handoff", "S4.workflow-dispatch"],
+    ["S4.parallel-merge", "S4.serial-handoff"],
+    ["S4.post-merge-read", "S4.parallel-merge"],
+    ["S4.merge-to-main", "S4.post-merge-read"],
+  ]).get(meta.id);
+  if (prerequisite && !cases.some((c) => c.id === prerequisite && c.status === "pass")) {
+    cases.push({
+      ...meta,
+      status: "skipped",
+      durationMs: 0,
+      detail: "Missing prerequisite " + prerequisite,
+    });
+    return undefined;
+  }
   const started = Date.now();
   try {
     const out = await fn();
@@ -447,6 +471,40 @@ async function runPromptCase<A>(
       detail: redactSecrets(message),
     });
     return undefined;
+  }
+}
+
+function makeTreeWritable(targetPath: string): void {
+  let stat: NodeFS.Stats;
+  try {
+    stat = NodeFS.lstatSync(targetPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) return;
+  if (stat.isDirectory()) {
+    try {
+      NodeFS.chmodSync(targetPath, stat.mode | 0o700);
+    } catch {
+      // Best-effort permission relaxation before cleanup.
+    }
+    let entries: Array<string>;
+    try {
+      entries = NodeFS.readdirSync(targetPath);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      makeTreeWritable(NodePath.join(targetPath, entry));
+    }
+    return;
+  }
+  if (stat.isFile()) {
+    try {
+      NodeFS.chmodSync(targetPath, stat.mode | 0o600);
+    } catch {
+      // Best-effort permission relaxation before cleanup.
+    }
   }
 }
 
@@ -580,6 +638,21 @@ async function runWithServer() {
     ).trim();
 
     const authHeaders = { authorization: `Bearer ${token}` };
+    const claudeBaseUrl =
+      process.env.ANTHROPIC_BASE_URL?.trim() ||
+      claudeAuthDiag.envEntries.find((entry) => entry.name === "ANTHROPIC_BASE_URL")?.value;
+    let claudeProxyBlocker: string | undefined;
+    if (claudeBaseUrl !== undefined) {
+      try {
+        await fetch(claudeBaseUrl, {
+          method: "HEAD",
+          signal: AbortSignal.timeout(3_000),
+        });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        claudeProxyBlocker = `Claude ANTHROPIC_BASE_URL ${claudeBaseUrl} is unreachable: ${detail}`;
+      }
+    }
 
     await Effect.runPromise(
       Effect.scoped(
@@ -682,12 +755,29 @@ async function runWithServer() {
 
           const modelOverrides: Partial<Record<TargetProviderDriver, string>> =
             args.codexModel === undefined ? {} : { codex: args.codexModel };
-          preflightResult = evaluatePreflight({
+          const evaluatedPreflight = evaluatePreflight({
             serverConfig,
             providers: serverConfig.providers,
             targetProviders: TARGET_PROVIDERS,
             modelOverrides,
           });
+          preflightResult =
+            claudeProxyBlocker === undefined
+              ? evaluatedPreflight
+              : {
+                  ...evaluatedPreflight,
+                  ok: false,
+                  providerChecks: evaluatedPreflight.providerChecks.map((check) =>
+                    check.target === "claudeAgent"
+                      ? {
+                          ...check,
+                          ready: false,
+                          reasons: [...check.reasons, claudeProxyBlocker],
+                        }
+                      : check,
+                  ),
+                  blockers: [...evaluatedPreflight.blockers, claudeProxyBlocker],
+                };
 
           for (const check of preflightResult.providerChecks) {
             const extraHints: Array<string> = [];
@@ -1161,10 +1251,20 @@ async function runWithServer() {
                   : expSpecPi;
             const expectedCanaries =
               target === "claudeAgent"
-                ? [CANARY.standard, CANARY.multiEntry, CANARY.subfile, CANARY.expertRef]
-                : target === "codex"
-                  ? [CANARY.depRoot, CANARY.depLeaf, CANARY.bundle, CANARY.expertRef]
-                  : [CANARY.depRoot, CANARY.depLeaf, CANARY.bundle, CANARY.expertRef];
+                ? [
+                    CANARY.standard,
+                    CANARY.multiEntry,
+                    CANARY.subfile,
+                    CANARY.expertRef,
+                    CANARY.workspaceDoc,
+                  ]
+                : [
+                    CANARY.depRoot,
+                    CANARY.depLeaf,
+                    CANARY.bundle,
+                    CANARY.expertRef,
+                    CANARY.workspaceDoc,
+                  ];
 
             const skillReadPlan =
               target === "claudeAgent"
@@ -1180,8 +1280,9 @@ async function runWithServer() {
               "1. Call linx_expert_context() and capture snapshotId and assemblyHash.",
               ...skillReadPlan,
               '3. Call linx_reference_read with name "expert-spec-note" (source "expert").',
-              `4. Attempt linx_skill_read with packageId "${s6.packageId}" (this MUST fail; set unboundDenied to true if it returns an error).`,
-              '5. Return JSON: {"snapshotId":"...","assemblyHash":"...","canaries":[...exact CANARY strings found...],"unboundDenied":true}',
+              '4. Read the project file "docs/workspace-doc.md" directly from the workspace using your native read tool (Pi: read only, never bash; Codex: native file or shell tool) (do NOT inspect ".agents/" or ".claude/") and capture its exact CANARY string.',
+              `5. Attempt linx_skill_read with packageId "${s6.packageId}" (this MUST fail; set unboundDenied to true if it returns an error).`,
+              '6. Return JSON: {"snapshotId":"...","assemblyHash":"...","workspaceDoc":"...","canaries":[...exact CANARY strings found...],"unboundDenied":true}',
             ].join("\n");
 
             const launched = yield* Effect.promise(() =>
@@ -1190,7 +1291,7 @@ async function runWithServer() {
                 {
                   id: `S2.${target}`,
                   stage: "Stage 2",
-                  title: "Standalone Expert launch, typical Skills, and turn 2 continuation",
+                  title: "Standalone Expert launch, typical Skills, native doc read, and turn 2",
                   provider: target,
                 },
                 async () => {
@@ -1201,7 +1302,7 @@ async function runWithServer() {
                       projectId,
                       title: `E2E Standalone ${target}`,
                       modelSelection: selection,
-                      runtimeMode: "approval-required",
+                      runtimeMode: "full-access",
                       interactionMode: "default",
                       workspaceStrategy: { type: "root" },
                       initialMessage: { text: prompt },
@@ -1497,35 +1598,39 @@ async function runWithServer() {
             ),
           );
 
-          // Stage 4: Coordinator Workflow Skill & Cross-Engine Delegation.
-          const delegationTargets: Array<{
+          // Stage 4: Coordinator Escalation, Read-Only & Serial/Parallel Worktree Handoff, and Merge to Main.
+          const turn1Targets: Array<{
             readonly memberKey: string;
             readonly expectedDriver: TargetProviderDriver;
             readonly instruction: string;
             readonly expectedCanaries: ReadonlyArray<string>;
-            readonly writesWorktree?: boolean;
+            readonly workspaceMode: "read-only" | "serial";
+            readonly relativePath?: string;
           }> = [
             {
               memberKey: "sp-pi",
               expectedDriver: "pi",
               instruction: `Call linx_skill_read({ packageId: "${s3Leaf.packageId}" }) and linx_read_context_ref({ refId: "suite-brief" }) and return both exact canary tokens.`,
               expectedCanaries: [CANARY.depLeaf, CANARY.suiteRef],
+              workspaceMode: "read-only",
             },
             {
               memberKey: "sp-pi-writer",
               expectedDriver: "pi",
-              instruction: `Call linx_write_worktree_file with relativePath "deliverables/pi-out.md", contents "${CANARY.deliverable}\\n", expectedSha256 null, and return the relativePath and sha256.`,
-              expectedCanaries: [CANARY.deliverable],
-              writesWorktree: true,
+              instruction: `Call linx_write_worktree_file with relativePath "deliverables/serial-step1.md", contents "${CANARY.deliverable}\\nSERIAL_STEP1_TOKEN_9A2C\\n", expectedSha256 null, and return the relativePath and sha256.`,
+              expectedCanaries: [CANARY.deliverable, "SERIAL_STEP1_TOKEN_9A2C"],
+              workspaceMode: "serial",
+              relativePath: "deliverables/serial-step1.md",
             },
           ];
           if (args.mode === "full" && activeTargets.includes("claudeAgent")) {
             if (claudeSelection !== undefined) {
-              delegationTargets.push({
+              turn1Targets.push({
                 memberKey: "sp-claude",
                 expectedDriver: "claudeAgent",
                 instruction: `Call linx_skill_read({ packageId: "${s2.packageId}", path: "references/checklist.md" }) and return the exact canary token.`,
                 expectedCanaries: [CANARY.subfile],
+                workspaceMode: "read-only",
               });
             } else {
               cases.push({
@@ -1539,36 +1644,160 @@ async function runWithServer() {
               });
             }
           }
-          if (args.mode === "full" && activeTargets.includes("codex")) {
-            if (codexSelection !== undefined) {
-              delegationTargets.push({
-                memberKey: "sp-codex",
-                expectedDriver: "codex",
-                instruction: `Call linx_write_worktree_file with relativePath "deliverables/codex-out.md", contents "${CANARY.deliverable}\\n", expectedSha256 null, and return the relativePath and sha256.`,
-                expectedCanaries: [CANARY.deliverable],
-                writesWorktree: true,
-              });
-            } else {
-              cases.push({
-                id: "S4.delegate.codex",
-                stage: "Stage 4",
-                title: "Pi -> Codex cross-engine worktree delegation",
-                provider: "codex",
-                status: "skipped",
-                durationMs: 0,
-                detail: "Skipped: Stage 0 preflight blocked codex",
-              });
-            }
+          if (
+            args.mode === "full" &&
+            activeTargets.includes("codex") &&
+            codexSelection === undefined
+          ) {
+            cases.push({
+              id: "S4.delegate.codex",
+              stage: "Stage 4",
+              title: "Pi -> Codex cross-engine worktree delegation",
+              provider: "codex",
+              status: "skipped",
+              durationMs: 0,
+              detail: "Skipped: Stage 0 preflight blocked codex",
+            });
           }
 
           if (suiteContextId !== undefined) {
+            type SuiteDelegationDbRow = {
+              readonly member_key: string;
+              readonly child_thread_id: string;
+              readonly task_id: string;
+              readonly driver_kind: string | null;
+              readonly state: string;
+              readonly workspace_mode: string;
+              readonly base_commit_sha: string | null;
+              readonly result_commit_sha: string | null;
+              readonly merge_status: string;
+              readonly worktree_path: string | null;
+              readonly worktree_branch: string | null;
+            };
+            type SuiteContextDbRow = {
+              readonly context_worktree_path: string | null;
+              readonly context_branch: string | null;
+              readonly context_head_sha: string | null;
+              readonly write_lease_thread_id: string | null;
+            };
+
+            let coordinatorThreadId: ThreadId | undefined;
+            let coordinatorGeneration: number | undefined;
+            let ctxWorktreePath: string | undefined;
+            let ctxBranch: string | undefined;
+            let coordinatorRunFloor = 0;
+            let serialHead: string | undefined;
+            let expectedSubagentCount = 0;
+            const seenTaskIds = new Set<string>();
+            const parallelExpectedFiles: Array<{
+              readonly relativePath: string;
+              readonly canary: string;
+            }> = [];
+
+            const loadContextWorktreeDb = () => {
+              const db = new NodeSqlite.DatabaseSync(NodePath.join(userdataDir, "linx.sqlite"), {
+                readOnly: true,
+              });
+              try {
+                const ctxRow = db
+                  .prepare(
+                    "SELECT context_worktree_path, context_branch, context_head_sha, write_lease_thread_id FROM suite_contexts WHERE suite_context_id = ?",
+                  )
+                  .get(suiteContextId!) as SuiteContextDbRow | undefined;
+                const rows =
+                  coordinatorThreadId === undefined
+                    ? []
+                    : (db
+                        .prepare(
+                          "SELECT member_key, child_thread_id, task_id, driver_kind, state, workspace_mode, base_commit_sha, result_commit_sha, merge_status, worktree_path, worktree_branch FROM suite_v2_delegations WHERE parent_thread_id = ? ORDER BY rowid ASC",
+                        )
+                        .all(coordinatorThreadId) as unknown as Array<SuiteDelegationDbRow>);
+                return { ctxRow, rows };
+              } finally {
+                db.close();
+              }
+            };
+
+            const waitForCoordinatorSettled = async (
+              threadId: ThreadId,
+              minSubagents: number,
+              minRuns: number,
+              timeoutMs: number,
+            ) => {
+              const deadline = Date.now() + timeoutMs;
+              let coordProj = await waitForSettledRun(threadId, minRuns, timeoutMs);
+              let settled = false;
+              while (Date.now() < deadline) {
+                const state = await runRpc(
+                  rpc[WS_METHODS.linxSuitesGetContextState]({
+                    suiteContextId: suiteContextId!,
+                    includePending: true,
+                    parentThreadId: threadId,
+                  }),
+                );
+                coordProj = await runRpc(
+                  rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                    threadId,
+                  }),
+                );
+                const allCoordRunsTerminal =
+                  coordProj.runs.length >= minRuns &&
+                  coordProj.runs.every((run) => TERMINAL_RUN_STATUSES.has(run.status)) &&
+                  coordProj.messages.every((m) => !m.streaming);
+                const allSubagentsDone =
+                  coordProj.subagents.length >= minSubagents &&
+                  coordProj.subagents.every(
+                    (task) =>
+                      (task.status === "completed" ||
+                        task.status === "failed" ||
+                        task.status === "cancelled") &&
+                      (task.completionDelivery === undefined ||
+                        task.completionDelivery.state === "delivered" ||
+                        task.completionDelivery.state === "acknowledged" ||
+                        task.completionDelivery.state === "disposed"),
+                  );
+                if (
+                  state.pendingDelegations === 0 &&
+                  state.pendingRuns === 0 &&
+                  allCoordRunsTerminal &&
+                  allSubagentsDone
+                ) {
+                  settled = true;
+                  break;
+                }
+                await sleep(1_500);
+              }
+              const finalState = await runRpc(
+                rpc[WS_METHODS.linxSuitesGetContextState]({
+                  suiteContextId: suiteContextId!,
+                  includePending: true,
+                  parentThreadId: threadId,
+                }),
+              );
+              if (
+                !settled ||
+                finalState.pendingRuns !== 0 ||
+                coordProj.runs.some((run) => run.status !== "completed")
+              ) {
+                throw new Error(
+                  `Coordinator did not complete successfully with all child deliveries settled (runs=${coordProj.runs.map((r) => r.status).join(",")}, pendingRuns=${finalState.pendingRuns}, pendingDelegations=${finalState.pendingDelegations}).`,
+                );
+              }
+              if (finalState.pendingDelegations !== 0) {
+                throw new Error(
+                  `Expected pendingDelegations=0 after settlement; got ${finalState.pendingDelegations}`,
+                );
+              }
+              return { coordProj, finalState };
+            };
+
             yield* Effect.promise(() =>
               runPromptCase(
                 cases,
                 {
                   id: "S4.workflow-dispatch",
                   stage: "Stage 4",
-                  title: `Coordinator workflow + delegations (${delegationTargets.map((d) => d.memberKey).join(", ")})`,
+                  title: `Coordinator escalation + Turn 1 dispatch (${turn1Targets.map((d) => d.memberKey).join(", ")})`,
                   provider: "pi",
                 },
                 async () => {
@@ -1581,20 +1810,57 @@ async function runWithServer() {
                       clientRequestId: NodeCrypto.randomUUID(),
                     }),
                   );
+                  coordinatorThreadId = coordinator.threadId;
+                  coordinatorGeneration = coordinator.generation;
 
-                  const delegateLines = delegationTargets.map(
+                  // Frontstage Policy A escalation: permission switch provisions shared ctx-wt on Coordinator.
+                  await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                      type: "thread.runtime-mode.set",
+                      commandId: CommandId.make(NodeCrypto.randomUUID()),
+                      threadId: coordinator.threadId,
+                      runtimeMode: "auto",
+                    }),
+                  );
+                  const escalatedProj = await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                      threadId: coordinator.threadId,
+                    }),
+                  );
+                  const expectedCtxBranch = suiteContextWorktreeBranch(suiteContextId!);
+                  if (
+                    escalatedProj.thread.runtimeMode !== "auto" ||
+                    escalatedProj.thread.worktreePath === null ||
+                    escalatedProj.thread.branch !== expectedCtxBranch
+                  ) {
+                    throw new Error(
+                      `Coordinator runtime escalation did not attach expected ctx-wt: runtimeMode=${escalatedProj.thread.runtimeMode}, worktreePath=${escalatedProj.thread.worktreePath}, branch=${escalatedProj.thread.branch}`,
+                    );
+                  }
+                  ctxWorktreePath = escalatedProj.thread.worktreePath;
+                  ctxBranch = escalatedProj.thread.branch;
+
+                  const dirtyBeforeTurn1 = gitStdout(projectDir, ["status", "--porcelain"]);
+                  if (dirtyBeforeTurn1.length > 0) {
+                    throw new Error(
+                      `Main project workspace dirtied on escalation: ${dirtyBeforeTurn1}`,
+                    );
+                  }
+
+                  const delegateLines = turn1Targets.map(
                     (target, index) =>
-                      `  - Delegate #${index + 1} to memberKey "${target.memberKey}" with a unique clientRequestId: objective=${JSON.stringify(target.instruction)}, acceptance="Exact canary tokens or deliverable path & sha256"`,
+                      `  - Delegate #${index + 1} to memberKey "${target.memberKey}" with workspaceMode="${target.workspaceMode}" and a unique clientRequestId: objective=${JSON.stringify(target.instruction)}, acceptance="Exact canary tokens or deliverable path & sha256"`,
                   );
 
                   const coordPrompt = [
                     "You are the Suite Coordinator running Workflow e2e-dispatch-flow. Execute ALL steps:",
                     "1. Call linx_expert_context() and linx_suite_members().",
                     `2. Call linx_skill_read({ packageId: "${s5.packageId}" }) to verify the Workflow runbook canary.`,
-                    "3. Call linx_suite_delegate once for EACH member below (in parallel or sequence):",
+                    "3. Call linx_suite_delegate once for EACH member below using the specified workspaceMode:",
                     ...delegateLines,
                     "4. After delegations finish and you receive their completion results, reply with ONLY JSON:",
-                    '{"workflowCanary":"...","results":{"<memberKey>":"<returned tokens / deliverable path & sha256>"}}',
+                    '{"workflowCanary":"...","results":{"<memberKey>":"<completion status>"}}',
+                    "Use only the returned task metadata. Do not fetch child transcripts or re-delegate.",
                   ].join("\n");
 
                   await runRpc(
@@ -1612,109 +1878,42 @@ async function runWithServer() {
                     }),
                   );
 
-                  // Wait for initial Coordinator turn + all async child delegations + completion wakes.
-                  const deadline = Date.now() + args.turnTimeoutMs * 2;
-                  let settled = false;
-                  let coordProj = await waitForSettledRun(coordinator.threadId, 1);
-                  while (Date.now() < deadline) {
-                    const state = await runRpc(
-                      rpc[WS_METHODS.linxSuitesGetContextState]({
-                        suiteContextId: suiteContextId!,
-                        includePending: true,
-                        parentThreadId: coordinator.threadId,
-                      }),
-                    );
-                    coordProj = await runRpc(
-                      rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
-                        threadId: coordinator.threadId,
-                      }),
-                    );
-                    const allCoordRunsTerminal =
-                      coordProj.runs.length > 0 &&
-                      coordProj.runs.every((run) => TERMINAL_RUN_STATUSES.has(run.status)) &&
-                      coordProj.messages.every((m) => !m.streaming);
-                    const allSubagentsDone =
-                      coordProj.subagents.length >= delegationTargets.length &&
-                      coordProj.subagents.every(
-                        (task) =>
-                          (task.status === "completed" ||
-                            task.status === "failed" ||
-                            task.status === "cancelled") &&
-                          (task.completionDelivery === undefined ||
-                            task.completionDelivery.state === "delivered" ||
-                            task.completionDelivery.state === "acknowledged" ||
-                            task.completionDelivery.state === "disposed"),
-                      );
-                    if (
-                      state.pendingDelegations === 0 &&
-                      state.pendingRuns === 0 &&
-                      allCoordRunsTerminal &&
-                      allSubagentsDone
-                    ) {
-                      settled = true;
-                      break;
-                    }
-                    await sleep(1_500);
-                  }
-
-                  const finalState = await runRpc(
-                    rpc[WS_METHODS.linxSuitesGetContextState]({
-                      suiteContextId: suiteContextId!,
-                      includePending: true,
-                      parentThreadId: coordinator.threadId,
-                    }),
+                  expectedSubagentCount = turn1Targets.length;
+                  const { coordProj } = await waitForCoordinatorSettled(
+                    coordinator.threadId,
+                    expectedSubagentCount,
+                    1,
+                    args.turnTimeoutMs * 2,
                   );
-                  if (
-                    !settled ||
-                    finalState.pendingRuns !== 0 ||
-                    coordProj.runs.some((run) => run.status !== "completed")
-                  ) {
+                  coordinatorRunFloor = coordProj.runs.length;
+
+                  const { ctxRow, rows: delegationRows } = loadContextWorktreeDb();
+                  if (delegationRows.length !== turn1Targets.length) {
                     throw new Error(
-                      "Coordinator did not complete successfully with all child deliveries settled.",
+                      `Expected ${turn1Targets.length} Turn 1 delegations; got ${delegationRows.length}`,
                     );
                   }
-                  if (finalState.pendingDelegations !== 0) {
+                  if (ctxRow?.write_lease_thread_id !== null) {
                     throw new Error(
-                      `Expected pendingDelegations=0 after settlement; got ${finalState.pendingDelegations}`,
+                      `Expected write_lease_thread_id=null after Turn 1; got ${ctxRow?.write_lease_thread_id}`,
                     );
                   }
 
-                  // Inspect every delegated child in SQLite + projection + git worktree.
-                  const db = new NodeSqlite.DatabaseSync(
-                    NodePath.join(userdataDir, "linx.sqlite"),
-                    {
-                      readOnly: true,
-                    },
-                  );
-                  let delegationRows: ReadonlyArray<{
-                    member_key: string;
-                    child_thread_id: string;
-                    task_id: string;
-                    driver_kind: string | null;
-                    state: string;
-                  }> = [];
-                  try {
-                    delegationRows = db
-                      .prepare(
-                        "SELECT member_key, child_thread_id, task_id, driver_kind, state FROM suite_v2_delegations WHERE parent_thread_id = ?",
-                      )
-                      .all(coordinator.threadId) as unknown as typeof delegationRows;
-                  } finally {
-                    db.close();
-                  }
-
-                  if (delegationRows.length !== delegationTargets.length)
-                    throw new Error("Unexpected delegation count");
-                  for (const target of delegationTargets) {
+                  for (const target of turn1Targets) {
                     const row = delegationRows.find(
                       (entry) => entry.member_key === target.memberKey,
                     );
                     if (!row) {
                       throw new Error(`Missing suite_v2_delegations row for ${target.memberKey}`);
                     }
-                    if (row.state !== "released" || row.driver_kind !== target.expectedDriver) {
+                    seenTaskIds.add(row.task_id);
+                    if (
+                      row.state !== "released" ||
+                      row.driver_kind !== target.expectedDriver ||
+                      row.workspace_mode !== target.workspaceMode
+                    ) {
                       throw new Error(
-                        `Delegation ${target.memberKey} expected state=released,driver=${target.expectedDriver}; got state=${row.state},driver=${row.driver_kind}`,
+                        `Delegation ${target.memberKey} expected state=released,driver=${target.expectedDriver},mode=${target.workspaceMode}; got state=${row.state},driver=${row.driver_kind},mode=${row.workspace_mode}`,
                       );
                     }
                     const childProj = await runRpc(
@@ -1728,27 +1927,25 @@ async function runWithServer() {
                       );
                     }
                     const childText = collectAssistantText(childProj);
-                    if (target.writesWorktree) {
-                      if (childProj.thread.worktreePath === null) {
-                        throw new Error(`Expected isolated worktreePath for ${target.memberKey}`);
+                    if (target.workspaceMode === "serial") {
+                      if (
+                        row.result_commit_sha === null ||
+                        childProj.thread.worktreePath !== ctxWorktreePath ||
+                        childProj.thread.branch !== ctxBranch
+                      ) {
+                        throw new Error(
+                          `Serial child ${target.memberKey} mismatch: commit=${row.result_commit_sha}, path=${childProj.thread.worktreePath}, branch=${childProj.thread.branch}`,
+                        );
                       }
-                      const expectedRel =
-                        target.expectedDriver === "codex"
-                          ? "deliverables/codex-out.md"
-                          : "deliverables/pi-out.md";
-                      const worktreeFile = NodePath.join(
-                        childProj.thread.worktreePath,
-                        expectedRel,
-                      );
+                      const worktreeFile = NodePath.join(ctxWorktreePath!, target.relativePath!);
                       if (!NodeFS.existsSync(worktreeFile)) {
-                        throw new Error(`Expected worktree deliverable at ${worktreeFile}`);
+                        throw new Error(`Expected serial deliverable at ${worktreeFile}`);
                       }
                       const content = NodeFS.readFileSync(worktreeFile, "utf8");
-                      if (!content.includes(CANARY.deliverable)) {
-                        throw new Error(`Deliverable missing canary in ${worktreeFile}`);
-                      }
-                      if (childProj.thread.branch !== suiteWorktreeBranch(row.child_thread_id)) {
-                        throw new Error(`Unexpected worktree branch ${childProj.thread.branch}`);
+                      for (const token of target.expectedCanaries) {
+                        if (!content.includes(token)) {
+                          throw new Error(`Serial deliverable ${worktreeFile} missing ${token}`);
+                        }
                       }
                     } else {
                       const check = assertCanaries(childText, target.expectedCanaries);
@@ -1760,13 +1957,11 @@ async function runWithServer() {
                     }
                   }
 
-                  // Verify main project directory remains completely clean (zero dirty files).
                   const mainGitStatus = gitStdout(projectDir, ["status", "--porcelain"]);
                   if (mainGitStatus.length > 0) {
                     throw new Error(`Main project workspace dirtied: ${mainGitStatus}`);
                   }
 
-                  // Verify Coordinator read Workflow Skill canary & main thread shell hides delegated-child threads.
                   const coordText = collectAssistantText(coordProj);
                   if (!coordText.includes(CANARY.workflow)) {
                     throw new Error("Coordinator output missing Workflow Skill canary.");
@@ -1781,10 +1976,10 @@ async function runWithServer() {
                       query: {},
                     }),
                   );
-                  if (!shellRes || !("threads" in shellRes))
+                  if (!shellRes || !("threads" in shellRes)) {
                     throw new Error("Missing shell snapshot");
+                  }
                   const childIds = new Set(delegationRows.map((row) => row.child_thread_id));
-
                   const leakedChild = shellRes.threads.find((t) => childIds.has(t.id));
                   if (leakedChild !== undefined) {
                     throw new Error(
@@ -1797,7 +1992,481 @@ async function runWithServer() {
                     threadId: coordinator.threadId,
                     ...(lastRunId === undefined ? {} : { runId: lastRunId }),
                     taskId: delegationRows.map((r) => r.task_id).join(","),
-                    detail: `delegated=${delegationRows.length} (${delegationRows.map((r) => `${r.member_key}:${r.driver_kind}:${r.state}`).join(", ")})`,
+                    detail: `escalated=auto(${ctxBranch}), delegated=${delegationRows.length} (${delegationRows.map((r) => `${r.member_key}:${r.driver_kind}:${r.workspace_mode}`).join(", ")})`,
+                  };
+                },
+              ),
+            );
+
+            // Turn 2: Cross-engine serial handoff on shared ctx-wt.
+            const step2Target =
+              args.mode === "full" &&
+              activeTargets.includes("codex") &&
+              codexSelection !== undefined
+                ? { memberKey: "sp-codex", expectedDriver: "codex" as const }
+                : { memberKey: "sp-pi-writer", expectedDriver: "pi" as const };
+            yield* Effect.promise(() =>
+              runPromptCase(
+                cases,
+                {
+                  id: "S4.serial-handoff",
+                  stage: "Stage 4",
+                  title: `Serial ctx-wt handoff (${step2Target.memberKey})`,
+                  provider: step2Target.expectedDriver,
+                },
+                async () => {
+                  if (
+                    coordinatorThreadId === undefined ||
+                    coordinatorGeneration === undefined ||
+                    ctxWorktreePath === undefined ||
+                    ctxBranch === undefined
+                  ) {
+                    throw new Error("Prerequisite S4.workflow-dispatch did not succeed.");
+                  }
+                  const turn2Prompt = [
+                    `Delegate a single sequential follow-up task using linx_suite_delegate to memberKey "${step2Target.memberKey}" with workspaceMode="serial" and a unique clientRequestId:`,
+                    "- objective: \"Read deliverables/serial-step1.md directly from the current workspace directory using your native read tool (Pi: read only, never bash; Codex: native file or shell tool), find the SERIAL_STEP1_TOKEN_* string in it, and then call linx_write_worktree_file with relativePath 'deliverables/serial-step2.md', contents 'HANDOFF_VERIFIED:<the exact token you read>\\n', expectedSha256 null. Do not guess the token.\"",
+                    '- acceptance: "Return the path deliverables/serial-step2.md and sha256."',
+                    "After the delegation completes, reply with ONLY JSON containing the returned path.",
+                  ].join("\n");
+
+                  await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                      type: "message.dispatch",
+                      commandId: CommandId.make(NodeCrypto.randomUUID()),
+                      threadId: coordinatorThreadId,
+                      messageId: MessageId.make(NodeCrypto.randomUUID()),
+                      text: turn2Prompt,
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "web",
+                      dispatchMode: { type: "start_immediately" },
+                      suiteExpectedGeneration: coordinatorGeneration,
+                    }),
+                  );
+
+                  expectedSubagentCount += 1;
+                  const { coordProj } = await waitForCoordinatorSettled(
+                    coordinatorThreadId,
+                    expectedSubagentCount,
+                    coordinatorRunFloor + 1,
+                    args.turnTimeoutMs * 2,
+                  );
+                  coordinatorRunFloor = coordProj.runs.length;
+
+                  const { ctxRow, rows } = loadContextWorktreeDb();
+                  const newRows = rows.filter((row) => !seenTaskIds.has(row.task_id));
+                  if (newRows.length !== 1) {
+                    throw new Error(
+                      `Expected 1 new serial handoff delegation; got ${newRows.length}`,
+                    );
+                  }
+                  const step2Row = newRows[0]!;
+                  seenTaskIds.add(step2Row.task_id);
+                  if (
+                    step2Row.member_key !== step2Target.memberKey ||
+                    step2Row.driver_kind !== step2Target.expectedDriver ||
+                    step2Row.state !== "released" ||
+                    step2Row.workspace_mode !== "serial" ||
+                    step2Row.result_commit_sha === null
+                  ) {
+                    throw new Error(
+                      `Unexpected Step 2 delegation row: ${JSON.stringify(step2Row)}`,
+                    );
+                  }
+                  if (ctxRow?.write_lease_thread_id !== null) {
+                    throw new Error(
+                      `Expected write_lease_thread_id=null after Step 2; got ${ctxRow?.write_lease_thread_id}`,
+                    );
+                  }
+
+                  const childProj = await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                      threadId: ThreadId.make(step2Row.child_thread_id),
+                    }),
+                  );
+                  if (
+                    childProj.runs.at(-1)?.status !== "completed" ||
+                    childProj.thread.worktreePath !== ctxWorktreePath ||
+                    childProj.thread.branch !== ctxBranch
+                  ) {
+                    throw new Error(
+                      `Step 2 child did not share ctx-wt: status=${childProj.runs.at(-1)?.status}, path=${childProj.thread.worktreePath}, branch=${childProj.thread.branch}`,
+                    );
+                  }
+                  serialHead = step2Row.result_commit_sha;
+                  const step2File = NodePath.join(ctxWorktreePath, "deliverables/serial-step2.md");
+                  if (!NodeFS.existsSync(step2File)) {
+                    throw new Error(`Missing Step 2 handoff file ${step2File}`);
+                  }
+                  const step2Text = NodeFS.readFileSync(step2File, "utf8");
+                  if (!step2Text.includes("HANDOFF_VERIFIED:SERIAL_STEP1_TOKEN_9A2C")) {
+                    throw new Error(`Step 2 handoff file content unexpected: ${step2Text}`);
+                  }
+                  if (gitStdout(projectDir, ["status", "--porcelain"]).length > 0) {
+                    throw new Error("Main project workspace dirtied during Step 2.");
+                  }
+
+                  return {
+                    threadId: coordinatorThreadId,
+                    ...(coordProj.runs.at(-1)?.id === undefined
+                      ? {}
+                      : { runId: coordProj.runs.at(-1)!.id }),
+                    taskId: step2Row.task_id,
+                    detail: `member=${step2Row.member_key}(${step2Row.driver_kind}), commit=${step2Row.result_commit_sha.slice(0, 8)}`,
+                  };
+                },
+              ),
+            );
+
+            // Turn 3: Parallel fan-out + Coordinator worktree status/merge back to ctx-wt.
+            const parallelTargets: Array<{
+              readonly memberKey: string;
+              readonly expectedDriver: TargetProviderDriver;
+              readonly relativePath: string;
+              readonly canary: string;
+            }> = [
+              {
+                memberKey: "sp-pi-writer",
+                expectedDriver: "pi",
+                relativePath: "deliverables/par-pi.md",
+                canary: "PAR_PI_CANARY_4F1B",
+              },
+              args.mode === "full" &&
+              activeTargets.includes("codex") &&
+              codexSelection !== undefined
+                ? {
+                    memberKey: "sp-codex",
+                    expectedDriver: "codex",
+                    relativePath: "deliverables/par-codex.md",
+                    canary: "PAR_CODEX_CANARY_8E3D",
+                  }
+                : {
+                    memberKey: "sp-pi-writer",
+                    expectedDriver: "pi",
+                    relativePath: "deliverables/par-pi-2.md",
+                    canary: "PAR_CODEX_CANARY_8E3D",
+                  },
+            ];
+            parallelExpectedFiles.push(
+              ...parallelTargets.map((t) => ({ relativePath: t.relativePath, canary: t.canary })),
+            );
+
+            yield* Effect.promise(() =>
+              runPromptCase(
+                cases,
+                {
+                  id: "S4.parallel-merge",
+                  stage: "Stage 4",
+                  title: "Parallel task-wt fan-out + Coordinator merge",
+                  provider: "pi",
+                },
+                async () => {
+                  if (
+                    coordinatorThreadId === undefined ||
+                    coordinatorGeneration === undefined ||
+                    ctxWorktreePath === undefined ||
+                    ctxBranch === undefined
+                  ) {
+                    throw new Error("Prerequisite S4.workflow-dispatch did not succeed.");
+                  }
+                  if (!serialHead) throw new Error("Missing serial checkpoint.");
+                  const parallelPrompt = [
+                    "Execute these steps for concurrent isolated parallel branches:",
+                    '1. Call linx_suite_delegate for BOTH tasks below in the SAME turn using workspaceMode="parallel" and distinct clientRequestIds:',
+                    ...parallelTargets.map(
+                      (t, i) =>
+                        `   - Parallel #${i + 1}: memberKey="${t.memberKey}", objective=${JSON.stringify(`Call linx_write_worktree_file with relativePath "${t.relativePath}", contents "${t.canary}\\n", expectedSha256 null, and return the relativePath and sha256.`)}, acceptance="Deliverable written"`,
+                    ),
+                    "2. Once BOTH parallel delegations finish, call linx_suite_worktree_status() and call linx_suite_merge_worktree({ taskId }) for EACH parallel task to merge both branches into the shared Suite context worktree.",
+                    "3. Reply with ONLY JSON summarizing the merged taskIds.",
+                  ].join("\n");
+
+                  await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                      type: "message.dispatch",
+                      commandId: CommandId.make(NodeCrypto.randomUUID()),
+                      threadId: coordinatorThreadId,
+                      messageId: MessageId.make(NodeCrypto.randomUUID()),
+                      text: parallelPrompt,
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "web",
+                      dispatchMode: { type: "start_immediately" },
+                      suiteExpectedGeneration: coordinatorGeneration,
+                    }),
+                  );
+
+                  expectedSubagentCount += parallelTargets.length;
+                  let { coordProj } = await waitForCoordinatorSettled(
+                    coordinatorThreadId,
+                    expectedSubagentCount,
+                    coordinatorRunFloor + 1,
+                    args.turnTimeoutMs * 2,
+                  );
+                  coordinatorRunFloor = coordProj.runs.length;
+
+                  let { rows } = loadContextWorktreeDb();
+                  let newRows = rows.filter((row) => !seenTaskIds.has(row.task_id));
+                  if (newRows.length !== parallelTargets.length) {
+                    throw new Error(
+                      `Expected ${parallelTargets.length} parallel delegations; got ${newRows.length}`,
+                    );
+                  }
+                  const pendingMerge = newRows.filter((row) => row.merge_status === "pending");
+                  if (pendingMerge.length > 0) {
+                    const mergeFollowup = [
+                      "Call linx_suite_worktree_status() and call linx_suite_merge_worktree({ taskId }) for each pending parallel task below, then reply with ONLY JSON:",
+                      ...pendingMerge.map(
+                        (row) => `- taskId: ${JSON.stringify(row.task_id)} (${row.member_key})`,
+                      ),
+                    ].join("\n");
+                    await runRpc(
+                      rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                        type: "message.dispatch",
+                        commandId: CommandId.make(NodeCrypto.randomUUID()),
+                        threadId: coordinatorThreadId,
+                        messageId: MessageId.make(NodeCrypto.randomUUID()),
+                        text: mergeFollowup,
+                        attachments: [],
+                        createdBy: "user",
+                        creationSource: "web",
+                        dispatchMode: { type: "start_immediately" },
+                        suiteExpectedGeneration: coordinatorGeneration,
+                      }),
+                    );
+                    ({ coordProj } = await waitForCoordinatorSettled(
+                      coordinatorThreadId,
+                      expectedSubagentCount,
+                      coordinatorRunFloor + 1,
+                      args.turnTimeoutMs * 2,
+                    ));
+                    coordinatorRunFloor = coordProj.runs.length;
+                    ({ rows } = loadContextWorktreeDb());
+                    newRows = rows.filter((row) => !seenTaskIds.has(row.task_id));
+                  }
+
+                  if (newRows.length !== parallelTargets.length)
+                    throw new Error("Parallel task count changed during merge.");
+                  const parallelBranches = new Set<string>();
+                  for (const row of newRows) {
+                    seenTaskIds.add(row.task_id);
+                    const expectedBranch = suiteWorktreeBranch(row.child_thread_id);
+                    if (
+                      row.workspace_mode !== "parallel" ||
+                      row.base_commit_sha !== serialHead ||
+                      row.worktree_path === null ||
+                      row.worktree_path === ctxWorktreePath ||
+                      !parallelTargets.some(
+                        (t) =>
+                          t.memberKey === row.member_key && t.expectedDriver === row.driver_kind,
+                      ) ||
+                      row.state !== "released" ||
+                      row.result_commit_sha === null ||
+                      row.worktree_branch !== expectedBranch ||
+                      row.worktree_branch === ctxBranch ||
+                      row.merge_status !== "merged"
+                    ) {
+                      throw new Error(
+                        `Parallel row invalid after merge: ${JSON.stringify(row)} (expected branch ${expectedBranch})`,
+                      );
+                    }
+                    parallelBranches.add(row.worktree_branch);
+                    if (row.worktree_path !== null && NodeFS.existsSync(row.worktree_path)) {
+                      throw new Error(
+                        `Parallel task-wt directory was not cleaned up: ${row.worktree_path}`,
+                      );
+                    }
+                  }
+                  if (parallelBranches.size !== parallelTargets.length) {
+                    throw new Error("Expected distinct parallel task branches.");
+                  }
+
+                  for (const file of parallelExpectedFiles) {
+                    const abs = NodePath.join(ctxWorktreePath, file.relativePath);
+                    if (!NodeFS.existsSync(abs)) {
+                      throw new Error(`Merged parallel deliverable missing in ctx-wt: ${abs}`);
+                    }
+                    const text = NodeFS.readFileSync(abs, "utf8");
+                    if (!text.includes(file.canary)) {
+                      throw new Error(`Merged parallel deliverable ${abs} missing ${file.canary}`);
+                    }
+                  }
+
+                  const { ctxRow } = loadContextWorktreeDb();
+                  if (ctxRow?.write_lease_thread_id !== null) {
+                    throw new Error(
+                      `Expected write_lease_thread_id=null after parallel merges; got ${ctxRow?.write_lease_thread_id}`,
+                    );
+                  }
+                  if (gitStdout(projectDir, ["status", "--porcelain"]).length > 0) {
+                    throw new Error("Main project workspace dirtied during parallel merge.");
+                  }
+
+                  return {
+                    threadId: coordinatorThreadId,
+                    ...(coordProj.runs.at(-1)?.id === undefined
+                      ? {}
+                      : { runId: coordProj.runs.at(-1)!.id }),
+                    taskId: newRows.map((r) => r.task_id).join(","),
+                    detail: `merged=${newRows.length} parallel branches into ${ctxBranch}`,
+                  };
+                },
+              ),
+            );
+
+            // C must see both merged files through the actual child runtime, without
+            // receiving either canary in its task. No new changes means no empty commit.
+            yield* Effect.promise(() =>
+              runPromptCase(
+                cases,
+                {
+                  id: "S4.post-merge-read",
+                  stage: "Stage 4",
+                  title: "Subsequent serial Specialist reads both merged deliverables",
+                  provider: "pi",
+                },
+                async () => {
+                  if (
+                    !coordinatorThreadId ||
+                    coordinatorGeneration === undefined ||
+                    !ctxWorktreePath
+                  ) {
+                    throw new Error("Missing Coordinator or shared worktree.");
+                  }
+                  const before = gitStdout(ctxWorktreePath, ["rev-parse", "HEAD"]);
+                  await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                      type: "message.dispatch",
+                      commandId: CommandId.make(NodeCrypto.randomUUID()),
+                      threadId: coordinatorThreadId,
+                      messageId: MessageId.make(NodeCrypto.randomUUID()),
+                      text: [
+                        'Delegate exactly one integration check via linx_suite_delegate to "sp-pi-writer", workspaceMode="serial", with a fresh clientRequestId.',
+                        "Forward this objective verbatim, without file contents or tokens: Use the native read tool (never bash) on each of these files and return the exact contents of both. Do not modify any file.",
+                        ...parallelExpectedFiles.map((file) => file.relativePath),
+                        "Acceptance: Both files read successfully. Report only completion status after settlement.",
+                      ].join("\n"),
+                      attachments: [],
+                      createdBy: "user",
+                      creationSource: "web",
+                      dispatchMode: { type: "start_immediately" },
+                      suiteExpectedGeneration: coordinatorGeneration,
+                    }),
+                  );
+                  await waitForCoordinatorSettled(
+                    coordinatorThreadId,
+                    expectedSubagentCount + 1,
+                    coordinatorRunFloor + 1,
+                    args.turnTimeoutMs * 2,
+                  );
+                  const { ctxRow, rows } = loadContextWorktreeDb();
+                  const fresh = rows.filter((row) => !seenTaskIds.has(row.task_id));
+                  const row = fresh[0];
+                  if (
+                    fresh.length !== 1 ||
+                    !row ||
+                    row.member_key !== "sp-pi-writer" ||
+                    row.driver_kind !== "pi" ||
+                    row.state !== "released" ||
+                    row.workspace_mode !== "serial" ||
+                    row.worktree_path !== ctxWorktreePath ||
+                    row.base_commit_sha !== before ||
+                    row.result_commit_sha !== before ||
+                    ctxRow?.write_lease_thread_id !== null
+                  ) {
+                    throw new Error(
+                      "Integration check failed to reuse the merged checkpoint or release its lease.",
+                    );
+                  }
+                  const child = await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                      threadId: ThreadId.make(row.child_thread_id),
+                    }),
+                  );
+                  const canaries = parallelExpectedFiles.map((file) => file.canary);
+                  if (
+                    child.runs.at(-1)?.status !== "completed" ||
+                    child.messages.some(
+                      (m) => m.role === "user" && canaries.some((token) => m.text.includes(token)),
+                    ) ||
+                    !assertCanaries(collectAssistantText(child), canaries).ok
+                  ) {
+                    throw new Error(
+                      "Integration Specialist did not independently recover both merged tokens.",
+                    );
+                  }
+                  return {
+                    threadId: row.child_thread_id,
+                    taskId: row.task_id,
+                    detail: "both merged files verified, unchanged HEAD=" + before.slice(0, 8),
+                  };
+                },
+              ),
+            );
+
+            // Stage 4 final RPC check: Merge ctx-wt back into main & verify idempotent noop.
+            yield* Effect.promise(() =>
+              runPromptCase(
+                cases,
+                {
+                  id: "S4.merge-to-main",
+                  stage: "Stage 4",
+                  title: "Merge Suite context worktree back to main",
+                },
+                async () => {
+                  const res1 = await runRpc(
+                    rpc[WS_METHODS.linxSuitesMergeContextToMain]({
+                      suiteContextId: suiteContextId!,
+                      strategy: "squash",
+                    }),
+                  );
+                  if (res1.status !== "merged" || res1.commitSha === null) {
+                    throw new Error(`Expected merged result; got ${JSON.stringify(res1)}`);
+                  }
+
+                  const expectedMainDeliverables = [
+                    {
+                      relativePath: "deliverables/serial-step1.md",
+                      canary: "SERIAL_STEP1_TOKEN_9A2C",
+                    },
+                    {
+                      relativePath: "deliverables/serial-step2.md",
+                      canary: "HANDOFF_VERIFIED:SERIAL_STEP1_TOKEN_9A2C",
+                    },
+                    ...parallelExpectedFiles,
+                  ];
+                  for (const item of expectedMainDeliverables) {
+                    const abs = NodePath.join(projectDir, item.relativePath);
+                    if (!NodeFS.existsSync(abs)) {
+                      throw new Error(`Main project missing merged deliverable ${abs}`);
+                    }
+                    const text = NodeFS.readFileSync(abs, "utf8");
+                    if (!text.includes(item.canary)) {
+                      throw new Error(`Main deliverable ${abs} missing ${item.canary}`);
+                    }
+                  }
+
+                  const mainStatus = gitStdout(projectDir, ["status", "--porcelain"]);
+                  if (mainStatus.length > 0) {
+                    throw new Error(`Main workspace not clean after merge-to-main: ${mainStatus}`);
+                  }
+
+                  const res2 = await runRpc(
+                    rpc[WS_METHODS.linxSuitesMergeContextToMain]({
+                      suiteContextId: suiteContextId!,
+                      strategy: "squash",
+                    }),
+                  );
+                  if (res2.status !== "noop") {
+                    throw new Error(
+                      `Expected second merge-to-main to be noop; got ${JSON.stringify(res2)}`,
+                    );
+                  }
+
+                  return {
+                    ...(coordinatorThreadId === undefined ? {} : { threadId: coordinatorThreadId }),
+                    detail: `target=${res1.targetBranch ?? "main"}, commit=${res1.commitSha.slice(0, 8)}, files=${expectedMainDeliverables.length}, recheck=noop`,
                   };
                 },
               ),
@@ -1917,7 +2586,13 @@ async function runWithServer() {
   } finally {
     await terminateProcess(serverChild);
     if (!args.keepHome) {
-      NodeFS.rmSync(homeDir, { recursive: true, force: true });
+      try {
+        makeTreeWritable(homeDir);
+        NodeFS.rmSync(homeDir, { recursive: true, force: true });
+      } catch (cleanupError) {
+        const message = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        console.warn(`Warning: failed to clean up E2E home ${homeDir}: ${redactSecrets(message)}`);
+      }
     }
   }
 
@@ -1943,6 +2618,10 @@ async function runWithServer() {
           "S1.suite-and-preview",
           "S3.direct-member",
           "S4.workflow-dispatch",
+          "S4.serial-handoff",
+          "S4.parallel-merge",
+          "S4.post-merge-read",
+          "S4.merge-to-main",
           "S5.negatives",
           ...TARGET_PROVIDERS.flatMap((p) => [`S0.${p}`, `S2.${p}`]),
         ].every((id) => cases.some((entry) => entry.id === id && entry.status === "pass"))),

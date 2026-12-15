@@ -104,6 +104,132 @@ it.effect("imports matching local sources once, distributes and rejects unrelate
     expect((yield* run("skills.discoverLocal", {}, false)).groups).toHaveLength(0);
   }).pipe(Effect.provide(services())),
 );
+it.effect("only flags other local variants as conflicts once a version is managed", () =>
+  Effect.gen(function* () {
+    const chosen = NodePath.join(home, "skills", "demo");
+    const other = NodePath.join(home, ".agents", "skills", "demo");
+    yield* Effect.promise(async () => {
+      for (const [dir, body] of [
+        [chosen, "Chosen"],
+        [other, "Other"],
+      ] as const) {
+        await NodeFSP.mkdir(dir, { recursive: true });
+        await NodeFSP.writeFile(
+          NodePath.join(dir, "SKILL.md"),
+          "---\nname: demo\ndescription: Demo skill\n---\n" + body + "\n",
+        );
+      }
+    });
+    const scan = yield* run("skills.discoverLocal", {}, false);
+    expect(scan.groups).toHaveLength(2);
+    for (const group of scan.groups) {
+      expect(group.conflict).toBeUndefined();
+      expect(group.existingRef).toBeUndefined();
+    }
+    const selected = scan.groups.find((group: { path: string }) => group.path === chosen);
+    const imported = yield* run("skills.importBatch", {
+      items: [{ path: chosen, dirDigest: selected.dirDigest }],
+      takeoverMatchingAgents: false,
+    });
+    expect(imported.results[0].ref.revision).toBe(1);
+    const remaining = yield* run("skills.discoverLocal", {}, false);
+    expect(remaining.groups).toMatchObject([
+      {
+        path: other,
+        conflict: true,
+        existingRef: imported.results[0].ref,
+      },
+    ]);
+  }).pipe(Effect.provide(services())),
+);
+it.effect(
+  "backs up and links only reviewed sources, including opt-in shared and different copies",
+  () =>
+    Effect.gen(function* () {
+      const shared = NodePath.join(home, ".agents/skills/demo");
+      const claude = NodePath.join(home, "skills/demo");
+      const codex = NodePath.join(home, ".codex/skills/demo");
+      const read = (dir: string) => NodeFSP.readFile(NodePath.join(dir, "SKILL.md"), "utf8");
+      yield* Effect.promise(async () => {
+        for (const dir of [shared, claude, codex]) {
+          await NodeFSP.mkdir(dir, { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(dir, "SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\n" +
+              (dir === claude ? "Claude" : "Shared") +
+              "\n",
+          );
+        }
+      });
+      const scan = yield* run("skills.discoverLocal", {}, false);
+      const digest = (path: string) =>
+        scan.groups.find((g: { sources: { path: string }[] }) =>
+          g.sources.some((o) => o.path === path),
+        ).dirDigest;
+      const reviewed = [
+        { path: shared, agentId: "common", dirDigest: digest(shared) },
+        { path: claude, agentId: "claude_code", dirDigest: digest(claude) },
+      ];
+      const adopt = (targets: typeof reviewed, clientRequestId: string) =>
+        run("skills.importBatch", {
+          clientRequestId,
+          takeoverMatchingAgents: true,
+          items: [{ path: shared, dirDigest: digest(shared), takeoverTargets: targets }],
+        });
+      const stale = yield* adopt(
+        [{ path: claude, agentId: "claude_code", dirDigest: "stale" }],
+        "stale",
+      );
+      expect(stale.results[0].error).toBe("invalid_source");
+      expect((yield* run("skills.syncMatrix", {}, false)).rows).toHaveLength(0);
+      const result = yield* adopt(reviewed, "reviewed");
+      expect(result.results[0].syncResults).toMatchObject([
+        { status: "synced", agentId: "common", projectionMode: "symlink" },
+        { status: "synced", agentId: "claude_code", projectionMode: "symlink" },
+      ]);
+      yield* Effect.promise(async () => {
+        expect(await NodeFSP.readlink(shared)).toBe(await NodeFSP.readlink(claude));
+        expect(await read(claude)).toContain("Shared");
+        expect((await NodeFSP.lstat(codex)).isDirectory()).toBe(true);
+      });
+      const list = yield* run("sync.backups.list", { assetType: "skill" }, false);
+      expect(list.backups).toHaveLength(2);
+      for (const backup of list.backups) {
+        const restored = yield* run("sync.backups.restore", {
+          clientRequestId: backup.backupId,
+          backupId: backup.backupId,
+        });
+        expect(restored.status).toBe("restored");
+      }
+      yield* Effect.promise(async () => {
+        expect(await read(claude)).toContain("Claude");
+        expect((await NodeFSP.lstat(shared)).isDirectory()).toBe(true);
+      });
+    }).pipe(Effect.provide(services())),
+);
+it.effect("imports a linked source without replacing its third-party link", () =>
+  Effect.gen(function* () {
+    const path = NodePath.join(home, "skills/demo");
+    const original = NodePath.join(home, ".cc-switch/skills/demo");
+    yield* Effect.promise(async () => {
+      await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
+      await NodeFSP.mkdir(original, { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(original, "SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\nContent\n",
+      );
+      await NodeFSP.symlink(original, path);
+    });
+    const scan = yield* run("skills.discoverLocal", {}, false);
+    expect(scan.groups[0].sources[0].importOnly).toBe(true);
+    const result = yield* run("skills.importBatch", {
+      takeoverMatchingAgents: true,
+      items: [{ path }],
+    });
+    expect(result.results[0].syncResults).toEqual([]);
+    expect(yield* Effect.promise(() => NodeFSP.readlink(path))).toBe(original);
+  }).pipe(Effect.provide(services())),
+);
 it.effect("disables a pending connection and removes its managed entry without spawning it", () =>
   Effect.gen(function* () {
     const saved = yield* run("connections.save", {

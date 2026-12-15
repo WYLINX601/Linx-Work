@@ -85,6 +85,8 @@ import {
   LinxOpenSuiteContextResult,
   LinxSuiteContextState,
   LinxSuiteContextStateInput,
+  LinxSuiteMergeContextToMainInput,
+  LinxSuiteMergeContextToMainResult,
   LinxSuiteWorkspaceCatalog,
   LinxSuiteWorkspaceCatalogInput,
   LinxOpenSuiteMemberInput,
@@ -919,6 +921,7 @@ export const WS_METHODS = {
   linxSuitesOpenContext: "linx.suites.openSuiteContext",
   linxSuitesCloseContext: "linx.suites.closeSuiteContext",
   linxSuitesGetContextState: "linx.suites.getSuiteContextState",
+  linxSuitesMergeContextToMain: "linx.suites.mergeContextToMain",
   linxExpertPreviewModels: "linx.expert.previewModels",
   linxSuitesWorkspaceCatalog: "linx.suites.workspaceCatalog",
   linxSuitesOpenMember: "linx.suites.openSuiteMember",
@@ -3109,6 +3112,11 @@ export const LinxWsRpcGroup = RpcGroup.make(
       cursor: Schema.optionalKey(Schema.String),
     })),
     success: LinxSuiteContextState,
+    error: LinxFailure,
+  }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
+  Rpc.make(WS_METHODS.linxSuitesMergeContextToMain, {
+    payload: LinxSuiteMergeContextToMainInput,
+    success: LinxSuiteMergeContextToMainResult,
     error: LinxFailure,
   }).annotate(Rpc.ParseOptions, { onExcessProperty: "error" }),
   Rpc.make(WS_METHODS.linxExpertPreviewModels, {

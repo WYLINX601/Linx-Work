@@ -1,12 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - Evidence digests must match the bytes written by host tools.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
-import { parse as parseYaml } from "yaml";
 
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
 export const SUITE_ARTIFACT_EVIDENCE_MAX_CALLS = 64;
-export const SUITE_ARTIFACT_EVIDENCE_MAX_STORY_KEYS = 256;
 
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
 const SAFE_RELATIVE_PATH =
@@ -26,24 +24,6 @@ export const isSafeArtifactRelativePath = (value: unknown): value is string =>
   !value.startsWith("~/") &&
   !/[\u2028\u2029]/u.test(value);
 
-export interface SprintStatusArtifact {
-  readonly valid: boolean;
-  readonly projectName: string | null;
-  readonly projectKey: string | null;
-  readonly storyKeys: ReadonlyArray<string>;
-}
-
-export interface SprintStatusExpectation {
-  readonly projectName?: string;
-  readonly projectKey?: string;
-  readonly storyKeys: ReadonlyArray<string>;
-}
-
-export interface SprintStatusInspection {
-  readonly artifact: SprintStatusArtifact | null;
-  readonly reasons: ReadonlyArray<string>;
-}
-
 const nonEmptyString = (value: unknown): string | null =>
   typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 
@@ -51,118 +31,6 @@ const recordValue = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-
-const projectRecord = (root: Record<string, unknown>): Record<string, unknown> | null =>
-  recordValue(root.project);
-
-const projectNameFrom = (root: Record<string, unknown>): string | null => {
-  const project = projectRecord(root);
-  return (
-    nonEmptyString(root.project) ??
-    nonEmptyString(project?.name) ??
-    nonEmptyString(project?.key) ??
-    nonEmptyString(project?.id)
-  );
-};
-
-const projectKeyFrom = (root: Record<string, unknown>): string | null => {
-  const project = projectRecord(root);
-  return (
-    nonEmptyString(root.projectKey) ??
-    nonEmptyString(root.project_key) ??
-    nonEmptyString(project?.key) ??
-    nonEmptyString(project?.id)
-  );
-};
-
-const STORY_STATUS_KEY = /^\d+-\d+[a-z]?(?:-|$)/u;
-
-const storyKeysFrom = (root: Record<string, unknown>): ReadonlyArray<string> => {
-  const value = root.stories ?? root.storyKeys ?? root.story_keys;
-  if (Array.isArray(value)) {
-    return [
-      ...new Set(
-        value.flatMap((entry) => {
-          const direct = nonEmptyString(entry);
-          if (direct !== null) return [direct];
-          const record = recordValue(entry);
-          const key =
-            nonEmptyString(record?.key) ??
-            nonEmptyString(record?.id) ??
-            nonEmptyString(record?.storyKey);
-          return key === null ? [] : [key];
-        }),
-      ),
-    ].sort();
-  }
-  const records = recordValue(value);
-  if (records !== null) return Object.keys(records).sort();
-  const developmentStatus = recordValue(root.development_status);
-  return developmentStatus === null
-    ? []
-    : Object.keys(developmentStatus)
-        .filter((key) => STORY_STATUS_KEY.test(key))
-        .sort();
-};
-
-/**
- * Parses the John hand-off result. This does not decide whether the keys match the requested
- * project; callers must pass the expected keys to obtain that check.
- */
-export function inspectSprintStatusArtifact(
-  bytes: string | Uint8Array,
-  expected?: SprintStatusExpectation,
-): SprintStatusInspection {
-  let parsed: unknown;
-  try {
-    parsed = parseYaml(
-      typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      { logLevel: "silent" },
-    );
-  } catch {
-    return { artifact: null, reasons: ["sprint-status-unparseable"] };
-  }
-  const root = recordValue(parsed);
-  if (root === null) {
-    return { artifact: null, reasons: ["sprint-status-not-an-object"] };
-  }
-  const projectName = projectNameFrom(root);
-  const projectKey = projectKeyFrom(root);
-  const allStoryKeys = storyKeysFrom(root);
-  const storyKeys = allStoryKeys.slice(0, SUITE_ARTIFACT_EVIDENCE_MAX_STORY_KEYS);
-  const developmentStatus = recordValue(root.development_status);
-  const hasStatusEntries =
-    developmentStatus !== null ? Object.keys(developmentStatus).length > 0 : storyKeys.length > 0;
-  const structurallyValid = projectName !== null && storyKeys.length > 0 && hasStatusEntries;
-  const declaredValid = typeof root.valid === "boolean" ? root.valid : structurallyValid;
-  const artifact = {
-    valid: declaredValid && structurallyValid,
-    projectName,
-    projectKey,
-    storyKeys,
-  } satisfies SprintStatusArtifact;
-  const reasons: string[] = [];
-  if (!artifact.valid) reasons.push("sprint-status-invalid");
-  if (artifact.projectName === null) reasons.push("sprint-status-project-name-missing");
-  if (artifact.storyKeys.length === 0) reasons.push("sprint-status-story-keys-missing");
-  if (allStoryKeys.length > SUITE_ARTIFACT_EVIDENCE_MAX_STORY_KEYS) {
-    reasons.push("sprint-status-story-keys-too-many");
-  }
-  if (expected !== undefined) {
-    if (expected.projectName !== undefined && artifact.projectName !== expected.projectName) {
-      reasons.push("sprint-status-project-name-mismatch");
-    }
-    if (expected.projectKey !== undefined && artifact.projectKey !== expected.projectKey) {
-      reasons.push("sprint-status-project-key-mismatch");
-    }
-    const actual = [...new Set(artifact.storyKeys)].sort();
-    const wanted = [...new Set(expected.storyKeys)].sort();
-    if (actual.length !== wanted.length || actual.some((key, index) => key !== wanted[index])) {
-      reasons.push("sprint-status-story-keys-mismatch");
-    }
-  }
-  return { artifact, reasons };
-}
 
 export interface SuiteObservedNativeCall {
   readonly kind: "command" | "tool";
@@ -215,7 +83,6 @@ export interface SuiteArtifactProof {
   readonly observedAfterSha256: string | null;
   readonly withinAuthorizedRoot: boolean;
   readonly producedOrUpdated: boolean;
-  readonly sprintStatus?: SprintStatusExpectation | undefined;
   readonly validationReasons?: ReadonlyArray<string> | undefined;
 }
 

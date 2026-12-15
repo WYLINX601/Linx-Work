@@ -716,7 +716,7 @@ describe("Pi tool discovery permissions", () => {
     assert.equal(confirmations.at(-1), "Allow tool_search?");
   });
 
-  it("allows registered linx_ tools and task_status only under standalone Expert + approvalPolicy never and keeps replay/forged/delegate_task blocked", async () => {
+  it("allows authentic Suite orchestration tools regardless of approvalPolicy while keeping other tools gated and regular full-access working", async () => {
     const suiteTools = [
       {
         name: "linx_suite_delegate",
@@ -724,8 +724,28 @@ describe("Pi tool discovery permissions", () => {
         annotations: { readOnlyHint: false },
       },
       {
+        name: "linx_suite_worktree_status",
+        description: "Inspect Suite integration worktree status",
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: "linx_suite_merge_worktree",
+        description: "Merge parallel worktree branch",
+        annotations: { readOnlyHint: false },
+      },
+      {
+        name: "linx_suite_discard_worktree",
+        description: "Discard parallel worktree branch",
+        annotations: { readOnlyHint: false },
+      },
+      {
         name: "linx_write_worktree_file",
         description: "Write worktree file",
+        annotations: { readOnlyHint: false },
+      },
+      {
+        name: "linx_mcp_call",
+        description: "Call external MCP grant",
         annotations: { readOnlyHint: false },
       },
       {
@@ -752,7 +772,18 @@ describe("Pi tool discovery permissions", () => {
       ctx: { ui: { confirm: (title: string) => Promise<boolean> } },
     ) => Promise<{ block: true; reason: string } | undefined>;
 
-    const suiteBridge = await loadMcpBridge({
+    const extraAllTools = [
+      {
+        name: "mcp__t3-code__linx_unregistered",
+        sourceInfo: { path: "/fixture/pi-t3-extension.ts" },
+      },
+      {
+        name: "mcp__other__linx_suite_delegate",
+        sourceInfo: { path: "/user/extensions/foreign.ts" },
+      },
+    ];
+
+    const suiteNeverBridge = await loadMcpBridge({
       modern: true,
       runtimeMode: "approval-required",
       environment: {
@@ -760,97 +791,138 @@ describe("Pi tool discovery permissions", () => {
         [T3_PI_APPROVAL_POLICY_ENV]: "never",
       },
       extraCatalogTools: suiteTools,
-      extraAllTools: [
-        {
-          name: "mcp__t3-code__linx_unregistered",
-          sourceInfo: { path: "/fixture/pi-t3-extension.ts" },
-        },
-        {
-          name: "mcp__other__linx_suite_delegate",
-          sourceInfo: { path: "/user/extensions/foreign.ts" },
-        },
-      ],
+      extraAllTools,
     });
-    const suiteHook = suiteBridge.handlers.get("tool_call") as unknown as ToolCallHook;
-    const suiteConfirmations: string[] = [];
+    const suiteNeverHook = suiteNeverBridge.handlers.get("tool_call") as unknown as ToolCallHook;
+    const suiteNeverConfirmations: string[] = [];
     for (const prefix of ["mcp__t3-code__", "mcp__t3_code__"]) {
       for (const allowedTool of [
         "linx_suite_delegate",
+        "linx_suite_worktree_status",
+        "linx_suite_merge_worktree",
+        "linx_suite_discard_worktree",
         "linx_write_worktree_file",
         "task_status",
       ]) {
         assert.isUndefined(
-          await suiteHook(
+          await suiteNeverHook(
             { toolName: prefix + allowedTool, input: {} },
-            makeCtx(suiteConfirmations),
+            makeCtx(suiteNeverConfirmations),
           ),
         );
       }
     }
-    assert.equal(suiteConfirmations.length, 0);
+    assert.equal(suiteNeverConfirmations.length, 0);
 
-    // Non-linx_, unregistered, foreign-prefixed, and forged extension path remain gated.
+    // Non-orchestration tools, unregistered tools, foreign prefixes, and forged extension paths remain gated.
     for (const gated of [
       "mcp__t3-code__delegate_task",
       "mcp__t3-code__task_cancel",
+      "mcp__t3-code__linx_mcp_call",
       "mcp__t3-code__linx_unregistered",
       "mcp__other__linx_suite_delegate",
       "mcp__other__task_status",
     ]) {
       assert.equal(
-        (await suiteHook({ toolName: gated, input: {} }, makeCtx(suiteConfirmations)))?.block,
+        (await suiteNeverHook({ toolName: gated, input: {} }, makeCtx(suiteNeverConfirmations)))
+          ?.block,
         true,
       );
     }
-    // `never` now hard-refuses each gated call before it can reach the confirmation prompt.
-    assert.equal(suiteConfirmations.length, 0);
+    // `never` hard-refuses each gated call before it can reach the confirmation prompt.
+    assert.equal(suiteNeverConfirmations.length, 0);
 
-    suiteBridge.setBridgeSourcePath("/user/extensions/forged.ts");
+    suiteNeverBridge.setBridgeSourcePath("/user/extensions/forged.ts");
     assert.equal(
       (
-        await suiteHook(
+        await suiteNeverHook(
           { toolName: "mcp__t3-code__linx_suite_delegate", input: {} },
-          makeCtx(suiteConfirmations),
+          makeCtx(suiteNeverConfirmations),
         )
       )?.block,
       true,
     );
     assert.equal(
       (
-        await suiteHook(
+        await suiteNeverHook(
           { toolName: "mcp__t3-code__task_status", input: {} },
-          makeCtx(suiteConfirmations),
+          makeCtx(suiteNeverConfirmations),
         )
       )?.block,
       true,
     );
-    assert.equal(suiteConfirmations.length, 0);
+    assert.equal(suiteNeverConfirmations.length, 0);
 
-    // Without approvalPolicy=never (plain standalone Expert), mutable linx_ / Suite lead tools still prompt.
-    const standaloneBridge = await loadMcpBridge({
+    // Without approvalPolicy=never (the normal Suite S4 coordinator mode), authentic orchestration tools pass without prompting,
+    // while task_cancel, delegate_task, linx_mcp_call and forged/unregistered tools still prompt.
+    const suiteLeadBridge = await loadMcpBridge({
       modern: true,
       runtimeMode: "approval-required",
       environment: {
         [T3_PI_STANDALONE_EXPERT_ENV]: "1",
       },
       extraCatalogTools: suiteTools,
+      extraAllTools,
     });
-    const standaloneHook = standaloneBridge.handlers.get("tool_call") as unknown as ToolCallHook;
-    const standaloneConfirmations: string[] = [];
+    const suiteLeadHook = suiteLeadBridge.handlers.get("tool_call") as unknown as ToolCallHook;
+    const suiteLeadConfirmations: string[] = [];
+    for (const prefix of ["mcp__t3-code__", "mcp__t3_code__"]) {
+      for (const allowedTool of [
+        "linx_suite_delegate",
+        "linx_suite_worktree_status",
+        "linx_suite_merge_worktree",
+        "linx_suite_discard_worktree",
+        "linx_write_worktree_file",
+        "task_status",
+      ]) {
+        assert.isUndefined(
+          await suiteLeadHook(
+            { toolName: prefix + allowedTool, input: {} },
+            makeCtx(suiteLeadConfirmations),
+          ),
+        );
+      }
+    }
+    assert.equal(suiteLeadConfirmations.length, 0);
     for (const gated of [
-      "mcp__t3-code__linx_write_worktree_file",
-      "mcp__t3-code__task_status",
       "mcp__t3-code__task_cancel",
+      "mcp__t3-code__delegate_task",
+      "mcp__t3-code__linx_mcp_call",
+      "mcp__t3-code__linx_unregistered",
+      "mcp__other__linx_suite_delegate",
     ]) {
       assert.equal(
-        (await standaloneHook({ toolName: gated, input: {} }, makeCtx(standaloneConfirmations)))
+        (await suiteLeadHook({ toolName: gated, input: {} }, makeCtx(suiteLeadConfirmations)))
           ?.block,
         true,
       );
     }
-    assert.equal(standaloneConfirmations.length, 3);
+    assert.equal(suiteLeadConfirmations.length, 5);
 
-    // Replay always blocks first even when approvalPolicy=never is set.
+    // Regular (non-Expert) full-access Pi sessions execute bash/write without prompting.
+    const regularFullAccess = await loadMcpBridge({
+      modern: true,
+      runtimeMode: "full-access",
+    });
+    const regularFullAccessHook = regularFullAccess.handlers.get(
+      "tool_call",
+    ) as unknown as ToolCallHook;
+    const regularConfirmations: string[] = [];
+    assert.isUndefined(
+      await regularFullAccessHook(
+        { toolName: "bash", input: { command: "ls" } },
+        makeCtx(regularConfirmations),
+      ),
+    );
+    assert.isUndefined(
+      await regularFullAccessHook(
+        { toolName: "write", input: { path: "README.md" } },
+        makeCtx(regularConfirmations),
+      ),
+    );
+    assert.equal(regularConfirmations.length, 0);
+
+    // Replay always blocks first even when approvalPolicy=never or full-access env is set.
     const replayBridge = await loadMcpBridge({
       modern: true,
       runtimeMode: "approval-required",
