@@ -206,6 +206,10 @@ function makeRegistry(
 
     const registry: ProviderRegistry.ProviderRegistry["Service"] = {
       getProviders: Ref.get(providersRef),
+      getExpertAvailabilitySnapshot: () => Effect.undefined,
+      getExpertAvailabilitySnapshots: () => Effect.succeed(new Map()),
+      getExpertModelCatalog: () => Effect.undefined,
+      refreshExpertCatalog: () => Effect.undefined,
       refresh: () => Ref.get(providersRef),
       refreshInstance: () => Ref.get(providersRef),
       reloadSecretsAndRefresh: () => Ref.get(providersRef),

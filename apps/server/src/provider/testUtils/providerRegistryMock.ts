@@ -9,6 +9,10 @@ const makeProviderRegistryMock = (
   providers: ReadonlyArray<ServerProvider> = [],
 ): ProviderRegistry.ProviderRegistry["Service"] => ({
   getProviders: Effect.succeed(providers),
+  getExpertAvailabilitySnapshot: () => Effect.undefined,
+  getExpertAvailabilitySnapshots: () => Effect.succeed(new Map()),
+  getExpertModelCatalog: () => Effect.undefined,
+  refreshExpertCatalog: () => Effect.undefined,
   refresh: () => Effect.succeed(providers),
   refreshInstance: () => Effect.succeed(providers),
   reloadSecretsAndRefresh: () => Effect.succeed(providers),

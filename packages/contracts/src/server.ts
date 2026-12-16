@@ -242,6 +242,35 @@ export const ExpertEngineReason = Schema.Literals([
   "CHECK_FAILED",
 ]);
 export type ExpertEngineReason = typeof ExpertEngineReason.Type;
+export const ExpertModelAvailabilityReason = Schema.Literals([
+  "EXPERT_ADMISSION_BLOCKED",
+  "MODEL_NOT_IN_CATALOG",
+  "MODEL_OPTIONS_INVALID",
+  "PROJECT_DISABLED",
+  "BINDING_LOCKED",
+  "CATALOG_CHANGED",
+  "MODEL_UNAVAILABLE_AT_START",
+  "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+]);
+export type ExpertModelAvailabilityReason = typeof ExpertModelAvailabilityReason.Type;
+export const ExpertModelFreshness = Schema.Literals(["live", "retained"]);
+export type ExpertModelFreshness = typeof ExpertModelFreshness.Type;
+export const ExpertModelOptionStatus = Schema.Literals(["valid", "invalid", "deferred"]);
+export type ExpertModelOptionStatus = typeof ExpertModelOptionStatus.Type;
+export const ExpertModelDecisionStatus = Schema.Literals(["allowed", "blocked"]);
+export type ExpertModelDecisionStatus = typeof ExpertModelDecisionStatus.Type;
+export const ExpertModelCatalogModel = Schema.Struct({
+  ...ServerProviderModel.fields,
+  freshness: ExpertModelFreshness,
+});
+export type ExpertModelCatalogModel = typeof ExpertModelCatalogModel.Type;
+export const ExpertModelCatalog = Schema.Struct({
+  version: Schema.Literal(1),
+  instanceId: ProviderInstanceId,
+  catalogRevision: Schema.String,
+  models: Schema.Array(ExpertModelCatalogModel),
+});
+export type ExpertModelCatalog = typeof ExpertModelCatalog.Type;
 const ExpertEngineDecision = Schema.Union([
   Schema.Struct({ state: Schema.Literal("ready") }),
   Schema.Struct({ state: Schema.Literal("checking") }),
@@ -262,6 +291,8 @@ export type ExpertEligibility = typeof ExpertEligibility.Type;
 
 export const ServerProvider = Schema.Struct({
   expertEligibility: Schema.optionalKey(ExpertEligibility),
+  expertCatalog: Schema.optionalKey(ExpertModelCatalog),
+  expertSnapshotRevision: Schema.optionalKey(Schema.String),
   linxExpertReady: Schema.optionalKey(Schema.Boolean),
   // Only instanceId is stable enough for provider routing.
   instanceId: ProviderInstanceId,

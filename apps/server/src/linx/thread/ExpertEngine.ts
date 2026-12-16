@@ -1,50 +1,29 @@
-import { supportsPiExpert } from "@t3tools/provider-pi/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type {
-  ExpertEligibility,
-  ExpertEngineReason,
-  ModelSelection,
-  ServerProvider,
-} from "@t3tools/contracts";
+import type { ModelSelection, ServerProvider } from "@t3tools/contracts";
 import type { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
-import { supportsClaudeExpert, supportsCodexExpert } from "../../provider/ExpertHost.ts";
+import {
+  allowsExpertDriver,
+  expertAdmissionReason as expertEngineReason,
+  expertAdmissionToEligibility,
+  projectExpertAdmission,
+  type ExpertEntry,
+} from "../expert/ExpertAdmission.ts";
+export { allowsExpertDriver, expertEngineReason };
+export type { ExpertEntry };
 // New host combinations stay out of general standalone use until product sign-off.
 // The Suite switch does not control standalone threads.
 export const expertEngineProbesEnabled = Config.Boolean("LINX_ENABLE_EXPERT_ENGINE_PROBES").pipe(
   Config.withDefault(false),
   Effect.orElseSucceed(() => false),
 );
-export type ExpertEntry =
-  | "standalone"
-  | "coordinator-root"
-  | "direct-member-root"
-  | "delegated-child"
-  | "isolated-replay";
-
-/** Eligibility only. The live registry and the adapter must also attest isolation. */
-export function allowsExpertDriver(entry: ExpertEntry, driver: string) {
-  switch (entry) {
-    case "coordinator-root":
-    case "isolated-replay":
-      return driver === "pi";
-    case "standalone":
-    case "direct-member-root":
-    case "delegated-child":
-      return driver === "pi" || driver === "codex" || driver === "claudeAgent";
-    default:
-      return false;
-  }
-}
 export class StandaloneExpertRefused extends Schema.TaggedError<StandaloneExpertRefused>()(
   "StandaloneExpertRefused",
   { message: Schema.String, reason: Schema.optionalKey(Schema.String) },
 ) {}
 
-type Decision = ExpertEligibility["byEntry"]["standalone"];
-type Host = { platform: string; architecture: string; probes: boolean };
 const readHost = Effect.gen(function* () {
   return {
     platform: yield* HostProcess.Platform,
@@ -52,36 +31,6 @@ const readHost = Effect.gen(function* () {
     probes: yield* expertEngineProbesEnabled,
   };
 });
-
-export function expertEngineReason(
-  provider: ServerProvider,
-  profileAvailable: boolean,
-  entry: ExpertEntry,
-  { platform, architecture, probes }: Host,
-): ExpertEngineReason | null {
-  const { driver, version } = provider;
-  if (!allowsExpertDriver("standalone", driver)) return "DRIVER_UNSUPPORTED";
-  if (!allowsExpertDriver(entry, driver)) return "ROLE_RESTRICTED";
-  if (platform === "linux" && !probes) return "HOST_RESTRICTED";
-  if (!provider.enabled || provider.status === "disabled") return "DISABLED";
-  if (!provider.installed) return "NOT_INSTALLED";
-  if (provider.auth.status !== "authenticated") return "AUTH_REQUIRED";
-  if (
-    provider.modelsRetained ||
-    provider.status === "error" ||
-    provider.availability === "unavailable"
-  )
-    return "PROVIDER_UNAVAILABLE";
-  if (driver === "codex") {
-    if (!supportsCodexExpert(platform, architecture, version)) return "VERSION_UNSUPPORTED";
-    if (!profileAvailable) return "PROFILE_INVALID";
-  } else if (driver === "claudeAgent") {
-    if (!supportsClaudeExpert(platform, architecture, version)) return "VERSION_UNSUPPORTED";
-    if (!profileAvailable) return "PROFILE_INVALID";
-  } else if (!supportsPiExpert(platform, architecture, version, entry === "isolated-replay"))
-    return "VERSION_UNSUPPORTED";
-  return null;
-}
 
 export const projectExpertEligibility = Effect.fn("linx.expert.projectEligibility")(function* (
   providers: ProviderInstanceRegistry["Service"],
@@ -97,36 +46,14 @@ export const projectExpertEligibility = Effect.fn("linx.expert.projectEligibilit
   const profileAvailable =
     instance?.managedExpertProfile === true ||
     (instance?.expertAuthAvailable ? yield* instance.expertAuthAvailable : false);
-  const decision = (entry: ExpertEntry): Decision => {
-    const reason = expertEngineReason(provider, profileAvailable, entry, host);
-    if (reason) return { state: "blocked", reason };
-    if (
-      !live ||
-      live.instanceId !== provider.instanceId ||
-      instance?.driverKind !== provider.driver ||
-      live.driver !== provider.driver ||
-      live.version !== provider.version ||
-      live.checkedAt !== provider.checkedAt
-    )
-      return { state: "blocked", reason: "CHECK_FAILED" };
-    const liveReason = expertEngineReason(live, profileAvailable, entry, host);
-    if (liveReason) return { state: "blocked", reason: liveReason };
-    if (!provider.models.some((m) => m.slug !== "default"))
-      return { state: "blocked", reason: "NO_MODELS" };
-    return { state: "ready" };
-  };
-  const standalone = decision("standalone");
-  const expertEligibility: ExpertEligibility = {
-    version: 1,
-    revision: provider.checkedAt,
-    byEntry: {
-      standalone,
-      "direct-member-root": decision("direct-member-root"),
-      "delegated-child": decision("delegated-child"),
-      "coordinator-root": decision("coordinator-root"),
-      "isolated-replay": decision("isolated-replay"),
-    },
-  };
+  const admission = projectExpertAdmission({
+    provider,
+    live: instance?.driverKind === provider.driver ? live : undefined,
+    profileAvailable,
+    host,
+  });
+  const expertEligibility = expertAdmissionToEligibility(admission);
+  const standalone = admission.byEntry.standalone;
   return {
     ...provider,
     expertEligibility,
@@ -148,21 +75,25 @@ export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStand
             ? "A Suite coordinator requires an enabled Pi Agent instance."
             : "The selected Expert engine is unavailable for this role.",
       });
-    const provider = yield* instance.snapshot.getSnapshot;
+    const live = yield* instance.snapshot.getSnapshot;
+    const provider = live;
     const host = yield* readHost;
-    const reason =
+    const profileAvailable =
+      instance.managedExpertProfile === true ||
+      (instance.expertAuthAvailable ? yield* instance.expertAuthAvailable : false);
+    const admission = projectExpertAdmission({
+      provider,
+      live,
+      profileAvailable,
+      host,
+    });
+    const decision =
       provider.driver !== instance.driverKind || provider.instanceId !== model.instanceId
-        ? "CHECK_FAILED"
-        : expertEngineReason(
-            provider,
-            instance.managedExpertProfile === true ||
-              (instance.expertAuthAvailable ? yield* instance.expertAuthAvailable : false),
-            entry,
-            host,
-          );
+        ? ({ state: "blocked", reason: "CHECK_FAILED" } as const)
+        : admission.byEntry[entry];
+    const reason = decision.state === "blocked" ? decision.reason : null;
     if (reason) {
-      let message =
-        "Expert engine requires a live authenticated instance and current model catalog.";
+      let message = "Expert engine requires a live authenticated provider instance.";
       if (reason === "HOST_RESTRICTED")
         message = "incompatible: This Expert engine is limited to isolated validation hosts.";
       else if (
@@ -179,6 +110,6 @@ export const assertStandaloneExpertProvider = Effect.fn("linx.expert.assertStand
       }
       return yield* new StandaloneExpertRefused({ reason, message });
     }
-    return { instance, provider };
+    return { instance, provider, admission };
   },
 );

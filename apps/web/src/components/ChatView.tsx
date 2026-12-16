@@ -1,9 +1,12 @@
 import { expertModelPreview } from "../state/linxSuite";
+import { expertCatalogModels, expertCatalogProvider } from "../expertModelCatalog";
 import {
   expertBlock,
   ExpertModelAvailability,
+  useExpertText,
   type BlockedEngine,
   type ExpertRole,
+  type ModelBlock,
 } from "./ExpertModelAvailability";
 import { m } from "../i18n/messages";
 import { suiteLaunchIntent, resolveSuiteSessionCapabilities } from "../lib/linxSuiteSession";
@@ -87,6 +90,9 @@ import {
   type ResponseContextRecord,
   type ChatFileAttachment,
   type EnvironmentId,
+  type ExpertEngineReason,
+  type ExpertModelCatalogModel,
+  type ExpertModelAvailabilityReason,
   type MessageId,
   type ModelSelection,
   type PreviewAnnotationPayload,
@@ -99,6 +105,23 @@ import {
   resolveIdleCompaction,
   RuntimeMode,
 } from "@t3tools/contracts";
+
+const structuredPreviewBlock = (result: {
+  readonly status?: "allowed" | "blocked";
+  readonly reason?: ExpertModelAvailabilityReason | null;
+  readonly admissionReason?: ExpertEngineReason | null;
+}): { block: ModelBlock; admissionReason?: ExpertEngineReason } | undefined => {
+  if (result.status === "allowed") return undefined;
+  if (result.status === "blocked" && result.reason !== undefined && result.reason !== null) {
+    return {
+      block: result.reason,
+      ...(result.admissionReason === undefined || result.admissionReason === null
+        ? {}
+        : { admissionReason: result.admissionReason }),
+    };
+  }
+  return { block: "CHECK_FAILED" };
+};
 import {
   canResumeThread,
   deriveProviderSubagentStatus,
@@ -492,6 +515,7 @@ const ignoreComposerFocus = () => {};
 
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
+  const { reason: expertReasonText } = useExpertText();
   const messages = useMessages();
   const {
     environmentId,
@@ -1491,12 +1515,15 @@ export default function ChatView(props: ChatViewProps) {
           if (block) blockedEngines.push({ provider, block });
           return !block;
         })
-        .map((provider) => ({
-          ...provider,
-          models: provider.models.filter((m) => m.slug !== "default"),
-          skills: [],
-          slashCommands: [],
-        }))
+        .map((provider) => {
+          const expertProvider = expertCatalogProvider(provider);
+          return {
+            ...expertProvider,
+            models: expertCatalogModels(provider).filter((model) => model.slug !== "default"),
+            skills: [],
+            slashCommands: [],
+          };
+        })
     : resolveProvidersForCwd(instanceStatuses, gitCwd);
   const target = !controlledExpert
     ? null
@@ -1525,18 +1552,24 @@ export default function ChatView(props: ChatViewProps) {
       : null;
   const candidates = controlledExpert
     ? catalogProviders.flatMap((p) =>
-        p.models.map((m) => ({
-          revision: p.expertEligibility?.revision ?? p.checkedAt,
-          selection: {
-            instanceId: p.instanceId,
-            model: m.slug,
-            ...(explicit?.instanceId === p.instanceId &&
-            (m.slug === explicit.model || m.aliases?.includes(explicit.model)) &&
-            explicit.options
-              ? { options: explicit.options }
-              : {}),
-          },
-        })),
+        expertCatalogModels(p)
+          .filter((model) => model.slug !== "default")
+          .map((m) => {
+            const snapshotRevision = p.expertSnapshotRevision;
+            return {
+              revision: snapshotRevision ?? p.expertEligibility?.revision ?? p.checkedAt,
+              ...(snapshotRevision === undefined ? {} : { snapshotRevision }),
+              selection: {
+                instanceId: p.instanceId,
+                model: m.slug,
+                ...(explicit?.instanceId === p.instanceId &&
+                (m.slug === explicit.model || m.aliases?.includes(explicit.model)) &&
+                explicit.options
+                  ? { options: explicit.options }
+                  : {}),
+              },
+            };
+          }),
       )
     : [];
   const needsPreview = !!(controlledExpert && catalogProviders.some((p) => p.expertEligibility));
@@ -1571,7 +1604,11 @@ export default function ChatView(props: ChatViewProps) {
       const item = candidates[i];
       return (
         item &&
+        (r.status === "allowed" || r.status === "blocked") &&
         r.revision === item.revision &&
+        (item.snapshotRevision === undefined ||
+          r.snapshotRevision === undefined ||
+          r.snapshotRevision === item.snapshotRevision) &&
         r.selection.instanceId === item.selection.instanceId &&
         r.selection.model === item.selection.model
       );
@@ -1580,18 +1617,45 @@ export default function ChatView(props: ChatViewProps) {
   const providerStatuses =
     needsPreview && verified
       ? catalogProviders.flatMap((provider) => {
-          const allowed = new Set(
-            preview.data?.results
-              .filter((r) => r.allowed && r.selection.instanceId === provider.instanceId)
-              .map((r) => r.selection.model),
+          const results = (preview.data?.results ?? []).filter(
+            (r) => r.selection.instanceId === provider.instanceId,
           );
-          const models = provider.models.filter((m) => allowed.has(m.slug));
-          const denied = provider.models.filter((m) => !allowed.has(m.slug));
-          if (denied.length)
+          const resultByModel = new Map(results.map((r) => [r.selection.model, r] as const));
+          const allowed = new Set<string>();
+          const deniedGroups = new Map<
+            string,
+            {
+              block: ModelBlock;
+              admissionReason?: ExpertEngineReason;
+              models: Array<ExpertModelCatalogModel>;
+            }
+          >();
+          for (const model of expertCatalogModels(provider)) {
+            const result = resultByModel.get(model.slug);
+            if (result?.status === "allowed") {
+              allowed.add(model.slug);
+              continue;
+            }
+            const blockInfo = (result && structuredPreviewBlock(result)) ?? {
+              block: "CHECK_FAILED" as const,
+            };
+            const key = `${blockInfo.block}:${blockInfo.admissionReason ?? ""}`;
+            const group = deniedGroups.get(key) ?? { ...blockInfo, models: [] };
+            group.models.push(model);
+            deniedGroups.set(key, group);
+          }
+          for (const group of deniedGroups.values()) {
             blockedEngines.push({
-              provider: { ...provider, models: denied },
-              block: "CONTEXT_RESTRICTED",
+              provider: { ...provider, models: group.models },
+              models: group.models,
+              block: group.block,
+              ...(group.admissionReason === undefined
+                ? {}
+                : { admissionReason: group.admissionReason }),
+              freshness: null,
             });
+          }
+          const models = expertCatalogModels(provider).filter((m) => allowed.has(m.slug));
           return models.length ? [{ ...provider, models }] : [];
         })
       : catalogProviders;
@@ -1603,6 +1667,34 @@ export default function ChatView(props: ChatViewProps) {
     (preference
       ? { instanceId: ProviderInstanceId.make(preference.instanceId), model: preference.model }
       : null);
+  const requestedCatalogSlug =
+    requestedExpertModel == null
+      ? undefined
+      : catalogProviders
+          .find((provider) => provider.instanceId === requestedExpertModel.instanceId)
+          ?.models.find(
+            (model) =>
+              model.slug === requestedExpertModel.model ||
+              model.aliases?.includes(requestedExpertModel.model),
+          )?.slug;
+  const requestedPreviewResult =
+    verified && requestedExpertModel != null && requestedCatalogSlug !== undefined
+      ? preview.data?.results.find(
+          (result) =>
+            result.selection.instanceId === requestedExpertModel.instanceId &&
+            result.selection.model === requestedCatalogSlug,
+        )
+      : undefined;
+  const requestedModelBlock =
+    requestedPreviewResult === undefined
+      ? undefined
+      : structuredPreviewBlock(requestedPreviewResult);
+  const firstBlockedPreviewBlock =
+    verified && preview.data
+      ? preview.data.results
+          .map((result) => structuredPreviewBlock(result))
+          .find((block) => block !== undefined)
+      : undefined;
   const launchModel =
     controlledExpert && isLocalDraftThread
       ? (requestedExpertModel ?? activeProjectDefaultModelSelection)
@@ -1635,15 +1727,24 @@ export default function ChatView(props: ChatViewProps) {
           ? gt("Checking model access…")
           : gt("Model access could not be verified.")
         : controlledExpert && providerStatuses.length === 0
-          ? coordinator
-            ? gt("No available Pi Agent instance.")
-            : gt(
-                "No compatible Expert engine. Check installation, sign-in and project permissions.",
-              )
+          ? catalogProviders.length === 0
+            ? coordinator
+              ? gt("No available Pi Agent instance.")
+              : gt(
+                  "No compatible Expert engine. Check installation, sign-in and project permissions.",
+                )
+            : firstBlockedPreviewBlock
+              ? expertReasonText(
+                  firstBlockedPreviewBlock.block,
+                  firstBlockedPreviewBlock.admissionReason,
+                )
+              : gt("No compatible Expert model is available.")
           : requestedModelMissing
-            ? gt(
-                "The selected Expert model is unavailable. Choose a compatible model before sending.",
-              )
+            ? requestedModelBlock
+              ? expertReasonText(requestedModelBlock.block, requestedModelBlock.admissionReason)
+              : gt(
+                  "The selected Expert model is unavailable. Choose a compatible model before sending.",
+                )
             : null;
   const composerModelSelectionApplies = draftModelSelectionApplies(
     { modelSelectionExplicit: composerModelSelectionExplicit },

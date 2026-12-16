@@ -1247,6 +1247,100 @@ describe("ClaudeAdapterV2 session permissions", () => {
   });
 });
 
+it.effect.each([
+  {
+    detail: "Invalid model: claude-missing is not supported",
+    reason: "MODEL_UNAVAILABLE_AT_START",
+  },
+  {
+    detail: "reasoning effort high is not supported by this model",
+    reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+  },
+] as const)(
+  "maps Claude model start failures ($detail) to structured Expert reasons",
+  ({ detail, reason }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "t3-claude-model-start-",
+      });
+      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CLAUDE_SETTINGS,
+        environment: {},
+        attachmentsDir,
+        fileSystem,
+        path: yield* Path.Path,
+        random: yield* SecureRandom.SecureRandom,
+        idAllocator,
+        queryRunner: {
+          allocateSessionId: Effect.succeed("native-thread-claude-model-start"),
+          open: () =>
+            Effect.fail(
+              new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                method: "query",
+                cause: new Error(detail),
+              }),
+            ),
+          forkSession: () => Effect.die("unused"),
+          subagentLaunchToolUseId: () => Effect.succeed(null),
+          subagentModel: () => Effect.succeed(null),
+          assertComplete: Effect.void,
+        },
+      });
+      const threadId = ThreadId.make("thread-claude-model-start");
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-claude-model-start"),
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+      const now = yield* DateTime.now;
+      const failure = yield* Effect.flip(
+        runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId,
+            providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-model-start"),
+            text: "Start this turn.",
+            attachments: [],
+          }),
+        ),
+      );
+      assert.equal(failure._tag, "ProviderAdapterTurnStartError");
+      const cause = (failure as { readonly cause?: unknown }).cause;
+      assert.equal(
+        typeof cause === "object" && cause !== null
+          ? (cause as { readonly _tag?: unknown })._tag
+          : undefined,
+        "ProviderAdapterModelStartError",
+      );
+      assert.equal(
+        typeof cause === "object" && cause !== null
+          ? (cause as { readonly reason?: unknown }).reason
+          : undefined,
+        reason,
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
 describe("ClaudeAdapterV2 Auto-accept edits", () => {
   it.effect("asks before a command instead of allowing it", () =>
     Effect.gen(function* () {

@@ -1,8 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off - preview batch revisions hash canonical JSON.
+import * as NodeCrypto from "node:crypto";
+
 import { studioCommand, studioError } from "./sync/StudioCommand.ts";
 import {
   LINX_AVATAR_MAX_BYTES,
   ModelSelection,
   ORCHESTRATION_V2_WS_METHODS,
+  type ExpertModelAvailabilityReason,
   LinxWsRpcGroup,
   ProjectId,
   ThreadId,
@@ -21,12 +25,14 @@ import { RpcSerialization } from "effect/rpc";
 
 import { WorkspaceAssetImport } from "../assets/WorkspaceAssetImport.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import {
   ExpertDefinitionService,
   type ExpertMutationActor,
 } from "./expert/ExpertDefinitionService.ts";
 import { pinExpertReference } from "./expert/ExpertReference.ts";
 import { previewExpertRoleImport } from "./expert/ExpertRoleImport.ts";
+import { canonicalExpertV2Json } from "./expert/ExpertV2Fingerprint.ts";
 import { LinxSkillInputError } from "./persistence/Errors.ts";
 import { ExpertSnapshotService } from "./expert/ExpertSnapshotService.ts";
 import { McpConnectionService } from "./mcp/McpConnectionService.ts";
@@ -296,6 +302,15 @@ const importFailureCode = (failure: LinxWorkspaceImportAttachmentFailure): LinxF
   }
 };
 
+const batchExpertRevision = (prefix: string, values: ReadonlyArray<string>): string | undefined => {
+  const unique = [...new Set(values)].sort();
+  if (unique.length === 0) return undefined;
+  if (unique.length === 1) return unique[0];
+  return `${prefix}_${NodeCrypto.createHash("sha256")
+    .update(canonicalExpertV2Json(unique))
+    .digest("hex")}`;
+};
+
 // JSON RPC omits absent optional fields, including those inside matrix rows.
 function publicStudioValue(value: unknown): any {
   if (Array.isArray(value)) return value.map(publicStudioValue);
@@ -319,6 +334,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
       const suites = yield* SuiteService;
       const suitesV2 = yield* Effect.serviceOption(SuiteV2Service);
       const providers = yield* Effect.serviceOption(ProviderInstanceRegistry);
+      const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
       const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
       const execution = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
       const suiteContexts = yield* Effect.serviceOption(SuiteContextService);
@@ -801,10 +817,10 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           const requestedScope = scope ?? { kind: "project" as const };
           if (requestedScope.kind === "scratch" && sessionProtocol !== 1)
             return yield* Effect.fail(denied);
-          if (Option.isNone(execution) || Option.isNone(providers))
+          if (Option.isNone(execution) || Option.isNone(providerRegistry))
             return yield* Effect.fail(denied);
           const policy = execution.value;
-          const registry = providers.value;
+          const registry = providerRegistry.value;
           const actor = yield* suiteActor;
           let skillCatalogAllowed = actor?.canReadProjectFiles === true;
           let entry: "standalone" | "direct-member-root" | "coordinator-root" = "standalone";
@@ -914,18 +930,88 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
                   ? ("expert" as const)
                   : ("none" as const);
           const selected = explicit ?? seatModel ?? contextModel ?? preferred;
+          const availabilitySnapshots = yield* registry.getExpertAvailabilitySnapshots([
+            ...new Set(candidates.map(({ selection }) => selection.instanceId)),
+          ]);
           const results = yield* Effect.forEach(
             candidates,
-            ({ selection, revision }) =>
+            ({ selection, revision, snapshotRevision: expectedSnapshotRevision }) =>
               Effect.gen(function* () {
-                const instance = yield* registry.getInstance(selection.instanceId);
-                if (!instance || (yield* instance.snapshot.getSnapshot).checkedAt !== revision)
-                  return { revision, selection, allowed: false };
-                const check =
+                const snapshot = availabilitySnapshots.get(selection.instanceId);
+                if (snapshot === undefined) {
+                  return {
+                    revision,
+                    selection,
+                    allowed: false,
+                    status: "blocked" as const,
+                    reason: "CATALOG_CHANGED" as const,
+                    admissionReason: null,
+                    freshness: null,
+                    options: "deferred" as const,
+                  };
+                }
+                const revisionMatches =
+                  revision === snapshot.admissionRevision ||
+                  revision === snapshot.catalogRevision ||
+                  revision === snapshot.snapshotRevision;
+                if (
+                  (expectedSnapshotRevision !== undefined &&
+                    expectedSnapshotRevision !== snapshot.snapshotRevision) ||
+                  (expectedSnapshotRevision === undefined && !revisionMatches)
+                ) {
+                  return {
+                    revision,
+                    selection,
+                    allowed: false,
+                    status: "blocked" as const,
+                    reason: "CATALOG_CHANGED" as const,
+                    admissionReason: null,
+                    snapshotRevision: snapshot.snapshotRevision,
+                    admissionRevision: snapshot.admissionRevision,
+                    catalogRevision: snapshot.catalogRevision,
+                    freshness: null,
+                    options: "deferred" as const,
+                  };
+                }
+                const evaluated = yield* Effect.result(
                   target.kind === "thread"
-                    ? policy.validateSelection(target.threadId, selection)
-                    : policy.validateModel(projectId, selection, entry).pipe(Effect.asVoid);
-                return { revision, selection, allowed: yield* Effect.isSuccess(check) };
+                    ? policy.evaluateSelection(target.threadId, selection, snapshot)
+                    : policy.evaluateModel(projectId, selection, entry, snapshot),
+                );
+                if (evaluated._tag === "Success") {
+                  return {
+                    revision,
+                    selection,
+                    allowed: evaluated.success.allowed,
+                    status: evaluated.success.status,
+                    reason: evaluated.success.reason,
+                    admissionReason: evaluated.success.admissionReason,
+                    snapshotRevision: evaluated.success.snapshotRevision,
+                    admissionRevision: evaluated.success.admissionRevision,
+                    catalogRevision: evaluated.success.catalogRevision,
+                    freshness: evaluated.success.freshness,
+                    options: evaluated.success.options,
+                  };
+                }
+                const refusal = evaluated.failure;
+                const reason: ExpertModelAvailabilityReason =
+                  refusal.reason ??
+                  (target.kind === "thread" ? "BINDING_LOCKED" : "EXPERT_ADMISSION_BLOCKED");
+                return {
+                  revision,
+                  selection,
+                  allowed: false,
+                  status: "blocked" as const,
+                  reason,
+                  admissionReason:
+                    refusal.admissionReason ??
+                    (reason === "EXPERT_ADMISSION_BLOCKED" ? "CHECK_FAILED" : null),
+                  snapshotRevision: snapshot.snapshotRevision,
+                  admissionRevision: snapshot.admissionRevision,
+                  catalogRevision: snapshot.catalogRevision,
+                  freshness: refusal.freshness ?? null,
+                  options: refusal.options ?? ("deferred" as const),
+                };
               }),
             { concurrency: 4 },
           );
@@ -933,7 +1019,27 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
             assemblyHash && skillCatalogAllowed && results.some((r) => r.allowed)
               ? yield* readFrozenSkills(assemblyHash).pipe(Effect.orElseSucceed(() => ({})))
               : {};
-          return { source, selected, results, ...catalog };
+          const snapshotRevisions = [...availabilitySnapshots.values()].map(
+            (snapshot) => snapshot.snapshotRevision,
+          );
+          const admissionRevisions = [...availabilitySnapshots.values()].map(
+            (snapshot) => snapshot.admissionRevision,
+          );
+          const catalogRevisions = [...availabilitySnapshots.values()].map(
+            (snapshot) => snapshot.catalogRevision,
+          );
+          const snapshotRevision = batchExpertRevision("batch", snapshotRevisions);
+          const admissionRevision = batchExpertRevision("adm", admissionRevisions);
+          const catalogRevision = batchExpertRevision("cat", catalogRevisions);
+          return {
+            source,
+            selected,
+            results,
+            ...(snapshotRevision === undefined ? {} : { snapshotRevision }),
+            ...(admissionRevision === undefined ? {} : { admissionRevision }),
+            ...(catalogRevision === undefined ? {} : { catalogRevision }),
+            ...catalog,
+          };
         }),
         [WS_METHODS.linxSuitesWorkspaceCatalog]: Effect.fn("LinxRpc.workspaceCatalog")(function* ({
           projectId,

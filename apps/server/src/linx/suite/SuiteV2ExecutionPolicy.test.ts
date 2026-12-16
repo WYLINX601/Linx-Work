@@ -1,5 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { assert, it } from "@effect/vitest";
 import {
   AuthFilesystemReadScope,
@@ -8,6 +9,7 @@ import {
   AuthSessionId,
   CommandId,
   EnvironmentId,
+  ModelSelection,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -27,6 +29,7 @@ import * as Layer from "effect/Layer";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../config.ts";
@@ -35,6 +38,7 @@ import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.t
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2, type ProjectRow } from "../../orchestration-v2/ProjectStore.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
@@ -43,6 +47,10 @@ import {
   layer as expertSnapshotLayer,
 } from "../expert/ExpertSnapshotService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
+import { expertAdmissionFromEligibility } from "../expert/ExpertAdmission.ts";
+import { makeExpertAvailabilitySnapshot } from "../expert/ExpertAvailabilitySnapshot.ts";
+import { makeExpertModelCatalog } from "../expert/ExpertModelCatalog.ts";
+import { type ExpertAvailabilitySnapshot } from "../expert/ExpertAvailabilitySnapshot.ts";
 import { layer as sqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import Migration015 from "../persistence/Migrations/015_SuiteFrontstageSlots.ts";
@@ -109,6 +117,10 @@ const services = layer.pipe(
       Layer.mock(SessionStore)({ cookieName: "synthetic", legacyCookieName: undefined }),
       Layer.succeed(ServerEnvironmentIdentity, { getEnvironmentId: Effect.succeed(environmentId) }),
       Layer.mock(ProviderInstanceRegistry)({}),
+      Layer.mock(ProviderRegistry)({
+        getExpertAvailabilitySnapshot: () => Effect.undefined,
+        getExpertAvailabilitySnapshots: () => Effect.succeed(new Map()),
+      }),
       Layer.mock(ProjectStoreV2)({}),
       Layer.mock(ProjectionStoreV2)({ getThread: (id) => Effect.succeed(makeThread(id)) }),
       ServerSettings.layerTest({}),
@@ -120,6 +132,245 @@ const services = layer.pipe(
   ),
   Layer.provideMerge(sqliteLayer(":memory:")),
   Layer.provide(NodeServices.layer),
+);
+
+const providerRegistryOverSnapshot = (snapshot: ServerProvider) => {
+  const availability = () =>
+    makeExpertAvailabilitySnapshot({
+      admission: expertAdmissionFromEligibility(
+        {
+          version: 1,
+          revision: "admission-test",
+          byEntry: {
+            standalone: { state: "ready" },
+            "direct-member-root": { state: "ready" },
+            "delegated-child": { state: "ready" },
+            "coordinator-root": { state: "ready" },
+            "isolated-replay": { state: "ready" },
+          },
+        },
+        snapshot.instanceId,
+        snapshot.driver,
+      ),
+      catalog: makeExpertModelCatalog({
+        instanceId: snapshot.instanceId,
+        models: snapshot.models,
+        retainedSlugs: new Set(),
+      }),
+    });
+  return Layer.mock(ProviderRegistry)({
+    getExpertAvailabilitySnapshot: (instanceId) =>
+      Effect.succeed(instanceId === snapshot.instanceId ? availability() : undefined),
+    getExpertAvailabilitySnapshots: (instanceIds) =>
+      Effect.succeed(
+        new Map(
+          (instanceIds ?? [snapshot.instanceId])
+            .filter((instanceId) => instanceId === snapshot.instanceId)
+            .map((instanceId) => [instanceId, availability()] as const),
+        ),
+      ),
+  });
+};
+
+it.effect(
+  "uses canonical snapshots for live, retained, missing, options, revision and start-failure checks",
+  () =>
+    Effect.gen(function* () {
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const selection: ModelSelection = { instanceId, model: "claude-opus-5-5" };
+      const projectRow = {
+        projectId,
+        title: "Synthetic project",
+        hasCustomTitle: false,
+        workspaceRoot: "/project",
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
+        updatedAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
+        deletedAt: null,
+      } as unknown as ProjectRow;
+      const admission = expertAdmissionFromEligibility(
+        {
+          version: 1,
+          revision: "admission-policy",
+          byEntry: {
+            standalone: { state: "ready" },
+            "direct-member-root": { state: "ready" },
+            "delegated-child": { state: "ready" },
+            "coordinator-root": { state: "ready" },
+            "isolated-replay": { state: "ready" },
+          },
+        },
+        instanceId,
+        claude,
+      );
+      const makeSnapshot = (
+        models: ReadonlyArray<{
+          readonly slug: string;
+          readonly name: string;
+          readonly isCustom: boolean;
+          readonly capabilities: null | {
+            readonly optionDescriptors: ReadonlyArray<{
+              readonly id: string;
+              readonly label: string;
+              readonly type: "select";
+              readonly options: ReadonlyArray<{ readonly id: string; readonly label: string }>;
+            }>;
+          };
+        }>,
+        retainedSlugs: ReadonlySet<string> = new Set(),
+      ) =>
+        makeExpertAvailabilitySnapshot({
+          admission,
+          catalog: makeExpertModelCatalog({
+            instanceId,
+            models: models as never,
+            retainedSlugs,
+          }),
+        });
+      const live = makeSnapshot([
+        {
+          slug: selection.model,
+          name: "Opus",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High" },
+                ],
+              },
+            ],
+          },
+        },
+      ]);
+      const retained = makeSnapshot(
+        [
+          {
+            slug: selection.model,
+            name: "Opus",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        new Set([selection.model]),
+      );
+      const empty = makeSnapshot([]);
+      const registryState = yield* Ref.make<{
+        current: ExpertAvailabilitySnapshot;
+        next?: ExpertAvailabilitySnapshot;
+      }>({ current: live });
+      const refreshCount = yield* Ref.make(0);
+      const providerRegistryLayer = Layer.mock(ProviderRegistry)({
+        getExpertAvailabilitySnapshot: (id) =>
+          id === instanceId
+            ? Ref.modify(registryState, (state) =>
+                state.next === undefined
+                  ? [state.current, state]
+                  : [state.next, { current: state.next }],
+              )
+            : Effect.undefined,
+        refreshExpertCatalog: (id) =>
+          id === instanceId
+            ? Ref.update(refreshCount, (count) => count + 1).pipe(
+                Effect.andThen(Ref.get(registryState)),
+                Effect.map((state) => state.current),
+              )
+            : Effect.undefined,
+      });
+      const testServices = layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(SessionStore)({ cookieName: "synthetic", legacyCookieName: undefined }),
+            Layer.succeed(ServerEnvironmentIdentity, {
+              getEnvironmentId: Effect.succeed(environmentId),
+            }),
+            Layer.mock(ProviderInstanceRegistry)({}),
+            providerRegistryLayer,
+            Layer.mock(ProjectStoreV2)({
+              get: (id) =>
+                Effect.succeed(id === projectId ? Option.some(projectRow) : Option.none()),
+            }),
+            Layer.mock(ProjectionStoreV2)({ getThread: (id) => Effect.succeed(makeThread(id)) }),
+            ServerSettings.layerTest({}),
+            Layer.mock(SuiteContextService)({}),
+            Layer.mock(ThreadBindingRepository)({}),
+            Layer.mock(ExpertSnapshotService)({}),
+            Layer.mock(SkillPackageService)({}),
+          ),
+        ),
+        Layer.provideMerge(sqliteLayer(":memory:")),
+        Layer.provide(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const policy = yield* SuiteV2ExecutionPolicy;
+        assert.equal(
+          yield* policy.validateModel(projectId, selection, "standalone"),
+          "claudeAgent",
+        );
+
+        yield* Ref.set(registryState, { current: retained });
+        assert.equal(
+          yield* policy.validateModel(projectId, selection, "standalone"),
+          "claudeAgent",
+        );
+        assert.equal(
+          yield* policy.validateModel(
+            projectId,
+            { ...selection, options: [{ id: "thinking", value: "deep" }] },
+            "standalone",
+          ),
+          "claudeAgent",
+        );
+
+        yield* Ref.set(registryState, { current: live });
+        const missing = yield* Effect.flip(
+          policy.validateModel(projectId, { ...selection, model: "missing-model" }, "standalone"),
+        );
+        assert.equal(missing.reason, "MODEL_NOT_IN_CATALOG");
+        const invalidOptions = yield* Effect.flip(
+          policy.validateModel(
+            projectId,
+            { ...selection, options: [{ id: "effort", value: "extreme" }] },
+            "standalone",
+          ),
+        );
+        assert.equal(invalidOptions.reason, "MODEL_OPTIONS_INVALID");
+
+        yield* Ref.set(registryState, { current: live, next: empty });
+        const changed = yield* Effect.flip(
+          policy.validateModel(projectId, selection, "standalone", {
+            expectedSnapshotRevision: "stale-preview",
+          }),
+        );
+        assert.equal(changed.reason, "MODEL_NOT_IN_CATALOG");
+
+        yield* Ref.set(registryState, { current: live });
+        const startFailure = yield* policy.handleModelStartFailure(
+          selection,
+          new ProviderAdapter.ProviderAdapterModelStartError({
+            driver: claude,
+            reason: "MODEL_UNAVAILABLE_AT_START",
+            model: selection.model,
+          }),
+        );
+        assert.equal(startFailure?.reason, "MODEL_UNAVAILABLE_AT_START");
+        assert.equal(yield* Ref.get(refreshCount), 1);
+      }).pipe(Effect.provide(testServices));
+    }),
 );
 
 it.effect(
@@ -316,6 +567,7 @@ it.effect(
             Layer.mock(ProviderInstanceRegistry)({
               getInstance: (id) => Effect.succeed(id === model.instanceId ? instance : undefined),
             }),
+            providerRegistryOverSnapshot(providerSnapshot),
             Layer.mock(ProjectStoreV2)({
               get: (id) =>
                 Effect.succeed(id === projectId ? Option.some(projectRow) : Option.none()),
@@ -594,6 +846,7 @@ it.effect(
 
         const actorId = AuthSessionId.make("actor-wt");
         const coordThread = ThreadId.make(`${suiteV2CoordinatorPrefix}coord-ctx-wt`);
+        const coordRunId = RunId.make("coord-run-1");
         const delCmd = CommandId.make(`${IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX}ctx-wt-1`);
         const childThread = IdAllocator.derive.delegatedTaskThread({ commandId: delCmd });
         const childTaskId = IdAllocator.derive.delegatedTaskNode({ commandId: delCmd });
@@ -618,7 +871,7 @@ it.effect(
         const childSubagent: OrchestrationV2Subagent = {
           id: childTaskId,
           threadId: coordThread,
-          runId: RunId.make("coord-run-1"),
+          runId: coordRunId,
           origin: "app_owned",
           driver: piDriver,
           providerInstanceId: model.instanceId,
@@ -660,6 +913,7 @@ it.effect(
               Layer.mock(ProviderInstanceRegistry)({
                 getInstance: (id) => Effect.succeed(id === model.instanceId ? instance : undefined),
               }),
+              providerRegistryOverSnapshot(providerSnapshot),
               Layer.mock(ProjectStoreV2)({
                 get: (id) =>
                   Effect.succeed(id === projectId ? Option.some(projectRow) : Option.none()),
@@ -675,10 +929,12 @@ it.effect(
                         : [],
                     ),
                   ),
-                getThreadRecords: () =>
+                getThreadRecords: (_threadId, _fields, filter) =>
                   Effect.succeed({
                     subagents: [childSubagent],
-                    runs: [],
+                    runs: filter?.runIds?.includes(coordRunId)
+                      ? [{ id: coordRunId, ordinal: 1, restartContinuationOfRunId: null }]
+                      : [],
                     turnItems: [],
                     messages: [],
                     providerThreads: [],
@@ -882,6 +1138,17 @@ it.effect(
             (suite_context_id, environment_id, actor, member_key, generation, thread_id, instance_id, driver_kind, can_read_project_files, launch_model_json)
             VALUES ('ctx-shared-test', ${environmentId}, ${actorId}, 'lead', 1, ${coordThread}, ${model.instanceId}, 'pi', 1, ${canonicalExpertV2Json(model)})
           `;
+          yield* policy.lockProvider(coordThread, coordRunId, model, {
+            driver: "pi",
+            providerInstanceId: model.instanceId,
+          });
+          assert.deepEqual(
+            yield* sql`
+              SELECT thread_id, driver_kind FROM suite_v2_run_receipts
+              WHERE environment_id = ${environmentId} AND run_id = ${coordRunId}
+            `,
+            [{ thread_id: coordThread, driver_kind: "pi" }],
+          );
           yield* sql`
             INSERT INTO suite_v2_delegations
             (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id,

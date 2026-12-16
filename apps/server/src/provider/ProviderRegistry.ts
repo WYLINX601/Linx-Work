@@ -1,4 +1,13 @@
 import { projectExpertEligibility } from "../linx/thread/ExpertEngine.ts";
+import { expertAdmissionFromEligibility } from "../linx/expert/ExpertAdmission.ts";
+import {
+  buildExpertModelCatalog,
+  type ExpertModelCatalog,
+} from "../linx/expert/ExpertModelCatalog.ts";
+import {
+  makeExpertAvailabilitySnapshot,
+  type ExpertAvailabilitySnapshot,
+} from "../linx/expert/ExpertAvailabilitySnapshot.ts";
 import {
   defaultInstanceIdForDriver,
   isProviderWorkspaceSnapshotCurrent,
@@ -62,6 +71,18 @@ export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
   {
     readonly getProviders: Effect.Effect<ReadonlyArray<ServerProvider>>;
+    readonly getExpertAvailabilitySnapshot: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ExpertAvailabilitySnapshot | undefined>;
+    readonly getExpertAvailabilitySnapshots: (
+      instanceIds?: ReadonlyArray<ProviderInstanceId>,
+    ) => Effect.Effect<ReadonlyMap<ProviderInstanceId, ExpertAvailabilitySnapshot>>;
+    readonly getExpertModelCatalog: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ExpertModelCatalog | undefined>;
+    readonly refreshExpertCatalog: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ExpertAvailabilitySnapshot | undefined>;
 
     readonly refresh: (
       provider?: ProviderDriverKind,
@@ -161,6 +182,11 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
   (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
+
+interface RegistryState {
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly expertSnapshots: ReadonlyMap<ProviderInstanceId, ExpertAvailabilitySnapshot>;
+}
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
@@ -540,11 +566,28 @@ export const layer = Layer.effect(
         manifest.compatibility,
         ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
       );
-    const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
-      bootProviders.map(({ linxExpertReady: _ignored, expertEligibility: _cached, ...provider }) =>
-        classifyCompatibility(provider, initialManifest),
+    const stateRef = yield* Ref.make<RegistryState>({
+      providers: bootProviders.map(
+        ({ linxExpertReady: _ignored, expertEligibility: _cached, ...provider }) =>
+          classifyCompatibility(provider, initialManifest),
       ),
-    );
+      expertSnapshots: new Map(),
+    });
+    const getProviders = () => Ref.get(stateRef).pipe(Effect.map((state) => state.providers));
+    const updateProviderArray = (
+      update: (providers: ReadonlyArray<ServerProvider>) => ReadonlyArray<ServerProvider>,
+    ) =>
+      Ref.modify(stateRef, (state) => {
+        const providers = update(state.providers);
+        const knownIds = new Set(providers.map(snapshotInstanceKey));
+        const expertSnapshots =
+          state.expertSnapshots.size === 0
+            ? state.expertSnapshots
+            : new Map(
+                [...state.expertSnapshots].filter(([instanceId]) => knownIds.has(instanceId)),
+              );
+        return [[state.providers, providers] as const, { providers, expertSnapshots }] as const;
+      });
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
     >(new Map());
@@ -577,6 +620,8 @@ export const layer = Layer.effect(
         workspaceRescannedAt: _workspaceRescannedAt,
         linxExpertReady: _ready,
         expertEligibility: _eligibility,
+        expertCatalog: _expertCatalog,
+        expertSnapshotRevision: _expertSnapshotRevision,
         ...machineProvider
       } = provider;
       yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
@@ -627,47 +672,77 @@ export const layer = Layer.effect(
         },
       );
       const [previousProviders, providers, providersToPersist] = yield* Ref.modify(
-        providersRef,
-        (previousProviders) => {
+        stateRef,
+        (state) => {
+          const previousProviders = state.providers;
           const mergedProviders = new Map(
             previousProviders.map((provider) => [snapshotInstanceKey(provider), provider] as const),
           );
           const updatedKeys = new Set<ProviderInstanceId>();
+          const expertSnapshots = new Map(state.expertSnapshots);
 
           for (const provider of nextProvidersWithUpdateState) {
             const key = snapshotInstanceKey(provider);
             updatedKeys.add(key);
-            mergedProviders.set(
-              key,
+            const previousProvider = mergedProviders.get(key);
+            const merged =
               options?.replace === true
                 ? provider
-                : mergeProviderSnapshot(mergedProviders.get(key), provider),
+                : mergeProviderSnapshot(previousProvider, provider);
+            const {
+              expertCatalog: _previousExpertCatalog,
+              expertSnapshotRevision: _previousExpertSnapshotRevision,
+              ...cleanMerged
+            } = merged;
+
+            const rawSlugs = new Set(
+              provider.models
+                .filter((model) => model.slug !== "default")
+                .map((model) => model.slug),
             );
+            const retainedSlugs = new Set(
+              cleanMerged.models
+                .filter((model) => model.slug !== "default" && !rawSlugs.has(model.slug))
+                .map((model) => model.slug),
+            );
+            // A boot-time cache projection has no earlier live catalog to diff against.
+            if (previousProvider === undefined && provider.modelsRetained === true) {
+              for (const model of cleanMerged.models) {
+                if (model.slug !== "default") retainedSlugs.add(model.slug);
+              }
+            }
+            const catalog = buildExpertModelCatalog(cleanMerged, retainedSlugs);
+            if (cleanMerged.expertEligibility === undefined) {
+              expertSnapshots.delete(key);
+              mergedProviders.set(key, cleanMerged);
+            } else {
+              const admission = expertAdmissionFromEligibility(
+                cleanMerged.expertEligibility,
+                cleanMerged.instanceId,
+                cleanMerged.driver,
+              );
+              const snapshot = makeExpertAvailabilitySnapshot({ admission, catalog });
+              expertSnapshots.set(key, snapshot);
+              mergedProviders.set(key, {
+                ...cleanMerged,
+                expertCatalog: snapshot.catalog,
+                expertSnapshotRevision: snapshot.snapshotRevision,
+              });
+            }
           }
 
           const providers = orderProviderSnapshots(
-            [...mergedProviders.values()].map((provider) => {
-              const classified = classifyCompatibility(provider, manifest);
-              if (
-                classified.modelsRetained ||
-                classified.availability === "unavailable" ||
-                classified.status === "error" ||
-                classified.status === "disabled"
-              ) {
-                const { linxExpertReady: _stale, ...clean } = classified;
-                if (clean.expertEligibility?.byEntry.standalone.state === "ready") {
-                  const { expertEligibility: _invalid, ...unavailable } = clean;
-                  return unavailable;
-                }
-                return clean;
-              }
-              return classified;
-            }),
+            [...mergedProviders.values()].map((provider) =>
+              classifyCompatibility(provider, manifest),
+            ),
           );
           const providersToPersist = providers.filter((provider) =>
             updatedKeys.has(snapshotInstanceKey(provider)),
           );
-          return [[previousProviders, providers, providersToPersist] as const, providers];
+          return [
+            [previousProviders, providers, providersToPersist] as const,
+            { providers, expertSnapshots },
+          ] as const;
         },
       );
 
@@ -680,7 +755,7 @@ export const layer = Layer.effect(
         }
         if (options?.publish !== false) {
           // A newer upsert may have committed and published during the cache write; never republish an older array.
-          yield* PubSub.publish(changesPubSub, yield* Ref.get(providersRef));
+          yield* PubSub.publish(changesPubSub, yield* getProviders());
         }
       }
 
@@ -741,7 +816,7 @@ export const layer = Layer.effect(
           return next;
         });
 
-        const existingProviders = yield* Ref.get(providersRef);
+        const existingProviders = yield* getProviders();
         const matchingProvider = existingProviders.find(
           (candidate) => candidate.instanceId === input.instanceId,
         );
@@ -770,7 +845,7 @@ export const layer = Layer.effect(
       );
       // Settings can replace or remove the instance mid-probe; its late result or failure is stale.
       if (!(yield* isCurrentInstance(instance))) {
-        return yield* Ref.get(providersRef);
+        return yield* getProviders();
       }
       const nextProvider = yield* probe;
       return yield* correlateSnapshotWithSource(providerSource, nextProvider).pipe(
@@ -798,7 +873,7 @@ export const layer = Layer.effect(
       ),
       Effect.flatMap((changed) =>
         changed
-          ? Ref.get(providersRef).pipe(
+          ? getProviders().pipe(
               Effect.flatMap((providers) =>
                 instanceRegistryMutator.rebuild(
                   providers
@@ -848,7 +923,7 @@ export const layer = Layer.effect(
                   discard: true,
                 }),
               ),
-              Effect.andThen(Ref.get(providersRef)),
+              Effect.andThen(getProviders()),
               Effect.tap(() => Ref.set(probedManifestUpdatedAt, updatedAt)),
             ),
           ),
@@ -877,7 +952,7 @@ export const layer = Layer.effect(
       yield* syncLiveSourcesAndContinue;
       const instance = (yield* Ref.get(liveSubsRef)).get(instanceId);
       if (!instance) {
-        return yield* Ref.get(providersRef);
+        return yield* getProviders();
       }
       return yield* refreshOneSource(instance);
     });
@@ -906,7 +981,7 @@ export const layer = Layer.effect(
           return !snapshot.installed;
         }),
       );
-      if (missing.length === 0) return yield* Ref.get(providersRef);
+      if (missing.length === 0) return yield* getProviders();
       yield* instanceRegistryMutator.rebuild(missing.map((instance) => instance.instanceId));
       // A shared pass already in flight may hold the retired instances, so probe each rebuilt one.
       yield* Effect.forEach(
@@ -915,7 +990,7 @@ export const layer = Layer.effect(
           refreshInstance(instance.instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
         { concurrency: "unbounded", discard: true },
       );
-      return yield* Ref.get(providersRef);
+      return yield* getProviders();
     });
 
     const applySecretAndRefresh = Effect.fn("applySecretAndRefresh")(function* (
@@ -924,7 +999,7 @@ export const layer = Layer.effect(
     ) {
       const instanceIds = yield* instanceRegistryMutator.applySecret(reference, value);
       yield* Effect.forEach(instanceIds, refreshInstance, { discard: true });
-      return yield* Ref.get(providersRef);
+      return yield* getProviders();
     });
 
     const refreshAfterUpdate = Effect.fn("refreshAfterUpdate")(function* (
@@ -1008,7 +1083,7 @@ export const layer = Layer.effect(
       const refreshedInstanceIds = new Set(
         refreshedInstances.map((instance) => instance.instanceId),
       );
-      return (yield* Ref.get(providersRef)).filter((candidate) =>
+      return (yield* getProviders()).filter((candidate) =>
         refreshedInstanceIds.has(candidate.instanceId),
       );
     });
@@ -1063,16 +1138,12 @@ export const layer = Layer.effect(
             .filter((instanceId) => previousSubs.has(instanceId)),
         );
         if (rebuiltInstanceIds.size > 0) {
-          const [previousProviders, providers] = yield* Ref.modify(
-            providersRef,
-            (previousProviders) => {
-              const providers = previousProviders.map((provider) => {
-                if (!rebuiltInstanceIds.has(provider.instanceId)) return provider;
-                const { workspaceSnapshots: _workspaceSnapshots, ...machineSnapshot } = provider;
-                return machineSnapshot;
-              });
-              return [[previousProviders, providers] as const, providers];
-            },
+          const [previousProviders, providers] = yield* updateProviderArray((currentProviders) =>
+            currentProviders.map((provider) => {
+              if (!rebuiltInstanceIds.has(provider.instanceId)) return provider;
+              const { workspaceSnapshots: _workspaceSnapshots, ...machineSnapshot } = provider;
+              return machineSnapshot;
+            }),
           );
           if (haveProvidersChanged(previousProviders, providers)) {
             yield* PubSub.publish(changesPubSub, providers);
@@ -1114,7 +1185,7 @@ export const layer = Layer.effect(
         );
         // A rename keeps the instance live, so its new label only arrives from a fresh read.
         const published = new Map(
-          (yield* Ref.get(providersRef)).map((provider) => [provider.instanceId, provider]),
+          (yield* getProviders()).map((provider) => [provider.instanceId, provider]),
         );
         yield* Effect.forEach(
           carriedOver.values(),
@@ -1144,16 +1215,12 @@ export const layer = Layer.effect(
         }
         yield* Ref.set(liveSubsRef, nextSubs);
 
-        const [previousProviders, providers] = yield* Ref.modify(
-          providersRef,
-          (previousProviders) => {
-            const providers = orderProviderSnapshots(
-              previousProviders.filter((provider) =>
-                knownInstanceIds.has(snapshotInstanceKey(provider)),
-              ),
-            );
-            return [[previousProviders, providers] as const, providers];
-          },
+        const [previousProviders, providers] = yield* updateProviderArray((currentProviders) =>
+          orderProviderSnapshots(
+            currentProviders.filter((provider) =>
+              knownInstanceIds.has(snapshotInstanceKey(provider)),
+            ),
+          ),
         );
         if (haveProvidersChanged(previousProviders, providers)) {
           yield* PubSub.publish(changesPubSub, providers);
@@ -1204,16 +1271,13 @@ export const layer = Layer.effect(
       yield* Effect.logError("provider registry refresh failed; preserving cached providers", {
         cause: Cause.pretty(cause),
       });
-      return yield* Ref.get(providersRef);
+      return yield* getProviders();
     });
 
     const updateProviders = (
       update: (providers: ReadonlyArray<ServerProvider>) => ReadonlyArray<ServerProvider>,
     ) =>
-      Ref.modify(providersRef, (currentProviders) => {
-        const nextProviders = update(currentProviders);
-        return [[currentProviders, nextProviders] as const, nextProviders];
-      }).pipe(
+      updateProviderArray(update).pipe(
         Effect.tap(([previousProviders, nextProviders]) =>
           haveProvidersChanged(previousProviders, nextProviders)
             ? PubSub.publish(changesPubSub, nextProviders)
@@ -1235,9 +1299,7 @@ export const layer = Layer.effect(
       // What clients saw before the awaited scan, which may already have published the change.
       const heldBeforeWait = input.rescan
         ? workspaceSnapshotOf(
-            (yield* Ref.get(providersRef)).find(
-              (candidate) => candidate.instanceId === input.instanceId,
-            ),
+            (yield* getProviders()).find((candidate) => candidate.instanceId === input.instanceId),
           )
         : undefined;
       // A rescan waits for a running scan, which may have read files before the hook linked them.
@@ -1255,7 +1317,7 @@ export const layer = Layer.effect(
           ),
         );
       }
-      const providers = yield* Ref.get(providersRef);
+      const providers = yield* getProviders();
       const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
       const scannedFrom = workspaceSnapshotOf(provider);
       const now = yield* DateTime.now;
@@ -1284,7 +1346,7 @@ export const layer = Layer.effect(
       const refreshMachineSnapshot = input.fresh
         ? (instance.invalidateCaches ?? Effect.void).pipe(
             Effect.andThen(refreshInstance(input.instanceId)),
-            Effect.andThen(Ref.get(providersRef)),
+            Effect.andThen(getProviders()),
             Effect.map((current) =>
               workspaceSnapshotOf(
                 current.find((candidate) => candidate.instanceId === input.instanceId),
@@ -1303,7 +1365,7 @@ export const layer = Layer.effect(
         Effect.flatMap(({ scanBase, scopedSnapshot }) =>
           instanceRegistry.getInstance(input.instanceId).pipe(
             Effect.flatMap((currentInstance) => {
-              if (currentInstance !== instance) return Ref.get(providersRef);
+              if (currentInstance !== instance) return getProviders();
               return updateProviders((currentProviders) => {
                 // Read ownership inside the update so a newer claim cannot race publication.
                 if (Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd) !== token) {
@@ -1373,7 +1435,7 @@ export const layer = Layer.effect(
       );
       // Wait for the running scan: on-demand clients get its result only in this reply.
       if ("inFlight" in claim) {
-        return yield* Deferred.await(claim.inFlight).pipe(Effect.andThen(Ref.get(providersRef)));
+        return yield* Deferred.await(claim.inFlight).pipe(Effect.andThen(getProviders()));
       }
       return yield* Fiber.join(claim.scan);
     });
@@ -1422,8 +1484,48 @@ export const layer = Layer.effect(
       }
     });
 
+    const getExpertAvailabilitySnapshots = (instanceIds?: ReadonlyArray<ProviderInstanceId>) =>
+      Ref.get(stateRef).pipe(
+        Effect.map((state) => {
+          if (instanceIds === undefined) return state.expertSnapshots;
+          const selected = new Map<ProviderInstanceId, ExpertAvailabilitySnapshot>();
+          for (const instanceId of instanceIds) {
+            const snapshot = state.expertSnapshots.get(instanceId);
+            if (snapshot !== undefined) selected.set(instanceId, snapshot);
+          }
+          return selected;
+        }),
+      );
+    const getExpertAvailabilitySnapshot = (instanceId: ProviderInstanceId) =>
+      getExpertAvailabilitySnapshots([instanceId]).pipe(
+        Effect.map((snapshots) => snapshots.get(instanceId)),
+      );
+    const getExpertModelCatalog = (instanceId: ProviderInstanceId) =>
+      getExpertAvailabilitySnapshot(instanceId).pipe(Effect.map((snapshot) => snapshot?.catalog));
+    const refreshExpertCatalog = Effect.fn("ProviderRegistry.refreshExpertCatalog")(function* (
+      instanceId: ProviderInstanceId,
+    ) {
+      const instance = yield* instanceRegistry.getInstance(instanceId);
+      if (!instance) return undefined;
+      if (instance.invalidateCaches !== undefined) {
+        yield* instance.invalidateCaches.pipe(Effect.ignore);
+      }
+      if (instance.refreshModels !== undefined) {
+        yield* instance.refreshModels().pipe(Effect.ignore);
+      }
+      yield* refreshInstance(instanceId).pipe(
+        Effect.catchCause(recoverRefreshFailure),
+        Effect.ignore,
+      );
+      return yield* getExpertAvailabilitySnapshot(instanceId);
+    });
+
     return {
-      getProviders: Ref.get(providersRef),
+      getProviders: getProviders(),
+      getExpertAvailabilitySnapshot,
+      getExpertAvailabilitySnapshots,
+      getExpertModelCatalog,
+      refreshExpertCatalog,
       refresh: (provider?: ProviderDriverKind) =>
         refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshInstance: (instanceId: ProviderInstanceId) =>

@@ -1,5 +1,12 @@
 import { ModelSelection } from "./modelSelection.ts";
 import {
+  ExpertEngineReason,
+  ExpertModelAvailabilityReason,
+  ExpertModelDecisionStatus,
+  ExpertModelFreshness,
+  ExpertModelOptionStatus,
+} from "./server.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -3155,18 +3162,33 @@ export const LinxWsRpcGroup = RpcGroup.make(
       ]),
       explicit: Schema.optionalKey(ModelSelection),
       candidates: Schema.Array(
-        Schema.Struct({ revision: Schema.String, selection: ModelSelection }),
+        Schema.Struct({
+          revision: Schema.String,
+          selection: ModelSelection,
+          snapshotRevision: Schema.optionalKey(Schema.String),
+        }),
       ).check(Schema.isMaxLength(512)),
     },
     success: Schema.Struct({
       frozenSkills: LinxThreadBinding.fields.frozenSkills,
       source: Schema.Literals(["explicit", "seat", "context", "expert", "none"]),
       selected: Schema.NullOr(ModelSelection),
+      snapshotRevision: Schema.optionalKey(Schema.String),
+      admissionRevision: Schema.optionalKey(Schema.String),
+      catalogRevision: Schema.optionalKey(Schema.String),
       results: Schema.Array(
         Schema.Struct({
           revision: Schema.String,
           selection: ModelSelection,
           allowed: Schema.Boolean,
+          status: Schema.optionalKey(ExpertModelDecisionStatus),
+          reason: Schema.optionalKey(Schema.NullOr(ExpertModelAvailabilityReason)),
+          admissionReason: Schema.optionalKey(Schema.NullOr(ExpertEngineReason)),
+          snapshotRevision: Schema.optionalKey(Schema.String),
+          admissionRevision: Schema.optionalKey(Schema.String),
+          catalogRevision: Schema.optionalKey(Schema.String),
+          freshness: Schema.optionalKey(Schema.NullOr(ExpertModelFreshness)),
+          options: Schema.optionalKey(ExpertModelOptionStatus),
         }),
       ),
     }),

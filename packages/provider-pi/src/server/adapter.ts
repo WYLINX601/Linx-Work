@@ -3436,7 +3436,17 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             type: "set_model",
             provider: parsed.provider,
             modelId: parsed.modelId,
-          });
+          }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterModelStartError({
+                  driver: PI_PROVIDER,
+                  reason: "MODEL_UNAVAILABLE_AT_START",
+                  model: modelSelection.model,
+                  cause,
+                }),
+            ),
+          );
           // Pi resets thinking to the target model's configured default on set_model.
           appliedThinking = null;
           contextWindow = rememberModelContextWindow(selectedModel);
@@ -3449,12 +3459,25 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             providerSession: sessionEntity,
           });
         }
-        if (
-          thinking !== undefined &&
-          thinking !== appliedThinking &&
-          PI_THINKING_LEVELS.has(thinking)
-        ) {
-          yield* request({ type: "set_thinking_level", level: thinking });
+        if (thinking !== undefined && thinking !== appliedThinking) {
+          if (!PI_THINKING_LEVELS.has(thinking)) {
+            return yield* new ProviderAdapter.ProviderAdapterModelStartError({
+              driver: PI_PROVIDER,
+              reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+              model: modelSelection.model,
+            });
+          }
+          yield* request({ type: "set_thinking_level", level: thinking }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterModelStartError({
+                  driver: PI_PROVIDER,
+                  reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+                  model: modelSelection.model,
+                  cause,
+                }),
+            ),
+          );
           appliedThinking = thinking;
         }
         const requestedTier = getModelSelectionStringOptionValue(modelSelection, "serviceTier");
@@ -3467,11 +3490,26 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const result = yield* request({
             type: "prompt",
             message: `/${PI_T3_SERVICE_TIER_COMMAND} ${serviceTier ?? ""}`.trimEnd(),
-          });
+          }).pipe(
+            Effect.mapError((cause) =>
+              serviceTier === null
+                ? cause
+                : new ProviderAdapter.ProviderAdapterModelStartError({
+                    driver: PI_PROVIDER,
+                    reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+                    model: modelSelection.model,
+                    cause,
+                  }),
+            ),
+          );
           // Pi before 0.99 acknowledges a handled extension command without a disposition.
           const disposition = recordString(result, "disposition");
           if (disposition !== undefined && disposition !== "handled") {
-            return yield* protocolError("T3 Code's Pi extension did not apply the service tier");
+            return yield* new ProviderAdapter.ProviderAdapterModelStartError({
+              driver: PI_PROVIDER,
+              reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+              model: modelSelection.model,
+            });
           }
           serviceTierMayBeSet = serviceTier !== null;
         }

@@ -13,6 +13,7 @@ import {
   ContextTransferId,
   GitCommandError,
   MessageId,
+  type ModelSelection,
   NodeId,
   ProviderSessionId,
   ProviderThreadId,
@@ -88,6 +89,7 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { SuiteV2ExecutionPolicy } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 
 const isDomainEvent = Schema.is(OrchestrationV2DomainEvent);
 
@@ -472,6 +474,8 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly threadId?: ThreadId;
+  readonly suiteV2Policy?: SuiteV2ExecutionPolicy["Service"];
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -531,7 +535,7 @@ function makeLocalCommandHarness(input: {
 }) {
   const settledRuns: Array<string> = [];
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
-  const threadId = ThreadId.make("thread-native-account-command");
+  const threadId = input.threadId ?? ThreadId.make("thread-native-account-command");
   const runId = RunId.make("run-native-account-command");
   const rootNodeId = NodeId.make("root-native-account-command");
   const attemptId = RunAttemptId.make("attempt-native-account-command");
@@ -1444,6 +1448,9 @@ function makeLocalCommandHarness(input: {
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({
           resolve: resolveRuntimePolicy,
         }),
+        ...(input.suiteV2Policy === undefined
+          ? []
+          : [Layer.succeed(SuiteV2ExecutionPolicy, input.suiteV2Policy)]),
       ),
     ),
   );
@@ -3586,5 +3593,46 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
       },
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
+  }),
+);
+
+effectIt.effect("records Expert model start rejections and requests a catalog refresh", () =>
+  Effect.gen(function* () {
+    const handleModelStartFailure = vi.fn((_model: ModelSelection, _error: unknown) =>
+      Effect.succeed({
+        reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START" as const,
+        message: "The provider rejected these model options at start.",
+      }),
+    );
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      threadId: ThreadId.make("linx:standalone-expert:model-start"),
+      openFailure: new ProviderAdapter.ProviderAdapterModelStartError({
+        driver: ProviderDriverKind.make("codex"),
+        reason: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+        model: "gpt-5.4",
+      }),
+      suiteV2Policy: {
+        lockProvider: () => Effect.void,
+        handleModelStartFailure,
+      } as unknown as SuiteV2ExecutionPolicy["Service"],
+    });
+
+    yield* harness.start;
+
+    expect(handleModelStartFailure).toHaveBeenCalledOnce();
+    expect(handleModelStartFailure.mock.calls[0]?.[0]).toEqual(
+      harness.projection().runs.at(-1)?.modelSelection,
+    );
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems.at(-1)).toMatchObject({
+      type: "error",
+      title: "Expert model rejected at start",
+      failure: {
+        class: "validation_error",
+        code: "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+        message: "The provider rejected these model options at start.",
+      },
+    });
   }),
 );

@@ -46,6 +46,23 @@ import {
 } from "../../test/fakeEnvironment";
 import { render } from "../../test/render";
 
+const withExpertCatalog = <
+  T extends {
+    readonly instanceId: string;
+    readonly models: ReadonlyArray<Record<string, unknown>>;
+  } & Record<string, unknown>,
+>(
+  provider: T,
+) => ({
+  ...provider,
+  expertCatalog: {
+    version: 1 as const,
+    instanceId: ProviderInstanceId.make(provider.instanceId),
+    catalogRevision: "cat_fixture",
+    models: provider.models.map((model) => ({ ...model, freshness: "live" as const })),
+  },
+});
+
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
   const [actual, { fakeDriver }, Layer] = await Promise.all([
     importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
@@ -63,13 +80,13 @@ it.each(["coordinator-root", "direct-member-root", "delegated-child"] as const)(
     const secondaryInstanceId = ProviderInstanceId.make("codex-secondary");
     using _environment = installFakeEnvironment([thread], {
       providers: [
-        { ...CODEX_PROVIDER, linxExpertReady: true },
-        {
+        withExpertCatalog({ ...CODEX_PROVIDER, linxExpertReady: true }),
+        withExpertCatalog({
           linxExpertReady: true,
           ...CODEX_PROVIDER,
           instanceId: secondaryInstanceId,
           models: [{ slug: "secondary-model", name: "Secondary model", isCustom: false }],
-        },
+        }),
       ],
       settings: {
         projectSettingsOverrides: {
@@ -183,11 +200,11 @@ it.each([
     using _environment = installFakeEnvironment([], {
       linxSuiteExecution: true,
       providers: [
-        {
+        withExpertCatalog({
           ...CODEX_PROVIDER,
           linxExpertReady: true,
           ...(version === 2 ? { expertEligibility: v1 } : {}),
-        },
+        }),
       ],
     });
     const preview = vi.fn(
@@ -202,7 +219,15 @@ it.each([
               description: "Review only this scope",
             },
           ],
-          results: input.candidates.map((candidate) => ({ ...candidate, allowed: true })),
+          results: input.candidates.map((candidate) => ({
+            ...candidate,
+            allowed: true,
+            status: "allowed" as const,
+            reason: null,
+            admissionReason: null,
+            freshness: "live" as const,
+            options: "valid" as const,
+          })),
         }),
     );
     using _preview = answerRpc(WS_METHODS.linxExpertPreviewModels, preview);
@@ -355,7 +380,7 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
   await page.viewport(1280, 800);
   using _environment = installFakeEnvironment([], {
     linxSuiteExecution: true,
-    providers: [{ ...CODEX_PROVIDER, linxExpertReady: true }],
+    providers: [withExpertCatalog({ ...CODEX_PROVIDER, linxExpertReady: true })],
   });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -450,7 +475,7 @@ it.each(["new", "existing", "conflict"] as const)(
     using _environment = installFakeEnvironment([specialist], {
       acceptCommands: true,
       linxSuiteExecution: true,
-      providers: [{ ...CODEX_PROVIDER, linxExpertReady: true }],
+      providers: [withExpertCatalog({ ...CODEX_PROVIDER, linxExpertReady: true })],
     });
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,

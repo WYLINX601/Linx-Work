@@ -1,4 +1,5 @@
-import { type BlockedEngine, useExpertText } from "../ExpertModelAvailability";
+import { expertCatalogBlock, type BlockedEngine, useExpertText } from "../ExpertModelAvailability";
+import { expertCatalogModels } from "../../expertModelCatalog";
 import { providerInstanceEntriesFor } from "../../providerInstances";
 import { linxFrozenSkills } from "../../state/linxSuite";
 import { useEnvironmentQuery } from "../../state/query";
@@ -1087,18 +1088,28 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       : getAntigravitySendBlockReason(selectedProviderEntry?.snapshot, selectedModel, m);
   const { reason: expertReason } = useExpertText();
   const getSuiteModelDisabledReason = useStableCallback(
-    (instanceId: ProviderInstanceId, model: string) =>
-      props.expertCatalog &&
-      !providerStatuses.some(
-        (p) => p.instanceId === instanceId && p.models.some((m) => m.slug === model),
-      )
-        ? expertReason(
-            props.expertCatalog.find((row) => row.provider.instanceId === instanceId)?.block ??
-              "CONTEXT_RESTRICTED",
-          )
-        : suiteModelLock && (suiteProviderUnavailable || !suiteOffersModel(model))
-          ? gt("This model is unavailable for the Suite.")
-          : getModelDisabledReason(instanceId, model),
+    (instanceId: ProviderInstanceId, model: string) => {
+      const catalogBlock = expertCatalogBlock(props.expertCatalog, instanceId, model);
+      if (catalogBlock) {
+        return expertReason(catalogBlock.block, catalogBlock.admissionReason);
+      }
+      if (
+        props.expertCatalog &&
+        !providerStatuses.some(
+          (provider) =>
+            provider.instanceId === instanceId &&
+            (props.expertCatalog === undefined
+              ? provider.models
+              : expertCatalogModels(provider)
+            ).some((candidate) => candidate.slug === model),
+        )
+      ) {
+        return expertReason("CHECK_FAILED");
+      }
+      return suiteModelLock && (suiteProviderUnavailable || !suiteOffersModel(model))
+        ? gt("This model is unavailable for the Suite.")
+        : getModelDisabledReason(instanceId, model);
+    },
   );
   const sendDisabledReason =
     externalSendDisabledReason ??
@@ -1176,6 +1187,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             ...providerStatuses,
             ...props.expertCatalog
               .filter(
+                (row, index, rows) =>
+                  rows.findIndex(
+                    (candidate) => candidate.provider.instanceId === row.provider.instanceId,
+                  ) === index,
+              )
+              .filter(
                 (row) => !providerStatuses.some((p) => p.instanceId === row.provider.instanceId),
               )
               .map((row) => row.provider),
@@ -1191,7 +1208,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const entry = pickerEntries.find((e) => e.instanceId === provider.instanceId);
     if (!entry) continue;
     const visible = pickerModels.get(provider.instanceId) ?? [];
-    const disabled = provider.models.filter(
+    const disabled = expertCatalogModels(provider).filter(
       (m) => m.slug !== "default" && !visible.some((v) => v.slug === m.slug),
     );
     if (disabled.length)

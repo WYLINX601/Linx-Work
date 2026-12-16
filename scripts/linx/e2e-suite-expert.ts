@@ -1205,7 +1205,15 @@ async function runWithServer() {
                       sessionProtocol: 1,
                       scope: { kind: "project" },
                       target: { kind: "expert", snapshotId: expSpecPi.snapshotId },
-                      candidates: [{ revision: snap.checkedAt, selection: sel }],
+                      candidates: [
+                        {
+                          revision: snap.expertSnapshotRevision ?? snap.checkedAt,
+                          ...(snap.expertSnapshotRevision === undefined
+                            ? {}
+                            : { snapshotRevision: snap.expertSnapshotRevision }),
+                          selection: sel,
+                        },
+                      ],
                     }),
                   );
                   const allowed = res.results[0]?.allowed === true;
@@ -2538,7 +2546,15 @@ async function runWithServer() {
                       sessionProtocol: 1,
                       scope: { kind: "project" },
                       target: { kind: "thread", threadId: ThreadId.make(baseThread.threadId) },
-                      candidates: [{ revision: otherSnap.checkedAt, selection: otherSel }],
+                      candidates: [
+                        {
+                          revision: otherSnap.expertSnapshotRevision ?? otherSnap.checkedAt,
+                          ...(otherSnap.expertSnapshotRevision === undefined
+                            ? {}
+                            : { snapshotRevision: otherSnap.expertSnapshotRevision }),
+                          selection: otherSel,
+                        },
+                      ],
                     }),
                   );
                   if (preview.results[0]?.allowed !== false) {

@@ -7,6 +7,10 @@ import {
   CommandId,
   NodeId,
   AuthOrchestrationOperateScope,
+  ExpertEngineReason,
+  ExpertModelAvailabilityReason,
+  ExpertModelFreshness,
+  ExpertModelOptionStatus,
   type LinxSuiteDelegationWorkspaceMode,
   ModelSelection,
   type OrchestrationV2AppThread,
@@ -45,11 +49,19 @@ import {
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
+import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { GitVcsDriver } from "../../vcs/GitVcsDriver.ts";
 import { isWithinRoot } from "../../workspace/KnownWorkspaces.ts";
 import { makeIsManagedWorktreePath } from "../../worktreesDirectory.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { type ExpertAvailabilitySnapshot } from "../expert/ExpertAvailabilitySnapshot.ts";
+import {
+  classifyExpertModelStartFailure,
+  evaluateExpertModelPolicy,
+  type ExpertModelPolicyResult,
+  type ExpertModelStartFailureReason,
+} from "../expert/ExpertModelPolicy.ts";
 import { readExpertAssembly } from "../expert/ExpertSkillAssembly.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import {
@@ -59,10 +71,7 @@ import {
   frozenSkillPreparationMessage,
 } from "../skill/SkillPackageService.ts";
 import { mergeSkillClosure } from "../skill/SkillClosureLimits.ts";
-import {
-  assertStandaloneExpertProvider,
-  standaloneSkillEnvironment,
-} from "../thread/StandaloneExpertPolicy.ts";
+import { standaloneSkillEnvironment } from "../thread/StandaloneExpertPolicy.ts";
 import { projectFrozenSkills, frozenRefKey } from "./FrozenSkillProjection.ts";
 import { workflowBindingRef, ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
@@ -107,7 +116,15 @@ export {
 
 export class SuiteV2ExecutionRefused extends Schema.TaggedError<SuiteV2ExecutionRefused>()(
   "SuiteV2ExecutionRefused",
-  { message: Schema.String },
+  {
+    message: Schema.String,
+    reason: Schema.optionalKey(ExpertModelAvailabilityReason),
+    admissionReason: Schema.optionalKey(ExpertEngineReason),
+    snapshotRevision: Schema.optionalKey(Schema.String),
+    catalogRevision: Schema.optionalKey(Schema.String),
+    freshness: Schema.optionalKey(Schema.NullOr(ExpertModelFreshness)),
+    options: Schema.optionalKey(ExpertModelOptionStatus),
+  },
 ) {}
 
 const identityUnavailable = () =>
@@ -124,6 +141,40 @@ const modelUnavailable = () =>
   });
 const restrictedReferenceUnavailable = () =>
   new SuiteV2ExecutionRefused({ message: "A required Suite reference is unavailable." });
+
+const expertModelRefusalMessage = (result: ExpertModelPolicyResult): string => {
+  switch (result.reason) {
+    case "PROJECT_DISABLED":
+      return "The selected Suite model is unavailable for this project.";
+    case "BINDING_LOCKED":
+      return "This thread is bound to another Expert instance or model.";
+    case "EXPERT_ADMISSION_BLOCKED":
+      return "The selected Expert provider is not eligible for this role.";
+    case "MODEL_NOT_IN_CATALOG":
+      return "The selected Suite model is not in the current Expert catalog.";
+    case "MODEL_OPTIONS_INVALID":
+      return "The selected Suite model options are unavailable.";
+    case "CATALOG_CHANGED":
+      return "The Expert model catalog changed. Refresh and retry.";
+    case "MODEL_UNAVAILABLE_AT_START":
+      return "The provider rejected this model at start.";
+    case "MODEL_OPTIONS_UNSUPPORTED_AT_START":
+      return "The provider rejected these model options at start.";
+    default:
+      return "The selected Suite model is unavailable for this project.";
+  }
+};
+
+const refusedForPolicy = (result: ExpertModelPolicyResult) =>
+  new SuiteV2ExecutionRefused({
+    message: expertModelRefusalMessage(result),
+    ...(result.reason === null ? {} : { reason: result.reason }),
+    ...(result.admissionReason === null ? {} : { admissionReason: result.admissionReason }),
+    snapshotRevision: result.snapshotRevision,
+    catalogRevision: result.catalogRevision,
+    freshness: result.freshness,
+    options: result.options,
+  });
 
 interface SlotRow {
   readonly generation?: number;
@@ -253,7 +304,34 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       projectId: ProjectId,
       model: ModelSelection,
       entry: ExpertEntry,
+      options?: {
+        readonly snapshot?: ExpertAvailabilitySnapshot;
+        readonly expectedSnapshotRevision?: string;
+        readonly bindingLocked?: boolean;
+      },
     ) => PolicyEffect<string>;
+    readonly evaluateModel: (
+      projectId: ProjectId,
+      model: ModelSelection,
+      entry: ExpertEntry,
+      snapshot: ExpertAvailabilitySnapshot,
+      options?: {
+        readonly expectedSnapshotRevision?: string;
+        readonly bindingLocked?: boolean;
+      },
+    ) => PolicyEffect<ExpertModelPolicyResult>;
+    readonly evaluateSelection: (
+      threadId: ThreadId,
+      model: ModelSelection,
+      snapshot: ExpertAvailabilitySnapshot,
+      options?: { readonly expectedSnapshotRevision?: string },
+    ) => PolicyEffect<ExpertModelPolicyResult>;
+    readonly handleModelStartFailure: (
+      model: ModelSelection,
+      error: unknown,
+    ) => PolicyEffect<
+      { readonly reason: ExpertModelStartFailureReason; readonly message: string } | undefined
+    >;
     readonly validateWorkspace: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateOpenThread: (threadId: ThreadId) => PolicyEffect<void>;
     readonly validateGeneration: (
@@ -288,7 +366,14 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
     ) => PolicyEffect<boolean>;
-    readonly validateSelection: (threadId: ThreadId, model: ModelSelection) => PolicyEffect<void>;
+    readonly validateSelection: (
+      threadId: ThreadId,
+      model: ModelSelection,
+      options?: {
+        readonly snapshot?: ExpertAvailabilitySnapshot;
+        readonly expectedSnapshotRevision?: string;
+      },
+    ) => PolicyEffect<void>;
     readonly lockProvider: (
       threadId: ThreadId,
       runId: RunId,
@@ -375,6 +460,7 @@ export const layer = Layer.effect(
     const projects = yield* ProjectStoreV2;
     const projections = yield* ProjectionStoreV2;
     const providers = yield* ProviderInstanceRegistry;
+    const providerRegistry = yield* ProviderRegistry;
     const settings = yield* ServerSettingsService;
     const sessions = yield* SessionStore;
     const environment = yield* ServerEnvironmentIdentity;
@@ -647,71 +733,166 @@ export const layer = Layer.effect(
       };
     });
 
+    const bindingUnavailable = (
+      message = "The thread is bound to another Expert instance or model.",
+    ) =>
+      new SuiteV2ExecutionRefused({
+        message,
+        reason: "BINDING_LOCKED",
+      });
+    const snapshotUnavailable = () =>
+      new SuiteV2ExecutionRefused({
+        message: "The Expert model snapshot is unavailable. Refresh and retry.",
+        reason: "CATALOG_CHANGED",
+      });
+    const snapshotRevisionOption = (
+      providedSnapshot: ExpertAvailabilitySnapshot | undefined,
+      expectedSnapshotRevision: string | undefined,
+    ) =>
+      providedSnapshot !== undefined && expectedSnapshotRevision !== undefined
+        ? { expectedSnapshotRevision }
+        : undefined;
+
+    const readExpertSnapshot = Effect.fn("linx.expert.readSnapshot")(function* (
+      instanceId: ModelSelection["instanceId"],
+      expectedSnapshotRevision?: string,
+    ) {
+      let snapshot = yield* providerRegistry.getExpertAvailabilitySnapshot(instanceId);
+      if (snapshot === undefined) return undefined;
+      if (
+        expectedSnapshotRevision !== undefined &&
+        snapshot.snapshotRevision !== expectedSnapshotRevision
+      ) {
+        const reread = yield* providerRegistry.getExpertAvailabilitySnapshot(instanceId);
+        if (reread !== undefined) snapshot = reread;
+      }
+      return snapshot;
+    });
+
+    const evaluateModel = Effect.fn("linx.suiteV2.evaluateModel")(function* (
+      projectId: ProjectId,
+      model: ModelSelection,
+      entry: ExpertEntry,
+      snapshot: ExpertAvailabilitySnapshot,
+      options?: {
+        readonly expectedSnapshotRevision?: string;
+        readonly bindingLocked?: boolean;
+      },
+    ) {
+      const [project, current] = yield* Effect.all([
+        projects.get(projectId),
+        settings.getSettings,
+      ]).pipe(Effect.mapError(modelUnavailable));
+      const projectDisabled =
+        Option.isNone(project) ||
+        project.value.archivedAt !== null ||
+        project.value.deletedAt !== null ||
+        !resolveProjectProviderInstanceEnabled(current, projectId, model.instanceId);
+      return evaluateExpertModelPolicy({
+        snapshot,
+        entry,
+        selection: model,
+        projectDisabled,
+        ...(options?.bindingLocked === undefined ? {} : { bindingLocked: options.bindingLocked }),
+        ...(options?.expectedSnapshotRevision === undefined
+          ? {}
+          : { expectedSnapshotRevision: options.expectedSnapshotRevision }),
+      });
+    });
+
+    const handleModelStartFailure = Effect.fn("linx.suiteV2.handleModelStartFailure")(function* (
+      model: ModelSelection,
+      error: unknown,
+    ) {
+      const reason = classifyExpertModelStartFailure(error);
+      if (reason === null) return undefined;
+      const snapshot = yield* providerRegistry.getExpertAvailabilitySnapshot(model.instanceId);
+      yield* Effect.logWarning("Expert model rejected at start", {
+        providerInstanceId: model.instanceId,
+        model: model.model,
+        catalogRevision: snapshot?.catalogRevision ?? null,
+        reason,
+        errorTag:
+          typeof error === "object" && error !== null && "_tag" in error
+            ? String((error as { readonly _tag?: unknown })._tag)
+            : undefined,
+      });
+      yield* providerRegistry.refreshExpertCatalog(model.instanceId).pipe(Effect.ignore);
+      return {
+        reason,
+        message:
+          reason === "MODEL_UNAVAILABLE_AT_START"
+            ? "The provider rejected this model at start. Choose another model and retry."
+            : "The provider rejected these model options at start. Adjust the options or choose another model.",
+      };
+    });
+
     const validateModel = Effect.fn("linx.suiteV2.validateModel")(function* (
       projectId: ProjectId,
       model: ModelSelection,
       entry: ExpertEntry,
+      options?: {
+        readonly snapshot?: ExpertAvailabilitySnapshot;
+        readonly expectedSnapshotRevision?: string;
+        readonly bindingLocked?: boolean;
+      },
     ) {
-      const project = yield* projects.get(projectId).pipe(Effect.mapError(modelUnavailable));
-      const current = yield* settings.getSettings.pipe(Effect.mapError(modelUnavailable));
-      if (
-        Option.isNone(project) ||
-        project.value.archivedAt !== null ||
-        project.value.deletedAt !== null ||
-        !resolveProjectProviderInstanceEnabled(current, projectId, model.instanceId)
-      )
-        return yield* modelUnavailable();
-
-      const { instance, provider } = yield* assertStandaloneExpertProvider(
-        providers,
-        model,
-        entry,
-      ).pipe(Effect.mapError((cause) => new SuiteV2ExecutionRefused({ message: cause.message })));
-      const selected = provider.models.find(
-        (entry) =>
-          entry.slug !== "default" &&
-          (entry.slug === model.model || entry.aliases?.includes(model.model)),
+      const providedSnapshot = options?.snapshot;
+      const snapshot =
+        providedSnapshot ??
+        (yield* readExpertSnapshot(model.instanceId, options?.expectedSnapshotRevision));
+      if (snapshot === undefined) return yield* snapshotUnavailable();
+      const revisionOption = snapshotRevisionOption(
+        providedSnapshot,
+        options?.expectedSnapshotRevision,
       );
-      if (selected === undefined) return yield* modelUnavailable();
-      const options = model.options ?? [];
-      if (
-        new Set(options.map(({ id }) => id)).size !== options.length ||
-        options.some(({ id, value }) => {
-          const descriptor = selected.capabilities?.optionDescriptors?.find(
-            (entry) => entry.id === id,
-          );
-          if (descriptor === undefined) return true;
-          return descriptor.type === "boolean"
-            ? typeof value !== "boolean"
-            : !descriptor.options.some((option) => option.id === value);
-        })
-      ) {
-        return yield* new SuiteV2ExecutionRefused({
-          message: "The selected Suite model options are unavailable.",
-        });
-      }
-      return instance.driverKind;
+      const result = yield* evaluateModel(projectId, model, entry, snapshot, {
+        ...(options?.bindingLocked === undefined ? {} : { bindingLocked: options.bindingLocked }),
+        ...revisionOption,
+      });
+      if (!result.allowed) return yield* refusedForPolicy(result);
+      return snapshot.driver;
     });
 
     const validateBoundModel = Effect.fn("linx.suiteV2.validateBoundModel")(function* (
       thread: OrchestrationV2AppThread,
       slot: SlotRow,
       model: ModelSelection,
+      options?: {
+        readonly snapshot?: ExpertAvailabilitySnapshot;
+        readonly expectedSnapshotRevision?: string;
+      },
     ) {
       const entry = isSuiteIsolatedReplay(thread.id)
         ? "isolated-replay"
         : suiteV2ThreadRole(thread.id);
       if (!entry) return yield* identityUnavailable();
-      const driver = yield* validateModel(thread.projectId, model, entry);
-      if (
-        slot.instance_id !== null &&
-        (slot.instance_id !== model.instanceId || slot.driver_kind !== driver)
-      )
-        return yield* new SuiteV2ExecutionRefused({
-          message:
-            "Frozen Suite driver cannot be verified. Archive this thread and open a new seat.",
+      const providedSnapshot = options?.snapshot;
+      const snapshot =
+        providedSnapshot ??
+        (yield* readExpertSnapshot(model.instanceId, options?.expectedSnapshotRevision));
+      if (snapshot === undefined) return yield* snapshotUnavailable();
+      const revisionOption = snapshotRevisionOption(
+        providedSnapshot,
+        options?.expectedSnapshotRevision,
+      );
+      if (slot.instance_id !== null && slot.instance_id !== model.instanceId) {
+        const result = yield* evaluateModel(thread.projectId, model, entry, snapshot, {
+          bindingLocked: true,
+          ...revisionOption,
         });
-      return driver;
+        return yield* refusedForPolicy(result);
+      }
+      const result = yield* evaluateModel(thread.projectId, model, entry, snapshot, revisionOption);
+      if (!result.allowed) return yield* refusedForPolicy(result);
+      if (slot.driver_kind !== null && slot.driver_kind !== snapshot.driver) {
+        const bindingResult = yield* evaluateModel(thread.projectId, model, entry, snapshot, {
+          bindingLocked: true,
+          ...revisionOption,
+        });
+        return yield* refusedForPolicy(bindingResult);
+      }
+      return snapshot.driver;
     });
 
     const requireAllowedInstance = (slot: SlotRow, model: ModelSelection) =>
@@ -719,42 +900,98 @@ export const layer = Layer.effect(
         ? Effect.fail(
             new SuiteV2ExecutionRefused({
               message: "The Suite thread must use its frozen provider instance.",
+              reason: "BINDING_LOCKED",
             }),
           )
         : Effect.void;
+
+    const evaluateStandaloneSelection = Effect.fn("linx.expert.evaluateStandaloneSelection")(
+      function* (
+        threadId: ThreadId,
+        model: ModelSelection,
+        snapshot: ExpertAvailabilitySnapshot,
+        options?: { readonly expectedSnapshotRevision?: string },
+      ) {
+        const thread = yield* getThread(threadId);
+        const binding = yield* bindings
+          .getBinding(threadId)
+          .pipe(Effect.mapError(identityUnavailable));
+        const lockedResult = (bindingLocked: boolean) =>
+          evaluateModel(thread.projectId, model, "standalone", snapshot, {
+            bindingLocked,
+            ...(options?.expectedSnapshotRevision === undefined
+              ? {}
+              : { expectedSnapshotRevision: options.expectedSnapshotRevision }),
+          });
+        if (
+          !binding ||
+          binding.projectId !== thread.projectId ||
+          binding.parentThreadId !== null ||
+          binding.suiteSnapshotId !== null ||
+          binding.memberKey !== null ||
+          binding.suiteContextId != null ||
+          thread.lineage.parentThreadId !== null ||
+          thread.lineage.rootThreadId !== threadId ||
+          thread.forkedFrom !== null ||
+          thread.lineage.relationshipToParent !== null
+        ) {
+          return yield* lockedResult(true);
+        }
+        if (thread.activeProviderThreadId !== null) {
+          const { providerThreads } = yield* projections
+            .getThreadRecords(threadId, ["providerThreads"])
+            .pipe(Effect.mapError(identityUnavailable));
+          const active = providerThreads.find(
+            (candidate) => candidate.id === thread.activeProviderThreadId,
+          );
+          if (
+            !active ||
+            active.driver !== snapshot.driver ||
+            active.providerInstanceId !== model.instanceId
+          ) {
+            return yield* lockedResult(true);
+          }
+        }
+        const [prior] = yield* sql<{
+          instance_id: string;
+          driver_kind: string;
+        }>`SELECT instance_id, driver_kind FROM standalone_expert_engines WHERE thread_id = ${threadId}`.pipe(
+          Effect.mapError(identityUnavailable),
+        );
+        if (
+          prior &&
+          (prior.instance_id !== model.instanceId || prior.driver_kind !== snapshot.driver)
+        ) {
+          return yield* lockedResult(true);
+        }
+        return yield* lockedResult(false);
+      },
+    );
 
     const standaloneEngine = Effect.fn("linx.expert.standaloneEngine")(function* (
       threadId: ThreadId,
       model: ModelSelection,
       lock: false | string,
+      options?: {
+        readonly snapshot?: ExpertAvailabilitySnapshot;
+        readonly expectedSnapshotRevision?: string;
+      },
     ) {
-      const thread = yield* getThread(threadId);
-      const binding = yield* bindings
-        .getBinding(threadId)
-        .pipe(Effect.mapError(identityUnavailable));
-      if (
-        !binding ||
-        binding.projectId !== thread.projectId ||
-        binding.parentThreadId !== null ||
-        binding.suiteSnapshotId !== null ||
-        binding.memberKey !== null ||
-        binding.suiteContextId != null ||
-        thread.lineage.parentThreadId !== null ||
-        thread.lineage.rootThreadId !== threadId ||
-        thread.forkedFrom !== null ||
-        thread.lineage.relationshipToParent !== null
-      )
-        return yield* identityUnavailable();
-      const driver = yield* validateModel(thread.projectId, model, "standalone");
-      if (thread.activeProviderThreadId !== null) {
-        const { providerThreads } = yield* projections
-          .getThreadRecords(threadId, ["providerThreads"])
-          .pipe(Effect.mapError(identityUnavailable));
-        const active = providerThreads.find((t) => t.id === thread.activeProviderThreadId);
-        if (!active || active.driver !== driver || active.providerInstanceId !== model.instanceId)
-          return yield* modelUnavailable();
-      }
-      if (lock !== false && lock !== driver) return yield* modelUnavailable();
+      const providedSnapshot = options?.snapshot;
+      const snapshot =
+        providedSnapshot ??
+        (yield* readExpertSnapshot(model.instanceId, options?.expectedSnapshotRevision));
+      if (snapshot === undefined) return yield* snapshotUnavailable();
+      const result = yield* evaluateStandaloneSelection(
+        threadId,
+        model,
+        snapshot,
+        snapshotRevisionOption(providedSnapshot, options?.expectedSnapshotRevision),
+      );
+      if (!result.allowed) return yield* refusedForPolicy(result);
+      const driver = snapshot.driver;
+      if (lock !== false && lock !== driver)
+        return yield* bindingUnavailable("The standalone Expert is bound to another driver.");
       if (lock)
         yield* sql`INSERT INTO standalone_expert_engines (thread_id, instance_id, driver_kind)
         VALUES (${threadId}, ${model.instanceId}, ${driver}) ON CONFLICT (thread_id) DO NOTHING`.pipe(
@@ -770,29 +1007,81 @@ export const layer = Layer.effect(
         (lock && !prior) ||
         (prior && (prior.instance_id !== model.instanceId || prior.driver_kind !== driver))
       )
-        return yield* modelUnavailable();
+        return yield* bindingUnavailable();
       return driver;
+    });
+
+    const evaluateSuiteSelection = Effect.fn("linx.suiteV2.evaluateSuiteSelection")(function* (
+      threadId: ThreadId,
+      model: ModelSelection,
+      snapshot: ExpertAvailabilitySnapshot,
+      options?: { readonly expectedSnapshotRevision?: string },
+    ) {
+      const thread = yield* getThread(threadId);
+      const { slot, child } = yield* readIdentity(thread);
+      const entry = isSuiteIsolatedReplay(threadId)
+        ? "isolated-replay"
+        : suiteV2ThreadRole(threadId);
+      if (!entry) return yield* identityUnavailable();
+      const blockedResult = (bindingLocked: boolean) =>
+        evaluateModel(thread.projectId, model, entry, snapshot, {
+          bindingLocked,
+          ...(options?.expectedSnapshotRevision === undefined
+            ? {}
+            : { expectedSnapshotRevision: options.expectedSnapshotRevision }),
+        });
+      if (child !== undefined && !childModelMatches(child, model)) {
+        return yield* blockedResult(true);
+      }
+      if (isSuiteIsolatedReplay(threadId)) {
+        const replay = yield* replayFor(threadId);
+        const expected = decodeChildModel(replay.model_json);
+        if (!Option.exists(expected, (selection) => modelSelectionsEqual(selection, model))) {
+          return yield* blockedResult(true);
+        }
+      }
+      if (slot.instance_id !== null && slot.instance_id !== model.instanceId) {
+        return yield* blockedResult(true);
+      }
+      const result = yield* blockedResult(false);
+      if (result.allowed && slot.driver_kind !== null && slot.driver_kind !== snapshot.driver) {
+        return yield* blockedResult(true);
+      }
+      return result;
+    });
+
+    const evaluateSelection = Effect.fn("linx.suiteV2.evaluateSelection")(function* (
+      threadId: ThreadId,
+      model: ModelSelection,
+      snapshot: ExpertAvailabilitySnapshot,
+      options?: { readonly expectedSnapshotRevision?: string },
+    ) {
+      return isStandaloneExpertThread(threadId)
+        ? yield* evaluateStandaloneSelection(threadId, model, snapshot, options)
+        : yield* evaluateSuiteSelection(threadId, model, snapshot, options);
     });
 
     const validateSelection = Effect.fn("linx.suiteV2.validateSelection")(function* (
       threadId: ThreadId,
       model: ModelSelection,
+      options?: {
+        readonly snapshot?: ExpertAvailabilitySnapshot;
+        readonly expectedSnapshotRevision?: string;
+      },
     ) {
-      if (isStandaloneExpertThread(threadId))
-        return yield* standaloneEngine(threadId, model, false);
-      const thread = yield* getThread(threadId);
-      const { slot, child } = yield* readIdentity(thread);
-      if (child !== undefined && !childModelMatches(child, model)) {
-        return yield* identityUnavailable();
-      }
-      if (isSuiteIsolatedReplay(threadId)) {
-        const replay = yield* replayFor(threadId);
-        const expected = decodeChildModel(replay.model_json);
-        if (!Option.exists(expected, (selection) => modelSelectionsEqual(selection, model)))
-          return yield* identityUnavailable();
-      }
-      yield* requireAllowedInstance(slot, model);
-      return yield* validateBoundModel(thread, slot, model);
+      const providedSnapshot = options?.snapshot;
+      const snapshot =
+        providedSnapshot ??
+        (yield* readExpertSnapshot(model.instanceId, options?.expectedSnapshotRevision));
+      if (snapshot === undefined) return yield* snapshotUnavailable();
+      const result = yield* evaluateSelection(
+        threadId,
+        model,
+        snapshot,
+        snapshotRevisionOption(providedSnapshot, options?.expectedSnapshotRevision),
+      );
+      if (!result.allowed) return yield* refusedForPolicy(result);
+      return snapshot.driver;
     });
 
     const recordProviderInput = Effect.fn("linx.suiteV2.recordProviderInput")(function* (
@@ -928,7 +1217,11 @@ export const layer = Layer.effect(
       }
       const driver = yield* validateSelection(threadId, model);
       const instance = yield* providers.getInstance(model.instanceId);
-      if (instance?.driverKind !== driver || nativeProvider.driver !== driver)
+      if (
+        instance === undefined ||
+        instance.driverKind !== driver ||
+        nativeProvider.driver !== driver
+      )
         return yield* modelUnavailable();
       const { version } = yield* instance.snapshot.getSnapshot;
       if (version === null) return yield* modelUnavailable();
@@ -2087,8 +2380,11 @@ export const layer = Layer.effect(
     return SuiteV2ExecutionPolicy.of({
       resolve,
       validateModel,
-      validateSelection: Effect.fn("SuiteV2ExecutionPolicy.validateSelection")((id, model) =>
-        validateSelection(id, model).pipe(Effect.asVoid),
+      evaluateModel,
+      evaluateSelection,
+      handleModelStartFailure,
+      validateSelection: Effect.fn("SuiteV2ExecutionPolicy.validateSelection")(
+        (id, model, options) => validateSelection(id, model, options).pipe(Effect.asVoid),
       ),
       validateWorkspace,
       validateOpenThread,

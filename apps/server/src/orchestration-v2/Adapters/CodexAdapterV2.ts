@@ -475,6 +475,21 @@ const CODEX_THREAD_IN_USE_MESSAGE =
 
 const isCodexAppServerRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
 
+const codexModelStartFailure = <Error>(
+  cause: Error,
+  modelSelection: ModelSelection | undefined,
+): Error | ProviderAdapter.ProviderAdapterModelStartError => {
+  if (!isCodexAppServerRequestError(cause)) return cause;
+  const reason = ProviderAdapter.classifyProviderModelStartFailure(cause);
+  if (reason === null) return cause;
+  return new ProviderAdapter.ProviderAdapterModelStartError({
+    driver: CODEX_PROVIDER,
+    reason,
+    ...(modelSelection === undefined ? {} : { model: modelSelection.model }),
+    cause,
+  });
+};
+
 // Codex holds a per-thread writer lock for as long as a thread stays loaded in
 // any app-server sharing the same CODEX_HOME, and reports a conflict this way.
 function isCodexActiveWriterError(error: unknown): boolean {
@@ -8416,9 +8431,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(yield* Ref.get(settledTurns)),
               ...(yield* Ref.get(activeTurns)),
             ]);
-            const started = yield* client
-              .request("turn/start", turnStartParams)
-              .pipe(withAppServerDeadline("turn/start"));
+            const started = yield* client.request("turn/start", turnStartParams).pipe(
+              withAppServerDeadline("turn/start"),
+              Effect.mapError((cause) => codexModelStartFailure(cause, turnInput.modelSelection)),
+            );
             const previousTurn =
               previousTurns.get(started.turn.id) ??
               (yield* Ref.get(activeTurns)).get(started.turn.id);
@@ -8868,8 +8884,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       : {}),
                   };
                   if (suiteProfile === undefined && expertPermissionProfile === undefined)
-                    return yield* client.request("thread/start", params);
-                  const raw = yield* client.raw.request("thread/start", params);
+                    return yield* client
+                      .request("thread/start", params)
+                      .pipe(
+                        Effect.mapError((cause) =>
+                          codexModelStartFailure(cause, threadInput.modelSelection),
+                        ),
+                      );
+                  const raw = yield* client.raw
+                    .request("thread/start", params)
+                    .pipe(
+                      Effect.mapError((cause) =>
+                        codexModelStartFailure(cause, threadInput.modelSelection),
+                      ),
+                    );
                   const started = yield* decodeCodexStartedThread(raw);
                   if (suiteProfile !== undefined) {
                     yield* registerSuiteNativePolicy(

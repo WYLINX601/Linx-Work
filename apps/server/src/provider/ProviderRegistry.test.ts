@@ -517,14 +517,23 @@ const makeUpdateState = (status: ServerProviderUpdateState["status"]) =>
 // One Codex instance whose probe returns whatever `snapshot` currently holds.
 const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(function* (
   snapshot: Ref.Ref<ServerProvider>,
+  identity?: {
+    readonly driver: ProviderDriverKind;
+    readonly instanceId: ProviderInstanceId;
+  },
 ) {
-  const driver = ProviderDriverKind.make("codex");
+  const driver = identity?.driver ?? ProviderDriverKind.make("codex");
+  const instanceId = identity?.instanceId ?? ProviderInstanceId.make("codex");
   const instance = {
-    instanceId: ProviderInstanceId.make("codex"),
+    instanceId,
     driverKind: driver,
-    continuationIdentity: { driverKind: driver, continuationKey: "codex:instance:codex" },
+    continuationIdentity: {
+      driverKind: driver,
+      continuationKey: `${driver}:instance:${instanceId}`,
+    },
     displayName: undefined,
     enabled: true,
+    managedExpertProfile: true,
     snapshot: {
       resolveMaintenance: () =>
         Effect.succeed(
@@ -592,6 +601,105 @@ const layerTestNodeServices = Layer.mergeAll(
 it.layer(
   Layer.mergeAll(layerTestNodeServices, ServerSettingsModule.layerTest(), layerTestHttpClient),
 )("ProviderRegistry", (it) => {
+  it.effect("projects live and retained Claude models through the canonical Expert catalog", () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("claudeAgent");
+      const instanceId = ProviderInstanceId.make("claude-gateway");
+      const base = {
+        instanceId,
+        driver,
+        status: "ready",
+        enabled: true,
+        installed: true,
+        auth: { status: "authenticated" },
+        checkedAt: "2026-12-15T00:00:00.000Z",
+        version: "2.1.335",
+        models: [
+          {
+            slug: "live-model",
+            name: "Live",
+            isCustom: false,
+            capabilities: null,
+          },
+          {
+            slug: "retained-model",
+            name: "Retained",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      } as const satisfies ServerProvider;
+      const snapshot = yield* Ref.make<ServerProvider>(base);
+      const runtimeServices = yield* buildRegistryOverSnapshot(snapshot, { driver, instanceId });
+
+      yield* Effect.gen(function* () {
+        const registry = yield* ProviderRegistry.ProviderRegistry;
+        yield* registry.refreshInstance(instanceId);
+        const live = yield* registry.getExpertModelCatalog(instanceId);
+        const liveSnapshot = yield* registry.getExpertAvailabilitySnapshot(instanceId);
+        assert.deepStrictEqual(
+          live?.models.map((model) => [model.slug, model.freshness]),
+          [
+            ["live-model", "live"],
+            ["retained-model", "live"],
+          ],
+        );
+        assert.equal(
+          (yield* registry.getExpertAvailabilitySnapshot(instanceId))?.admission.byEntry.standalone
+            .state,
+          "ready",
+        );
+        assert.deepStrictEqual(
+          (yield* registry.getProviders).find((provider) => provider.instanceId === instanceId)
+            ?.expertCatalog,
+          live,
+        );
+        assert.equal(
+          (yield* registry.getProviders).find((provider) => provider.instanceId === instanceId)
+            ?.expertSnapshotRevision,
+          liveSnapshot?.snapshotRevision,
+        );
+
+        yield* Ref.set(snapshot, {
+          ...base,
+          status: "warning",
+          checkedAt: "2026-12-15T00:01:00.000Z",
+          models: [base.models[0]],
+        });
+        yield* registry.refreshInstance(instanceId);
+        const retained = yield* registry.getExpertModelCatalog(instanceId);
+        assert.deepStrictEqual(
+          retained?.models.map((model) => [model.slug, model.freshness]),
+          [
+            ["live-model", "live"],
+            ["retained-model", "retained"],
+          ],
+        );
+        assert.equal(
+          (yield* registry.getExpertAvailabilitySnapshot(instanceId))?.admission.byEntry.standalone
+            .state,
+          "ready",
+        );
+
+        yield* Ref.set(snapshot, {
+          ...base,
+          checkedAt: "2026-12-15T00:02:00.000Z",
+          models: [...base.models],
+        });
+        const refreshed = yield* registry.refreshExpertCatalog(instanceId);
+        assert.deepStrictEqual(
+          refreshed?.catalog.models.map((model) => [model.slug, model.freshness]),
+          [
+            ["live-model", "live"],
+            ["retained-model", "live"],
+          ],
+        );
+      }).pipe(Effect.provide(runtimeServices));
+    }),
+  );
+
   describe("checkCodexProviderStatus", () => {
     it.effect("uses the app-server account and model list for provider status", () =>
       Effect.gen(function* () {
@@ -4279,7 +4387,14 @@ it.layer(
             yield* registry.refresh(codexDriver),
             yield* registry.refreshInstance(codexInstanceId),
           ]) {
-            const [{ expertEligibility, ...provider }] = result as [ServerProvider];
+            const [
+              {
+                expertEligibility,
+                expertCatalog: _expertCatalog,
+                expertSnapshotRevision: _expertSnapshotRevision,
+                ...provider
+              },
+            ] = result as [ServerProvider];
             assert.deepStrictEqual(provider, withBundledCompatibility(cachedProvider));
             assert.equal(expertEligibility?.byEntry.standalone.state, "blocked");
           }

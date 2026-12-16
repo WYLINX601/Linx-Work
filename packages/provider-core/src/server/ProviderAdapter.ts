@@ -428,6 +428,86 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
   }
 }
 
+export const ProviderAdapterModelStartReason = Schema.Literals([
+  "MODEL_UNAVAILABLE_AT_START",
+  "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+]);
+export type ProviderAdapterModelStartReason = typeof ProviderAdapterModelStartReason.Type;
+
+export class ProviderAdapterModelStartError extends Schema.TaggedError<ProviderAdapterModelStartError>()(
+  "ProviderAdapterModelStartError",
+  {
+    driver: ProviderDriverKind,
+    reason: ProviderAdapterModelStartReason,
+    model: Schema.optional(Schema.String),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message() {
+    return this.reason === "MODEL_UNAVAILABLE_AT_START"
+      ? "The provider rejected this model at start."
+      : "The provider rejected these model options at start.";
+  }
+}
+
+const MODEL_START_OPTION_FAILURE =
+  /(?:reasoning\s*(?:effort|level)?|effort|thinking|service\s*tier|model\s*options?)[^\n]{0,100}\b(?:unsupported|not supported|invalid|unavailable|not available|not accepted|rejected)\b|\b(?:unsupported|not supported|invalid|unavailable|not accepted|rejected)\b[^\n]{0,100}(?:reasoning\s*(?:effort|level)?|effort|thinking|service\s*tier|model\s*options?)/i;
+const MODEL_START_UNAVAILABLE_FAILURE =
+  /(?:model|InvalidModelError)[^\n]{0,120}\b(?:unavailable|not available|not found|not supported|unsupported|unknown|invalid|not accepted|rejected)\b|\b(?:unavailable|not available|not found|not supported|unsupported|unknown|invalid|not accepted|rejected)\b[^\n]{0,120}\bmodel\b/i;
+
+/** Classify a provider start failure only when its error chain identifies a model or options rejection. */
+export function classifyProviderModelStartFailure(
+  error: unknown,
+): ProviderAdapterModelStartReason | null {
+  const seen = new Set<unknown>();
+  let current = error;
+  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    if (typeof current === "object") {
+      const record = current as Record<string, unknown>;
+      if (
+        record._tag === "ProviderAdapterModelStartError" &&
+        (record.reason === "MODEL_UNAVAILABLE_AT_START" ||
+          record.reason === "MODEL_OPTIONS_UNSUPPORTED_AT_START")
+      ) {
+        return record.reason;
+      }
+      for (const field of ["message", "errorMessage", "detail", "stderr", "error"] as const) {
+        const text = record[field];
+        if (typeof text !== "string") continue;
+        if (MODEL_START_OPTION_FAILURE.test(text)) return "MODEL_OPTIONS_UNSUPPORTED_AT_START";
+        if (MODEL_START_UNAVAILABLE_FAILURE.test(text)) return "MODEL_UNAVAILABLE_AT_START";
+      }
+      current = record.cause;
+      continue;
+    }
+    if (typeof current === "string") {
+      if (MODEL_START_OPTION_FAILURE.test(current)) return "MODEL_OPTIONS_UNSUPPORTED_AT_START";
+      if (MODEL_START_UNAVAILABLE_FAILURE.test(current)) return "MODEL_UNAVAILABLE_AT_START";
+    }
+    break;
+  }
+  return null;
+}
+
+export function isProviderAdapterModelStartError(
+  error: unknown,
+): error is ProviderAdapterModelStartError {
+  const seen = new Set<unknown>();
+  let current = error;
+  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    if (typeof current === "object") {
+      const record = current as Record<string, unknown>;
+      if (record._tag === "ProviderAdapterModelStartError") return true;
+      current = record.cause;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 export class ProviderAdapterSteerRunUnsupportedError extends Schema.TaggedError<ProviderAdapterSteerRunUnsupportedError>()(
   "ProviderAdapterSteerRunUnsupportedError",
   {
@@ -564,6 +644,7 @@ export const ProviderAdapterV2Error = Schema.Union([
   ProviderAdapterRollbackThreadError,
   ProviderAdapterForkThreadError,
   ProviderAdapterTurnStartError,
+  ProviderAdapterModelStartError,
   ProviderResumeUnsupportedError,
   ProviderAdapterSteerRunUnsupportedError,
   ProviderAdapterSteerRunError,

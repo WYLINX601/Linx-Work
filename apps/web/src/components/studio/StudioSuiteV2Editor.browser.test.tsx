@@ -269,26 +269,36 @@ it("keeps published configurations readable without exposing writes", async () =
 });
 
 it("restricts only the coordinator to Pi and clears an unavailable preset without fallback", async () => {
-  const provider = (driver: string, ready = true): ServerProvider => ({
-    instanceId: ProviderInstanceId.make(driver + "-instance"),
-    displayName: driver + " engine",
-    driver: ProviderDriverKind.make(driver),
-    enabled: true,
-    installed: true,
-    status: "ready",
-    auth: { status: "authenticated" },
-    checkedAt: now,
-    version: "fixture",
-    skills: [],
-    slashCommands: [],
-    linxExpertReady: ready,
-    models: ["default", "fixture"].map((slug) => ({
+  const provider = (driver: string, ready = true): ServerProvider => {
+    const instanceId = ProviderInstanceId.make(driver + "-instance");
+    const models = ["default", "fixture"].map((slug) => ({
       slug,
       name: driver + " " + slug,
       isCustom: false,
       capabilities: null,
-    })),
-  });
+    }));
+    return {
+      instanceId,
+      displayName: driver + " engine",
+      driver: ProviderDriverKind.make(driver),
+      enabled: true,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: now,
+      version: "fixture",
+      skills: [],
+      slashCommands: [],
+      linxExpertReady: ready,
+      models,
+      expertCatalog: {
+        version: 1,
+        instanceId,
+        catalogRevision: "cat_fixture",
+        models: models.map((model) => ({ ...model, freshness: "live" })),
+      },
+    };
+  };
   fixture.providers.set(environmentId, [
     provider("pi"),
     provider("codex"),

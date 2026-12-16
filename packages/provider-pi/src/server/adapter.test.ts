@@ -3086,6 +3086,46 @@ describe("PiAdapterV2", () => {
   );
 
   it.effect.each([
+    { failure: "rejected", thinking: "high" },
+    { failure: "unknown", thinking: "extreme" },
+  ] as const)(
+    "maps Pi start-time thinking $failure to a structured model option failure",
+    ({ failure, thinking }) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime } = yield* openRuntime(fake);
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        if (failure === "rejected") fake.failNextThinking();
+        const selector = {
+          instanceId: PI_INSTANCE_ID,
+          model: "anthropic/model-a",
+          options: [{ id: "thinking", value: thinking }],
+        } satisfies ModelSelection;
+        const error = yield* Effect.flip(
+          startTurn(runtime, providerThread, "anthropic/model-a", [], "Hello pi", selector),
+        );
+        assert.equal(error._tag, "ProviderAdapterTurnStartError");
+        const cause = (error as { readonly cause?: unknown }).cause;
+        assert.equal(
+          typeof cause === "object" && cause !== null
+            ? (cause as { readonly _tag?: unknown })._tag
+            : undefined,
+          "ProviderAdapterModelStartError",
+        );
+        assert.equal(
+          typeof cause === "object" && cause !== null
+            ? (cause as { readonly reason?: unknown }).reason
+            : undefined,
+          "MODEL_OPTIONS_UNSUPPORTED_AT_START",
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
     { historical: false, moved: false, split: false, label: "the latest turn" },
     { historical: true, moved: false, split: false, label: "a historical turn" },
     {

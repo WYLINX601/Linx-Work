@@ -706,6 +706,17 @@ export const layer: Layer.Layer<
           readonly error: Error;
           readonly message?: string;
         }) {
+          const expertStartFailure =
+            (isStandaloneExpertThread(projection.thread.id) ||
+              suiteV2ThreadRole(projection.thread.id) !== undefined) &&
+            Option.isSome(suiteV2Policy) &&
+            ProviderAdapter.isProviderAdapterModelStartError(failed.error)
+              ? yield* Effect.result(
+                  suiteV2Policy.value.handleModelStartFailure(run.modelSelection, failed.error),
+                )
+              : undefined;
+          const handledExpertStartFailure =
+            expertStartFailure?._tag === "Success" ? expertStartFailure.success : undefined;
           yield* settleRunBeforeStart({
             run,
             rootNode,
@@ -718,11 +729,20 @@ export const layer: Layer.Layer<
             itemProviderThreadId: providerThread.id,
             item: {
               type: "error",
-              title: failed.title,
+              title: handledExpertStartFailure ? "Expert model rejected at start" : failed.title,
               failure: makeProviderFailure({
                 cause: failed.error,
-                message: failed.message ?? startFailureMessage(failed.error),
-                class: "provider_error",
+                message:
+                  handledExpertStartFailure?.message ??
+                  failed.message ??
+                  startFailureMessage(failed.error),
+                class:
+                  handledExpertStartFailure?.reason === "MODEL_OPTIONS_UNSUPPORTED_AT_START"
+                    ? "validation_error"
+                    : "provider_error",
+                ...(handledExpertStartFailure === undefined
+                  ? {}
+                  : { code: handledExpertStartFailure.reason }),
               }),
             },
           });

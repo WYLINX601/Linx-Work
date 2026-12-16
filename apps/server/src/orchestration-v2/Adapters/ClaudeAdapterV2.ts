@@ -14641,6 +14641,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           (effect, turnInput) =>
             effect.pipe(
               Effect.scoped,
+              Effect.mapError((cause) => {
+                const reason = ProviderAdapter.classifyProviderModelStartFailure(cause);
+                return reason === null
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterModelStartError({
+                      driver: CLAUDE_PROVIDER,
+                      reason,
+                      model: turnInput.modelSelection.model,
+                      cause,
+                    });
+              }),
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapter.ProviderAdapterTurnStartError({

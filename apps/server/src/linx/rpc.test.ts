@@ -1,4 +1,3 @@
-import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthOrchestrationOperateScope,
@@ -9,6 +8,7 @@ import {
   LinxImportSkillInput,
   LinxSkillPackageDetail,
   LinxWsRpcGroup,
+  ProviderDriverKind,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -41,8 +41,12 @@ import * as LinxResourceStore from "./persistence/LinxResourceStore.ts";
 import * as LinxSqlite from "./persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "./persistence/Migrations.ts";
 import * as LinxRpc from "./rpc.ts";
-import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
+import { expertAdmissionFromEligibility } from "./expert/ExpertAdmission.ts";
+import { makeExpertAvailabilitySnapshot } from "./expert/ExpertAvailabilitySnapshot.ts";
+import { makeExpertModelCatalog } from "./expert/ExpertModelCatalog.ts";
+import { evaluateExpertModelPolicy } from "./expert/ExpertModelPolicy.ts";
 import { SuiteWorktreeManager } from "./suite/SuiteWorktreeManager.ts";
 import * as SkillPackageService from "./skill/SkillPackageService.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
@@ -86,17 +90,53 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
       skills,
       resources,
       expertSnapshots,
-      Layer.mock(ProviderInstanceRegistry)({
-        getInstance: () =>
-          Effect.succeed({
-            snapshot: { getSnapshot: Effect.succeed({ checkedAt: "v1" }) },
-          } as unknown as ProviderInstance),
+      Layer.mock(ProviderRegistry)({
+        getExpertAvailabilitySnapshots: (instanceIds) =>
+          Effect.sync(() => {
+            const selection = { instanceId: ProviderInstanceId.make("codex"), model: "test" };
+            const admission = expertAdmissionFromEligibility(
+              {
+                version: 1,
+                revision: "v1",
+                byEntry: {
+                  standalone: { state: "ready" },
+                  "direct-member-root": { state: "ready" },
+                  "delegated-child": { state: "ready" },
+                  "coordinator-root": { state: "ready" },
+                  "isolated-replay": { state: "ready" },
+                },
+              },
+              selection.instanceId,
+              ProviderDriverKind.make("codex"),
+            );
+            const snapshot = makeExpertAvailabilitySnapshot({
+              admission,
+              catalog: makeExpertModelCatalog({
+                instanceId: selection.instanceId,
+                models: [
+                  {
+                    slug: "test",
+                    name: "Test",
+                    isCustom: false,
+                    capabilities: null,
+                  },
+                ],
+                retainedSlugs: new Set(),
+              }),
+            });
+            const selected = instanceIds ?? [selection.instanceId];
+            return new Map(
+              selected
+                .filter((instanceId) => instanceId === selection.instanceId)
+                .map((instanceId) => [instanceId, snapshot] as const),
+            );
+          }),
       }),
       Layer.mock(SuiteV2ExecutionPolicy)({
-        validateModel: (_project, _selection, entry) =>
+        evaluateModel: (_project, selection, entry, snapshot) =>
           Effect.sync(() => {
             assert.equal(entry, "standalone");
-            return "codex";
+            return evaluateExpertModelPolicy({ snapshot, entry, selection });
           }),
       }),
       Layer.mock(McpConnectionService)({}),
@@ -236,6 +276,9 @@ it.effect("enforces the approved preview hash through the registered Skill RPC h
         previewResult.results.map((r) => r.allowed),
         [true, false],
       );
+      assert.equal(previewResult.results[1]?.reason, "CATALOG_CHANGED");
+      assert.isDefined(previewResult.snapshotRevision);
+      assert.isDefined(previewResult.catalogRevision);
       yield* Effect.flip(
         client[WS_METHODS.linxExpertPreviewModels]({
           ...requestPreview,

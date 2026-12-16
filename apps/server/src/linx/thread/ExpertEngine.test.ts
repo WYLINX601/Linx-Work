@@ -68,5 +68,6 @@ it("distinguishes role, host, account, installation, authentication and stale ca
   expect(check({ installed: false })).toBe("NOT_INSTALLED");
   expect(check({ auth: { status: "unknown" } })).toBe("AUTH_REQUIRED");
   expect(check({ version: "0.0.1" })).toBe("VERSION_UNSUPPORTED");
-  expect(check({ modelsRetained: true })).toBe("PROVIDER_UNAVAILABLE");
+  expect(check({ modelsRetained: true })).toBeNull();
+  expect(check({ models: [] })).toBeNull();
 });

@@ -1,5 +1,6 @@
 import type { EnvironmentId, LinxExpertPreferredModel, LinxSuiteV2Seat } from "@t3tools/contracts";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { expertCatalogProvider } from "../../expertModelCatalog";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { Button } from "../ui/button";
 import { useGT } from "gt-react";
@@ -35,7 +36,7 @@ export function StudioExpertModel({
   const { text } = useExpertText();
   const blocked: BlockedEngine[] = [];
   const entries = deriveProviderInstanceEntries(
-    providers.filter((provider) => {
+    providers.map(expertCatalogProvider).filter((provider) => {
       const block = expertBlock(
         provider,
         coordinatorSeat ? "coordinator-root" : specialistSeat ? "direct-member-root" : "standalone",
