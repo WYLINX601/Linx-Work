@@ -427,6 +427,97 @@ describe("MessagesTimeline work rows", () => {
     expect(screen.container.querySelector("[data-linx-identity-avatar]")).toBeNull();
   });
 
+  it("shows the bound Expert once across work folds and steer continuations", async () => {
+    const runId = RunId.make("linx-steered-run");
+    const speaker = {
+      environmentId: ENVIRONMENT_ID,
+      entityId: "reviewer",
+      name: "Reviewer",
+      icon: null,
+    };
+    await using screen = await renderTimeline(
+      [
+        message("Do the work", {}, "ask"),
+        message("Progress", { role: "assistant", runId }, "progress"),
+        message("Steer", { role: "user", runId, inputIntent: "steer" }, "steer"),
+        message("After steer", { role: "assistant", runId }, "after"),
+        message("Final", { role: "assistant", runId }, "final"),
+      ],
+      { linxSpeaker: speaker },
+    );
+    await expect.element(screen.getByRole("button", { name: /^Worked/ })).toBeVisible();
+    await expect.element(screen.getByRole("button", { name: /^Continued/ })).toBeVisible();
+    expect(screen.container.querySelectorAll("[data-linx-identity-avatar]")).toHaveLength(1);
+    expect(screen.container.querySelectorAll("[data-linx-speaker-heading]")).toHaveLength(1);
+    expect(
+      [...screen.container.querySelectorAll("h3")].filter(
+        (heading) => heading.textContent === "Reviewer",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("keeps the Expert heading, duration, and timestamp stable at narrow widths", async () => {
+    const speaker = {
+      environmentId: ENVIRONMENT_ID,
+      entityId: "reviewer",
+      name: "A very long Expert name that must truncate without pushing the timer or timestamp",
+      icon: { kind: "image", assetPath: `avatars/aa/${"a".repeat(64)}.png` } as const,
+    };
+    stubbedAsset.url = "https://environment.test/api/assets/one/avatar.png";
+    stubbedAsset.failed = false;
+    onTestFinished(() => {
+      stubbedAsset.url = "";
+      stubbedAsset.failed = false;
+    });
+    const renderNarrow = () => {
+      const container = document.createElement("div");
+      container.style.cssText =
+        "width: 280px; height: 400px; display: flex; flex-direction: column;";
+      return render(
+        <MessagesTimeline
+          {...baseProps()}
+          linxSpeaker={speaker}
+          timelineEntries={[message("Direct reply", { role: "assistant" }, "direct")]}
+        />,
+        { container },
+      );
+    };
+    const measure = (screen: Awaited<ReturnType<typeof renderNarrow>>) => {
+      const heading = screen.container.querySelector("[data-linx-speaker-heading]")!;
+      const name = screen.container.querySelector("[data-linx-speaker-name]")!;
+      const row = heading.parentElement!;
+      const timestamp = row.lastElementChild!;
+      return {
+        screen,
+        name,
+        row,
+        nameWidth: name.getBoundingClientRect().width,
+        timestampLeft: timestamp.getBoundingClientRect().left,
+        timestampRight: timestamp.getBoundingClientRect().right,
+      };
+    };
+
+    await using imageScreen = await renderNarrow();
+    const image = measure(imageScreen);
+    expect(imageScreen.container.querySelector("img")).not.toBeNull();
+    expect(image.name.getAttribute("aria-label")).toBe(speaker.name);
+    expect(image.nameWidth).toBeLessThanOrEqual(220);
+    expect(image.row.scrollWidth).toBeLessThanOrEqual(image.row.clientWidth + 1);
+    expect(image.screen.container.scrollWidth).toBeLessThanOrEqual(
+      image.screen.container.clientWidth + 1,
+    );
+
+    stubbedAsset.failed = true;
+    await using fallbackScreen = await renderNarrow();
+    const fallback = measure(fallbackScreen);
+    expect(fallbackScreen.container.querySelector("img")).toBeNull();
+    expect(fallbackScreen.container.querySelector("[data-linx-identity-avatar]")).not.toBeNull();
+    expect(fallback.nameWidth).toBeCloseTo(image.nameWidth, 0);
+    expect(fallback.timestampLeft).toBeCloseTo(image.timestampLeft, 0);
+    expect(fallback.timestampRight).toBeCloseTo(image.timestampRight, 0);
+    expect(fallback.row.scrollWidth).toBeLessThanOrEqual(fallback.row.clientWidth + 1);
+  });
+
   it.each(["delegated", "legacy", "missing"] as const)(
     "uses the reported task for %s completion notifications",
     async (source) => {

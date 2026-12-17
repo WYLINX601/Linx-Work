@@ -11,7 +11,10 @@ export function LinxSpeakerHeading({
   readonly className?: string;
 }) {
   return (
-    <span className={cn("flex min-w-0 shrink items-center gap-2", className)}>
+    <span
+      data-linx-speaker-heading="true"
+      className={cn("flex min-w-0 shrink items-center gap-2", className)}
+    >
       <LinxIdentityAvatar
         environmentId={speaker.environmentId}
         icon={speaker.icon}
@@ -20,7 +23,11 @@ export function LinxSpeakerHeading({
         kind="expert"
         size="md"
       />
-      <span className="max-w-[220px] truncate text-sm font-medium text-foreground">
+      <span
+        data-linx-speaker-name="true"
+        aria-label={speaker.name}
+        className="min-w-0 max-w-[220px] truncate text-sm font-medium text-foreground"
+      >
         {speaker.name}
       </span>
     </span>

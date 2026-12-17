@@ -50,7 +50,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
       <div className="relative min-w-0 px-1 py-0.5">
         <MessageAuthorHeading>{ctx.linxSpeaker?.name ?? "T3 Code"}</MessageAuthorHeading>
         {speaker !== null ? (
-          <div className="mb-1 flex items-center gap-3">
+          <div className="mb-1 flex min-w-0 items-center gap-3">
             <LinxSpeakerHeading speaker={speaker} />
             <TimelineRowTimestamp
               createdAt={row.createdAt}
