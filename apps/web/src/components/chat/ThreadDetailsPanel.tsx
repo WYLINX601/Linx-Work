@@ -4,7 +4,6 @@ import type {
   ProjectId,
   ProjectScript,
   ResolvedKeybindingsConfig,
-  RunId,
   ThreadId,
 } from "@t3tools/contracts";
 
@@ -45,7 +44,6 @@ import { cn } from "../../lib/utils";
 import { SlidersHorizontalIcon } from "lucide-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { SuiteDetailsDrawer } from "./SuiteDetailsDrawer";
-import { SuiteRunAudit } from "./SuiteThreadLifecycle";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
@@ -99,7 +97,6 @@ interface ThreadDetailsPanelProps extends Pick<
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   usage: ThreadDetailsUsageInput;
   suiteParentContextId?: string | undefined;
-  suiteAuditRunIds?: readonly RunId[] | undefined;
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
@@ -220,20 +217,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   suiteContextId={props.suiteParentContextId}
                 />
               )}
-              {props.suiteAuditRunIds && props.suiteAuditRunIds.length > 0 ? (
-                <ThreadDetailsSection
-                  headingId="thread-details-suite-audit-heading"
-                  title={gt("Run audit")}
-                  separated={false}
-                >
-                  <SuiteRunAudit
-                    key={props.threadId}
-                    environmentId={props.environmentId}
-                    threadId={props.threadId}
-                    runIds={props.suiteAuditRunIds}
-                  />
-                </ThreadDetailsSection>
-              ) : null}
               {show.environment || show.openIn || show.scripts ? (
                 <ThreadDetailsSection
                   headingId="thread-details-workspace-heading"

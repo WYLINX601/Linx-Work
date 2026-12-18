@@ -23,7 +23,15 @@ import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.t
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
-import { suiteReplayTextHash, verifySuiteReplayBranch } from "../suite/SuiteReplayInput.ts";
+import {
+  suiteReplayAttachmentsValid,
+  suiteReplayProviderText,
+  suiteReplayTextHash,
+  verifySuiteReplayBranch,
+} from "../suite/SuiteReplayInput.ts";
+import { linxMessageInputDigest } from "./LinxInputDigest.ts";
+import { ServerConfig } from "../../config.ts";
+import { toSafeThreadAttachmentSegment } from "../../attachmentStore.ts";
 import { deriveSuiteArtifactEvidence } from "../suite/SuiteArtifactEvidenceAudit.ts";
 import { SuiteV2LaunchAuthority } from "../suite/SuiteV2LaunchAuthority.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
@@ -108,6 +116,7 @@ export const layer = Layer.effect(
   LinxRunAuditService,
   Effect.gen(function* () {
     const sql = yield* LinxSqlClient;
+    const serverConfig = yield* Effect.serviceOption(ServerConfig);
     const environment = yield* ServerEnvironmentIdentity;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -312,8 +321,43 @@ export const layer = Layer.effect(
       `.pipe(Effect.mapError(() => unavailable)))[0]
         : undefined;
       const seal = matchedEvidence[0]?.single_user_text_sha256;
+      const attachmentsDir = Option.isSome(serverConfig) ? serverConfig.value.attachmentsDir : "";
+      const messageInputDigest = message === undefined ? null : linxMessageInputDigest(message);
+      const attachmentSegments = new Set<string>();
+      const attachmentSegment = toSafeThreadAttachmentSegment(threadId);
+      if (attachmentSegment !== null) attachmentSegments.add(attachmentSegment);
+      if (replaySource !== undefined) {
+        const sourceSegment = toSafeThreadAttachmentSegment(replaySource.source_thread_id);
+        if (sourceSegment !== null) attachmentSegments.add(sourceSegment);
+      }
+      const attachmentsValid =
+        message === undefined
+          ? false
+          : message.attachments.length === 0
+            ? true
+            : Option.isSome(serverConfig) && attachmentSegments.size > 0
+              ? yield* suiteReplayAttachmentsValid({
+                  attachments: message.attachments,
+                  attachmentsDir: attachmentsDir,
+                  fileSystem: fs,
+                  attachmentSegments,
+                })
+              : false;
+      const providerText =
+        message === undefined
+          ? null
+          : yield* suiteReplayProviderText({
+              message,
+              attachmentsDir,
+              fileSystem: fs,
+            }).pipe(Effect.orElseSucceed(() => null));
       const textMatches =
-        message !== undefined && seal != null && suiteReplayTextHash(message.text) === seal;
+        message !== undefined &&
+        seal != null &&
+        providerText !== null &&
+        suiteReplayTextHash(providerText) === seal;
+      const providerTextConflict = message !== undefined && seal != null && !textMatches;
+      const effectiveInputConflict = inputConflict || providerTextConflict;
       const replayable =
         verification === "verified" &&
         suite?.entryKind === "direct-member-root" &&
@@ -324,8 +368,7 @@ export const layer = Layer.effect(
         run.status === "completed" &&
         continuationOfRunId === null &&
         message?.role === "user" &&
-        message.context === undefined &&
-        message.attachments.length === 0 &&
+        attachmentsValid &&
         !message.notification &&
         !message.senderThreadId &&
         !message.linkedSender &&
@@ -349,8 +392,9 @@ export const layer = Layer.effect(
         matchedEvidence[0]?.last_ordinal === 1 &&
         textMatches &&
         !identityConflict &&
-        !inputConflict;
-      const integrityFailure = identityConflict || inputConflict || snapshot?.schemaVersion !== 2;
+        !effectiveInputConflict;
+      const integrityFailure =
+        identityConflict || effectiveInputConflict || snapshot?.schemaVersion !== 2;
       const gaps = [
         ...(modelSelection !== null && turns.some((turn) => turn.model !== modelSelection.model)
           ? ["actual_model_mismatch"]
@@ -359,7 +403,11 @@ export const layer = Layer.effect(
         ...(identityConflict || snapshot?.schemaVersion !== 2
           ? ["frozen_identity_unverified"]
           : []),
-        ...(inputConflict ? ["provider_input_receipt_conflict"] : []),
+        ...(effectiveInputConflict ? ["provider_input_receipt_conflict"] : []),
+        ...(message !== undefined && !attachmentsValid ? ["attachment_input_unavailable"] : []),
+        ...(message !== undefined && seal != null && !textMatches
+          ? ["user_input_digest_mismatch"]
+          : []),
         ...(row?.single_branch_sha256 && verification === "missing"
           ? ["native_branch_unavailable"]
           : []),
@@ -439,6 +487,7 @@ export const layer = Layer.effect(
           providerVersion: identityConflict ? null : (receipt?.provider_version ?? null),
           modelSelection: identityConflict ? null : modelSelection,
           continuationOfRunId,
+          ...(messageInputDigest === null ? {} : { inputDigest: messageInputDigest }),
           ...(replaySource === undefined
             ? {}
             : {
@@ -493,7 +542,16 @@ export const layer = Layer.effect(
         .getBinding(input.threadId)
         .pipe(Effect.mapError(() => unavailable));
       if (message === undefined || binding === null) return denied;
-      const textSha = suiteReplayTextHash(message.text);
+      const attachmentsDir = Option.isSome(serverConfig) ? serverConfig.value.attachmentsDir : "";
+      const providerText = yield* suiteReplayProviderText({
+        message,
+        attachmentsDir,
+        fileSystem: fs,
+      }).pipe(Effect.orElseSucceed(() => null));
+      if (providerText === null) return denied;
+      const textSha = suiteReplayTextHash(providerText);
+      const messageInputSha = linxMessageInputDigest(message).inputSha256;
+      if (source.inputDigest?.inputSha256 !== messageInputSha) return denied;
       const commandKey = yield* encodeReplayKey([
         actor.environmentId,
         actor.actor,
@@ -508,9 +566,9 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const rows = yield* sql<{ input_sha256: string }>`
           INSERT INTO suite_isolated_replays
-            (thread_id, environment_id, source_thread_id, source_run_id, suite_context_id, member_key, actor, model_json, provider_version, input_sha256, user_text_sha256, source_session_path)
+            (thread_id, environment_id, source_thread_id, source_run_id, suite_context_id, member_key, actor, model_json, provider_version, input_sha256, user_text_sha256, source_session_path, message_input_sha256)
           SELECT ${threadId}, r.environment_id, r.thread_id, r.run_id, ${source.suiteContextId}, ${source.memberKey}, ${actor.actor},
-            r.model_selection_json, r.provider_version, e.input_sha256, e.single_user_text_sha256, ${sourcePath}
+            r.model_selection_json, r.provider_version, e.input_sha256, e.single_user_text_sha256, ${sourcePath}, ${messageInputSha}
           FROM suite_v2_run_receipts AS r JOIN suite_provider_input_evidence AS e
             ON e.environment_id = r.environment_id AND e.run_id = r.run_id
           WHERE r.environment_id = ${actor.environmentId} AND r.thread_id = ${input.threadId} AND r.run_id = ${input.runId}
@@ -518,6 +576,7 @@ export const layer = Layer.effect(
             AND e.invocation_ordinal = 1 AND e.conflicted = 0 AND e.cutoff_entry_id IS NOT NULL
           ON CONFLICT(thread_id) DO UPDATE SET thread_id = excluded.thread_id
             WHERE source_run_id = excluded.source_run_id AND actor = excluded.actor AND input_sha256 = excluded.input_sha256
+              AND message_input_sha256 = excluded.message_input_sha256
           RETURNING input_sha256
         `;
             if (rows.length !== 1) return false;
@@ -560,7 +619,8 @@ export const layer = Layer.effect(
           commandId: first,
           messageId,
           text: message.text,
-          attachments: [],
+          attachments: message.attachments,
+          ...(message.context === undefined ? {} : { context: message.context }),
           createdBy: "user",
           creationSource: "web",
           dispatchMode: { type: "start_immediately" },

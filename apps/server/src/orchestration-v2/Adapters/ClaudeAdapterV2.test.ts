@@ -26942,3 +26942,212 @@ it.effect("ignores provider launchArgs when opening a frozen Claude Expert sessi
     ),
   ),
 );
+
+const setupClaudeExpertAttachmentHarness = Effect.fnUntraced(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const stateDir = yield* fileSystem.makeTempDirectoryScoped({
+    prefix: "t3-claude-expert-attachments-",
+  });
+  const attachmentsDir = path.join(stateDir, "attachments");
+  yield* fileSystem.makeDirectory(attachmentsDir, { recursive: true });
+  const cwd = yield* fileSystem.makeTempDirectoryScoped({
+    prefix: "t3-claude-expert-attachments-cwd-",
+  });
+  const executable = path.join(stateDir, "claude");
+  yield* fileSystem.writeFileString(executable, "#!/bin/sh\nexit 0\n");
+  yield* fileSystem.chmod(executable, 0o755);
+  const offered: Array<SDKUserMessage> = [];
+  const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+    instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+    settings: { ...DEFAULT_CLAUDE_SETTINGS, binaryPath: executable },
+    environment: { ANTHROPIC_API_KEY: "test-expert-key" },
+    attachmentsDir,
+    fileSystem,
+    path,
+    random: yield* SecureRandom.SecureRandom,
+    idAllocator: yield* IdAllocator.IdAllocatorV2,
+    queryRunner: {
+      allocateSessionId: Effect.succeed("native-thread-claude-expert-attachments"),
+      open: () =>
+        Effect.succeed({
+          messages: Stream.never,
+          offer: (message: SDKUserMessage) =>
+            Effect.sync(() => {
+              offered.push(message);
+            }),
+          setModel: () => Effect.void,
+          applyFlagSettings: () => Effect.void,
+          setPermissionMode: () => Effect.void,
+          renameSession: () => Effect.void,
+          backgroundTasks: () => Effect.succeed(false),
+          mcpServerStatus: Effect.succeed([
+            {
+              name: "t3-code",
+              status: "connected",
+              tools: [{ name: "linx_expert_context" }, { name: "linx_skill_read" }],
+            },
+          ]),
+          readMcpResource: () => Effect.die("unexpected MCP resource read"),
+          callMcpTool: () => Effect.die("unexpected MCP tool call"),
+          mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
+          mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
+          reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
+          listPermissionRules: Effect.die("unexpected permission rules read"),
+          stopTask: () => Effect.void,
+          interrupt: Effect.void,
+          close: Effect.void,
+        }),
+      forkSession: () => Effect.die("unused"),
+      subagentLaunchToolUseId: () => Effect.succeed(null),
+      subagentModel: () => Effect.succeed(null),
+      assertComplete: Effect.void,
+    },
+  });
+  const threadId = ThreadId.make("thread-claude-expert-attachments");
+  const providerSessionId = ProviderSessionId.make("provider-session-claude-expert-attachments");
+  yield* (yield* McpProviderSessions.McpProviderSessions).set({
+    environmentId: EnvironmentId.make("environment-claude-expert-attachments"),
+    threadId,
+    providerSessionId,
+    providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+    endpoint: "http://127.0.0.1:1/mcp",
+    authorizationHeader: "Bearer expert-token",
+    browserToolsAvailable: false,
+  });
+  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd,
+    standaloneExpertInstructions: "frozen expert instructions",
+    expertNativeExecution: true,
+  });
+  const runtime = yield* adapter.openSession({
+    threadId,
+    providerSessionId,
+    modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+    runtimePolicy,
+  });
+  const providerThread = yield* runtime.ensureThread({
+    threadId,
+    modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+    runtimePolicy,
+  });
+  const start = (attachments: ReadonlyArray<ChatAttachment>, text = "Inspect these attachments.") =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      return yield* runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId,
+          providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-expert-attachments"),
+          text,
+          attachments,
+          runtimePolicy,
+        }),
+      );
+    });
+  return { offered, attachmentsDir, fileSystem, path, start };
+});
+
+it.effect(
+  "sends supported attachments and refuses unsupported ones for a frozen Claude Expert",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const harness = yield* setupClaudeExpertAttachmentHarness();
+        const image = ChatImageAttachment.make({
+          type: "image",
+          id: ChatAttachmentId.make("claude-expert-image"),
+          name: "diagram.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        });
+        const notes = ChatFileAttachment.make({
+          type: "file",
+          id: ChatAttachmentId.make("claude-expert-notes"),
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 4,
+        });
+        const imagePath = harness.path.join(harness.attachmentsDir, attachmentRelativePath(image)!);
+        const notesPath = harness.path.join(harness.attachmentsDir, attachmentRelativePath(notes)!);
+        yield* harness.fileSystem.writeFile(imagePath, Uint8Array.from([1, 2, 3, 4]));
+        yield* harness.fileSystem.writeFile(notesPath, Uint8Array.from([65, 66, 67, 68]));
+
+        for (const { attachment, reason } of [
+          {
+            attachment: {
+              id: ChatAttachmentId.make("claude-expert-future"),
+              type: "future",
+              name: "future.bin",
+              mimeType: "application/octet-stream",
+              sizeBytes: 1,
+            } satisfies ChatAttachment,
+            reason: "unsupported_attachment_type",
+          },
+          {
+            attachment: ChatImageAttachment.make({
+              type: "image",
+              id: ChatAttachmentId.make("claude-expert-tiff"),
+              name: "scan.tiff",
+              mimeType: "image/tiff",
+              sizeBytes: 1,
+            }),
+            reason: "unsupported_attachment_mime_type",
+          },
+        ]) {
+          const error = yield* Effect.flip(harness.start([attachment], "Check this."));
+          assert.equal(error._tag, "ProviderAdapterTurnStartError");
+          const cause = (error as { readonly cause?: unknown }).cause;
+          assert.equal(
+            typeof cause === "object" && cause !== null
+              ? (cause as { readonly _tag?: unknown })._tag
+              : undefined,
+            "ProviderAdapterUnsupportedAttachmentError",
+          );
+          assert.equal(
+            typeof cause === "object" && cause !== null
+              ? (cause as { readonly reason?: unknown }).reason
+              : undefined,
+            reason,
+          );
+          assert.equal(
+            typeof cause === "object" && cause !== null
+              ? (cause as { readonly code?: unknown }).code
+              : undefined,
+            "unsupported_attachment",
+          );
+        }
+
+        yield* harness.start([image, notes], "Inspect these attachments.");
+        assert.lengthOf(harness.offered, 1);
+        const content = harness.offered[0]!.message.content;
+        assert.isTrue(Array.isArray(content));
+        const blocks = content as unknown as Array<Record<string, unknown>>;
+        assert.isTrue(
+          blocks.some(
+            (block) =>
+              block["type"] === "image" &&
+              (block["source"] as Record<string, unknown> | undefined)?.["media_type"] ===
+                "image/png",
+          ),
+        );
+        const serialized = JSON.stringify(blocks);
+        assert.include(serialized, imagePath);
+        assert.include(serialized, notesPath);
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Architecture, "arm64"),
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    ),
+);

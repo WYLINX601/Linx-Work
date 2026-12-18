@@ -179,7 +179,10 @@ export const layer = Layer.effect(
           initialMessage: {
             messageId: MessageId.make(request.messageId),
             text: request.input.initialMessage.text,
-            attachments: [],
+            attachments: request.input.initialMessage.attachments ?? [],
+            ...(request.input.initialMessage.context === undefined
+              ? {}
+              : { context: request.input.initialMessage.context }),
           },
           createdBy: "user",
           creationSource: "web",

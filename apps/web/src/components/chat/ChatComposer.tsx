@@ -681,9 +681,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const modelLocked = suiteModelLock?.modelLocked === true;
   const multipleModelSelections =
     startingLinxThread || suiteModelLock !== undefined ? null : requestedMultipleModels;
-  const attachmentsBlockedReason = startingLinxThread
-    ? gt("Attachments are unavailable when starting with an Expert or Suite.")
-    : parentAttachmentBlockReason;
+  const attachmentsBlockedReason = parentAttachmentBlockReason;
   const composerDraftTargetKeyRef = useRef("");
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the committed draft target key to a ref read by async handlers
   useLayoutEffect(() => {
@@ -1230,7 +1228,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return collapseExpandedComposerCursor(value, value.length, isLiteralPendingAnswer);
   });
   const {
-    trigger: detectedComposerTrigger,
+    trigger: composerTrigger,
     setTrigger: setComposerTrigger,
     followCaret: followComposerCaret,
     resolveTrigger: resolveComposerTrigger,
@@ -1239,8 +1237,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   } = useComposerTriggerState(() =>
     isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
   );
-  const composerTrigger =
-    scopedSkills && detectedComposerTrigger?.kind === "path" ? null : detectedComposerTrigger;
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
   const composerSuggestionId = useId();
   const composerSuggestionListId = `${composerSuggestionId}-${encodeURIComponent(draftId ?? activeThreadId ?? "new")}-suggestions`;
@@ -1392,7 +1388,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     showSkillsInSlashMenu: settings.showSkillsInSlashMenu,
     workspaceSkillsScanning,
     questionAttachmentTarget,
-    modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
+    modelMentions: {
+      instanceEntries: suiteModelLock
+        ? providerInstanceEntries.filter((entry) => entry.instanceId === suiteModelLock.instanceId)
+        : providerInstanceEntries,
+      modelOptionsByInstance: modelLocked
+        ? new Map(
+            [...modelOptionsByInstance].map(([instanceId, options]) => [
+              instanceId,
+              options.filter((option) => option.slug === selectedModelForPicker),
+            ]),
+          )
+        : modelOptionsByInstance,
+    },
   });
 
   const composerMenuOpen = Boolean(composerTrigger);
@@ -2228,10 +2236,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const trigger = detectComposerTrigger(snapshot.value, snapshot.expandedCursor);
     return {
       snapshot,
-      trigger:
-        isLiteralPendingAnswer || (scopedSkills && trigger?.kind === "path")
-          ? null
-          : resolveComposerTrigger(trigger),
+      trigger: isLiteralPendingAnswer ? null : resolveComposerTrigger(trigger),
     };
   };
 
@@ -3267,9 +3272,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Capture drops before the editor; mention handlers own native propagation and moves.
   const composerMentionDragHandlers = makeComposerMentionDragHandlers({
     insertMentionAtEnd: (text) =>
-      !startingLinxThread && insertComposerTextAtEndStable(text, { ensureLeadingBoundary: true }),
+      insertComposerTextAtEndStable(text, { ensureLeadingBoundary: true }),
     insertPullRequestAtEnd: (pullRequest) => {
-      if (startingLinxThread) return false;
       const comment = buildPullRequestReferenceContext(pullRequest);
       const inserted = insertComposerTextAtEndStable(
         `${formatInlineContextReference(reviewCommentContextReference(comment))} `,
@@ -3352,7 +3356,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   );
 
   useThreadContextDrop(composerFormRef, environmentId, attachmentTargetKey, (refs, isActive) => {
-    if (startingLinxThread) return;
     const records = refs.flatMap((ref) => {
       // The agent reads a linked machine's thread itself, like the `@` picker's; any other
       // machine's comes in as its transcript.

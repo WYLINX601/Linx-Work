@@ -9,13 +9,16 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import {
+  ChatAttachmentId,
   type LinxFailure,
   type LinxLaunchThreadInput,
   type OrchestrationV2AppThread,
+  ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Option from "effect/Option";
 import { ProviderInstanceRegistry } from "../../provider/ProviderInstanceRegistry.ts";
 import { resolveStandaloneExpertPolicy } from "./StandaloneExpertPolicy.ts";
 
@@ -26,6 +29,9 @@ import {
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
+import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
+import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
+import { createPendingAttachmentId } from "../../attachmentStore.ts";
 import {
   type IsolatedSkillEnvironment,
   SkillPackageService,
@@ -553,3 +559,205 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
     ]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "forwards Expert v2 attachments and Context after ACL checks and rejects changed input reuse",
+  () => {
+    const principal = {
+      environmentId: "environment",
+      actor: "actor",
+      canManageExperts: true,
+      canReadProjectFiles: true,
+    };
+    const explicit = input("explicit").modelSelection!;
+    const projectId = ProjectId.make("project-1");
+    const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-context-"));
+    NodeFS.writeFileSync(NodePath.join(workspace, "notes.md"), "notes");
+    const foreignThread = ThreadId.make("foreign-thread");
+    let calls = 0;
+    const launched: Array<unknown> = [];
+    const baseLayer = stack(
+      (request) => {
+        calls++;
+        launched.push(request.input.initialMessage);
+        return Effect.succeed({ resumed: false, runId: "expert-parity-run" });
+      },
+      () => ({
+        nativeSkillDiscoveryDisabled: true,
+        authenticatedTextToolkit: true,
+        expertPolicyEnforced: true,
+      }),
+      {
+        assertProjectAccess: () => Effect.void,
+        resolveExpertModel: (_input, preferred) => Effect.succeed(preferred ?? explicit),
+      },
+    );
+    const layer = baseLayer.pipe(
+      Layer.provideMerge(
+        Layer.succeed(ProjectionStoreV2, {
+          getThreadShell: (threadId: ThreadId) =>
+            Effect.succeed({
+              id: threadId,
+              projectId: threadId === foreignThread ? ProjectId.make("other-project") : projectId,
+              deletedAt: null,
+            }),
+        } as never),
+      ),
+      Layer.provideMerge(
+        Layer.succeed(ProjectStoreV2, {
+          get: (id: ProjectId) =>
+            Effect.succeed(
+              id === projectId
+                ? Option.some({ workspaceRoot: workspace, deletedAt: null })
+                : Option.none(),
+            ),
+        } as never),
+      ),
+    );
+    return Effect.gen(function* () {
+      yield* runLinxMigrations;
+      const definitions = yield* ExpertDefinitionService;
+      const launches = yield* LinxLaunchService;
+      const sql = yield* LinxSqlClient;
+      const { assembly } = yield* definitions.previewSkills({ skillRoots: [] });
+      const expert = yield* definitions.publishV2(
+        {
+          clientRequestId: "publish-parity",
+          approvedAssemblyHash: assembly.assemblyHash,
+          configuration: {
+            title: "Parity Reviewer",
+            description: "",
+            roleType: "coordinator",
+            persona: "Review.",
+            instructions: "Review.",
+            roleSource: null,
+            skillRoots: [],
+            references: [],
+            nativeTools: [],
+            mcpGrants: [],
+          },
+          preferredModel: explicit,
+        },
+        principal,
+      );
+      const { modelSelection: _model, ...withoutModel } = input("context-parity");
+      const request = { ...withoutModel, snapshotId: expert.snapshotId };
+
+      const invalidAttachment = yield* Effect.flip(
+        launches.launch(
+          {
+            ...request,
+            initialMessage: {
+              text: "Check it",
+              attachments: [
+                {
+                  type: "file",
+                  id: ChatAttachmentId.make("not-a-valid-id"),
+                  name: "notes.txt",
+                  mimeType: "text/plain",
+                  sizeBytes: 1,
+                },
+              ],
+            },
+          },
+          principal,
+        ),
+      );
+      assert.equal(invalidAttachment.code, "invalid_request");
+
+      const foreignContext = yield* Effect.flip(
+        launches.launch(
+          {
+            ...request,
+            initialMessage: {
+              text: "Read the foreign thread",
+              context: {
+                version: 1,
+                records: [
+                  {
+                    version: 1,
+                    contextId: "thread-foreign" as never,
+                    label: "Foreign",
+                    kind: "thread",
+                    environmentId: principal.environmentId as never,
+                    threadId: foreignThread,
+                    title: "Foreign",
+                  },
+                ],
+              },
+            },
+          },
+          principal,
+        ),
+      );
+      assert.equal(foreignContext.code, "forbidden");
+      assert.equal(calls, 0);
+      assert.deepEqual(yield* sql`SELECT idempotency_key FROM linx_outbox`, []);
+
+      const pendingId = createPendingAttachmentId("png");
+      const attachment = {
+        type: "image" as const,
+        id: ChatAttachmentId.make(pendingId),
+        name: "shot.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+      };
+      const message = {
+        text: "Inspect the screenshot and notes.",
+        attachments: [attachment],
+        context: {
+          version: 1 as const,
+          records: [
+            {
+              version: 1 as const,
+              contextId: "mention-1" as never,
+              label: "notes.md",
+              kind: "mention" as const,
+              path: "notes.md",
+            },
+          ],
+        },
+      };
+      const first = yield* launches.launch({ ...request, initialMessage: message }, principal);
+      assert.equal(calls, 1);
+      assert.equal(first.resumed, false);
+      assert.lengthOf(launched, 1);
+      assert.deepEqual(launched[0], message);
+
+      const conflict = yield* Effect.flip(
+        launches.launch(
+          {
+            ...request,
+            initialMessage: {
+              ...message,
+              context: {
+                version: 1,
+                records: [
+                  {
+                    version: 1,
+                    contextId: "mention-1" as never,
+                    label: "notes.md",
+                    kind: "mention",
+                    path: "notes.md",
+                  },
+                  {
+                    version: 1,
+                    contextId: "thread-same" as never,
+                    label: "Same project",
+                    kind: "thread",
+                    environmentId: principal.environmentId as never,
+                    threadId: ThreadId.make("same-project-thread"),
+                    title: "Same project",
+                  },
+                ],
+              },
+            },
+          },
+          principal,
+        ),
+      );
+      assert.equal(conflict.code, "idempotency_conflict");
+      assert.equal(calls, 1);
+    }).pipe(Effect.provide(layer));
+  },
+);

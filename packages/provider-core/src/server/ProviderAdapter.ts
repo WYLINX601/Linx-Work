@@ -624,6 +624,30 @@ export class ProviderAdapterProtocolError extends Schema.TaggedError<ProviderAda
   }
 }
 
+export const ProviderAdapterUnsupportedAttachmentReason = Schema.Literals([
+  "unsupported_attachment_type",
+  "unsupported_attachment_mime_type",
+]);
+export type ProviderAdapterUnsupportedAttachmentReason =
+  typeof ProviderAdapterUnsupportedAttachmentReason.Type;
+
+/** A structured capability refusal when a provider cannot accept this attachment. */
+export class ProviderAdapterUnsupportedAttachmentError extends Schema.TaggedError<ProviderAdapterUnsupportedAttachmentError>()(
+  "ProviderAdapterUnsupportedAttachmentError",
+  {
+    driver: ProviderDriverKind,
+    reason: ProviderAdapterUnsupportedAttachmentReason,
+    attachmentType: Schema.String,
+    mimeType: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  readonly code = "unsupported_attachment" as const;
+  override get message(): string {
+    return `${this.driver} does not support ${this.attachmentType} attachment type '${this.mimeType}'.`;
+  }
+}
+
 export class ProviderAdapterSessionStoppedError extends Schema.TaggedError<ProviderAdapterSessionStoppedError>()(
   "ProviderAdapterSessionStoppedError",
   { driver: ProviderDriverKind },
@@ -654,6 +678,7 @@ export const ProviderAdapterV2Error = Schema.Union([
   ProviderAdapterRuntimeRequestResponseError,
   ProviderAdapterEventStreamError,
   ProviderAdapterProtocolError,
+  ProviderAdapterUnsupportedAttachmentError,
   ProviderAdapterSessionStoppedError,
 ]);
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;

@@ -28,6 +28,7 @@ import {
   resolveAttachmentPath,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   OrchestratorCommandPreviouslyRejectedError,
@@ -36,8 +37,18 @@ import {
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 
-const dispatchCommand = (command: OrchestrationV2Command, sender = { managesProviders: true }) =>
-  ThreadMessageIntake.dispatchCommand(command, sender);
+const dispatchCommand = (
+  command: OrchestrationV2Command,
+  sender: {
+    readonly managesProviders: boolean;
+    readonly actor?: {
+      readonly environmentId: string;
+      readonly actor: string;
+      readonly canReadProjectFiles?: boolean;
+      readonly canWriteProjectFiles?: boolean;
+    };
+  } = { managesProviders: true },
+) => ThreadMessageIntake.dispatchCommand(command, sender);
 
 const layerIntakeTest = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-question-intake-",
@@ -608,4 +619,98 @@ it.effect("a queued /logout edit without provider management must keep an attach
     expect(captured[1]).not.toHaveProperty("attachments");
     expect(captured[2]).not.toHaveProperty("attachments");
   }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect(
+  "validates preserved queued Context on an Expert edit that omits attachments and context",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("linx:standalone-expert:queued-edit");
+      const captured: OrchestrationV2ServerCommand[] = [];
+      const edit = (context: unknown) =>
+        dispatchCommand(
+          {
+            type: "queued-run.edit",
+            commandId: CommandId.make("queued-expert-context-edit"),
+            threadId,
+            runId: RunId.make("run-expert-context-edit"),
+            text: "Edited text",
+          },
+          {
+            managesProviders: true,
+            actor: {
+              environmentId: "environment-a",
+              actor: "actor-a",
+              canReadProjectFiles: true,
+            },
+          },
+        ).pipe(
+          Effect.provide(
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              dispatch: layerFailingDispatchHandler(captured),
+              hasReceipt: () => Effect.succeed(false),
+              getThreadRecords: () =>
+                Effect.succeed({
+                  runs: [
+                    {
+                      id: RunId.make("run-expert-context-edit"),
+                      status: "queued",
+                      userMessageId: MessageId.make("message-expert-context-edit"),
+                    },
+                  ],
+                } as never),
+              getMessagesById: () =>
+                Effect.succeed(
+                  new Map([
+                    [MessageId.make("message-expert-context-edit"), { attachments: [], context }],
+                  ]) as never,
+                ),
+            }),
+          ),
+          Effect.provideService(ThreadBindingRepository, {
+            getBinding: () =>
+              Effect.succeed({
+                threadId,
+                snapshotId: "snapshot-expert",
+                projectId: "project-expert",
+              } as never),
+          } as never),
+          Effect.result,
+        );
+
+      const denied = yield* edit({
+        version: 1,
+        records: [
+          {
+            version: 1,
+            contextId: "ctx-environment",
+            label: "Other machine",
+            kind: "environment",
+            environmentId: "environment-b",
+          },
+        ],
+      });
+      expect(denied._tag).toBe("Failure");
+      if (denied._tag === "Failure") {
+        expect(denied.failure._tag).toBe("OrchestrationV2DispatchCommandError");
+        expect(denied.failure.message).toBe(
+          "The selected context is not available for this message.",
+        );
+      }
+      expect(captured).toEqual([]);
+
+      yield* edit({
+        version: 1,
+        records: [
+          {
+            version: 1,
+            contextId: "ctx-environment",
+            label: "This machine",
+            kind: "environment",
+            environmentId: "environment-a",
+          },
+        ],
+      });
+      expect(captured).toHaveLength(1);
+    }).pipe(Effect.provide(layerIntakeTest)),
 );

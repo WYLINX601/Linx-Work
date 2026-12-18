@@ -101,7 +101,7 @@ import {
 } from "./SuiteWorktree.ts";
 import { suiteV2TaskOutcome } from "./SuiteV2DelegationAuthority.ts";
 import { SuiteWorktreeManager } from "./SuiteWorktreeManager.ts";
-import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
+import { verifySuiteReplayInput, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
 
@@ -513,6 +513,7 @@ export const layer = Layer.effect(
         source_thread_id: string;
         source_run_id: string;
         provider_version: string;
+        message_input_sha256: string | null;
       }>`
         SELECT replay.*, receipt.driver_kind, e.native_session_id, e.cutoff_entry_id, e.ancestor_entry_ids_json, e.single_branch_sha256, json_extract(replay.model_json, '$.instanceId') AS instance_id
         FROM suite_isolated_replays AS replay
@@ -2328,9 +2329,16 @@ export const layer = Layer.effect(
           !message ||
           message.threadId !== sourceId ||
           message.runId !== runId ||
-          suiteReplayTextHash(message.text) !== replay.user_text_sha256 ||
-          (yield* verifySuiteReplayBranch(replay.source_session_path, replay)) !== "verified"
+          !(yield* verifySuiteReplayInput({
+            message,
+            expectedMessageInputSha256: replay.message_input_sha256,
+            expectedProviderTextSha256: replay.user_text_sha256,
+            attachmentsDir: Option.isSome(config) ? config.value.attachmentsDir : "",
+            fileSystem: fs,
+          }))
         )
+          return yield* identityUnavailable();
+        if ((yield* verifySuiteReplayBranch(replay.source_session_path, replay)) !== "verified")
           return yield* identityUnavailable();
       }
       if (

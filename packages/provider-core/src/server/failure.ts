@@ -202,6 +202,12 @@ function curatedCauseMessages(cause: unknown): {
           }
           break;
         }
+        case "ProviderAdapterUnsupportedAttachmentError":
+          return {
+            known:
+              stringField(cause, "message") ?? "The provider does not support this attachment.",
+            category: categoryMessage(),
+          };
       }
       if (typeof tag === "string" && Object.hasOwn(PROVIDER_FAILURE_CATEGORIES, tag)) {
         category = PROVIDER_FAILURE_CATEGORIES[tag];
@@ -213,6 +219,29 @@ function curatedCauseMessages(cause: unknown): {
     }
   }
   return { known: undefined, category: categoryMessage() };
+}
+
+function unsupportedAttachmentReason(cause: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  let current = cause;
+  for (let depth = 0; depth < 16 && current != null && !seen.has(current); depth++) {
+    seen.add(current);
+    try {
+      if (Cause.isCause(current)) {
+        current = Cause.squash(current);
+        continue;
+      }
+      if (typeof current !== "object") break;
+      const record = current as Record<string, unknown>;
+      if (record._tag === "ProviderAdapterUnsupportedAttachmentError") {
+        return typeof record.reason === "string" ? record.reason : "unsupported_attachment";
+      }
+      current = record.cause;
+    } catch {
+      break;
+    }
+  }
+  return undefined;
 }
 
 // Only the structured status; stderr and the spawner cause can carry provider output.
@@ -310,6 +339,7 @@ export function makeProviderFailure(input: {
   readonly resetAt?: string | null;
 }): OrchestrationV2ProviderFailure {
   const curated = curatedCauseMessages(input.cause);
+  const unsupportedReason = unsupportedAttachmentReason(input.cause);
   const requestTooLarge =
     input.message !== undefined &&
     (REQUEST_TOO_LARGE_STATUS.test(input.message) || REQUEST_TOO_LARGE_REASON.test(input.message));
@@ -317,12 +347,12 @@ export function makeProviderFailure(input: {
     ? REQUEST_TOO_LARGE_MESSAGE
     : (input.message ?? curated.known ?? curated.category ?? DEFAULT_PROVIDER_FAILURE_MESSAGE);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
+  const rawCode = input.code ?? unsupportedReason ?? stringField(input.cause, "code") ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
 
   return {
-    class: input.class ?? "unknown",
+    class: input.class ?? (unsupportedReason === undefined ? "unknown" : "validation_error"),
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
     retryable: requestTooLarge ? false : (input.retryable ?? null),

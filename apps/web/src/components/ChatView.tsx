@@ -80,7 +80,6 @@ import { useChatShortcuts } from "./chat/useChatShortcuts";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Schema from "effect/Schema";
 import {
-  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
@@ -1108,18 +1107,9 @@ export default function ChatView(props: ChatViewProps) {
     (isServerThread ? activeThread?.runtimeMode : undefined) ??
     defaultRuntimeMode;
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
-  const linxRoleSelected = useComposerDraftStore((store) => {
-    if (!isLocalDraftThread) return false;
-    const draft = store.getComposerDraft(composerDraftTarget);
-    return (
-      draft?.linxLaunch?.environmentId === environmentId ||
-      draft?.linxSuiteLaunch?.environmentId === environmentId
-    );
-  });
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
   const canReadLinxBinding = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
-  const canAuditStandaloneRun = useEnvironmentScope(environmentId, AuthAccessWriteScope);
   const linxBindingQuery = useEnvironmentQuery(
     isServerThread && canReadLinxBinding && activeThreadId !== null
       ? linxThreadBinding({ environmentId, input: { threadId: activeThreadId } })
@@ -4420,13 +4410,6 @@ export default function ChatView(props: ChatViewProps) {
                                 attachmentUploadsCapabilityKnown={attachmentUploadsCapabilityKnown}
                                 supportsAttachmentUploads={supportsAttachmentUploads}
                                 supportsQuestionAttachments={supportsQuestionAttachments}
-                                attachmentsBlockedReason={
-                                  linxRoleSelected
-                                    ? gt(
-                                        "Attachments are unavailable when starting with an Expert or Suite.",
-                                      )
-                                    : undefined
-                                }
                                 maxFileAttachmentBytes={maxFileAttachmentBytes}
                                 routeKind={routeKind}
                                 routeThreadRef={routeThreadRef}
@@ -4708,11 +4691,6 @@ export default function ChatView(props: ChatViewProps) {
                     suiteEntryKind === "coordinator-root" || suiteEntryKind === "direct-member-root"
                       ? suiteContextId
                       : undefined
-                  }
-                  suiteAuditRunIds={
-                    suiteContextId === undefined && (!standaloneExpert || !canAuditStandaloneRun)
-                      ? undefined
-                      : serverProjection?.runs.map((run) => run.id)
                   }
                   activeProjectName={activeProject?.title}
                   activeProjectScripts={activeProject ? activeProjectScripts : undefined}

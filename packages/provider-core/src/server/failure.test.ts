@@ -144,6 +144,29 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
   );
 });
 
+it("maps unsupported provider attachments to a validation error with its reason", () => {
+  const unsupported = new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
+    driver: ProviderDriverKind.make("pi"),
+    reason: "unsupported_attachment_mime_type",
+    attachmentType: "image",
+    mimeType: "image/tiff",
+  });
+  const wrapped = new ProviderAdapter.ProviderAdapterTurnStartError({
+    driver: ProviderDriverKind.make("pi"),
+    threadId: ThreadId.make("thread:unsupported-attachment"),
+    providerThreadId: ProviderThreadId.make("provider-thread:unsupported-attachment"),
+    runId: RunId.make("run:unsupported-attachment"),
+    cause: unsupported,
+  });
+  for (const cause of [unsupported, Cause.fail(unsupported), Cause.fail(wrapped)]) {
+    const failure = makeProviderFailure({ cause });
+    assert.equal(failure.class, "validation_error");
+    assert.equal(failure.code, "unsupported_attachment_mime_type");
+    assert.equal(failure.message, "pi does not support image attachment type 'image/tiff'.");
+    assert.isNull(failure.retryable);
+  }
+});
+
 it("names how the provider process exited and the stage it failed in, without its output", () => {
   for (const [exit, status] of [
     [{ signal: "SIGILL" }, " after signal SIGILL"],

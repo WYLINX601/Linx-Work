@@ -656,6 +656,89 @@ const startTurn = Effect.fnUntraced(function* (
   });
 });
 
+const expertVersionSpawner = (fake: FakePi) =>
+  ChildProcessSpawner.make((command) =>
+    ChildProcess.isStandardCommand(command) && command.args.includes("--version")
+      ? Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(FAKE_PID),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.succeed(new TextEncoder().encode("pi 1.10.0\n")),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          }),
+        )
+      : fake.spawner.spawn(command),
+  );
+
+const openExpertRuntime = Effect.fnUntraced(function* (fake: FakePi) {
+  const threadId = ThreadId.make("thread-pi-expert");
+  const providerSessionId = ProviderSessionId.make("provider-session-pi-expert");
+  yield* (yield* McpProviderSessions.McpProviderSessions).set({
+    environmentId: EnvironmentId.make("environment-pi-expert"),
+    threadId,
+    providerSessionId,
+    providerInstanceId: PI_INSTANCE_ID,
+    endpoint: "http://127.0.0.1:43123/mcp",
+    authorizationHeader: "Bearer expert-token",
+    browserToolsAvailable: false,
+  });
+  const adapter = yield* makePiAdapterV2({
+    instanceId: PI_INSTANCE_ID,
+    settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+    environment: {},
+  }).pipe(
+    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, expertVersionSpawner(fake)),
+  );
+  const expertPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd: null,
+    standaloneExpertInstructions: "Follow the frozen Expert instructions.",
+  });
+  const runtime = yield* adapter.openSession({
+    threadId,
+    providerSessionId,
+    modelSelection: modelSelection("default"),
+    runtimePolicy: expertPolicy,
+  });
+  const providerThread = yield* runtime.ensureThread({
+    threadId,
+    modelSelection: modelSelection("default"),
+    runtimePolicy: expertPolicy,
+  });
+  const start = (attachments: ReadonlyArray<ChatAttachment>, text = "Inspect these attachments.") =>
+    Effect.gen(function* () {
+      const appThread = yield* makeAppThread("default", threadId);
+      return yield* runtime.startTurn({
+        appThread,
+        threadId,
+        runId: RunId.make(`run:${threadId}:${attachments.length}-${text.length}`),
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make(`run-attempt:${threadId}:1`),
+        rootNodeId: NodeId.make(`node:${threadId}:root`),
+        providerThread,
+        message: {
+          messageId: `message:${threadId}:1` as never,
+          text,
+          attachments,
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: modelSelection("default"),
+        runtimePolicy: expertPolicy,
+      });
+    });
+  return { runtime, providerThread, start };
+});
+
 describe("PiAdapterV2", () => {
   it.effect(
     "replaces keyed extension statuses while idle without producing conversation items",
@@ -7243,6 +7326,100 @@ describe("PiAdapterV2", () => {
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "sends supported Expert image and file attachments to Pi",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* ProviderHost.ProviderHost;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const image: ChatAttachment = {
+          id: ChatAttachmentId.make("expert-image"),
+          type: "image",
+          name: "diagram.png",
+          mimeType: "image/png",
+          sizeBytes: 3,
+        };
+        const document: ChatAttachment = {
+          id: ChatAttachmentId.make("expert-notes"),
+          type: "file",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 1,
+        };
+        const imagePath = host.resolveAttachmentPath(image)!;
+        const documentPath = host.resolveAttachmentPath(document)!;
+        yield* fileSystem.writeFile(imagePath, new Uint8Array([1, 2, 3]));
+        yield* fileSystem.writeFile(documentPath, new Uint8Array([65]));
+        const fake = yield* makeFakePi;
+        const { start } = yield* openExpertRuntime(fake);
+        yield* start([image, document]);
+        const prompt = yield* fake.takeRequest("prompt");
+        assert.include(String(prompt["message"]), imagePath);
+        assert.include(String(prompt["message"]), documentPath);
+        assert.deepEqual(prompt["images"], [
+          { type: "image", data: "AQID", mimeType: "image/png" },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "returns a structured capability error for unsupported Expert attachments",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { start } = yield* openExpertRuntime(fake);
+        const cases: ReadonlyArray<{
+          readonly attachment: ChatAttachment;
+          readonly reason: string;
+        }> = [
+          {
+            attachment: {
+              id: ChatAttachmentId.make("expert-future"),
+              type: "future",
+              name: "future.bin",
+              mimeType: "application/octet-stream",
+              sizeBytes: 1,
+            },
+            reason: "unsupported_attachment_type",
+          },
+          {
+            attachment: {
+              id: ChatAttachmentId.make("expert-tiff"),
+              type: "image",
+              name: "scan.tiff",
+              mimeType: "image/tiff",
+              sizeBytes: 1,
+            },
+            reason: "unsupported_attachment_mime_type",
+          },
+        ];
+        for (const { attachment, reason } of cases) {
+          const error = yield* Effect.flip(start([attachment], `Check ${attachment.name}.`));
+          assert.equal(error._tag, "ProviderAdapterTurnStartError");
+          const cause = (error as { readonly cause?: unknown }).cause;
+          assert.equal(
+            typeof cause === "object" && cause !== null
+              ? (cause as { readonly _tag?: unknown })._tag
+              : undefined,
+            "ProviderAdapterUnsupportedAttachmentError",
+          );
+          assert.equal(
+            typeof cause === "object" && cause !== null
+              ? (cause as { readonly reason?: unknown }).reason
+              : undefined,
+            reason,
+          );
+          assert.equal(
+            typeof cause === "object" && cause !== null
+              ? (cause as { readonly code?: unknown }).code
+              : undefined,
+            "unsupported_attachment",
+          );
+        }
+        assert.isFalse(fake.allRequests().some((request) => request.type === "prompt"));
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
 

@@ -373,7 +373,12 @@ const SuiteDraftLaunch = Schema.Struct({
   memberGeneration: Schema.optionalKey(Schema.Number),
   stage: Schema.optionalKey(Schema.Literals(["context", "member", "turn"])),
   attempt: Schema.NullOr(
-    Schema.Struct({ messageId: MessageId, createdAt: Schema.String, text: Schema.String }),
+    Schema.Struct({
+      messageId: MessageId,
+      createdAt: Schema.String,
+      text: Schema.String,
+      inputSignature: Schema.optionalKey(Schema.String),
+    }),
   ),
 });
 export type LinxSuiteDraftLaunch = typeof SuiteDraftLaunch.Type;

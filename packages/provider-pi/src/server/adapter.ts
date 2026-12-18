@@ -45,7 +45,10 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import {
+  isProviderNativeImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+} from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
@@ -3519,6 +3522,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
       ) {
+        if (expertInstructions !== undefined) {
+          const unsupported = attachments.find(
+            (attachment) => attachment.type !== "image" && attachment.type !== "file",
+          );
+          if (unsupported !== undefined) {
+            return yield* new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
+              driver: PI_PROVIDER,
+              reason: "unsupported_attachment_type",
+              attachmentType: unsupported.type,
+              mimeType: unsupported.mimeType,
+            });
+          }
+        }
         const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
         const message = yield* providerMessageTextWithAttachmentPaths({
           text,
@@ -3527,9 +3543,25 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           resolveExtractedTextPath: host.resolveExtractedTextPath,
         });
         for (const attachment of attachments) {
+          if (
+            expertInstructions !== undefined &&
+            attachment.type === "image" &&
+            !isProviderNativeImageAttachment(attachment)
+          ) {
+            return yield* new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
+              driver: PI_PROVIDER,
+              reason: "unsupported_attachment_mime_type",
+              attachmentType: attachment.type,
+              mimeType: attachment.mimeType,
+            });
+          }
           const path = host.resolveAttachmentPath(attachment);
           if (path === null) continue;
-          if (attachment.mimeType.startsWith("image/")) {
+          const isNativeImage =
+            expertInstructions === undefined
+              ? attachment.mimeType.startsWith("image/")
+              : isProviderNativeImageAttachment(attachment);
+          if (isNativeImage) {
             const bytes = yield* fileSystem.readFile(path);
             images.push({
               type: "image",

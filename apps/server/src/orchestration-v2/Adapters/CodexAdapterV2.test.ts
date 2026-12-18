@@ -7,6 +7,8 @@ import {
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
+  type ChatAttachment,
   CommandId,
   CheckpointId,
   CodexSettings,
@@ -267,6 +269,68 @@ describe("CodexAdapterV2 runtime policy", () => {
         assert.isUndefined(params.sandboxPolicy);
       }),
   );
+
+  it("classifies Expert attachments by Codex capability", () => {
+    const image: ChatAttachment = {
+      type: "image",
+      id: ChatAttachmentId.make("codex-expert-image"),
+      name: "diagram.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    const file: ChatAttachment = {
+      type: "file",
+      id: ChatAttachmentId.make("codex-expert-notes"),
+      name: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 1,
+    };
+    const unsupportedImage: ChatAttachment = {
+      type: "image",
+      id: ChatAttachmentId.make("codex-expert-tiff"),
+      name: "scan.tiff",
+      mimeType: "image/tiff",
+      sizeBytes: 1,
+    };
+    const unsupportedType: ChatAttachment = {
+      type: "future",
+      id: ChatAttachmentId.make("codex-expert-future"),
+      name: "future.bin",
+      mimeType: "application/octet-stream",
+      sizeBytes: 1,
+    };
+    assert.isUndefined(CodexAdapterV2.codexExpertUnsupportedAttachment([image, file]));
+    assert.deepEqual(CodexAdapterV2.codexExpertUnsupportedAttachment([image, unsupportedImage]), {
+      reason: "unsupported_attachment_mime_type",
+      attachmentType: "image",
+      mimeType: "image/tiff",
+    });
+    assert.deepEqual(CodexAdapterV2.codexExpertUnsupportedAttachment([unsupportedType]), {
+      reason: "unsupported_attachment_type",
+      attachmentType: "future",
+      mimeType: "application/octet-stream",
+    });
+    assert.isUndefined(
+      CodexAdapterV2.codexExpertUnsupportedInputItem({ type: "text", text: "Hi" }),
+    );
+    assert.isUndefined(
+      CodexAdapterV2.codexExpertUnsupportedInputItem({
+        type: "image",
+        url: "data:image/png;base64,AA==",
+      }),
+    );
+    assert.deepEqual(
+      CodexAdapterV2.codexExpertUnsupportedInputItem({
+        type: "localImage",
+        path: "/tmp/diagram.png",
+      }),
+      {
+        reason: "unsupported_attachment_type",
+        attachmentType: "localImage",
+        mimeType: "application/octet-stream",
+      },
+    );
+  });
 
   it.effect("grants a multi-folder thread's other folders only to a writable sandbox", () =>
     Effect.gen(function* () {

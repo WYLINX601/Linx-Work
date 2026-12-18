@@ -2098,8 +2098,11 @@ export const layerWsRpc = (
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
-        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
-          Effect.annotateCurrentSpan({
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: Effect.fn(
+          "ws.orchestrationV2.dispatchCommand",
+        )(function* (command) {
+          const environmentId = yield* serverEnvironment.getEnvironmentId;
+          return yield* Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
             "orchestration_v2.command_type": command.type,
             "orchestration_v2.thread_id":
@@ -2130,6 +2133,14 @@ export const layerWsRpc = (
                         {
                           managesProviders:
                             currentSession.scopes.includes(AuthProvidersManageScope),
+                          actor: {
+                            environmentId,
+                            actor: currentSession.sessionId,
+                            canReadProjectFiles:
+                              currentSession.scopes.includes(AuthFilesystemReadScope),
+                            canWriteProjectFiles:
+                              currentSession.scopes.includes(AuthFilesystemWriteScope),
+                          },
                         },
                       )
                   ).pipe(Effect.provide(intakeContext)),
@@ -2152,7 +2163,8 @@ export const layerWsRpc = (
                   }),
                 ),
             ),
-          ),
+          );
+        }),
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
         [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
           threadManagement.forceStopThread(input),

@@ -13,6 +13,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type LinxFailure,
+  LinxInitialMessage,
   type LinxOpenSuiteMemberInput,
   type LinxOpenSuiteMemberResult,
   type LinxThreadBinding,
@@ -23,21 +24,30 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { SessionStore } from "../../auth/SessionStore.ts";
+import * as ServerConfig from "../../config.ts";
 import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
 import { CommandReceiptStoreV2 } from "../../orchestration-v2/CommandReceiptStore.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
 import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
+import * as DocumentText from "../../provider/DocumentText.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
+import {
+  serializeLinxInitialMessage,
+  validateLinxInput,
+  type LinxInputMessage,
+} from "../thread/LinxInputPolicy.ts";
+import * as ThreadMessageIntake from "../../orchestration-v2/ThreadMessageIntake.ts";
 import {
   SuiteContextService,
   type ResolvedSuiteContext,
@@ -57,6 +67,7 @@ interface FrontstageSlot {
   readonly launch_model_json: string;
   readonly initial_message_key: string | null;
   readonly initial_message_text: string | null;
+  readonly initial_message_input_json: string | null;
   readonly closing_command_id: string | null;
   readonly restoring_command_id: string | null;
 }
@@ -77,6 +88,16 @@ const digest = (value: unknown) =>
   NodeCrypto.createHash("sha256").update(canonicalExpertV2Json(value)).digest("hex");
 const decodePreferredModel = Schema.decodeEffect(ModelSelection);
 const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+const decodeInitialMessage = Schema.decodeUnknownOption(Schema.fromJsonString(LinxInitialMessage));
+const parseSlotInitialMessage = (
+  slot: Pick<FrontstageSlot, "initial_message_text" | "initial_message_input_json">,
+): LinxInputMessage | null => {
+  if (slot.initial_message_input_json !== null) {
+    const decoded = decodeInitialMessage(slot.initial_message_input_json);
+    if (Option.isSome(decoded)) return decoded.value;
+  }
+  return slot.initial_message_text === null ? null : { text: slot.initial_message_text };
+};
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 const storage = failure("launch_failed", "The Suite seat could not be opened.");
 const missing = failure("not_found", "This Suite seat is unavailable.");
@@ -118,6 +139,9 @@ export const layer = Layer.effect(
     const worktreeManager = yield* Effect.serviceOption(SuiteWorktreeManager);
     const sessions = yield* SessionStore;
     const environment = yield* ServerEnvironmentIdentity;
+    const serverConfig = yield* ServerConfig.ServerConfig;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const documents = yield* DocumentText.DocumentText;
     const deliveries = yield* KeyedLock.make<ThreadId>();
 
     const readShell = (id: string) =>
@@ -207,7 +231,7 @@ export const layer = Layer.effect(
       context: ResolvedSuiteContext,
       seat: LinxSuiteV2Seat,
       actor: SuiteContextActor,
-      initialText: string | null,
+      initialMessage: LinxInputMessage | null,
       canSubmit = true,
     ) {
       const threadId = ThreadId.make(slot.thread_id);
@@ -252,7 +276,7 @@ export const layer = Layer.effect(
           let native = yield* readShell(threadId);
           if (
             outbox.state === "sent" &&
-            initialText === null &&
+            initialMessage === null &&
             native?.projectId === context.projectId &&
             native.archivedAt === null &&
             native.deletedAt === null
@@ -388,7 +412,7 @@ export const layer = Layer.effect(
               .validateWorkspace(threadId)
               .pipe(Effect.mapError((error) => failure("incompatible", error.message)));
           }
-          if (initialText === null) return yield* recordAccepted(threadId, null);
+          if (initialMessage === null) return yield* recordAccepted(threadId, null);
 
           const initialCommandId = CommandId.make(`${threadId}:first`);
           const messageId = MessageId.make(initialCommandId);
@@ -400,25 +424,43 @@ export const layer = Layer.effect(
             }
             yield* assertSlotOpen(threadId, context, actor);
             yield* contexts.assertRequiredReferencesAvailable(context, seat.memberKey, actor);
-            yield* threads
-              .dispatch({
+            yield* validateLinxInput({
+              threadId,
+              projectId: context.projectId,
+              scope: context.scope.kind === "scratch" ? { kind: "scratch" } : { kind: "project" },
+              snapshotId: frozenSeat.snapshotId,
+              suiteContextId: context.suiteContextId,
+              memberKey: seat.memberKey,
+              actor,
+              message: initialMessage,
+            });
+            yield* ThreadMessageIntake.dispatchCommand(
+              {
                 type: "message.dispatch",
                 threadId,
                 commandId: initialCommandId,
                 messageId,
-                text: initialText,
-                attachments: [],
+                text: initialMessage.text,
+                attachments: initialMessage.attachments ?? [],
+                ...(initialMessage.context === undefined
+                  ? {}
+                  : { context: initialMessage.context }),
                 createdBy: "user",
                 creationSource: "web",
                 dispatchMode: { type: "start_immediately" },
-              })
-              .pipe(
-                Effect.provideService(SuiteV2LaunchAuthority, {
-                  threadId,
-                  commandId: initialCommandId,
-                }),
-                Effect.ignore,
-              );
+              },
+              { managesProviders: false, actor },
+            ).pipe(
+              Effect.provideService(SuiteV2LaunchAuthority, {
+                threadId,
+                commandId: initialCommandId,
+              }),
+              Effect.provideService(ThreadManagementService, threads),
+              Effect.provideService(ServerConfig.ServerConfig, serverConfig),
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(DocumentText.DocumentText, documents),
+              Effect.ignore,
+            );
             firstReceipt = yield* readReceipt(initialCommandId);
           }
           if (firstReceipt === undefined)
@@ -444,11 +486,44 @@ export const layer = Layer.effect(
           const initial = messages.get(messageId);
           if (initial === undefined)
             return yield* recordFailure(slot, "native_initial_projection_missing", true);
+          const expectedAttachments = initialMessage.attachments ?? [];
+          const normalizedContext = (
+            contextValue: typeof initial.context | undefined,
+            attachments: ReadonlyArray<{ readonly id: string }>,
+          ) =>
+            contextValue === undefined
+              ? null
+              : {
+                  ...contextValue,
+                  records: contextValue.records.map((record) =>
+                    (record.kind === "image" || record.kind === "file") && "attachmentId" in record
+                      ? {
+                          ...record,
+                          attachmentId: `#${attachments.findIndex(
+                            (attachment) => attachment.id === record.attachmentId,
+                          )}`,
+                        }
+                      : record,
+                  ),
+                };
           if (
             initial.threadId !== threadId ||
             initial.runId !== matching[0].id ||
-            initial.text !== initialText ||
-            initial.role !== "user"
+            initial.text !== initialMessage.text ||
+            initial.role !== "user" ||
+            initial.attachments.length !== expectedAttachments.length ||
+            initial.attachments.some((attachment, index) => {
+              const expected = expectedAttachments[index];
+              return (
+                expected === undefined ||
+                attachment.type !== expected.type ||
+                attachment.name !== expected.name ||
+                attachment.mimeType !== expected.mimeType ||
+                attachment.sizeBytes !== expected.sizeBytes
+              );
+            }) ||
+            canonicalExpertV2Json(normalizedContext(initial.context, initial.attachments)) !==
+              canonicalExpertV2Json(normalizedContext(initialMessage.context, expectedAttachments))
           ) {
             return yield* recordFailure(slot, "native_initial_message_conflict", false);
           }
@@ -506,7 +581,14 @@ export const layer = Layer.effect(
               ({ enabled, memberKey }) => enabled && memberKey === slot.member_key,
             );
             if (seat !== undefined)
-              yield* deliverSlot(slot, context, seat, actor, slot.initial_message_text, canSubmit);
+              yield* deliverSlot(
+                slot,
+                context,
+                seat,
+                actor,
+                parseSlotInitialMessage(slot),
+                canSubmit,
+              );
           }).pipe(Effect.ignore),
         { concurrency: 2, discard: true },
       );
@@ -662,7 +744,7 @@ export const layer = Layer.effect(
 
       const select = sql<FrontstageSlot>`
       SELECT generation, thread_id, workflow_id, launch_model_json, initial_message_key, initial_message_text,
-             closing_command_id, restoring_command_id
+             initial_message_input_json, closing_command_id, restoring_command_id
       FROM suite_frontstage_slots
       WHERE environment_id = ${actor.environmentId} AND suite_context_id = ${input.suiteContextId}
         AND actor = ${actor.actor} AND member_key = ${input.memberKey} AND released_at IS NULL
@@ -717,6 +799,36 @@ export const layer = Layer.effect(
       }
       if (existing?.closing_command_id != null || existing?.restoring_command_id != null) {
         return yield* Effect.fail(unavailableSlot);
+      }
+      if (input.initialMessage !== undefined) {
+        let initialThreadId = existing?.thread_id;
+        if (initialThreadId === undefined) {
+          const [max] = yield* sql<{ generation: number }>`
+            SELECT COALESCE(MAX(generation), 0) AS generation FROM suite_frontstage_slots
+            WHERE suite_context_id = ${input.suiteContextId} AND actor = ${actor.actor}
+              AND member_key = ${input.memberKey}
+          `.pipe(Effect.mapError(() => storage));
+          const generation = (max?.generation ?? 0) + 1;
+          const key = digest([
+            actor.environmentId,
+            context.suiteContextId,
+            actor.actor,
+            seat.memberKey,
+            generation,
+          ]);
+          const role = seat.roleType === "coordinator" ? "coordinator" : "member";
+          initialThreadId = `linx:suite:v2:${role}:${key}`;
+        }
+        yield* validateLinxInput({
+          threadId: initialThreadId,
+          projectId: context.projectId,
+          scope: context.scope.kind === "scratch" ? { kind: "scratch" } : { kind: "project" },
+          snapshotId: frozen.snapshotId,
+          suiteContextId: context.suiteContextId,
+          memberKey: seat.memberKey,
+          actor,
+          message: input.initialMessage,
+        });
       }
       const shell = existing === undefined ? null : yield* readShell(existing.thread_id);
       let selection: ModelSelection | undefined;
@@ -798,7 +910,10 @@ export const layer = Layer.effect(
             ) {
               if (
                 prior.initial_message_key === input.initialMessage?.clientRequestId &&
-                prior.initial_message_text !== input.initialMessage?.text
+                (input.initialMessage === undefined ||
+                  parseSlotInitialMessage(prior) === null ||
+                  serializeLinxInitialMessage(parseSlotInitialMessage(prior)!) !==
+                    serializeLinxInitialMessage(input.initialMessage))
               ) {
                 return yield* Effect.fail(
                   failure("idempotency_conflict", "The initial message key was reused."),
@@ -816,13 +931,15 @@ export const layer = Layer.effect(
                 );
                 yield* sql`
             UPDATE suite_frontstage_slots SET initial_message_key = ${input.initialMessage.clientRequestId},
-              initial_message_text = ${input.initialMessage.text}
+              initial_message_text = ${input.initialMessage.text},
+              initial_message_input_json = ${serializeLinxInitialMessage(input.initialMessage)}
             WHERE thread_id = ${prior.thread_id} AND initial_message_key IS NULL
           `;
                 const slot = {
                   ...prior,
                   initial_message_key: input.initialMessage.clientRequestId,
                   initial_message_text: input.initialMessage.text,
+                  initial_message_input_json: serializeLinxInitialMessage(input.initialMessage),
                 };
                 yield* recordOpenReceipt(slot);
                 return { slot, reused: true, releasedPriorThreadId: null };
@@ -878,11 +995,17 @@ export const layer = Layer.effect(
             });
             const messageKey = input.initialMessage?.clientRequestId ?? null;
             const messageText = input.initialMessage?.text ?? null;
+            const messageInputJson =
+              input.initialMessage === undefined
+                ? null
+                : serializeLinxInitialMessage(input.initialMessage);
             yield* sql`
         INSERT INTO suite_frontstage_slots (suite_context_id, environment_id, actor, member_key, generation,
-          thread_id, workflow_id, can_read_project_files, launch_model_json, initial_message_key, initial_message_text)
+          thread_id, workflow_id, can_read_project_files, launch_model_json, initial_message_key, initial_message_text,
+          initial_message_input_json)
         VALUES (${context.suiteContextId}, ${actor.environmentId}, ${actor.actor}, ${seat.memberKey}, ${generation},
-          ${threadId}, ${workflow?.workflowId ?? null}, ${actor.canReadProjectFiles ? 1 : 0}, ${launchModel}, ${messageKey}, ${messageText})
+          ${threadId}, ${workflow?.workflowId ?? null}, ${actor.canReadProjectFiles ? 1 : 0}, ${launchModel}, ${messageKey}, ${messageText},
+          ${messageInputJson})
       `;
             const slot = {
               generation,
@@ -891,6 +1014,7 @@ export const layer = Layer.effect(
               launch_model_json: launchModel,
               initial_message_key: messageKey,
               initial_message_text: messageText,
+              initial_message_input_json: messageInputJson,
               closing_command_id: null,
               restoring_command_id: null,
             };
@@ -909,11 +1033,12 @@ export const layer = Layer.effect(
         yield* scratchReservations.value.release(releasedPriorThreadId).pipe(Effect.ignore);
       }
       const threadId = ThreadId.make(slot.thread_id);
-      const initialText =
-        input.initialMessage?.clientRequestId === slot.initial_message_key
-          ? slot.initial_message_text
+      const initialMessage =
+        input.initialMessage !== undefined &&
+        input.initialMessage.clientRequestId === slot.initial_message_key
+          ? (parseSlotInitialMessage(slot) ?? input.initialMessage)
           : null;
-      yield* deliverSlot(slot, context, seat, actor, initialText);
+      yield* deliverSlot(slot, context, seat, actor, initialMessage);
       return { threadId, memberKey: seat.memberKey, generation: slot.generation, reused };
     });
     const getBinding = Effect.fn("SuiteMember.getBinding")(function* (

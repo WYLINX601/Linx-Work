@@ -2269,6 +2269,43 @@ export interface CodexAdapterV2Options {
   readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
 }
 
+export interface CodexExpertUnsupportedAttachment {
+  readonly reason: ProviderAdapter.ProviderAdapterUnsupportedAttachmentReason;
+  readonly attachmentType: string;
+  readonly mimeType: string;
+}
+
+/** Expert attachments are either sent natively (image) or listed by path (file). */
+export function codexExpertUnsupportedAttachment(
+  attachments: ReadonlyArray<ChatAttachment>,
+): CodexExpertUnsupportedAttachment | undefined {
+  const unsupported = attachments.find(
+    (attachment) =>
+      (attachment.type !== "image" && attachment.type !== "file") ||
+      (attachment.type === "image" && !isProviderNativeImageAttachment(attachment)),
+  );
+  if (unsupported === undefined) return undefined;
+  return {
+    reason:
+      unsupported.type === "image"
+        ? "unsupported_attachment_mime_type"
+        : "unsupported_attachment_type",
+    attachmentType: unsupported.type,
+    mimeType: unsupported.mimeType,
+  };
+}
+
+export function codexExpertUnsupportedInputItem(
+  item: CodexSchema.V2TurnStartParams__UserInput,
+): CodexExpertUnsupportedAttachment | undefined {
+  if (item.type === "text" || item.type === "image") return undefined;
+  return {
+    reason: "unsupported_attachment_type",
+    attachmentType: String(item.type),
+    mimeType: "application/octet-stream",
+  };
+}
+
 export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
   adapterOptions: CodexAdapterV2Options,
 ) {
@@ -4374,7 +4411,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           >,
         ) {
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
-          if (expert && turnInput.message.attachments.length > 0) return yield* isolationFailure();
+          if (expert) {
+            const unsupported = codexExpertUnsupportedAttachment(turnInput.message.attachments);
+            if (unsupported !== undefined) {
+              return yield* new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
+                driver: CODEX_PROVIDER,
+                ...unsupported,
+              });
+            }
+          }
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: codexSkillMentionText(turnInput.message.text),
             attachments: turnInput.message.attachments,
@@ -8295,7 +8340,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             yield* verifyExpert(turnInput.threadId, turnInput.runtimePolicy);
             if (expert) {
-              if (codexInput.some((item) => item.type !== "text")) return yield* isolationFailure();
+              for (const item of codexInput) {
+                const unsupported = codexExpertUnsupportedInputItem(item);
+                if (unsupported !== undefined) {
+                  return yield* new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
+                    driver: CODEX_PROVIDER,
+                    ...unsupported,
+                  });
+                }
+              }
               const status = yield* client
                 .request("mcpServerStatus/list", {
                   threadId,

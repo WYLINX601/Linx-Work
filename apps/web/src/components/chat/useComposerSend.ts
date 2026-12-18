@@ -21,9 +21,11 @@ import {
   makeThreadErrorSetter,
 } from "../ChatView.logic";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_MODEL,
+  type ChatAttachment,
   type EnvironmentId,
   CommandId,
   type LinxLaunchThreadInput,
@@ -87,6 +89,7 @@ import {
   composerTargetKey,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
+  type ComposerThreadDraftState,
   type DraftThreadEnvMode,
   useComposerDraftStore,
   DraftId,
@@ -1101,6 +1104,70 @@ export function useComposerSend(input: ComposerSendInput) {
     ) {
       return;
     }
+    const prepareLinxInput = async (): Promise<{
+      readonly attachments: ReadonlyArray<ChatAttachment>;
+      readonly context: ReturnType<typeof buildOutgoingMessageContext>;
+      readonly usesUploads: boolean;
+      readonly draftAtSend: ComposerThreadDraftState | null;
+    } | null> => {
+      const draftBefore = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      const capabilities = liveAttachmentCapabilities(environmentId, composerFilesSnapshot);
+      if (capabilities.fileBlockReason !== null) {
+        setThreadError(threadIdForSend, capabilities.fileBlockReason);
+        return null;
+      }
+      const usesUploads = capabilities.supportsAttachmentUploads;
+      if (composerAttachmentsSnapshot.length > 0 && !usesUploads) {
+        setThreadError(threadIdForSend, m(msg("This connection cannot upload attachments.")));
+        return null;
+      }
+      if (usesUploads) startDraftAttachmentUploads(composerAttachmentsSnapshot);
+      let prepared: Awaited<ReturnType<typeof prepareTurnAttachments>>;
+      try {
+        prepared = await prepareTurnAttachments({
+          environmentId,
+          attachments: composerAttachmentsSnapshot,
+          usesAttachmentUploads: usesUploads,
+          draftTarget: composerDraftTarget,
+        });
+      } catch (error) {
+        setThreadError(
+          threadIdForSend,
+          error instanceof Error ? error.message : m(msg("Attachment upload failed.")),
+        );
+        return null;
+      }
+      if (prepared.some((attachment) => "dataUrl" in attachment)) {
+        setThreadError(threadIdForSend, m(msg("This connection cannot upload attachments.")));
+        return null;
+      }
+      const draftAfter = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      if (composerDraftContentChanged(draftBefore, draftAfter)) {
+        setThreadError(
+          threadIdForSend,
+          m(msg("Draft changed while preparing this message. Review it and send again.")),
+        );
+        return null;
+      }
+      const attachments = prepared as ReadonlyArray<ChatAttachment>;
+      const attachmentIds = boundAttachmentIds(attachments, composerAttachmentsSnapshot);
+      return {
+        attachments,
+        context: buildOutgoingMessageContext(attachmentIds),
+        usesUploads,
+        draftAtSend: draftAfter,
+      };
+    };
+    const linxInputSignature = (
+      text: string,
+      attachments: ReadonlyArray<ChatAttachment>,
+      context: ReturnType<typeof buildOutgoingMessageContext>,
+    ) =>
+      stableStringify({
+        text,
+        attachmentIds: attachments.map((attachment) => attachment.id),
+        context: context ?? null,
+      });
 
     const draftStore = useComposerDraftStore.getState();
     const suite = isLocalDraftThread
@@ -1116,24 +1183,37 @@ export function useComposerSend(input: ComposerSendInput) {
         setThreadError(threadIdForSend, unavailable);
         return;
       }
-      if (!composerHoldsOnlyText || outgoingMessageContext !== undefined || !messageTextForSend) {
-        setThreadError(
-          threadIdForSend,
-          m(
-            msg("Start a Suite thread with text only. Remove attachments and added context first."),
-          ),
-        );
-        return;
-      }
       if (multipleModelSelections !== null) {
         setThreadError(threadIdForSend, m(msg("Choose one model to start a Suite thread.")));
         return;
       }
+      sendInFlightRef.current = true;
+      const prepared = await prepareLinxInput();
+      if (prepared === null) {
+        sendInFlightRef.current = false;
+        return;
+      }
+      const inputSignature = linxInputSignature(
+        outgoingMessageText,
+        prepared.attachments,
+        prepared.context,
+      );
+      const previousAttempt = suite.attempt;
       const attempt =
-        suite.attempt?.text === outgoingMessageText
-          ? suite.attempt
-          : { messageId: messageIdForSend, createdAt: messageCreatedAt, text: outgoingMessageText };
-      const selected = draftStore.getComposerDraft(composerDraftTarget)?.modelSelectionExplicit
+        previousAttempt !== null &&
+        previousAttempt.text === outgoingMessageText &&
+        (previousAttempt.inputSignature !== undefined
+          ? previousAttempt.inputSignature === inputSignature
+          : prepared.attachments.length === 0 && prepared.context === undefined)
+          ? previousAttempt
+          : {
+              messageId: messageIdForSend,
+              createdAt: messageCreatedAt,
+              text: outgoingMessageText,
+              inputSignature,
+            };
+      const selected = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
+        ?.modelSelectionExplicit
         ? { modelSelection: ctxSelectedModelSelection }
         : {};
       const memberRequestId = suite.memberRequestId ?? randomUUID();
@@ -1152,7 +1232,6 @@ export function useComposerSend(input: ComposerSendInput) {
       const currentDraft = () =>
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       const stillSelected = () => currentDraft()?.linxSuiteLaunch === pending;
-      sendInFlightRef.current = true;
       if (isCurrentRouteThread())
         beginLocalDispatch({ preparingWorktree: false, submissionIntent: "foreground" });
       try {
@@ -1247,7 +1326,8 @@ export function useComposerSend(input: ComposerSendInput) {
               messageId: attempt.messageId,
               role: "user",
               text: attempt.text,
-              attachments: [],
+              attachments: prepared.attachments,
+              ...(prepared.context === undefined ? {} : { context: prepared.context }),
             },
             ...selected,
             ...(suite.sessionProtocol === 1
@@ -1261,13 +1341,10 @@ export function useComposerSend(input: ComposerSendInput) {
         });
         if (sent._tag === "Failure") throw squashAtomCommandFailure(sent);
         void recordPromptSent(environmentId);
-        if (
-          !stillSelected() ||
-          currentDraft()?.prompt !== promptAtSend ||
-          draftHasNonPromptContent(composerDraftTarget)
-        )
+        if (!stillSelected() || composerDraftContentChanged(prepared.draftAtSend, currentDraft()))
           return;
         const latest = useComposerDraftStore.getState();
+        if (prepared.usesUploads) releaseDraftAttachments(composerAttachmentsSnapshot);
         clearComposerDraftContent(composerDraftTarget);
         latest.setLinxSuiteLaunch(composerDraftTarget, null);
         latest.markDraftThreadPromoting(composerDraftTarget, threadRef);
@@ -1311,25 +1388,23 @@ export function useComposerSend(input: ComposerSendInput) {
       ? draftStore.getComposerDraft(composerDraftTarget)?.linxLaunch
       : undefined;
     if (expert?.environmentId === environmentId) {
-      if (!composerHoldsOnlyText || outgoingMessageContext !== undefined || !messageTextForSend) {
-        setThreadError(
-          threadIdForSend,
-          m(
-            msg(
-              "Start an Expert thread with text only. Remove attachments and added context first.",
-            ),
-          ),
-        );
-        return;
-      }
       if (multipleModelSelections !== null) {
         setThreadError(threadIdForSend, m(msg("Choose one model to start an Expert thread.")));
+        return;
+      }
+      sendInFlightRef.current = true;
+      const prepared = await prepareLinxInput();
+      if (prepared === null) {
+        sendInFlightRef.current = false;
         return;
       }
       const payload: Omit<LinxLaunchThreadInput, "clientRequestId"> = {
         snapshotId: expert.expert.snapshotId,
         projectId: activeProject.id,
-        title: deriveThreadTitleSeed({ text: messageTextForSend, attachments: [] }, m),
+        title: deriveThreadTitleSeed(
+          { text: messageTextForSend, attachments: composerAttachmentsSnapshot },
+          m,
+        ),
         ...(expert.expert.schemaVersion === 2 &&
         !draftStore.getComposerDraft(composerDraftTarget)?.modelSelectionExplicit
           ? {}
@@ -1350,18 +1425,21 @@ export function useComposerSend(input: ComposerSendInput) {
                 ...(activeThreadBranch ? { branch: activeThreadBranch } : {}),
               }
             : { type: "root", ...(activeThreadBranch ? { branch: activeThreadBranch } : {}) },
-        initialMessage: { text: outgoingMessageText },
+        initialMessage: {
+          text: outgoingMessageText,
+          ...(prepared.attachments.length === 0 ? {} : { attachments: prepared.attachments }),
+          ...(prepared.context === undefined ? {} : { context: prepared.context }),
+        },
       };
       const previous = expert.attempt;
       const clientRequestId =
         previous !== null &&
-        JSON.stringify(previous) ===
-          JSON.stringify({ ...payload, clientRequestId: previous.clientRequestId })
+        stableStringify(previous) ===
+          stableStringify({ ...payload, clientRequestId: previous.clientRequestId })
           ? previous.clientRequestId
           : newMessageId();
       const attempt = { ...payload, clientRequestId };
       draftStore.setLinxLaunch(composerDraftTarget, { ...expert, attempt });
-      sendInFlightRef.current = true;
       if (isCurrentRouteThread())
         beginLocalDispatch({ preparingWorktree: false, submissionIntent: "foreground" });
       const result = await launchExpert({ environmentId, input: attempt }).finally(() => {
@@ -1380,7 +1458,9 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       const threadRef = scopeThreadRef(environmentId, result.value.threadId);
       const latest = useComposerDraftStore.getState();
-      if (latest.getComposerDraft(composerDraftTarget)?.prompt === promptAtSend) {
+      const current = latest.getComposerDraft(composerDraftTarget);
+      if (!composerDraftContentChanged(prepared.draftAtSend, current)) {
+        if (prepared.usesUploads) releaseDraftAttachments(composerAttachmentsSnapshot);
         clearComposerDraftContent(composerDraftTarget);
       }
       latest.setLinxLaunch(composerDraftTarget, null);

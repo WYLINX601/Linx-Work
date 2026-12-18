@@ -9,6 +9,8 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { ChatAttachment } from "./chatAttachment.ts";
+import { OrchestrationMessageContext } from "./composerContext.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "./orchestrationV2.ts";
@@ -1227,6 +1229,14 @@ export const LinxSuiteWorkspaceCatalogInput = Schema.Struct({
 });
 export type LinxSuiteWorkspaceCatalogInput = typeof LinxSuiteWorkspaceCatalogInput.Type;
 
+/** First user input shared by Expert launches, Suite launches and Suite member openings. */
+export const LinxInitialMessage = Schema.Struct({
+  text: Schema.String,
+  attachments: Schema.optionalKey(Schema.Array(ChatAttachment)),
+  context: Schema.optionalKey(OrchestrationMessageContext),
+});
+export type LinxInitialMessage = typeof LinxInitialMessage.Type;
+
 export const LinxOpenSuiteMemberInput = Schema.Struct({
   suiteContextId: LinxExpertV2Identifier,
   memberKey: LinxExpertV2Identifier,
@@ -1238,7 +1248,7 @@ export const LinxOpenSuiteMemberInput = Schema.Struct({
   initialMessage: Schema.optionalKey(
     Schema.Struct({
       clientRequestId: LinxExpertV2Identifier,
-      text: LinxExpertV2Identifier,
+      ...LinxInitialMessage.fields,
     }),
   ),
 });
@@ -1314,7 +1324,7 @@ export const LinxLaunchSuiteInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  initialMessage: Schema.Struct({ text: Schema.String }),
+  initialMessage: LinxInitialMessage,
 });
 export type LinxLaunchSuiteInput = typeof LinxLaunchSuiteInput.Type;
 
@@ -1445,7 +1455,7 @@ export const LinxLaunchThreadInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  initialMessage: Schema.Struct({ text: Schema.String }),
+  initialMessage: LinxInitialMessage,
 });
 export type LinxLaunchThreadInput = typeof LinxLaunchThreadInput.Type;
 
@@ -1546,6 +1556,15 @@ export const LinxRunArtifactEvidence = Schema.Struct({
 });
 export type LinxRunArtifactEvidence = typeof LinxRunArtifactEvidence.Type;
 
+/** Digest of the exact original user input, including attachments and Composer context. */
+export const LinxMessageInputDigest = Schema.Struct({
+  textSha256: Sha256Hex,
+  attachmentsSha256: Sha256Hex,
+  contextSha256: Sha256Hex,
+  inputSha256: Sha256Hex,
+});
+export type LinxMessageInputDigest = typeof LinxMessageInputDigest.Type;
+
 export const LinxRunAudit = Schema.Struct({
   ...LinxAuditRunInput.fields,
   workflowId: Schema.optionalKey(LinxSuiteV2Workflow.fields.workflowId),
@@ -1563,6 +1582,7 @@ export const LinxRunAudit = Schema.Struct({
   providerVersion: Schema.NullOr(Schema.String),
   modelSelection: Schema.NullOr(ModelSelection),
   continuationOfRunId: Schema.NullOr(RunId),
+  inputDigest: Schema.optionalKey(LinxMessageInputDigest),
   turns: Schema.Array(
     Schema.Struct({
       turnId: Schema.String,

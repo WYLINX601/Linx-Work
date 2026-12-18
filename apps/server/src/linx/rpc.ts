@@ -1157,7 +1157,9 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
         }),
         [WS_METHODS.linxSuitesArchive]: ({ suiteId, expectedRevision }) =>
           mapped(suites.archive(suiteId, expectedRevision)),
-        [WS_METHODS.linxSuitesLaunch]: (input) => suiteLaunches.launch(input),
+        [WS_METHODS.linxSuitesLaunch]: Effect.fn("LinxRpc.launchSuite")(function* (input) {
+          return yield* suiteLaunches.launch(input, yield* suiteActor);
+        }),
         [WS_METHODS.linxSuitesGetBinding]: ({ threadId }) => suiteLaunches.getBinding(threadId),
         [WS_METHODS.linxConnectionsList]: () => mapped(connections.list()),
         [WS_METHODS.linxConnectionsGet]: ({ connectionId }) =>

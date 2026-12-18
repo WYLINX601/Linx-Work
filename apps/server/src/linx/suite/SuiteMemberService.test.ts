@@ -1,0 +1,539 @@
+// @effect-diagnostics nodeBuiltinImport:off - the fixture writes a real pending attachment.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, it } from "@effect/vitest";
+import {
+  ChatAttachmentId,
+  CommandId,
+  EnvironmentId,
+  IsoDateTime,
+  MessageId,
+  ModelSelection,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type ChatAttachment,
+  type LinxOpenSuiteMemberInput,
+  type OrchestrationV2Command,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+
+import { SessionStore } from "../../auth/SessionStore.ts";
+import * as ServerConfig from "../../config.ts";
+import { ServerEnvironmentIdentity } from "../../environment/ServerEnvironment.ts";
+import {
+  CommandReceiptStoreV2,
+  type CommandReceiptV2,
+} from "../../orchestration-v2/CommandReceiptStore.ts";
+import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
+import { ProjectStoreV2, type ProjectRow } from "../../orchestration-v2/ProjectStore.ts";
+import { ThreadLaunchService } from "../../orchestration-v2/ThreadLaunchService.ts";
+import { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
+import * as DocumentText from "../../provider/DocumentText.ts";
+import {
+  attachmentRelativePath,
+  createPendingAttachmentId,
+  toSafeThreadAttachmentSegment,
+} from "../../attachmentStore.ts";
+import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
+import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { layer as sqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import { runLinxMigrations } from "../persistence/Migrations.ts";
+import { layer as bindingLayer } from "../thread/ThreadBindingRepository.ts";
+import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
+import { SuiteContextService, type ResolvedSuiteContext } from "./SuiteContextService.ts";
+import { SuiteMemberService, layer as suiteMemberLayer } from "./SuiteMemberService.ts";
+import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
+import { SuiteV2Service } from "./SuiteV2Service.ts";
+
+const environmentId = EnvironmentId.make("environment-suite-member");
+const projectId = ProjectId.make("project-suite-member");
+const modelSelection = {
+  instanceId: ProviderInstanceId.make("pi"),
+  model: "probe-model",
+} satisfies ModelSelection;
+const suiteContextId = "suite-context-1";
+const suiteSnapshotId = "suite-snapshot-1";
+const seatSnapshotId = "seat-snapshot-1";
+const createdAt = IsoDateTime.make("2026-12-17T00:00:00.000Z");
+
+const projectRow = (workspaceRoot: string): ProjectRow => ({
+  projectId,
+  workspaceRoot,
+  title: "Suite project",
+  hasCustomTitle: false,
+  defaultModelSelection: null,
+  defaultThreadEnvMode: null,
+  autoPull: false,
+  faviconPath: null,
+  projectIcon: null,
+  scripts: [],
+  trackedFolders: [],
+  pinnedAt: null,
+  archivedAt: null,
+  createdAt,
+  updatedAt: createdAt,
+  deletedAt: null,
+});
+
+const makeContext = (workspaceRoot: string): ResolvedSuiteContext => ({
+  suiteContextId,
+  environmentId,
+  ownerActor: "member-a",
+  projectId,
+  suiteSnapshotId,
+  scope: { kind: "project" },
+  scopeRoot: "",
+  workspaceRoot,
+  modelSelection: null,
+  contextRevision: 1,
+  snapshot: {
+    version: 2,
+    suiteId: "suite-1",
+    suiteRevision: 1,
+    configuration: {
+      name: "Review Suite",
+      coordinator: {
+        memberKey: "lead",
+        expertId: "lead-expert",
+        expertRevision: 1,
+        title: "Lead",
+        responsibilities: "Coordinate",
+        roleType: "coordinator",
+        enabled: true,
+      },
+      specialists: [
+        {
+          memberKey: "researcher",
+          expertId: "researcher-expert",
+          expertRevision: 1,
+          title: "Researcher",
+          responsibilities: "Research",
+          roleType: "specialist",
+          enabled: true,
+        },
+      ],
+      workflows: [],
+      instructions: "",
+      policy: {
+        maxActiveDelegations: 4,
+        sandbox: "read-only",
+        workspaceIsolation: "shared",
+        approval: "never",
+      },
+      referenceSelectors: [],
+    },
+    resolvedSeats: [
+      {
+        memberKey: "researcher",
+        expertId: "researcher-expert",
+        revision: 1,
+        snapshotId: seatSnapshotId,
+        contentHash: "a".repeat(64),
+        assemblyHash: "b".repeat(64),
+      },
+    ],
+    resolvedWorkflows: [],
+  },
+});
+
+const makeReceipt = (
+  commandId: CommandId,
+  threadId: ThreadId,
+  commandType: string,
+): CommandReceiptV2 => ({
+  commandId,
+  threadId,
+  commandType,
+  acceptedAt: DateTime.makeUnsafe("2026-12-17T00:00:00.000Z"),
+  resultSequence: 1,
+  status: "accepted",
+  error: null,
+});
+
+const memberInput = (
+  clientRequestId: string,
+  workspaceRoot: string,
+  input: Partial<LinxOpenSuiteMemberInput["initialMessage"]> & { readonly text: string },
+): LinxOpenSuiteMemberInput => {
+  return {
+    suiteContextId,
+    memberKey: "researcher",
+    initialMessage: {
+      clientRequestId,
+      ...input,
+    },
+  };
+};
+
+const makeStack = (input: {
+  readonly workspaceRoot: string;
+  readonly pendingAttachmentSize?: number;
+  readonly referenceShell?: {
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+  };
+}) => {
+  const context = makeContext(input.workspaceRoot);
+  const receipts = new Map<CommandId, CommandReceiptV2>();
+  const commands: Array<OrchestrationV2Command> = [];
+  const launches: Array<{ readonly threadId: string }> = [];
+  let projected: {
+    readonly threadId: ThreadId;
+    readonly runId: string;
+    readonly messageId: MessageId;
+    readonly text: string;
+    readonly attachments: ReadonlyArray<ChatAttachment>;
+    readonly context: unknown;
+  } | null = null;
+  const shell = {
+    id: ThreadId.make("unused"),
+    projectId,
+    archivedAt: null,
+    deletedAt: null,
+    latestRunId: null,
+    worktreePath: null,
+  };
+  const dependencies = Layer.mergeAll(
+    Layer.succeed(SuiteContextService, {
+      authorizeOpenMember: () => Effect.succeed(context),
+      assertRequiredReferencesAvailable: () => Effect.void,
+      authorizeHistory: () => Effect.succeed(context),
+    } as never),
+    Layer.succeed(SuiteV2Service, { assertActiveSeat: () => Effect.void } as never),
+    Layer.succeed(SuiteV2ExecutionPolicy, {
+      validateModel: () => Effect.void,
+      validateWorkspace: () => Effect.void,
+    } as never),
+    Layer.succeed(ExpertSnapshotService, {
+      getById: () =>
+        Effect.succeed({
+          snapshotId: seatSnapshotId,
+          expertId: "researcher-expert",
+          schemaVersion: 2,
+        } as never),
+    } as never),
+    Layer.succeed(ExpertDefinitionService, {
+      identity: () =>
+        Effect.succeed({ title: "Researcher", icon: null, preferredModel: null } as never),
+    } as never),
+    Layer.succeed(ThreadLauncher, {
+      resolveExpertModel: () => Effect.succeed(modelSelection),
+    } as never),
+    Layer.succeed(ProjectStoreV2, {
+      get: (id: ProjectId) =>
+        Effect.succeed(
+          id === projectId ? Option.some(projectRow(input.workspaceRoot)) : Option.none(),
+        ),
+    } as never),
+    Layer.succeed(ProjectionStoreV2, {
+      getThreadShell: (threadId: ThreadId) => {
+        if (input.referenceShell?.threadId === threadId) {
+          return Effect.succeed({
+            ...shell,
+            id: threadId,
+            projectId: input.referenceShell.projectId,
+          } as never);
+        }
+        if (!launches.some((launch) => launch.threadId === threadId)) {
+          return Effect.succeed(null);
+        }
+        return Effect.succeed({ ...shell, id: threadId } as never);
+      },
+      getThreadRecords: (_threadId: ThreadId, fields: ReadonlyArray<string>) =>
+        Effect.succeed(
+          (fields.includes("runs")
+            ? {
+                runs: [
+                  projected === null
+                    ? null
+                    : {
+                        id: projected.runId,
+                        userMessageId: projected.messageId,
+                        ordinal: 1,
+                        status: "running",
+                      },
+                ].filter((run) => run !== null),
+              }
+            : {}) as never,
+        ),
+      getMessagesById: (_threadId: ThreadId, ids: ReadonlyArray<MessageId>) =>
+        Effect.succeed(
+          new Map(
+            ids.flatMap((id) =>
+              projected === null || projected.messageId !== id
+                ? []
+                : [
+                    [
+                      id,
+                      {
+                        id,
+                        threadId: projected.threadId,
+                        runId: projected.runId,
+                        role: "user",
+                        text: projected.text,
+                        attachments: projected.attachments,
+                        ...(projected.context === undefined ? {} : { context: projected.context }),
+                      },
+                    ] as const,
+                  ],
+            ),
+          ) as never,
+        ),
+    } as never),
+    Layer.succeed(ThreadLaunchService, {
+      launch: (request: { readonly commandId: CommandId; readonly threadId: string }) => {
+        launches.push({ threadId: request.threadId });
+        receipts.set(
+          request.commandId,
+          makeReceipt(request.commandId, ThreadId.make(request.threadId), "thread.create"),
+        );
+        return Effect.succeed({ resumed: false, runId: null });
+      },
+    } as never),
+    Layer.succeed(ThreadManagementService, {
+      dispatch: (command: OrchestrationV2Command) => {
+        commands.push(command);
+        if (command.type === "message.dispatch") {
+          receipts.set(
+            command.commandId,
+            makeReceipt(command.commandId, command.threadId, "message.dispatch"),
+          );
+          projected = {
+            threadId: command.threadId,
+            runId: "run-suite-member-1",
+            messageId: command.messageId,
+            text: command.text,
+            attachments: command.attachments,
+            context: command.context,
+          };
+          return Effect.succeed({
+            sequence: commands.length,
+            storedEvents: [
+              {
+                event: {
+                  type: "message.updated",
+                  payload: { attachments: command.attachments },
+                },
+              },
+            ],
+          } as never);
+        }
+        return Effect.succeed({ sequence: commands.length, storedEvents: [] } as never);
+      },
+      hasReceipt: (commandId: CommandId) => Effect.succeed(receipts.has(commandId)),
+    } as never),
+    Layer.succeed(CommandReceiptStoreV2, {
+      getByCommandId: (commandId: CommandId) =>
+        Effect.succeed(
+          receipts.get(commandId) === undefined
+            ? Option.none()
+            : Option.some(receipts.get(commandId)!),
+        ),
+    } as never),
+    Layer.succeed(SessionStore, {
+      listActive: () => Effect.succeed([]),
+    } as never),
+    Layer.succeed(ServerEnvironmentIdentity, {
+      getEnvironmentId: Effect.succeed(environmentId),
+    } as never),
+    Layer.succeed(DocumentText.DocumentText, {
+      ensure: () => Effect.undefined,
+    } as never),
+  );
+  const layer = suiteMemberLayer.pipe(
+    Layer.provideMerge(dependencies),
+    Layer.provideMerge(bindingLayer),
+    Layer.provideMerge(sqliteLayer(":memory:")),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "linx-suite-member-" })),
+    Layer.provideMerge(NodeServices.layer),
+  );
+  return { layer, commands, launches, context };
+};
+
+const actor = {
+  environmentId,
+  actor: "member-a",
+  canReadProjectFiles: true,
+  canWriteProjectFiles: true,
+  canManageSuiteProjectAccess: true,
+};
+
+const seedSuiteDatabase = Effect.fn("SuiteMemberService.test.seedSuiteDatabase")(function* (
+  workspaceRoot: string,
+) {
+  const sql = yield* LinxSqlClient;
+  yield* runLinxMigrations;
+  yield* sql`
+    INSERT INTO suite_snapshots (suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at)
+    VALUES (${suiteSnapshotId}, 'suite-1', 1, '{}', ${"c".repeat(64)}, ${createdAt})
+  `;
+  yield* sql`
+    INSERT INTO suite_contexts (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id, scope_json, context_revision, created_at)
+    VALUES (${suiteContextId}, ${environmentId}, ${projectId}, ${actor.actor}, ${suiteSnapshotId}, '{"kind":"project"}', 1, ${createdAt})
+  `;
+  yield* sql`
+    INSERT INTO expert_snapshots (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+    VALUES (${seatSnapshotId}, 'researcher-expert', 1, '{}', ${"d".repeat(64)}, ${createdAt})
+  `;
+  return workspaceRoot;
+});
+
+it.effect(
+  "claims member attachments, remaps Context, and reuses the same first message on retry",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* Effect.promise(() => import("node:fs/promises"));
+      const workspaceRoot = yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          const directory = await fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-ws-"));
+          return directory;
+        }),
+        (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+      );
+      const pendingId = createPendingAttachmentId("png");
+      const attachment: ChatAttachment = {
+        type: "image",
+        id: ChatAttachmentId.make(pendingId),
+        name: "shot.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+      };
+      const stack = makeStack({ workspaceRoot });
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const pendingPath = NodePath.join(
+          config.attachmentsDir,
+          attachmentRelativePath(attachment)!,
+        );
+        NodeFS.mkdirSync(NodePath.dirname(pendingPath), { recursive: true });
+        NodeFS.writeFileSync(pendingPath, Buffer.from([1, 2, 3]));
+        yield* seedSuiteDatabase(workspaceRoot);
+        const members = yield* SuiteMemberService;
+        const request = memberInput("member-first", workspaceRoot, {
+          text: "Inspect the screenshot.",
+          attachments: [attachment],
+          context: {
+            version: 1,
+            records: [
+              {
+                version: 1,
+                contextId: "file-1" as never,
+                label: "shot.png",
+                kind: "file",
+                attachmentId: pendingId as never,
+                name: "shot.png",
+                mimeType: "image/png",
+                sizeBytes: 3,
+              },
+            ],
+          },
+        });
+        const opened = yield* members.open(request, actor);
+        assert.isFalse(opened.reused);
+        assert.isTrue(opened.threadId.startsWith("linx:suite:v2:member:"));
+        assert.lengthOf(stack.commands, 1);
+        const command = stack.commands[0];
+        assert.equal(command?.type, "message.dispatch");
+        if (command?.type !== "message.dispatch") return;
+        assert.lengthOf(command.attachments, 1);
+        const claimed = command.attachments[0]!;
+        const segment = toSafeThreadAttachmentSegment(opened.threadId);
+        assert.isTrue(claimed.id.startsWith(`${segment}-`));
+        assert.notEqual(claimed.id, pendingId);
+        assert.equal(command.context?.records[0]?.kind, "file");
+        const fileRecord = command.context?.records[0];
+        assert.isTrue(
+          fileRecord !== undefined &&
+            "attachmentId" in fileRecord &&
+            fileRecord.attachmentId === claimed.id,
+          "the Context attachment id must track the claim",
+        );
+        const claimedPath = NodePath.join(config.attachmentsDir, attachmentRelativePath(claimed)!);
+        assert.isTrue(NodeFS.existsSync(claimedPath));
+        assert.equal(NodeFS.statSync(claimedPath).size, 3);
+
+        const retried = yield* members.open(request, actor);
+        assert.isTrue(retried.reused);
+        assert.equal(retried.threadId, opened.threadId);
+        assert.lengthOf(stack.commands, 1);
+      }).pipe(Effect.provide(stack.layer));
+    }),
+);
+
+it.effect("rejects unauthorized Context before any attachment claim or dispatch", () =>
+  Effect.gen(function* () {
+    const fs = yield* Effect.promise(() => import("node:fs/promises"));
+    const workspaceRoot = yield* Effect.acquireRelease(
+      Effect.promise(() => fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-acl-"))),
+      (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+    );
+    const stack = makeStack({
+      workspaceRoot,
+      referenceShell: {
+        threadId: ThreadId.make("foreign-thread"),
+        projectId: ProjectId.make("other-project"),
+      },
+    });
+    yield* Effect.gen(function* () {
+      yield* seedSuiteDatabase(workspaceRoot);
+      const members = yield* SuiteMemberService;
+      const failure = yield* Effect.flip(
+        members.open(
+          memberInput("member-acl", workspaceRoot, {
+            text: "Read the foreign thread.",
+            context: {
+              version: 1,
+              records: [
+                {
+                  version: 1,
+                  contextId: "thread-1" as never,
+                  label: "Foreign thread",
+                  kind: "thread",
+                  environmentId,
+                  threadId: ThreadId.make("foreign-thread"),
+                  title: "Foreign thread",
+                },
+              ],
+            },
+          }),
+          actor,
+        ),
+      );
+      assert.equal(failure.code, "forbidden");
+      assert.lengthOf(stack.commands, 0);
+      assert.lengthOf(stack.launches, 0);
+    }).pipe(Effect.provide(stack.layer));
+  }),
+);
+
+it.effect("rejects reused initial-message keys with changed attachments or Context", () =>
+  Effect.gen(function* () {
+    const fs = yield* Effect.promise(() => import("node:fs/promises"));
+    const workspaceRoot = yield* Effect.acquireRelease(
+      Effect.promise(() => fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-idem-"))),
+      (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+    );
+    const stack = makeStack({ workspaceRoot });
+    yield* Effect.gen(function* () {
+      yield* seedSuiteDatabase(workspaceRoot);
+      const members = yield* SuiteMemberService;
+      const first = memberInput("member-idempotent", workspaceRoot, {
+        text: "Original input.",
+      });
+      yield* members.open(first, actor);
+      assert.lengthOf(stack.commands, 1);
+      const changed = memberInput("member-idempotent", workspaceRoot, {
+        text: "Changed input.",
+      });
+      const failure = yield* Effect.flip(members.open(changed, actor));
+      assert.equal(failure.code, "idempotency_conflict");
+      assert.lengthOf(stack.commands, 1);
+    }).pipe(Effect.provide(stack.layer));
+  }),
+);

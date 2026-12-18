@@ -2,8 +2,21 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { assert, it } from "@effect/vitest";
+import {
+  ChatAttachmentId,
+  type ChatAttachment,
+  type OrchestrationMessageContext,
+} from "@t3tools/contracts";
+import { toComposerContextId } from "@t3tools/shared/composerContextReferences";
 import * as Effect from "effect/Effect";
-import { suiteReplayTextHash, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
+import {
+  suiteReplayProviderText,
+  suiteReplayTextHash,
+  verifySuiteReplayInput,
+  verifySuiteReplayBranch,
+} from "./SuiteReplayInput.ts";
+import { linxMessageInputDigest, serializeLinxInitialMessage } from "../thread/LinxInputDigest.ts";
+import { resolveAttachmentPath } from "../../attachmentStore.ts";
 
 it.effect(
   "verifies only the selected ancestors through the original cutoff and rejects a changed or missing branch",
@@ -42,5 +55,146 @@ it.effect(
       assert.equal(yield* verify, "missing");
       yield* fs.symlink(path + ".moved", path);
       assert.equal(yield* verify, "missing");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "refuses replay when the original attachment, context, or input digest no longer matches",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const attachmentsDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "suite-replay-verify-",
+      });
+      const attachment: ChatAttachment = {
+        id: ChatAttachmentId.make("replay-verify-12345678-1234-1234-1234-123456789abc"),
+        type: "file",
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 3,
+      };
+      const attachmentPath = resolveAttachmentPath({ attachmentsDir, attachment })!;
+      yield* fs.writeFile(attachmentPath, Uint8Array.from([1, 2, 3]));
+      const context: OrchestrationMessageContext = {
+        version: 1,
+        records: [
+          {
+            version: 1,
+            contextId: toComposerContextId("ctx-1"),
+            label: "notes.md",
+            kind: "mention",
+            path: "notes.md",
+          },
+        ],
+      };
+      const message = {
+        text: "Inspect [notes.md](t3-context://v1/mention/ctx-1)",
+        attachments: [attachment],
+        context,
+      };
+      const providerText = yield* suiteReplayProviderText({
+        message,
+        attachmentsDir,
+        fileSystem: fs,
+      });
+      const inputSha256 = linxMessageInputDigest(message).inputSha256;
+      const providerTextSha256 = suiteReplayTextHash(providerText);
+      const verify = (overrides?: {
+        readonly message?: typeof message;
+        readonly inputSha256?: string;
+        readonly providerTextSha256?: string;
+      }) =>
+        verifySuiteReplayInput({
+          message: overrides?.message ?? message,
+          expectedMessageInputSha256: overrides?.inputSha256 ?? inputSha256,
+          expectedProviderTextSha256: overrides?.providerTextSha256 ?? providerTextSha256,
+          attachmentsDir,
+          fileSystem: fs,
+        });
+
+      assert.isTrue(yield* verify());
+      assert.isFalse(yield* verify({ inputSha256: "0".repeat(64) }));
+      assert.isFalse(yield* verify({ providerTextSha256: "0".repeat(64) }));
+      assert.isFalse(
+        yield* verify({
+          message: { ...message, text: `${message.text} changed` },
+        }),
+      );
+      assert.isFalse(
+        yield* verify({
+          message: { ...message, context: { version: 1, records: [] } },
+        }),
+      );
+      assert.isFalse(
+        yield* verify({
+          message: {
+            ...message,
+            attachments: [{ ...attachment, name: "replaced.txt", sizeBytes: 3 }],
+          },
+        }),
+      );
+      yield* fs.remove(attachmentPath);
+      assert.isFalse(yield* verify());
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "projects attachment paths and Composer context into replay provider text and input digests",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const attachmentsDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "suite-replay-input-",
+      });
+      const attachment: ChatAttachment = {
+        id: ChatAttachmentId.make("replay-thread-12345678-1234-1234-1234-123456789abc"),
+        type: "file",
+        name: "notes.txt",
+        mimeType: "text/plain",
+        sizeBytes: 3,
+      };
+      const context: OrchestrationMessageContext = {
+        version: 1,
+        records: [
+          {
+            version: 1,
+            contextId: toComposerContextId("ctx-1"),
+            label: "notes.md",
+            kind: "mention",
+            path: "notes.md",
+          },
+        ],
+      };
+      const message = {
+        text: "Inspect [notes.md](t3-context://v1/mention/ctx-1)",
+        attachments: [attachment],
+        context,
+      };
+      const providerText = yield* suiteReplayProviderText({
+        message,
+        attachmentsDir,
+        fileSystem: fs,
+      });
+      assert.include(providerText, "[Mention: notes.md; ref=ctx-1]");
+      assert.include(providerText, "notes.txt");
+      assert.include(providerText, attachmentsDir);
+
+      const bare = linxMessageInputDigest({ text: message.text });
+      const full = linxMessageInputDigest(message);
+      assert.notEqual(full.attachmentsSha256, bare.attachmentsSha256);
+      assert.notEqual(full.contextSha256, bare.contextSha256);
+      assert.notEqual(full.inputSha256, bare.inputSha256);
+      assert.equal(
+        full.inputSha256,
+        linxMessageInputDigest({
+          text: message.text,
+          attachments: [attachment],
+          context,
+        }).inputSha256,
+      );
+      assert.notEqual(
+        serializeLinxInitialMessage({ text: "Hi", attachments: [attachment], context }),
+        serializeLinxInitialMessage({ text: "Hi" }),
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );

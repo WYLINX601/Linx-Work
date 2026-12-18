@@ -24,7 +24,15 @@ import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
+import { validateLinxInput } from "../thread/LinxInputPolicy.ts";
 import { SuiteService } from "./SuiteService.ts";
+
+interface SuiteLaunchPrincipal {
+  readonly environmentId: string;
+  readonly actor: string;
+  readonly canReadProjectFiles?: boolean;
+  readonly canWriteProjectFiles?: boolean;
+}
 
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -78,6 +86,7 @@ export class SuiteLaunchService extends Context.Service<
   {
     readonly launch: (
       input: LinxLaunchSuiteInput,
+      principal?: SuiteLaunchPrincipal,
     ) => Effect.Effect<LinxSuiteLaunchResult, LinxFailure>;
     readonly getBinding: (threadId: string) => Effect.Effect<LinxSuiteBinding | null, LinxFailure>;
   }
@@ -94,7 +103,10 @@ export const layer = Layer.effect(
     const providers = yield* ProviderInstanceRegistry;
     const enabled = yield* suiteLaunchEnabled;
 
-    const launch = Effect.fn("SuiteLaunchService.launch")(function* (input: LinxLaunchSuiteInput) {
+    const launch = Effect.fn("SuiteLaunchService.launch")(function* (
+      input: LinxLaunchSuiteInput,
+      principal?: SuiteLaunchPrincipal,
+    ) {
       if (!enabled) {
         return yield* Effect.fail(
           failure("unsupported", "Suite execution is disabled on this server."),
@@ -152,6 +164,47 @@ export const layer = Layer.effect(
       const commandId = commandIdFor(input.clientRequestId);
       const threadId = commandId;
       const requestHash = requestHashFor(input);
+      const previous = yield* bindings
+        .getOutbox(input.clientRequestId)
+        .pipe(
+          Effect.mapError(() =>
+            failure("launch_failed", "The suite launch receipt could not be read.", threadId),
+          ),
+        );
+      if (previous !== null && previous.requestHash !== requestHash) {
+        return yield* Effect.fail(
+          failure(
+            "idempotency_conflict",
+            "This client request id was already used with a different payload.",
+            threadId,
+          ),
+        );
+      }
+      if (previous?.state === "sent") {
+        return {
+          threadId: ThreadId.make(threadId),
+          suiteSnapshotId: snapshot.suiteSnapshotId,
+          leadSnapshotId,
+          resumed: true,
+        } satisfies LinxSuiteLaunchResult;
+      }
+      if (previous?.state === "failed") {
+        return yield* Effect.fail(
+          failure(
+            isFailureCode(previous.lastError) ? previous.lastError : "launch_failed",
+            "The suite launch was rejected.",
+            threadId,
+          ),
+        );
+      }
+      yield* validateLinxInput({
+        threadId,
+        projectId: input.projectId,
+        scope: { kind: "project" },
+        snapshotId: leadSnapshotId,
+        actor: principal,
+        message: input.initialMessage,
+      });
       const bound = yield* bindings
         .bindAndEnqueue({
           idempotencyKey: input.clientRequestId,

@@ -5,13 +5,11 @@ import {
   scopedThreadKey,
 } from "@t3tools/client-runtime/environment";
 import {
+  ComposerContextId,
   ORCHESTRATION_V2_WS_METHODS,
   ProviderInstanceId,
-  RunId,
   ThreadId,
   WS_METHODS,
-  type LinxAuditRunInput,
-  type LinxRunAudit,
   type ModelSelection,
   type LinxLaunchThreadInput,
   type LinxOpenSuiteContextInput,
@@ -22,13 +20,12 @@ import {
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import "~/components/ChatView";
-import { SuiteRunAudit, SuiteThreadLifecycle } from "~/components/chat/SuiteThreadLifecycle";
+import { SuiteThreadLifecycle } from "~/components/chat/SuiteThreadLifecycle";
 import { draftFanoutSelectionsAtom } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -47,10 +44,6 @@ import {
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { render } from "../../test/render";
-
-class AuditReadFailed extends Schema.TaggedError<AuditReadFailed>()("AuditReadFailed", {
-  message: Schema.String,
-}) {}
 
 const withExpertCatalog = <
   T extends {
@@ -161,6 +154,13 @@ it.each(["coordinator-root", "direct-member-root", "delegated-child"] as const)(
       ...screen.container.querySelectorAll<HTMLButtonElement>("[data-chat-provider-model-picker]"),
     ].find((trigger) => !trigger.closest("[inert]") && trigger.checkVisibility());
     expect(picker).toBeDefined();
+    await cdp().send("Input.insertText", { text: "@" });
+    await vi.waitFor(() => {
+      const listbox = document.querySelector('[role="listbox"]');
+      expect(listbox?.textContent).toContain("GPT-5.5");
+      expect(listbox?.textContent).not.toContain("Secondary model");
+    });
+    await userEvent.keyboard("{Escape}{Backspace}");
 
     if (entryKind === "delegated-child") {
       expect(picker?.disabled).toBe(true);
@@ -328,13 +328,13 @@ it.each([
       await userEvent.keyboard("{Meta>}a{/Meta}{Backspace}");
       await vi.waitFor(() => expect(store.getComposerDraft(draftId)?.prompt ?? "").toBe(""));
     }
-    const threadMention = "@thread";
-    await cdp().send("Input.insertText", { text: threadMention });
-    await expect.element(page.getByRole("listbox")).not.toBeInTheDocument();
-    await userEvent.keyboard("{Backspace}".repeat(threadMention.length));
-    // The slot stays so the footer does not jump; only the action is disabled.
+    await userEvent.click(editor);
+    await cdp().send("Input.insertText", { text: "@gpt" });
+    await expect.element(page.getByRole("listbox")).toBeVisible();
+    await userEvent.keyboard("{Escape}{Backspace}".repeat(4));
+    // The slot stays so the footer does not jump, and attachments stay available.
     await expect.element(attach).toBeVisible();
-    await expect.element(attach).toBeDisabled();
+    await expect.element(attach).toBeEnabled();
     await userEvent.click(editor);
     await cdp().send("Input.insertText", { text: "Review the frozen input" });
     await userEvent.keyboard("{Enter}");
@@ -444,7 +444,7 @@ it("gates attachments for a Suite and keeps its launch idempotent across reselec
   expect(suiteCalls).toHaveLength(0);
   await expect.element(picker).toBeVisible();
   await expect.element(attach).toBeVisible();
-  await expect.element(attach).toBeDisabled();
+  await expect.element(attach).toBeEnabled();
   await userEvent.click(editor);
   await userEvent.keyboard("{End}");
   await cdp().send("Input.insertText", { text: "the team" });
@@ -510,6 +510,19 @@ it.each(["new", "existing", "conflict"] as const)(
       });
     }
     if (mode === "conflict") store.setPrompt(memberRef, "Existing unsent text");
+    else {
+      store.setThreadContexts(draftId, [
+        {
+          version: 1,
+          contextId: ComposerContextId.make("thread-context-researcher"),
+          label: "Researcher",
+          kind: "thread",
+          environmentId: ENVIRONMENT_ID,
+          threadId: specialist.id,
+          title: "Artifact researcher",
+        },
+      ]);
+    }
     using _catalog = answerRpc(WS_METHODS.linxSuitesWorkspaceCatalog, () =>
       Effect.succeed({
         enabled: true,
@@ -623,412 +636,20 @@ it.each(["new", "existing", "conflict"] as const)(
     const messages = dispatchedCommands().filter(({ type }) => type === "message.dispatch");
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({ threadId: specialist.id, text });
-    expect(store.getComposerDraft(draftId)?.prompt ?? "").toBe("");
-  },
-);
-
-function makeSuiteRunAudit(
-  input: LinxAuditRunInput,
-  overrides: Partial<LinxRunAudit> = {},
-): LinxRunAudit {
-  return {
-    ...input,
-    runStatus: "succeeded",
-    conclusion: "reconstructible",
-    snapshotId: "frozen-expert",
-    assemblyHash: "a".repeat(64),
-    suiteContextId: "historical-context",
-    suiteSnapshotId: "frozen-suite",
-    memberKey: "researcher",
-    sandbox: "read-only",
-    providerVersion: "1.5.2",
-    modelSelection: null,
-    continuationOfRunId: null,
-    turns: [
-      {
-        turnId: "provider-turn",
-        instanceId: "fixture-pi",
-        model: `${input.runId}-model`,
-        status: "completed",
-      },
-    ],
-    items: [],
-    references: [],
-    artifactEvidence: {
-      deliveryClassification: "commandResult",
-      calls: [
-        {
-          nativeCallId: "command-call",
-          providerTurnId: "provider-turn",
-          kind: "command",
-          driver: "pi",
-          model: `${input.runId}-model`,
-          cwd: "/workspace",
-          commandSha256: "a".repeat(64),
-          exitCode: 0,
-          binding: "verified",
-          classification: "commandResult",
-          reasons: ["frozen-delivery-not-proven"],
-        },
-      ],
-      artifacts: [
-        {
-          nativeCallId: "artifact-call",
-          relativePath: "deliverables/output.md",
-          expectedSha256: null,
-          recordedSha256: "b".repeat(64),
-          observedSha256: "b".repeat(64),
-          producedOrUpdated: true,
-          verification: "verified",
-          classification: "commandResult",
-          reasons: [],
-        },
-      ],
-      reasons: ["frozen-delivery-not-proven"],
-      truncated: false,
-    },
-    gaps: [],
-    ...overrides,
-  };
-}
-
-it("shows a compact Suite run summary and expands the selected run audit", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make("historical-suite-thread");
-  const earlier = RunId.make("earlier-run");
-  const latest = RunId.make("latest-run");
-  const audit = vi.fn((input: LinxAuditRunInput) =>
-    Effect.succeed(
-      makeSuiteRunAudit(input, {
-        conclusion: input.runId === earlier ? "reconstructible" : "partial",
-        gaps:
-          input.runId === earlier
-            ? []
-            : ["reference_evidence_unavailable", "ordered_provider_input_unavailable"],
-      }),
-    ),
-  );
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, audit);
-  const replay = vi.fn((input: LinxAuditRunInput) =>
-    audit(input).pipe(Effect.map((value) => ({ status: "not_available" as const, audit: value }))),
-  );
-  using _replay = answerRpc(WS_METHODS.linxThreadsReplayRun, replay);
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[earlier, latest]} />,
-  );
-
-  const summary = screen.getByRole("button", { name: /Some evidence verified/ });
-  await expect.element(summary).toBeVisible();
-  await expect.element(summary).toHaveAttribute("aria-expanded", "false");
-  const detailsId = summary.element().getAttribute("aria-controls");
-  expect(detailsId).toBeTruthy();
-  const details = document.getElementById(detailsId!)!;
-  expect(details.hidden).toBe(true);
-  expect(screen.getByText("latest-run-model · fixture-pi").query()).toBeNull();
-  expect(screen.getByText("latest-run").query()).toBeNull();
-
-  const runPicker = screen.getByRole("combobox", { name: "Run" }).element() as HTMLSelectElement;
-  expect(runPicker.value).toBe(latest);
-  expect([...runPicker.options].map((option) => option.textContent)).toEqual(["#1", "#2"]);
-
-  await summary.click();
-  await expect.element(summary).toHaveAttribute("aria-expanded", "true");
-  expect(details.hidden).toBe(false);
-  await expect.element(screen.getByText("latest-run-model · fixture-pi")).toBeVisible();
-  await expect.element(screen.getByText("frozen-suite")).toBeVisible();
-  await expect.element(screen.getByText("Command result only")).toBeVisible();
-  await expect.element(screen.getByText("1 of 1 native calls bound")).toBeVisible();
-  await expect.element(screen.getByText("deliverables/output.md")).toBeVisible();
-  await expect.element(screen.getByText("latest-run")).toBeVisible();
-  await expect
-    .element(screen.getByText("Some reference evidence is unavailable with the current access."))
-    .toBeVisible();
-  await expect
-    .element(screen.getByText("Ordered provider input cannot be reconstructed."))
-    .toBeVisible();
-  expect(screen.getByRole("button", { name: "Replay in a read-only thread" }).query()).toBeNull();
-
-  runPicker.value = earlier;
-  runPicker.dispatchEvent(new Event("change", { bubbles: true }));
-  const reconstructible = screen.getByRole("button", {
-    name: /Historical input is reconstructible/,
-  });
-  await expect.element(reconstructible).toBeVisible();
-  await expect.element(reconstructible).toHaveAttribute("aria-expanded", "true");
-  await expect.element(screen.getByText("earlier-run-model · fixture-pi")).toBeVisible();
-  expect(screen.getByText("latest-run-model · fixture-pi").query()).toBeNull();
-  expect(audit.mock.calls.map(([input]) => input)).toEqual([
-    { threadId, runId: latest },
-    { threadId, runId: earlier },
-  ]);
-  expect(replay).not.toHaveBeenCalled();
-
-  await screen.getByRole("button", { name: "Replay in a read-only thread" }).click();
-  await expect
-    .element(screen.getByText("Replay is no longer available for this run."))
-    .toBeVisible();
-  await expect.element(reconstructible).toHaveAttribute("aria-expanded", "true");
-  expect(replay).toHaveBeenCalledExactlyOnceWith({
-    threadId,
-    runId: earlier,
-    clientRequestId: expect.any(String),
-  });
-});
-
-it("keeps loading and switched runs from leaking stale audit details", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make("loading-suite-thread");
-  const earlier = RunId.make("loading-earlier-run");
-  const latest = RunId.make("loading-latest-run");
-  const audit = vi.fn((input: LinxAuditRunInput) => {
-    if (input.runId === latest) return Effect.never;
-    return Effect.succeed(
-      makeSuiteRunAudit(input, {
-        turns: [
-          {
-            turnId: "earlier-turn",
-            instanceId: "fixture-pi",
-            model: "earlier-model",
-            status: "completed",
-          },
-        ],
-      }),
-    );
-  });
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, audit);
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[earlier, latest]} />,
-  );
-
-  const loadingSummary = screen.getByRole("button", { name: /Loading run record/ });
-  await expect.element(loadingSummary).toBeVisible();
-  await loadingSummary.click();
-  await expect.element(loadingSummary).toHaveAttribute("aria-expanded", "true");
-  expect(screen.getByText("earlier-model · fixture-pi").query()).toBeNull();
-
-  const runPicker = screen.getByRole("combobox", { name: "Run" }).element() as HTMLSelectElement;
-  runPicker.value = earlier;
-  runPicker.dispatchEvent(new Event("change", { bubbles: true }));
-  await expect.element(screen.getByText("earlier-model · fixture-pi")).toBeVisible();
-
-  runPicker.value = latest;
-  runPicker.dispatchEvent(new Event("change", { bubbles: true }));
-  await expect.element(screen.getByText("Loading run record…")).toBeVisible();
-  await expect
-    .element(screen.getByRole("button", { name: /Loading run record/ }))
-    .toHaveAttribute("aria-expanded", "true");
-  expect(screen.getByText("earlier-model · fixture-pi").query()).toBeNull();
-});
-
-it("shows a failed audit summary with its error and a working retry", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make("failed-suite-thread");
-  const runId = RunId.make("failed-run");
-  let fail = true;
-  const audit = vi.fn((input: LinxAuditRunInput) =>
-    fail
-      ? Effect.fail(new AuditReadFailed({ message: "Audit record is missing." }))
-      : Effect.succeed(makeSuiteRunAudit(input)),
-  );
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, audit);
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[runId]} />,
-  );
-
-  const summary = screen.getByRole("button", { name: /Run record unavailable/ });
-  await expect.element(summary).toBeVisible();
-  await summary.click();
-  await expect.element(screen.getByText("Audit record is missing.")).toBeVisible();
-  const callsBeforeRetry = audit.mock.calls.length;
-  fail = false;
-  await screen.getByRole("button", { name: "Retry" }).click();
-  await expect
-    .element(screen.getByRole("button", { name: /Historical input is reconstructible/ }))
-    .toBeVisible();
-  expect(audit.mock.calls.length).toBeGreaterThan(callsBeforeRetry);
-});
-
-it.each([
-  {
-    key: "reconstructible",
-    conclusion: "reconstructible" as const,
-    summary: "Historical input is reconstructible",
-    gaps: [] as string[],
-    reason: null,
-    replay: true,
-  },
-  {
-    key: "partial",
-    conclusion: "partial" as const,
-    summary: "Some evidence verified",
-    gaps: ["ordered_provider_input_unavailable"],
-    reason: "Ordered provider input cannot be reconstructed.",
-    replay: false,
-  },
-  {
-    key: "integrity",
-    conclusion: "integrity_failure" as const,
-    summary: "Run identity unverified",
-    gaps: ["frozen_identity_unverified"],
-    reason: "Frozen Expert or Suite identity could not be verified.",
-    replay: false,
-  },
-] as const)("shows $conclusion as a compact summary with its reasons", async (testCase) => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make(`audit-${testCase.key}-thread`);
-  const runId = RunId.make(`audit-${testCase.key}-run`);
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, (input: LinxAuditRunInput) =>
-    Effect.succeed(
-      makeSuiteRunAudit(input, {
-        conclusion: testCase.conclusion,
-        gaps: testCase.gaps,
-      }),
-    ),
-  );
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[runId]} />,
-  );
-
-  const summary = screen.getByRole("button", { name: new RegExp(testCase.summary) });
-  await expect.element(summary).toBeVisible();
-  expect(screen.getByText("frozen-expert").query()).toBeNull();
-  await summary.click();
-  await expect.element(screen.getByText("frozen-expert")).toBeVisible();
-  if (testCase.reason !== null) {
-    await expect.element(screen.getByText(testCase.reason)).toBeVisible();
-  }
-  if (testCase.replay) {
-    await expect
-      .element(screen.getByRole("button", { name: "Replay in a read-only thread" }))
-      .toBeVisible();
-  } else {
-    expect(screen.getByRole("button", { name: "Replay in a read-only thread" }).query()).toBeNull();
-  }
-});
-
-it.each([
-  { key: "matching", name: "matching", threadMismatch: false, runMismatch: false, replay: true },
-  {
-    key: "thread",
-    name: "mismatched thread",
-    threadMismatch: true,
-    runMismatch: false,
-    replay: false,
-  },
-  {
-    key: "run",
-    name: "mismatched run",
-    threadMismatch: false,
-    runMismatch: true,
-    replay: false,
-  },
-] as const)("gates replay for $name", async (testCase) => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make(`replay-${testCase.key}-thread`);
-  const runId = RunId.make(`replay-${testCase.key}-run`);
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, (input: LinxAuditRunInput) =>
-    Effect.succeed(
-      makeSuiteRunAudit(input, {
-        threadId: testCase.threadMismatch ? ThreadId.make("other-thread") : threadId,
-        runId: testCase.runMismatch ? RunId.make("other-run") : runId,
-      }),
-    ),
-  );
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[runId]} />,
-  );
-
-  await screen.getByRole("button", { name: /Historical input is reconstructible/ }).click();
-  if (testCase.replay) {
-    await expect
-      .element(screen.getByRole("button", { name: "Replay in a read-only thread" }))
-      .toBeVisible();
-  } else {
-    expect(screen.getByRole("button", { name: "Replay in a read-only thread" }).query()).toBeNull();
-  }
-});
-
-it("supports keyboard disclosure and keeps replay clicks inside the details", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make("keyboard-suite-thread");
-  const runId = RunId.make("keyboard-run");
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, (input: LinxAuditRunInput) =>
-    Effect.succeed(makeSuiteRunAudit(input)),
-  );
-  const replay = vi.fn(() => Effect.never);
-  using _replay = answerRpc(WS_METHODS.linxThreadsReplayRun, replay);
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[runId]} />,
-  );
-
-  const summary = screen.getByRole("button", { name: /Historical input is reconstructible/ });
-  summary.element().focus();
-  await userEvent.keyboard("{Enter}");
-  await expect.element(summary).toHaveAttribute("aria-expanded", "true");
-  await userEvent.keyboard("{Escape}");
-  await expect.element(summary).toHaveAttribute("aria-expanded", "false");
-  expect(document.activeElement).toBe(summary.element());
-  await userEvent.keyboard(" ");
-  await expect.element(summary).toHaveAttribute("aria-expanded", "true");
-
-  await screen.getByRole("button", { name: "Replay in a read-only thread" }).click();
-  await expect.element(summary).toHaveAttribute("aria-expanded", "true");
-  await expect.element(screen.getByRole("button", { name: "Starting replay…" })).toBeDisabled();
-  expect(replay).toHaveBeenCalledTimes(1);
-});
-
-it("keeps long audit values inside the details scroll area", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
-  const threadId = ThreadId.make("long-suite-thread");
-  const runId = RunId.make(`run-${"x".repeat(120)}`);
-  const longPath = `deliverables/${"deep/".repeat(30)}output.md`;
-  using _audit = answerRpc(WS_METHODS.linxThreadsAuditRun, (input: LinxAuditRunInput) => {
-    const base = makeSuiteRunAudit(input);
-    const artifactEvidence = base.artifactEvidence;
-    if (artifactEvidence === undefined) return Effect.succeed(base);
-    return Effect.succeed({
-      ...base,
-      assemblyHash: "a".repeat(256),
-      replayOf: { threadId, runId: RunId.make(`source-${"s".repeat(120)}`) },
-      references: Array.from({ length: 24 }, (_, index) => ({
-        refId: `reference-${index}-${"r".repeat(80)}`,
-        version: `v${index}-${"v".repeat(40)}`,
-        sha256: "c".repeat(256),
-        verification: index % 2 === 0 ? ("verified" as const) : ("unavailable" as const),
-      })),
-      artifactEvidence: {
-        ...artifactEvidence,
-        artifacts: [
-          {
-            nativeCallId: "long-artifact",
-            relativePath: longPath,
-            expectedSha256: null,
-            recordedSha256: "d".repeat(256),
-            observedSha256: "d".repeat(256),
-            producedOrUpdated: true,
-            verification: "verified",
-            classification: "commandResult",
-            reasons: [],
-          },
+    expect(messages[0]).toMatchObject({
+      context: {
+        records: [
+          expect.objectContaining({
+            kind: "thread",
+            environmentId: ENVIRONMENT_ID,
+            threadId: specialist.id,
+          }),
         ],
       },
     });
-  });
-  const container = document.createElement("div");
-  container.style.cssText = "width: 280px; height: 800px;";
-  await using screen = await render(
-    <SuiteRunAudit environmentId={ENVIRONMENT_ID} threadId={threadId} runIds={[runId]} />,
-    { container },
-  );
-
-  const summary = screen.getByRole("button", { name: /Historical input is reconstructible/ });
-  await summary.click();
-  const details = document.getElementById(summary.element().getAttribute("aria-controls")!)!;
-  expect(details.scrollWidth).toBeLessThanOrEqual(details.clientWidth + 1);
-  expect(details.scrollHeight).toBeGreaterThan(details.clientHeight);
-  expect(getComputedStyle(details).overflowY).toBe("auto");
-  expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth + 1);
-});
+    expect(store.getComposerDraft(draftId)?.prompt ?? "").toBe("");
+  },
+);
 
 it("displays the open Suite worktree status strip and merges changes to main", async () => {
   using _environment = installFakeEnvironment([], { linxSuiteExecution: true });

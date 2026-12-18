@@ -3470,6 +3470,7 @@ const withClaudeAppContext = (
 const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
+  readonly standaloneExpert?: boolean;
   readonly priority?: SDKUserMessage["priority"];
   readonly uuid?: SDKUserMessage["uuid"];
   readonly attachmentsDir: string;
@@ -3478,6 +3479,19 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
   readonly skills?: ReadonlyMap<string, ClaudeSkillTarget>;
   readonly skillMentionsFrom?: number;
 }) {
+  if (input.standaloneExpert === true) {
+    const unsupported = input.attachments.find(
+      (attachment) => attachment.type !== "image" && attachment.type !== "file",
+    );
+    if (unsupported !== undefined) {
+      return yield* new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
+        driver: CLAUDE_PROVIDER,
+        reason: "unsupported_attachment_type",
+        attachmentType: unsupported.type,
+        mimeType: unsupported.mimeType,
+      });
+    }
+  }
   if (input.attachments.length === 0) {
     const message = makeClaudeUserMessage({
       text: input.text,
@@ -3538,9 +3552,11 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
   for (const [index, attachment] of input.attachments.entries()) {
     if (attachment.type !== "image") continue;
     if (!isSupportedClaudeImageMimeType(attachment.mimeType)) {
-      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+      return yield* new ProviderAdapter.ProviderAdapterUnsupportedAttachmentError({
         driver: CLAUDE_PROVIDER,
-        detail: `Unsupported Claude image attachment type '${attachment.mimeType}'`,
+        reason: "unsupported_attachment_mime_type",
+        attachmentType: attachment.type,
+        mimeType: attachment.mimeType,
       });
     }
     const attachmentPath = resolveAttachmentPath({
@@ -14168,8 +14184,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
             if (
               turnInput.runtimePolicy.standaloneExpertInstructions !== frozen ||
-              (frozen !== undefined &&
-                (turnInput.threadId !== input.threadId || turnInput.message.attachments.length > 0))
+              (frozen !== undefined && turnInput.threadId !== input.threadId)
             )
               return yield* incompatible();
             modelCatalog = yield* loadModelCatalog;
@@ -14286,6 +14301,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                                 .length,
                           }),
                       attachments: turnInput.message.attachments,
+                      standaloneExpert: frozen !== undefined,
                       attachmentsDir,
                       fileSystem,
                       pdfReservation,
@@ -14818,11 +14834,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const steerTurn = Effect.fn("ClaudeAdapterV2.steerTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2SteerInput) {
-            if (
-              frozen !== undefined &&
-              (turnInput.message.attachments.length !== 0 ||
-                suiteV2ThreadRole(input.threadId) === "delegated-child")
-            )
+            if (frozen !== undefined && suiteV2ThreadRole(input.threadId) === "delegated-child")
               return yield* incompatible();
             modelCatalog = yield* loadModelCatalog;
             // Measured from the request, not from when the moves are forked:
@@ -14889,6 +14901,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ).promptEffort,
               ),
               attachments: turnInput.message.attachments,
+              standaloneExpert: frozen !== undefined,
               // "now" makes Claude Code cancel the tool calls in flight and report them as a user refusal.
               priority: "next",
               uuid: steerUuid,

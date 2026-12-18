@@ -4,6 +4,7 @@ import {
   AuthProvidersManageScope,
   type ChatAttachment,
   type OrchestrationV2Command,
+  OrchestrationV2DispatchCommandError,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +18,11 @@ import * as AttachmentClaims from "./AttachmentClaims.ts";
 import { isProviderSignOutPrompt } from "./CommandPolicy.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import {
+  linxThreadNeedsInputValidation,
+  validateLinxThreadMessage,
+  type LinxInputActor,
+} from "../linx/thread/LinxInputPolicy.ts";
 
 // These failures precede commitCommand; generic dispatch errors can follow commits and remain ambiguous.
 function dispatchWasNotAccepted(
@@ -129,7 +135,7 @@ export const withQueuedAttachmentsOnSignOutText = Effect.fn(
  */
 export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(function* (
   incoming: OrchestrationV2Command,
-  sender: { readonly managesProviders: boolean },
+  sender: { readonly managesProviders: boolean; readonly actor?: LinxInputActor | undefined },
 ) {
   const command =
     incoming.type === "message.dispatch"
@@ -138,6 +144,69 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         ? yield* withQueuedAttachmentsOnSignOutText(incoming)
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  if (command.type === "message.dispatch") {
+    yield* validateLinxThreadMessage({
+      threadId: command.threadId,
+      actor: sender.actor,
+      message: {
+        text: command.text,
+        attachments: command.attachments,
+        ...(command.context === undefined ? {} : { context: command.context }),
+      },
+    }).pipe(
+      Effect.mapError(
+        (failure) =>
+          new OrchestrationV2DispatchCommandError({
+            commandId: command.commandId,
+            commandType: command.type,
+            message: failure.message,
+            detail: failure.message,
+            cause: failure,
+          }),
+      ),
+    );
+  } else if (
+    command.type === "queued-run.edit" &&
+    linxThreadNeedsInputValidation(command.threadId) &&
+    !(yield* threads.hasReceipt(command.commandId))
+  ) {
+    let attachments = command.attachments;
+    let context = command.context;
+    if (attachments === undefined || context === undefined) {
+      const { runs } = yield* threads.getThreadRecords(command.threadId, ["runs"], {
+        runIds: [command.runId],
+      });
+      const queued = runs.find((run) => run.id === command.runId && run.status === "queued");
+      const queuedMessage =
+        queued === undefined
+          ? undefined
+          : (yield* threads.getMessagesById(command.threadId, [queued.userMessageId])).get(
+              queued.userMessageId,
+            );
+      if (attachments === undefined) attachments = queuedMessage?.attachments ?? [];
+      if (context === undefined) context = queuedMessage?.context;
+    }
+    yield* validateLinxThreadMessage({
+      threadId: command.threadId,
+      actor: sender.actor,
+      message: {
+        text: command.text,
+        attachments,
+        ...(context === undefined ? {} : { context }),
+      },
+    }).pipe(
+      Effect.mapError(
+        (failure) =>
+          new OrchestrationV2DispatchCommandError({
+            commandId: command.commandId,
+            commandType: command.type,
+            message: failure.message,
+            detail: failure.message,
+            cause: failure,
+          }),
+      ),
+    );
+  }
   if (command.type === "runtime-request.respond" && command.attachmentsByQuestionId) {
     const config = yield* ServerConfig.ServerConfig;
     const incomingByQuestionId = command.attachmentsByQuestionId;

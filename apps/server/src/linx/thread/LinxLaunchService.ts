@@ -27,6 +27,7 @@ import {
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
 import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
 import { ThreadLauncher } from "./ThreadLauncher.ts";
+import { validateLinxInput } from "./LinxInputPolicy.ts";
 
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -76,6 +77,8 @@ const decodeStoredModel = Schema.decodeUnknownOption(Schema.fromJsonString(Model
 interface LaunchPrincipal {
   readonly environmentId: string;
   readonly actor: string;
+  readonly canReadProjectFiles?: boolean;
+  readonly canWriteProjectFiles?: boolean;
 }
 
 const isFailureCode = Schema.is(LinxFailureCode);
@@ -205,6 +208,14 @@ export const layer = Layer.effect(
           );
         }
       }
+      yield* validateLinxInput({
+        threadId,
+        projectId: input.projectId,
+        scope: { kind: "project" },
+        snapshotId: snapshot.snapshotId,
+        actor: principal,
+        message: input.initialMessage,
+      });
       const preferredModel =
         snapshot.schemaVersion === 2
           ? yield* definitions
