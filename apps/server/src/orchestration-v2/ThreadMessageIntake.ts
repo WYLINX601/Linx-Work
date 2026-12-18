@@ -144,7 +144,11 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
         ? yield* withQueuedAttachmentsOnSignOutText(incoming)
         : incoming;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  if (command.type === "message.dispatch") {
+  if (
+    command.type === "message.dispatch" &&
+    linxThreadNeedsInputValidation(command.threadId) &&
+    !(yield* threads.hasReceipt(command.commandId))
+  ) {
     yield* validateLinxThreadMessage({
       threadId: command.threadId,
       actor: sender.actor,
@@ -208,6 +212,25 @@ export const dispatchCommand = Effect.fn("ThreadMessageIntake.dispatchCommand")(
     );
   }
   if (command.type === "runtime-request.respond" && command.attachmentsByQuestionId) {
+    const attachments = Object.values(command.attachmentsByQuestionId).flat();
+    if (attachments.length > 0) {
+      yield* validateLinxThreadMessage({
+        threadId: command.threadId,
+        actor: sender.actor,
+        message: { text: "", attachments },
+      }).pipe(
+        Effect.mapError(
+          (failure) =>
+            new OrchestrationV2DispatchCommandError({
+              commandId: command.commandId,
+              commandType: command.type,
+              message: failure.message,
+              detail: failure.message,
+              cause: failure,
+            }),
+        ),
+      );
+    }
     const config = yield* ServerConfig.ServerConfig;
     const incomingByQuestionId = command.attachmentsByQuestionId;
     yield* AttachmentClaims.validateAttachmentLimits(Object.values(incomingByQuestionId).flat());

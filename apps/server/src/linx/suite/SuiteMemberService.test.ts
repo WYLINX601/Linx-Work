@@ -425,7 +425,7 @@ it.effect(
                 version: 1,
                 contextId: "file-1" as never,
                 label: "shot.png",
-                kind: "file",
+                kind: "image",
                 attachmentId: pendingId as never,
                 name: "shot.png",
                 mimeType: "image/png",
@@ -446,7 +446,7 @@ it.effect(
         const segment = toSafeThreadAttachmentSegment(opened.threadId);
         assert.isTrue(claimed.id.startsWith(`${segment}-`));
         assert.notEqual(claimed.id, pendingId);
-        assert.equal(command.context?.records[0]?.kind, "file");
+        assert.equal(command.context?.records[0]?.kind, "image");
         const fileRecord = command.context?.records[0];
         assert.isTrue(
           fileRecord !== undefined &&
@@ -533,6 +533,44 @@ it.effect("rejects reused initial-message keys with changed attachments or Conte
       });
       const failure = yield* Effect.flip(members.open(changed, actor));
       assert.equal(failure.code, "idempotency_conflict");
+
+      NodeFS.writeFileSync(NodePath.join(workspaceRoot, "notes.md"), "notes");
+      const changedContext = memberInput("member-idempotent", workspaceRoot, {
+        text: "Original input.",
+        context: {
+          version: 1,
+          records: [
+            {
+              version: 1,
+              contextId: "mention-1" as never,
+              label: "notes.md",
+              kind: "mention",
+              path: "notes.md",
+            },
+          ],
+        },
+      });
+      const contextFailure = yield* Effect.flip(members.open(changedContext, actor));
+      assert.equal(contextFailure.code, "idempotency_conflict");
+
+      const config = yield* ServerConfig.ServerConfig;
+      const pendingId = createPendingAttachmentId("png");
+      const attachment: ChatAttachment = {
+        type: "image",
+        id: ChatAttachmentId.make(pendingId),
+        name: "shot.png",
+        mimeType: "image/png",
+        sizeBytes: 3,
+      };
+      const pendingPath = NodePath.join(config.attachmentsDir, attachmentRelativePath(attachment)!);
+      NodeFS.mkdirSync(NodePath.dirname(pendingPath), { recursive: true });
+      NodeFS.writeFileSync(pendingPath, Buffer.from([1, 2, 3]));
+      const changedAttachments = memberInput("member-idempotent", workspaceRoot, {
+        text: "Original input.",
+        attachments: [attachment],
+      });
+      const attachmentFailure = yield* Effect.flip(members.open(changedAttachments, actor));
+      assert.equal(attachmentFailure.code, "idempotency_conflict");
       assert.lengthOf(stack.commands, 1);
     }).pipe(Effect.provide(stack.layer));
   }),

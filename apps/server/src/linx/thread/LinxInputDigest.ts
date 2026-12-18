@@ -24,6 +24,15 @@ const normalizedInput = (message: LinxInputMessage) => ({
   context: message.context ?? null,
 });
 
+/** Treat omitted and empty attachment lists as the same input across launches and retries. */
+export const normalizeLinxInputMessage = (message: LinxInputMessage): LinxInputMessage => ({
+  text: message.text,
+  ...(message.attachments === undefined || message.attachments.length === 0
+    ? {}
+    : { attachments: message.attachments }),
+  ...(message.context === undefined ? {} : { context: message.context }),
+});
+
 /** Canonical digest of the original user input, including attachments and Composer context. */
 export const linxMessageInputDigest = (message: LinxInputMessage): LinxMessageInputDigest => {
   const normalized = normalizedInput(message);
@@ -37,8 +46,4 @@ export const linxMessageInputDigest = (message: LinxInputMessage): LinxMessageIn
 
 /** Canonical JSON for persisted Suite member input, with absent optional fields omitted. */
 export const serializeLinxInitialMessage = (message: LinxInputMessage): string =>
-  canonicalExpertV2Json({
-    text: message.text,
-    ...(message.attachments === undefined ? {} : { attachments: message.attachments }),
-    ...(message.context === undefined ? {} : { context: message.context }),
-  });
+  canonicalExpertV2Json(normalizeLinxInputMessage(message));

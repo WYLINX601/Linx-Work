@@ -4,12 +4,14 @@ import * as Path from "effect/Path";
 import { assert, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
+  ThreadId,
   type ChatAttachment,
   type OrchestrationMessageContext,
 } from "@t3tools/contracts";
 import { toComposerContextId } from "@t3tools/shared/composerContextReferences";
 import * as Effect from "effect/Effect";
 import {
+  suiteReplayAttachmentsDigest,
   suiteReplayProviderText,
   suiteReplayTextHash,
   verifySuiteReplayInput,
@@ -133,6 +135,34 @@ it.effect(
           },
         }),
       );
+      const attachmentsSha = yield* suiteReplayAttachmentsDigest({
+        attachments: [attachment],
+        attachmentsDir,
+        fileSystem: fs,
+      });
+      assert.isNotNull(attachmentsSha);
+      yield* fs.writeFile(attachmentPath, Uint8Array.from([9, 8, 7]));
+      assert.isFalse(
+        yield* verifySuiteReplayInput({
+          message,
+          expectedMessageInputSha256: inputSha256,
+          expectedAttachmentsSha256: attachmentsSha,
+          expectedProviderTextSha256: providerTextSha256,
+          attachmentsDir,
+          fileSystem: fs,
+        }),
+      );
+      yield* fs.writeFile(attachmentPath, Uint8Array.from([1, 2, 3]));
+      assert.isTrue(
+        yield* verifySuiteReplayInput({
+          message,
+          expectedMessageInputSha256: inputSha256,
+          expectedAttachmentsSha256: attachmentsSha,
+          expectedProviderTextSha256: providerTextSha256,
+          attachmentsDir,
+          fileSystem: fs,
+        }),
+      );
       yield* fs.remove(attachmentPath);
       assert.isFalse(yield* verify());
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -192,9 +222,47 @@ it.effect(
           context,
         }).inputSha256,
       );
+      assert.equal(
+        linxMessageInputDigest({ text: "Hi" }).inputSha256,
+        linxMessageInputDigest({ text: "Hi", attachments: [] }).inputSha256,
+      );
+      assert.equal(
+        serializeLinxInitialMessage({ text: "Hi" }),
+        serializeLinxInitialMessage({ text: "Hi", attachments: [] }),
+      );
       assert.notEqual(
         serializeLinxInitialMessage({ text: "Hi", attachments: [attachment], context }),
         serializeLinxInitialMessage({ text: "Hi" }),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("matches the sender note and output schema instructions sent to the provider", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const attachmentsDir = yield* fs.makeTempDirectoryScoped({
+      prefix: "suite-replay-provider-text-",
+    });
+    const message = {
+      text: "Summarize the finding.",
+      attachments: [],
+      createdBy: "agent" as const,
+      creationSource: "web" as const,
+      senderThreadId: ThreadId.make("parent-thread"),
+    };
+    const plain = yield* suiteReplayProviderText({ message, attachmentsDir, fileSystem: fs });
+    assert.isTrue(
+      plain.startsWith('[T3 Code: the agent in T3 thread "parent-thread" sent this message'),
+    );
+    assert.notInclude(plain, "t3_submit_output");
+    const outputSchema = { type: "object" as const };
+    const withOutput = yield* suiteReplayProviderText({
+      message,
+      attachmentsDir,
+      fileSystem: fs,
+      outputSchema,
+    });
+    assert.include(withOutput, "t3_submit_output");
+    assert.include(withOutput, '{"type":"object"}');
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

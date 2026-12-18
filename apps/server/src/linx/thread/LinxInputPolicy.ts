@@ -11,6 +11,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -28,6 +29,7 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import { suiteThreadRole } from "../suite/SuiteExecutionPolicy.ts";
 import { suiteV2ThreadRole } from "../suite/SuiteThreadRole.ts";
 import { type LinxInputMessage } from "./LinxInputDigest.ts";
 import { isStandaloneExpertThread } from "./StandaloneExpertPolicy.ts";
@@ -70,9 +72,20 @@ const invalid = (message: string): LinxFailure => ({
 const unavailableContext = () =>
   forbidden("The selected context is not available for this message.");
 
+const legacyExpertThreadPrefix = "linx:launch:";
+const isLegacyExpertThread = (id: ThreadId) => id.startsWith(legacyExpertThreadPrefix);
+const isLegacySuiteThread = (id: ThreadId) => suiteThreadRole(id) !== undefined;
+const isSuiteInputThread = (id: ThreadId) =>
+  suiteV2ThreadRole(id) !== undefined || isLegacySuiteThread(id);
+
 export const linxThreadNeedsInputValidation = (threadId: string): boolean => {
   const id = ThreadId.make(threadId);
-  return suiteV2ThreadRole(id) !== undefined || isStandaloneExpertThread(id);
+  return (
+    suiteV2ThreadRole(id) !== undefined ||
+    isStandaloneExpertThread(id) ||
+    isLegacyExpertThread(id) ||
+    isLegacySuiteThread(id)
+  );
 };
 
 const decodeSuiteScope = Schema.decodeUnknownOption(Schema.fromJsonString(LinxSuiteContextScope));
@@ -139,6 +152,8 @@ const validateWorkspacePath = Effect.fn("LinxInputPolicy.validateWorkspacePath")
   }
   // The target may not exist yet. Check the nearest existing ancestor so a symlinked
   // parent cannot redirect a relative mention outside the workspace.
+  const danglingLink = yield* fileSystem.readLink(lexical).pipe(Effect.orElseSucceed(() => null));
+  if (danglingLink !== null) return yield* Effect.fail(unavailableContext());
   let ancestor = NodePath.dirname(lexical);
   while (ancestor !== input.workspaceRoot && pathInside(input.workspaceRoot, ancestor)) {
     const realAncestor = yield* fileSystem
@@ -175,10 +190,14 @@ const linkedEnvironment = Effect.fn("LinxInputPolicy.linkedEnvironment")(functio
 ) {
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   if (Option.isNone(links)) return false;
+  const enabled = yield* links.value.enabled.pipe(Effect.orElseSucceed(() => false));
+  if (!enabled) return false;
   const found = yield* links.value
     .get(EnvironmentId.make(environmentId))
     .pipe(Effect.orElseSucceed(() => Option.none()));
-  return Option.isSome(found);
+  if (Option.isNone(found)) return false;
+  const now = yield* DateTime.now;
+  return DateTime.isGreaterThan(found.value.expiresAt, now);
 });
 
 const validateThreadReference = Effect.fn("LinxInputPolicy.validateThreadReference")(function* (
@@ -190,7 +209,7 @@ const validateThreadReference = Effect.fn("LinxInputPolicy.validateThreadReferen
     // but a Suite thread always belongs to the current environment's seat.
     if (
       !(yield* linkedEnvironment(reference.environmentId)) ||
-      suiteV2ThreadRole(ThreadId.make(reference.threadId)) !== undefined
+      isSuiteInputThread(ThreadId.make(reference.threadId))
     ) {
       return yield* Effect.fail(unavailableContext());
     }
@@ -272,6 +291,7 @@ export const validateLinxInput = Effect.fn("LinxInputPolicy.validateLinxInput")(
   if (limitError !== undefined) return yield* Effect.fail(invalid(limitError));
 
   const ids = new Set<string>();
+  const attachmentsById = new Map<string, (typeof attachments)[number]>();
   const targetSegment = toSafeThreadAttachmentSegment(input.threadId);
   const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const fileSystem = yield* Effect.serviceOption(FileSystem.FileSystem);
@@ -280,25 +300,28 @@ export const validateLinxInput = Effect.fn("LinxInputPolicy.validateLinxInput")(
       return yield* Effect.fail(invalid("Duplicate attachment ids are not allowed."));
     }
     ids.add(attachment.id);
+    attachmentsById.set(attachment.id, attachment);
     const segment = parseThreadSegmentFromAttachmentId(attachment.id);
     if (segment === null) {
       return yield* Effect.fail(invalid("An attachment is not valid for this message."));
     }
-    if (segment === PENDING_ATTACHMENT_THREAD_SEGMENT) continue;
-    if (targetSegment === null || segment !== targetSegment) {
+    const pending = segment === PENDING_ATTACHMENT_THREAD_SEGMENT;
+    if (!pending && (targetSegment === null || segment !== targetSegment)) {
       return yield* Effect.fail(invalid("An attachment is not valid for this message."));
     }
-    if (Option.isSome(config) && Option.isSome(fileSystem)) {
-      const path = resolveAttachmentPath({
-        attachmentsDir: config.value.attachmentsDir,
-        attachment,
-      });
-      if (path === null)
-        return yield* Effect.fail(invalid("An attachment is not valid for this message."));
-      const info = yield* fileSystem.value.stat(path).pipe(Effect.orElseSucceed(() => null));
-      if (info === null || Number(info.size) !== attachment.sizeBytes) {
-        return yield* Effect.fail(invalid("An attachment is not valid for this message."));
-      }
+    if (Option.isNone(config) || Option.isNone(fileSystem)) {
+      if (!pending) return yield* Effect.fail(unavailableContext());
+      continue;
+    }
+    const path = resolveAttachmentPath({
+      attachmentsDir: config.value.attachmentsDir,
+      attachment,
+    });
+    if (path === null)
+      return yield* Effect.fail(invalid("An attachment is not valid for this message."));
+    const info = yield* fileSystem.value.stat(path).pipe(Effect.orElseSucceed(() => null));
+    if (info === null || Number(info.size) !== attachment.sizeBytes) {
+      return yield* Effect.fail(invalid("An attachment is not valid for this message."));
     }
   }
 
@@ -325,10 +348,19 @@ export const validateLinxInput = Effect.fn("LinxInputPolicy.validateLinxInput")(
 
   for (const record of context.records) {
     if (isContextKind(record, "image") || isContextKind(record, "file")) {
-      if (!ids.has(record.attachmentId)) {
+      const attachment = attachmentsById.get(record.attachmentId);
+      if (attachment === undefined) {
         return yield* Effect.fail(
           invalid("A context attachment must be attached to this message."),
         );
+      }
+      if (
+        record.kind !== attachment.type ||
+        record.name !== attachment.name ||
+        record.mimeType !== attachment.mimeType ||
+        record.sizeBytes !== attachment.sizeBytes
+      ) {
+        return yield* Effect.fail(invalid("A context attachment must match the attached file."));
       }
       if (isContextKind(record, "image") && record.documentSource !== undefined) {
         if (!canReadFiles || scope.kind === "scratch" || workspaceRoot === null) {
@@ -401,8 +433,10 @@ export const validateLinxThreadMessage = Effect.fn("LinxInputPolicy.validateLinx
     readonly message: LinxInputMessage;
     readonly actor: LinxInputActor | undefined;
   }) {
-    const role = suiteV2ThreadRole(ThreadId.make(input.threadId));
-    if (role === undefined && !isStandaloneExpertThread(ThreadId.make(input.threadId))) return;
+    const id = ThreadId.make(input.threadId);
+    const role = suiteV2ThreadRole(id);
+    const suiteThread = role !== undefined || isLegacySuiteThread(id);
+    if (!suiteThread && !isStandaloneExpertThread(id) && !isLegacyExpertThread(id)) return;
     if (
       input.message.context === undefined &&
       (input.message.attachments === undefined || input.message.attachments.length === 0)
@@ -429,9 +463,8 @@ export const validateLinxThreadMessage = Effect.fn("LinxInputPolicy.validateLinx
         `.pipe(Effect.orElseSucceed(() => []));
         if (row !== undefined) {
           const decoded = decodeSuiteScope(row.scope_json);
-          if (Option.isSome(decoded) && decoded.value.kind === "scratch") {
-            scope = { kind: "scratch" };
-          }
+          if (Option.isNone(decoded)) return yield* Effect.fail(unavailableContext());
+          if (decoded.value.kind === "scratch") scope = { kind: "scratch" };
         }
       }
     }

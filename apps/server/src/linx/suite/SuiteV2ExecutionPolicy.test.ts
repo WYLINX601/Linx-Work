@@ -428,6 +428,7 @@ it.effect(
     `;
       yield* Effect.provideService(Migration026, SqlClient.SqlClient, sql);
       yield* Effect.provideService(Migration027, SqlClient.SqlClient, sql);
+      yield* sql`ALTER TABLE suite_provider_input_evidence ADD COLUMN message_attachments_sha256 TEXT`;
       const evidence = {
         nativeSessionId: "provider-session",
         cutoffEntryId: "leaf",
@@ -445,12 +446,18 @@ it.effect(
         ...evidence,
         singleUserTextSha256: "b".repeat(64),
         singleBranchSha256: "d".repeat(64),
+        messageAttachmentsSha256: "e".repeat(64),
       };
       yield* policy.recordProviderInput(threadId, runId, turnId, 1, sealed);
       yield* policy.recordProviderInput(threadId, runId, turnId, 1, evidence);
       assert.deepEqual(
-        yield* sql`SELECT single_user_text_sha256 FROM suite_provider_input_evidence`,
-        [{ single_user_text_sha256: sealed.singleUserTextSha256 }],
+        yield* sql`SELECT single_user_text_sha256, message_attachments_sha256 FROM suite_provider_input_evidence`,
+        [
+          {
+            single_user_text_sha256: sealed.singleUserTextSha256,
+            message_attachments_sha256: sealed.messageAttachmentsSha256,
+          },
+        ],
       );
       yield* Effect.flip(policy.recordProviderInput(threadId, runId, turnId, 2, sealed));
       yield* Effect.flip(

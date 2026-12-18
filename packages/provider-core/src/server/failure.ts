@@ -352,7 +352,7 @@ export function makeProviderFailure(input: {
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
 
   return {
-    class: input.class ?? (unsupportedReason === undefined ? "unknown" : "validation_error"),
+    class: unsupportedReason === undefined ? (input.class ?? "unknown") : "validation_error",
     message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
     code,
     retryable: requestTooLarge ? false : (input.retryable ?? null),

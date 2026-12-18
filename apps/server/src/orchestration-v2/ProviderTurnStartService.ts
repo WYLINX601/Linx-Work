@@ -1,4 +1,5 @@
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import { suiteReplayAttachmentsDigest } from "../linx/suite/SuiteReplayInput.ts";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -316,6 +317,7 @@ export const layer: Layer.Layer<
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const serverConfig = yield* ServerConfig.ServerConfig;
     const projects = yield* ProjectService.ProjectService;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -2440,10 +2442,24 @@ export const layer: Layer.Layer<
         runtimePolicy: resolvedRuntimePolicy,
         ...(resolvedRuntimePolicy.recordProviderInputEvidence && Option.isSome(suiteV2Policy)
           ? {
-              recordProviderInput: (turnId, ordinal, evidence) =>
-                suiteV2Policy.value
-                  .recordProviderInput(run.threadId, run.id, turnId, ordinal, evidence)
-                  .pipe(Effect.ignore({ log: true })),
+              recordProviderInput: Effect.fn("ProviderTurnStart.recordProviderInput")(
+                function* (turnId, ordinal, evidence) {
+                  const messageAttachmentsSha256 =
+                    providerMessage.attachments.length === 0
+                      ? null
+                      : yield* suiteReplayAttachmentsDigest({
+                          attachments: providerMessage.attachments,
+                          attachmentsDir: serverConfig.attachmentsDir,
+                          fileSystem,
+                        });
+                  yield* suiteV2Policy.value
+                    .recordProviderInput(run.threadId, run.id, turnId, ordinal, {
+                      ...evidence,
+                      ...(messageAttachmentsSha256 === null ? {} : { messageAttachmentsSha256 }),
+                    })
+                    .pipe(Effect.ignore({ log: true }));
+                },
+              ),
             }
           : {}),
       });

@@ -710,6 +710,9 @@ const InputEvidenceIdentifier = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-
 export const ProviderInputEvidence = Schema.Struct({
   singleBranchSha256: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
   singleUserTextSha256: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/))),
+  messageAttachmentsSha256: Schema.optional(
+    Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+  ),
   nativeSessionId: InputEvidenceIdentifier,
   cutoffEntryId: Schema.NullOr(InputEvidenceIdentifier),
   ancestorEntryIds: Schema.Array(InputEvidenceIdentifier).check(Schema.isMaxLength(4096)),

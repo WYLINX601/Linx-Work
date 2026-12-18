@@ -127,9 +127,20 @@ it.effect("persists the binding before calling the launcher and is idempotent", 
       ...input("request-1"),
       snapshotId: snapshot.snapshotId,
     });
+    const withEmptyAttachments = input("request-1");
+    const third = yield* launches.launch({
+      ...withEmptyAttachments,
+      snapshotId: snapshot.snapshotId,
+      initialMessage: {
+        text: withEmptyAttachments.initialMessage.text,
+        attachments: [],
+      },
+    });
     assert.isTrue(sawBinding);
     assert.equal(calls, 1);
     assert.equal(first.threadId, second.threadId);
+    assert.equal(first.threadId, third.threadId);
+    assert.isTrue(third.resumed);
     assert.isFalse(first.resumed);
     assert.isTrue(second.resumed);
   }).pipe(Effect.provide(layer));

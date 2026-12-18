@@ -164,6 +164,9 @@ it("maps unsupported provider attachments to a validation error with its reason"
     assert.equal(failure.code, "unsupported_attachment_mime_type");
     assert.equal(failure.message, "pi does not support image attachment type 'image/tiff'.");
     assert.isNull(failure.retryable);
+    const withCallerClass = makeProviderFailure({ cause, class: "provider_error" });
+    assert.equal(withCallerClass.class, "validation_error");
+    assert.equal(withCallerClass.code, "unsupported_attachment_mime_type");
   }
 });
 

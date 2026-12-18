@@ -434,7 +434,7 @@ export const layer = Layer.effect(
               actor,
               message: initialMessage,
             });
-            yield* ThreadMessageIntake.dispatchCommand(
+            const dispatched = yield* ThreadMessageIntake.dispatchCommand(
               {
                 type: "message.dispatch",
                 threadId,
@@ -459,8 +459,18 @@ export const layer = Layer.effect(
               Effect.provideService(ServerConfig.ServerConfig, serverConfig),
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(DocumentText.DocumentText, documents),
-              Effect.ignore,
+              Effect.result,
             );
+            if (dispatched._tag === "Failure") {
+              const message =
+                "message" in dispatched.failure && typeof dispatched.failure.message === "string"
+                  ? dispatched.failure.message
+                  : "The initial Suite message could not be sent.";
+              yield* recordFailure(slot, "native_initial_dispatch_failed", true).pipe(
+                Effect.ignore,
+              );
+              return yield* Effect.fail(failure("launch_failed", message));
+            }
             firstReceipt = yield* readReceipt(initialCommandId);
           }
           if (firstReceipt === undefined)

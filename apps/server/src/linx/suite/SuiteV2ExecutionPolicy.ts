@@ -514,8 +514,9 @@ export const layer = Layer.effect(
         source_run_id: string;
         provider_version: string;
         message_input_sha256: string | null;
+        message_attachments_sha256: string | null;
       }>`
-        SELECT replay.*, receipt.driver_kind, e.native_session_id, e.cutoff_entry_id, e.ancestor_entry_ids_json, e.single_branch_sha256, json_extract(replay.model_json, '$.instanceId') AS instance_id
+        SELECT replay.*, receipt.driver_kind, e.native_session_id, e.cutoff_entry_id, e.ancestor_entry_ids_json, e.single_branch_sha256, e.message_attachments_sha256, json_extract(replay.model_json, '$.instanceId') AS instance_id
         FROM suite_isolated_replays AS replay
         JOIN suite_v2_run_receipts AS receipt ON receipt.environment_id = replay.environment_id
           AND receipt.run_id = replay.source_run_id AND receipt.thread_id = replay.source_thread_id
@@ -1099,6 +1100,7 @@ export const layer = Layer.effect(
         ancestorEntryIds,
         inputSha256,
         singleUserTextSha256,
+        messageAttachmentsSha256,
       } = evidence;
       if (
         (ancestorEntryIds.at(-1) ?? null) !== cutoffEntryId ||
@@ -1116,16 +1118,18 @@ export const layer = Layer.effect(
       const rows = yield* sql<{ conflicted: number }>`
         INSERT INTO suite_provider_input_evidence
           (environment_id, run_id, provider_turn_id, invocation_ordinal, native_session_id,
-           cutoff_entry_id, ancestor_entry_ids_json, input_sha256, single_user_text_sha256, single_branch_sha256)
+           cutoff_entry_id, ancestor_entry_ids_json, input_sha256, single_user_text_sha256, single_branch_sha256, message_attachments_sha256)
         SELECT environment_id, run_id, ${providerTurnId}, ${ordinal}, ${nativeSessionId},
-          ${cutoffEntryId}, ${ancestry}, ${inputSha256}, ${singleUserTextSha256 ?? null}, ${evidence.singleBranchSha256 ?? null}
+          ${cutoffEntryId}, ${ancestry}, ${inputSha256}, ${singleUserTextSha256 ?? null}, ${evidence.singleBranchSha256 ?? null}, ${messageAttachmentsSha256 ?? null}
         FROM suite_v2_run_receipts
         WHERE environment_id = ${environmentId} AND run_id = ${runId} AND thread_id = ${threadId}
         ON CONFLICT (environment_id, run_id, provider_turn_id, invocation_ordinal)
-        DO UPDATE SET single_branch_sha256 = COALESCE(single_branch_sha256, excluded.single_branch_sha256), single_user_text_sha256 = COALESCE(single_user_text_sha256, excluded.single_user_text_sha256), conflicted = CASE
+        DO UPDATE SET single_branch_sha256 = COALESCE(single_branch_sha256, excluded.single_branch_sha256), single_user_text_sha256 = COALESCE(single_user_text_sha256, excluded.single_user_text_sha256), message_attachments_sha256 = COALESCE(message_attachments_sha256, excluded.message_attachments_sha256), conflicted = CASE
           WHEN single_branch_sha256 IS NOT NULL AND excluded.single_branch_sha256 IS NOT NULL AND single_branch_sha256 <> excluded.single_branch_sha256 THEN 1
           WHEN single_user_text_sha256 IS NOT NULL AND excluded.single_user_text_sha256 IS NOT NULL
             AND single_user_text_sha256 <> excluded.single_user_text_sha256 THEN 1
+          WHEN message_attachments_sha256 IS NOT NULL AND excluded.message_attachments_sha256 IS NOT NULL
+            AND message_attachments_sha256 <> excluded.message_attachments_sha256 THEN 1
           WHEN native_session_id <> excluded.native_session_id
             OR cutoff_entry_id IS NOT excluded.cutoff_entry_id
             OR ancestor_entry_ids_json <> excluded.ancestor_entry_ids_json
@@ -2332,7 +2336,9 @@ export const layer = Layer.effect(
           !(yield* verifySuiteReplayInput({
             message,
             expectedMessageInputSha256: replay.message_input_sha256,
+            expectedAttachmentsSha256: replay.message_attachments_sha256,
             expectedProviderTextSha256: replay.user_text_sha256,
+            outputSchema: run.outputSchema,
             attachmentsDir: Option.isSome(config) ? config.value.attachmentsDir : "",
             fileSystem: fs,
           }))

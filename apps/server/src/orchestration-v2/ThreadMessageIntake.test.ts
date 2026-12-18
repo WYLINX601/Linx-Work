@@ -162,6 +162,59 @@ it.effect("claims question uploads and passes readable paths through the V2 requ
   }).pipe(Effect.provide(layerIntakeTest)),
 );
 
+it.effect("rejects foreign question attachments on an Expert thread", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("linx:standalone-expert:question-attach");
+    const captured: OrchestrationV2ServerCommand[] = [];
+    const foreign = {
+      type: "image" as const,
+      id: ChatAttachmentId.make(createAttachmentId("other-thread")!),
+      name: "other.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    const result = yield* dispatchCommand(
+      {
+        type: "runtime-request.respond",
+        commandId: CommandId.make("answer-expert-1"),
+        threadId,
+        requestId: RuntimeRequestId.make("request-expert-1"),
+        answers: {},
+        attachmentsByQuestionId: { q: [foreign] },
+      },
+      {
+        managesProviders: false,
+        actor: {
+          environmentId: "environment-a",
+          actor: "actor-a",
+          canReadProjectFiles: true,
+        },
+      },
+    ).pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          dispatch: layerFailingDispatchHandler(captured),
+          getThreadRecords: noPendingRuntimeRequests,
+        }),
+      ),
+      Effect.provideService(ThreadBindingRepository, {
+        getBinding: () =>
+          Effect.succeed({
+            threadId,
+            snapshotId: "snapshot-expert",
+            projectId: "project-expert",
+          } as never),
+      } as never),
+      Effect.result,
+    );
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") {
+      expect(result.failure._tag).toBe("OrchestrationV2DispatchCommandError");
+    }
+    expect(captured).toEqual([]);
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
 it.effect("leaves an async answer's text alone so its files travel as message attachments", () =>
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
@@ -470,6 +523,7 @@ it.effect("sends a guest message with the guest's files, never ones the client n
     const captured: OrchestrationV2ServerCommand[] = [];
     const layerGuestShare = Layer.mock(ThreadManagementService.ThreadManagementService)({
       dispatch: layerFailingDispatchHandler(captured),
+      hasReceipt: () => Effect.succeed(false),
       // Only the share is read.
       getThreadSnapshotWindow: () =>
         Effect.succeed({

@@ -27,6 +27,7 @@ import {
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
 import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
 import { ThreadLauncher } from "./ThreadLauncher.ts";
+import { normalizeLinxInputMessage } from "./LinxInputDigest.ts";
 import { validateLinxInput } from "./LinxInputPolicy.ts";
 
 const sha256 = (value: string): string =>
@@ -59,7 +60,7 @@ const requestHashFor = (input: LinxLaunchThreadInput): string =>
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy: input.workspaceStrategy,
-      initialMessage: input.initialMessage,
+      initialMessage: normalizeLinxInputMessage(input.initialMessage),
     }),
   );
 

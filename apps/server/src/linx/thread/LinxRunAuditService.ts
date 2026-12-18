@@ -25,11 +25,13 @@ import { ThreadManagementService } from "../../orchestration-v2/ThreadManagement
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import {
   suiteReplayAttachmentsValid,
+  suiteReplayAttachmentsDigest,
   suiteReplayProviderText,
   suiteReplayTextHash,
   verifySuiteReplayBranch,
 } from "../suite/SuiteReplayInput.ts";
 import { linxMessageInputDigest } from "./LinxInputDigest.ts";
+import { validateLinxInput } from "./LinxInputPolicy.ts";
 import { ServerConfig } from "../../config.ts";
 import { toSafeThreadAttachmentSegment } from "../../attachmentStore.ts";
 import { deriveSuiteArtifactEvidence } from "../suite/SuiteArtifactEvidenceAudit.ts";
@@ -287,10 +289,11 @@ export const layer = Layer.effect(
               ancestor_entry_ids_json: string;
               single_branch_sha256: string | null;
               single_user_text_sha256: string | null;
+              message_attachments_sha256: string | null;
               conflicted: number;
             }>`
             SELECT provider_turn_id, COUNT(*) AS invocations, MAX(invocation_ordinal) AS last_ordinal,
-              MAX(native_session_id) AS native_session_id, MAX(cutoff_entry_id) AS cutoff_entry_id, MAX(ancestor_entry_ids_json) AS ancestor_entry_ids_json, MAX(single_branch_sha256) AS single_branch_sha256, MAX(conflicted) AS conflicted, MAX(single_user_text_sha256) AS single_user_text_sha256
+              MAX(native_session_id) AS native_session_id, MAX(cutoff_entry_id) AS cutoff_entry_id, MAX(ancestor_entry_ids_json) AS ancestor_entry_ids_json, MAX(single_branch_sha256) AS single_branch_sha256, MAX(conflicted) AS conflicted, MAX(single_user_text_sha256) AS single_user_text_sha256, MAX(message_attachments_sha256) AS message_attachments_sha256
             FROM suite_provider_input_evidence
             WHERE environment_id = ${actor.environmentId} AND run_id = ${runId}
             GROUP BY provider_turn_id
@@ -321,6 +324,7 @@ export const layer = Layer.effect(
       `.pipe(Effect.mapError(() => unavailable)))[0]
         : undefined;
       const seal = matchedEvidence[0]?.single_user_text_sha256;
+      const sealedAttachmentsSha = matchedEvidence[0]?.message_attachments_sha256 ?? null;
       const attachmentsDir = Option.isSome(serverConfig) ? serverConfig.value.attachmentsDir : "";
       const messageInputDigest = message === undefined ? null : linxMessageInputDigest(message);
       const attachmentSegments = new Set<string>();
@@ -330,7 +334,7 @@ export const layer = Layer.effect(
         const sourceSegment = toSafeThreadAttachmentSegment(replaySource.source_thread_id);
         if (sourceSegment !== null) attachmentSegments.add(sourceSegment);
       }
-      const attachmentsValid =
+      const attachmentsPresent =
         message === undefined
           ? false
           : message.attachments.length === 0
@@ -343,6 +347,20 @@ export const layer = Layer.effect(
                   attachmentSegments,
                 })
               : false;
+      const attachmentDigest =
+        message === undefined || message.attachments.length === 0
+          ? null
+          : yield* suiteReplayAttachmentsDigest({
+              attachments: message.attachments,
+              attachmentsDir,
+              fileSystem: fs,
+              attachmentSegments,
+            }).pipe(Effect.orElseSucceed(() => null));
+      const attachmentsValid =
+        attachmentsPresent &&
+        (message === undefined ||
+          message.attachments.length === 0 ||
+          (attachmentDigest !== null && attachmentDigest === sealedAttachmentsSha));
       const providerText =
         message === undefined
           ? null
@@ -350,6 +368,7 @@ export const layer = Layer.effect(
               message,
               attachmentsDir,
               fileSystem: fs,
+              outputSchema: run.outputSchema,
             }).pipe(Effect.orElseSucceed(() => null));
       const textMatches =
         message !== undefined &&
@@ -467,6 +486,11 @@ export const layer = Layer.effect(
       ];
       return {
         sourcePath,
+        outputSchema: run.outputSchema,
+        suiteScope:
+          context?.scope.kind === "scratch"
+            ? ({ kind: "scratch" } as const)
+            : ({ kind: "project" } as const),
         audit: {
           threadId,
           runId,
@@ -524,7 +548,7 @@ export const layer = Layer.effect(
       input: LinxAuditRunInput & { readonly clientRequestId?: string | undefined },
       actor: SuiteContextActor | undefined,
     ) {
-      const { audit: source, sourcePath } = yield* inspect(input, actor);
+      const { audit: source, sourcePath, outputSchema, suiteScope } = yield* inspect(input, actor);
       const denied = { status: "not_available", audit: source } as const;
       if (
         sourcePath === null ||
@@ -542,11 +566,25 @@ export const layer = Layer.effect(
         .getBinding(input.threadId)
         .pipe(Effect.mapError(() => unavailable));
       if (message === undefined || binding === null) return denied;
+      const validated = yield* Effect.result(
+        validateLinxInput({
+          threadId: input.threadId,
+          projectId: ProjectId.make(binding.projectId),
+          scope: suiteScope,
+          snapshotId: binding.snapshotId,
+          suiteContextId: source.suiteContextId,
+          memberKey: source.memberKey,
+          actor,
+          message,
+        }),
+      );
+      if (validated._tag === "Failure") return denied;
       const attachmentsDir = Option.isSome(serverConfig) ? serverConfig.value.attachmentsDir : "";
       const providerText = yield* suiteReplayProviderText({
         message,
         attachmentsDir,
         fileSystem: fs,
+        outputSchema,
       }).pipe(Effect.orElseSucceed(() => null));
       if (providerText === null) return denied;
       const textSha = suiteReplayTextHash(providerText);
@@ -574,9 +612,9 @@ export const layer = Layer.effect(
           WHERE r.environment_id = ${actor.environmentId} AND r.thread_id = ${input.threadId} AND r.run_id = ${input.runId}
             AND e.provider_turn_id = ${source.turns[0]?.turnId ?? ""} AND e.single_user_text_sha256 = ${textSha}
             AND e.invocation_ordinal = 1 AND e.conflicted = 0 AND e.cutoff_entry_id IS NOT NULL
-          ON CONFLICT(thread_id) DO UPDATE SET thread_id = excluded.thread_id
+          ON CONFLICT(thread_id) DO UPDATE SET thread_id = excluded.thread_id, message_input_sha256 = excluded.message_input_sha256
             WHERE source_run_id = excluded.source_run_id AND actor = excluded.actor AND input_sha256 = excluded.input_sha256
-              AND message_input_sha256 = excluded.message_input_sha256
+              AND (message_input_sha256 IS NULL OR message_input_sha256 = excluded.message_input_sha256)
           RETURNING input_sha256
         `;
             if (rows.length !== 1) return false;

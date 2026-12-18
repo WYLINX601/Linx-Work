@@ -24,6 +24,7 @@ import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { ThreadBindingRepository } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
+import { normalizeLinxInputMessage } from "../thread/LinxInputDigest.ts";
 import { validateLinxInput } from "../thread/LinxInputPolicy.ts";
 import { SuiteService } from "./SuiteService.ts";
 
@@ -66,7 +67,7 @@ const requestHashFor = (input: LinxLaunchSuiteInput): string =>
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy: input.workspaceStrategy,
-      initialMessage: input.initialMessage,
+      initialMessage: normalizeLinxInputMessage(input.initialMessage),
     }),
   );
 
@@ -181,6 +182,22 @@ export const layer = Layer.effect(
         );
       }
       if (previous?.state === "sent") {
+        const binding = yield* bindings
+          .getBinding(threadId)
+          .pipe(
+            Effect.mapError(() =>
+              failure("launch_failed", "The suite launch identity could not be read.", threadId),
+            ),
+          );
+        if (
+          binding?.snapshotId !== leadSnapshotId ||
+          binding.suiteSnapshotId !== snapshot.suiteSnapshotId ||
+          binding.projectId !== input.projectId
+        ) {
+          return yield* Effect.fail(
+            failure("binding_missing", "The launch receipt has no matching binding.", threadId),
+          );
+        }
         return {
           threadId: ThreadId.make(threadId),
           suiteSnapshotId: snapshot.suiteSnapshotId,

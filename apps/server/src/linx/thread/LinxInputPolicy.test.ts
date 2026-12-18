@@ -14,6 +14,7 @@ import {
   type OrchestrationMessageContext,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { toComposerContextId } from "@t3tools/shared/composerContextReferences";
@@ -24,7 +25,12 @@ import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
-import { validateLinxInput, type LinxInputActor } from "./LinxInputPolicy.ts";
+import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
+import {
+  validateLinxInput,
+  validateLinxThreadMessage,
+  type LinxInputActor,
+} from "./LinxInputPolicy.ts";
 
 const environmentId = "environment-a";
 const projectId = ProjectId.make("project-a");
@@ -64,11 +70,20 @@ const makeLayer = (workspaceRoot: string) =>
         }),
     } as never),
     Layer.succeed(PeerLinks.PeerLinks, {
+      enabled: Effect.succeed(true),
       get: (id: EnvironmentId) =>
         Effect.succeed(
           id === EnvironmentId.make("linked-environment")
-            ? Option.some({ environmentId: id } as never)
-            : Option.none(),
+            ? Option.some({
+                environmentId: id,
+                expiresAt: DateTime.makeUnsafe("2099-01-01T00:00:00.000Z"),
+              } as never)
+            : id === EnvironmentId.make("expired-environment")
+              ? Option.some({
+                  environmentId: id,
+                  expiresAt: DateTime.makeUnsafe("1969-01-01T00:00:00.000Z"),
+                } as never)
+              : Option.none(),
         ),
     } as never),
     Layer.succeed(ExpertSnapshotService, {
@@ -149,6 +164,30 @@ it.effect("rejects unauthorized and out-of-workspace Context before a provider s
       }),
     );
     assert.equal(unknownEnvironment.code, "forbidden");
+    const expiredEnvironment = yield* Effect.result(
+      run({
+        context: contextRecord({ kind: "environment", environmentId: "expired-environment" }),
+      }),
+    );
+    assert.equal(expiredEnvironment._tag, "Failure", "expired environment should be rejected");
+    if (expiredEnvironment._tag === "Failure")
+      assert.equal(expiredEnvironment.failure.code, "forbidden");
+
+    const readDenied = yield* Effect.result(
+      run({
+        actor: { ...actor, canReadProjectFiles: false },
+        context: contextRecord({ kind: "mention", path: "inside.md" }),
+      }),
+    );
+    assert.equal(readDenied._tag, "Failure", "a read-less actor should be rejected");
+    if (readDenied._tag === "Failure") assert.equal(readDenied.failure.code, "forbidden");
+    const danglingEscape = NodePath.join(workspace, "dangling-escape.md");
+    NodeFS.symlinkSync(NodePath.join(outside, "not-created-yet.md"), danglingEscape);
+    const dangling = yield* Effect.result(
+      run({ context: contextRecord({ kind: "mention", path: "dangling-escape.md" }) }),
+    );
+    assert.equal(dangling._tag, "Failure", "a dangling symlink should be rejected");
+    if (dangling._tag === "Failure") assert.equal(dangling.failure.code, "forbidden");
 
     yield* run({
       context: contextRecord({
@@ -199,6 +238,31 @@ it.effect("rejects unauthorized and out-of-workspace Context before a provider s
       }),
     );
     assert.equal(unknownEnvironmentThread.code, "forbidden");
+    const citation = {
+      version: 1 as const,
+      environmentId,
+      threadId: ThreadId.make("same-project-thread"),
+      messageId: "message-1",
+      text: "Answer",
+      start: 0,
+      end: 6,
+      prefix: "",
+      suffix: "",
+    };
+    yield* run({
+      context: contextRecord({ kind: "response", citation, itemId: "item-1" }),
+    });
+    const foreignResponse = yield* Effect.result(
+      run({
+        context: contextRecord({
+          kind: "response",
+          citation: { ...citation, threadId: ThreadId.make("other-project-thread") },
+          itemId: "item-2",
+        }),
+      }),
+    );
+    assert.equal(foreignResponse._tag, "Failure", "a foreign response should be rejected");
+    if (foreignResponse._tag === "Failure") assert.equal(foreignResponse.failure.code, "forbidden");
 
     yield* run({
       snapshotId: "snapshot-a",
@@ -262,6 +326,27 @@ it.effect("validates attachment IDs, limits, and Context attachment bindings", (
       }),
     );
     assert.equal(unboundContext.code, "invalid_request");
+    const forgedMetadata = yield* Effect.flip(
+      run({
+        attachments: [pending],
+        context: {
+          version: 1,
+          records: [
+            {
+              version: 1,
+              contextId: toComposerContextId("ctx-1"),
+              label: "Shot",
+              kind: "image",
+              attachmentId: pending.id,
+              name: pending.name,
+              mimeType: "image/jpeg",
+              sizeBytes: pending.sizeBytes,
+            },
+          ],
+        },
+      }),
+    );
+    assert.equal(forgedMetadata.code, "invalid_request");
     yield* run({
       attachments: [pending],
       context: {
@@ -282,3 +367,33 @@ it.effect("validates attachment IDs, limits, and Context attachment bindings", (
     });
   }).pipe(Effect.provide(NodeServices.layer));
 });
+
+it.effect("validates legacy Expert and Suite threads as Linx input threads", () =>
+  Effect.gen(function* () {
+    const bindings = Layer.succeed(ThreadBindingRepository, {
+      getBinding: (threadId: string) =>
+        Effect.succeed({
+          threadId,
+          snapshotId: "snapshot-a",
+          projectId: projectId,
+        } as never),
+    } as never);
+    const foreign: ChatAttachment = {
+      id: ChatAttachmentId.make(createAttachmentId("other-thread")!),
+      type: "image",
+      name: "other.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    for (const threadId of ["linx:launch:legacy-expert", "linx:suite:launch:legacy-suite"]) {
+      const failure = yield* Effect.flip(
+        validateLinxThreadMessage({
+          threadId,
+          actor,
+          message: { text: "Inspect", attachments: [foreign] },
+        }).pipe(Effect.provide(bindings)),
+      );
+      assert.equal(failure.code, "invalid_request");
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

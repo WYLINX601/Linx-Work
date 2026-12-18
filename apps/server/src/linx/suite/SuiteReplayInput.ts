@@ -5,7 +5,16 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "node:crypto";
 import * as FileSystem from "effect/FileSystem";
-import type { ChatAttachment, OrchestrationMessageContext } from "@t3tools/contracts";
+import {
+  type ChatAttachment,
+  type OrchestrationMessageContext,
+  type OrchestrationV2Actor,
+  type OrchestrationV2CreationSource,
+  type OrchestrationV2LinkedSender,
+  type ScheduledTaskId,
+  type ThreadId,
+  withMessageSenderNote,
+} from "@t3tools/contracts";
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 
@@ -14,10 +23,15 @@ import {
   resolveAttachmentPath,
 } from "../../attachmentStore.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { isProviderCommand, outputInstructions } from "../../orchestration-v2/runOutput.ts";
+import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { linxMessageInputDigest } from "../thread/LinxInputDigest.ts";
 
 export const suiteReplayTextHash = (text: string) =>
   NodeCrypto.createHash("sha256").update(text).digest("hex");
+
+const bytesHash = (value: string | Uint8Array) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex");
 
 /** The exact user text the Pi adapter sends, including attachment paths and Composer context. */
 export const suiteReplayProviderText = Effect.fn("SuiteReplayInput.providerText")(
@@ -25,13 +39,35 @@ export const suiteReplayProviderText = Effect.fn("SuiteReplayInput.providerText"
     readonly message: SuiteReplayMessageInput;
     readonly attachmentsDir: string;
     readonly fileSystem: FileSystem.FileSystem;
+    readonly outputSchema?: Parameters<typeof outputInstructions>[0] | undefined;
   }) {
     const projected = projectComposerContextForProvider({
       text: input.message.text,
       records: input.message.context?.records ?? [],
     });
+    const noted = withMessageSenderNote(
+      {
+        createdBy: input.message.createdBy ?? "user",
+        creationSource: input.message.creationSource ?? "web",
+        ...(input.message.scheduledTaskId === undefined
+          ? {}
+          : { scheduledTaskId: input.message.scheduledTaskId }),
+        ...(input.message.senderThreadId === undefined
+          ? {}
+          : { senderThreadId: input.message.senderThreadId }),
+        ...(input.message.linkedSender === undefined
+          ? {}
+          : { linkedSender: input.message.linkedSender }),
+      },
+      projected,
+    );
+    const userText =
+      input.outputSchema === undefined ||
+      isProviderCommand({ text: noted, attachments: input.message.attachments })
+        ? noted
+        : `${noted}\n\n${outputInstructions(input.outputSchema)}`;
     return yield* providerMessageTextWithAttachmentPaths({
-      text: projected,
+      text: userText,
       attachments: input.message.attachments,
       resolveAttachmentPath: (attachment) =>
         resolveAttachmentPath({ attachmentsDir: input.attachmentsDir, attachment }),
@@ -47,6 +83,11 @@ export interface SuiteReplayMessageInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly context?: OrchestrationMessageContext | undefined;
+  readonly createdBy?: OrchestrationV2Actor | undefined;
+  readonly creationSource?: OrchestrationV2CreationSource | undefined;
+  readonly scheduledTaskId?: ScheduledTaskId | undefined;
+  readonly senderThreadId?: ThreadId | undefined;
+  readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
 }
 
 /** The original attachment bytes must still be present at the size the message recorded. */
@@ -78,11 +119,57 @@ export const suiteReplayAttachmentsValid = Effect.fn("SuiteReplayInput.attachmen
   },
 );
 
+/** Hash of the original attachment metadata and bytes, independent of the replay thread. */
+export const suiteReplayAttachmentsDigest = Effect.fn("SuiteReplayInput.attachmentsDigest")(
+  function* (input: {
+    readonly attachments: ReadonlyArray<ChatAttachment>;
+    readonly attachmentsDir: string;
+    readonly fileSystem: FileSystem.FileSystem;
+    readonly attachmentSegments?: ReadonlySet<string> | undefined;
+  }) {
+    if (input.attachments.length === 0) return null;
+    const entries = yield* Effect.forEach(
+      input.attachments,
+      (attachment) =>
+        Effect.gen(function* () {
+          if (input.attachmentSegments !== undefined) {
+            const segment = parseThreadSegmentFromAttachmentId(attachment.id);
+            if (segment === null || !input.attachmentSegments.has(segment)) return null;
+          }
+          const path = resolveAttachmentPath({
+            attachmentsDir: input.attachmentsDir,
+            attachment,
+          });
+          if (path === null) return null;
+          const info = yield* input.fileSystem.stat(path).pipe(Effect.orElseSucceed(() => null));
+          if (info === null || Number(info.size) !== attachment.sizeBytes) return null;
+          const bytes = yield* input.fileSystem
+            .readFile(path)
+            .pipe(Effect.orElseSucceed(() => null));
+          if (bytes === null) return null;
+          return {
+            id: attachment.id,
+            type: attachment.type,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            sizeBytes: attachment.sizeBytes,
+            contentSha256: bytesHash(bytes),
+          };
+        }),
+      { concurrency: 1 },
+    );
+    if (entries.some((entry) => entry === null)) return null;
+    return bytesHash(canonicalExpertV2Json(entries));
+  },
+);
+
 /** The replay thread may only run when the original message input still matches its seal. */
 export const verifySuiteReplayInput = Effect.fn("SuiteReplayInput.verifyInput")(function* (input: {
   readonly message: SuiteReplayMessageInput;
   readonly expectedMessageInputSha256: string | null;
+  readonly expectedAttachmentsSha256?: string | null | undefined;
   readonly expectedProviderTextSha256: string;
+  readonly outputSchema?: Parameters<typeof outputInstructions>[0] | undefined;
   readonly attachmentsDir: string;
   readonly fileSystem: FileSystem.FileSystem;
 }) {
@@ -102,10 +189,22 @@ export const verifySuiteReplayInput = Effect.fn("SuiteReplayInput.verifyInput")(
   ) {
     return false;
   }
+  if (input.message.attachments.length > 0) {
+    if (input.expectedAttachmentsSha256 === null) return false;
+    if (input.expectedAttachmentsSha256 !== undefined) {
+      const actual = yield* suiteReplayAttachmentsDigest({
+        attachments: input.message.attachments,
+        attachmentsDir: input.attachmentsDir,
+        fileSystem: input.fileSystem,
+      });
+      if (actual === null || actual !== input.expectedAttachmentsSha256) return false;
+    }
+  }
   const providerText = yield* suiteReplayProviderText({
     message: input.message,
     attachmentsDir: input.attachmentsDir,
     fileSystem: input.fileSystem,
+    ...(input.outputSchema === undefined ? {} : { outputSchema: input.outputSchema }),
   }).pipe(Effect.orElseSucceed(() => null));
   return (
     providerText !== null && suiteReplayTextHash(providerText) === input.expectedProviderTextSha256
