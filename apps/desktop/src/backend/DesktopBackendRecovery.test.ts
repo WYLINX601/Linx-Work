@@ -1,8 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off - Drive actual subprocesses and their file permissions.
+// oxlint-disable effecttsgo/node-builtin-import -- Drive actual subprocesses and their file permissions.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodeEvents from "node:events";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -12,6 +12,7 @@ import * as NodeProcess from "node:process";
 import { assert, describe, expect, it } from "@effect/vitest";
 
 import { make } from "./DesktopBackendRecovery.ts";
+import { recoveryDirectory } from "./DesktopBackendRecoveryDirectory.ts";
 import { linuxProcessIdentity } from "./LinuxProcessIdentity.ts";
 import { loadMacProcessAuditToken } from "./MacProcessAuditToken.ts";
 
@@ -111,7 +112,7 @@ describe.runIf(NodeProcess.platform === "darwin" || NodeProcess.platform === "li
           await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-record-")),
         );
         cleanup.defer(() => NodeFSP.rm(stateDir, { recursive: true, force: true }));
-        const directory = NodePath.join(stateDir, "linx-backend-recovery");
+        const directory = recoveryDirectory(stateDir).path;
         await NodeFSP.mkdir(directory, { mode: 0o700 });
         const scope = NodeCrypto.createHash("sha256")
           .update(JSON.stringify([stateDir, await NodeFSP.realpath(NodeProcess.execPath)]))
@@ -152,6 +153,21 @@ describe.runIf(NodeProcess.platform === "darwin" || NodeProcess.platform === "li
         assert.deepEqual(errors, []);
       },
     );
+
+    it("skips the recovery worker only for a missing or empty owner-only directory", async () => {
+      await using appData = await NodeFSP.mkdtempDisposable(
+        NodePath.join(NodeOS.tmpdir(), "t3-backend-records-"),
+      );
+      const records = recoveryDirectory(appData.path);
+      assert.isTrue(await records.hasNoPendingRecords());
+      await NodeFSP.mkdir(records.path, { mode: 0o700 });
+      assert.isTrue(await records.hasNoPendingRecords());
+      await NodeFSP.chmod(records.path, 0o755);
+      assert.isFalse(await records.hasNoPendingRecords());
+      await NodeFSP.chmod(records.path, 0o700);
+      await NodeFSP.writeFile(NodePath.join(records.path, "pending.partial"), "");
+      assert.isFalse(await records.hasNoPendingRecords());
+    });
 
     it("releases a frozen orphan's port and leaves a backend with a live launcher running", async () => {
       await using cleanup = new AsyncDisposableStack();
@@ -194,7 +210,7 @@ describe.runIf(NodeProcess.platform === "darwin" || NodeProcess.platform === "li
       await otherHome.recover();
       assert.deepEqual(recovered, []);
 
-      const records = NodePath.join(appDataDirectory, "linx-backend-recovery");
+      const records = recoveryDirectory(appDataDirectory).path;
       for (const name of await NodeFSP.readdir(records))
         await NodeFSP.chmod(NodePath.join(records, name), 0o644);
       await recovery.recover();

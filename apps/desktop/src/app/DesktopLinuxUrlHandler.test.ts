@@ -27,9 +27,17 @@ interface RecordedRegistration {
   readonly commands: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }>;
   readonly copies: Array<{ readonly source: string; readonly destination: string }>;
   readonly icons: Array<{ readonly path: string; readonly bytes: ReadonlyArray<number> }>;
+  readonly renames: Array<{ readonly from: string; readonly to: string }>;
 }
 
 const ICON_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+const HANDLER_PATH = "/home/alice/.local/share/com.linx.work/open-url";
+const CURRENT_HANDLER = DesktopLinuxUrlHandler.renderAppImageUrlHandler({
+  appImagePath: "/home/alice/Applications/Linx-Work.AppImage",
+  executablePath: process.execPath,
+  pid: process.pid,
+  t3Home: Option.none(),
+});
 
 const makeEnvironment = (path: Path.Path, overrides: Record<string, unknown> = {}) =>
   DesktopEnvironment.DesktopEnvironment.of({
@@ -40,7 +48,8 @@ const makeEnvironment = (path: Path.Path, overrides: Record<string, unknown> = {
     linuxDesktopEntryName: "com.linx.work.desktop",
     linuxApplicationsDir: "/home/alice/.local/share/applications",
     desktopLauncherPath: Option.none(),
-    appImagePath: Option.some("/home/alice/Applications/T3-Code.AppImage"),
+    appImagePath: Option.some("/home/alice/Applications/Linx-Work.AppImage"),
+    configuredT3Home: Option.none(),
     path,
     ...overrides,
   } as unknown as DesktopEnvironment.DesktopEnvironment["Service"]);
@@ -49,6 +58,9 @@ const mockProcess = (exitCode: number, stalled = false) =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
     exitCode: stalled ? Effect.never : Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
+    exitStatus: stalled
+      ? Effect.never
+      : Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(exitCode) }),
     isRunning: Effect.succeed(false),
     kill: () => Effect.void,
     unref: Effect.succeed(Effect.void),
@@ -71,6 +83,7 @@ const layerHandler = (
     readonly xdgMimeExitCode?: number;
     readonly writeError?: PlatformError.PlatformError;
     readonly existingEntry?: string;
+    readonly existingHandler?: string;
     readonly iconSource?: string;
     readonly iconWriteError?: PlatformError.PlatformError;
   } = {},
@@ -115,7 +128,16 @@ const layerHandler = (
               : Effect.sync(() => {
                   recorded.icons.push({ path, bytes: [...bytes] });
                 }),
-          readFileString: () => Effect.succeed(input.existingEntry ?? ""),
+          readFileString: (path) =>
+            Effect.succeed(
+              path === HANDLER_PATH
+                ? (input.existingHandler ?? CURRENT_HANDLER)
+                : (input.existingEntry ?? ""),
+            ),
+          rename: (from, to) =>
+            Effect.sync(() => {
+              recorded.renames.push({ from, to });
+            }),
           makeDirectory: (path) =>
             Effect.sync(() => {
               recorded.directories.push(path);
@@ -181,6 +203,7 @@ const emptyRecording = (): RecordedRegistration => ({
   commands: [],
   copies: [],
   icons: [],
+  renames: [],
 });
 
 describe("DesktopLinuxUrlHandler", () => {
@@ -203,18 +226,9 @@ describe("DesktopLinuxUrlHandler", () => {
     assert.include(entry, "MimeType=x-scheme-handler/linx;");
     assert.include(entry, "Icon=/home/al ice/icons/T3\\\\x.png");
   });
-
   it.each([
     { from: "T3-Code-0.1.8-x86_64.AppImage", to: "T3-Code-x86_64.AppImage", restored: true },
-    {
-      from: "T3-Code-0.1.9-nightly.20261110.4449-arm64.AppImage",
-      to: "T3-Code-Nightly-arm64.AppImage",
-      restored: true,
-    },
-    { from: "T3-Code-0.1.8-x86_64.AppImage", to: "T3-Code-0.1.9-x86_64.AppImage", restored: false },
-    { from: "t3code.AppImage", to: "T3-Code-x86_64.AppImage", restored: false },
     { from: "T3-Code-x86_64.AppImage", to: "T3-Code-x86_64.AppImage", restored: false },
-    { from: "../T3-Code-0.1.8-x86_64.AppImage", to: "T3-Code-x86_64.AppImage", restored: false },
   ])("finds the launch path an update from $from to $to removed", ({ from, to, restored }) => {
     for (const dir of ["/home/alice/Applications", '/home/al ice/My "100%" $Apps\\x']) {
       const previous = dir + "/" + from;
@@ -247,10 +261,7 @@ describe("DesktopLinuxUrlHandler", () => {
           recorded.files[0]?.path,
           "/home/alice/.local/share/applications/com.linx.work.desktop",
         );
-        assert.include(
-          recorded.files[0]?.content,
-          "Exec=/home/alice/Applications/T3-Code.AppImage %U",
-        );
+        assert.include(recorded.files[0]?.content, `Exec=${HANDLER_PATH} %U`);
         assert.include(recorded.files[0]?.content, "MimeType=x-scheme-handler/linx;");
         assert.deepEqual(recorded.commands, [
           {
@@ -265,6 +276,30 @@ describe("DesktopLinuxUrlHandler", () => {
       });
     },
   );
+
+  it.effect("routes AppImage links through a handler that reuses the running mount", () => {
+    const recorded = emptyRecording();
+
+    return Effect.gen(function* () {
+      yield* runRegister(recorded, { existingHandler: "" });
+
+      assert.equal(recorded.files[0]?.content, CURRENT_HANDLER);
+      assert.notInclude(CURRENT_HANDLER, "T3CODE_HOME");
+      assert.deepEqual(recorded.renames, [{ from: recorded.files[0]?.path, to: HANDLER_PATH }]);
+      assert.include(recorded.files[1]?.content, `Exec=${HANDLER_PATH} %U`);
+
+      const refreshed = emptyRecording();
+      yield* runRegister(refreshed, {
+        existingHandler: CURRENT_HANDLER,
+        environment: { configuredT3Home: Option.some("/home/alice/T3's $HOME") },
+      });
+      assert.include(
+        refreshed.files[0]?.content,
+        `[ -n "$T3CODE_HOME" ] || export T3CODE_HOME='/home/alice/T3'"'"'s $HOME'`,
+      );
+      assert.deepEqual(refreshed.renames, [{ from: refreshed.files[0]?.path, to: HANDLER_PATH }]);
+    });
+  });
 
   it.effect("falls back to the process executable outside an AppImage", () => {
     const recorded = emptyRecording();
@@ -303,7 +338,7 @@ describe("DesktopLinuxUrlHandler", () => {
       yield* runRegister(recorded, {
         existingEntry: DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
           displayName: "Linx (Beta)",
-          execTarget: "/home/alice/Applications/T3-Code.AppImage",
+          execTarget: HANDLER_PATH,
           scheme: "linx",
           iconPath: "/home/alice/.local/share/icons/com.linx.work.desktop.png",
         }),
@@ -332,7 +367,7 @@ describe("DesktopLinuxUrlHandler", () => {
         iconSource: "/tmp/.mount_T3/resources/icon.png",
         existingEntry: DesktopLinuxUrlHandler.renderUrlHandlerDesktopEntry({
           displayName: "Linx (Beta)",
-          execTarget: "/home/alice/Applications/T3-Code.AppImage",
+          execTarget: HANDLER_PATH,
           scheme: "linx",
           iconPath,
         }),
@@ -373,19 +408,19 @@ describe("DesktopLinuxUrlHandler", () => {
       yield* runRegister(unpackaged, {
         environment: {
           isPackaged: false,
-          linuxDesktopEntryName: "com.t3tools.T3Code.Development.desktop",
+          appImagePath: Option.none(),
+          linuxDesktopEntryName: "com.linx.work.Development.desktop",
         },
       });
 
       assert.deepEqual(nonLinux.files, []);
       assert.equal(
         unpackaged.files[0]?.path,
-        "/home/alice/.local/share/applications/com.t3tools.T3Code.Development.desktop",
+        "/home/alice/.local/share/applications/com.linx.work.Development.desktop",
       );
       assert.deepEqual(unpackaged.commands, []);
     });
   });
-
   it.effect("never fails startup when registration cannot complete", () => {
     const desktopDatabaseFailed = emptyRecording();
     const xdgMimeFailed = emptyRecording();

@@ -31,7 +31,7 @@ export function LinxIdentityIconButton({
   return (
     <button
       type="button"
-      aria-label={gt("Change icon")}
+      aria-label={gt`Change icon`}
       disabled={disabled}
       onClick={onClick}
       className={cn(

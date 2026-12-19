@@ -219,7 +219,7 @@ export function FrontmatterPropertiesNodeView({
           if (replaced.reason === "fence-injection") {
             yamlBlockedRef.current = true;
             if (!fromUnmount && mountedRef.current) {
-              setYamlError(m(msg("YAML body cannot contain standalone --- or ... lines.")));
+              setYamlError(m(msg`YAML body cannot contain standalone --- or ... lines.`));
             }
           }
           return false;
@@ -229,7 +229,7 @@ export function FrontmatterPropertiesNodeView({
         if (hasInteriorFrontmatterFenceMarker(pendingYaml)) {
           yamlBlockedRef.current = true;
           if (!fromUnmount && mountedRef.current) {
-            setYamlError(m(msg("YAML body cannot contain standalone --- or ... lines.")));
+            setYamlError(m(msg`YAML body cannot contain standalone --- or ... lines.`));
           }
           return false;
         }
@@ -421,7 +421,7 @@ export function FrontmatterPropertiesNodeView({
       : hasInteriorFrontmatterFenceMarker(nextText);
 
     if (hasFenceInjection) {
-      setYamlError(m(msg("YAML body cannot contain standalone --- or ... lines.")));
+      setYamlError(m(msg`YAML body cannot contain standalone --- or ... lines.`));
       dirtyYamlRef.current = null;
       yamlBlockedRef.current = true;
       clearDebounceTimer();
@@ -526,12 +526,12 @@ export function FrontmatterPropertiesNodeView({
     if (!isEditableRef.current || composingRef.current) return;
     const trimmedKey = newKey.trim();
     if (trimmedKey.length === 0 || /[\r\n]/u.test(trimmedKey) || trimmedKey === "<<") {
-      setAddError(m(msg("Enter a valid property name.")));
+      setAddError(m(msg`Enter a valid property name.`));
       return;
     }
     if (parsed.mode !== "table") return;
     if (parsed.fields.some((field) => field.key === trimmedKey)) {
-      setAddError(m(msg("A property with this name already exists.")));
+      setAddError(m(msg`A property with this name already exists.`));
       return;
     }
 
@@ -545,7 +545,7 @@ export function FrontmatterPropertiesNodeView({
       } else {
         const numeric = parseExactSafeNumber(trimmed);
         if (numeric === null) {
-          setAddError(m(msg("Enter a valid number.")));
+          setAddError(m(msg`Enter a valid number.`));
           return;
         }
         payloadValue = numeric;
@@ -558,7 +558,7 @@ export function FrontmatterPropertiesNodeView({
     } else if (newKind === "date") {
       const trimmed = newTextValue.trim();
       if (trimmed.length > 0 && !isValidCalendarDate(trimmed)) {
-        setAddError(m(msg("Use YYYY-MM-DD date format.")));
+        setAddError(m(msg`Use YYYY-MM-DD date format.`));
         return;
       }
       payloadValue = trimmed;
@@ -636,7 +636,7 @@ export function FrontmatterPropertiesNodeView({
             <ChevronDown className="size-3.5 shrink-0" />
           )}
           <span className="shrink-0">
-            {gt("Properties", { $context: "Markdown frontmatter properties section heading" })}
+            {gt({ context: "Markdown frontmatter properties section heading" })`Properties`}
           </span>
           {parsed.mode === "table" ? (
             <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 font-mono text-3xs tabular-nums text-muted-foreground">
@@ -653,7 +653,7 @@ export function FrontmatterPropertiesNodeView({
         <div
           className="inline-flex shrink-0 items-center rounded-md border border-border/60 bg-muted/40 p-0.5"
           role="group"
-          aria-label={gt("Property view mode")}
+          aria-label={gt`Property view mode`}
         >
           <button
             type="button"
@@ -668,7 +668,7 @@ export function FrontmatterPropertiesNodeView({
             )}
             onClick={() => handleSwitchMode("table")}
           >
-            {gt("Table", { $context: "Frontmatter property table view mode" })}
+            {gt({ context: "Frontmatter property table view mode" })`Table`}
           </button>
           <button
             type="button"
@@ -705,7 +705,7 @@ export function FrontmatterPropertiesNodeView({
               className="block max-h-72 min-h-24 w-full resize-y rounded-md border border-border bg-muted/25 px-2.5 py-2 font-mono text-xs text-foreground outline-none focus-visible:border-ring"
               spellCheck={false}
               data-testid="linx-frontmatter-yaml-editor"
-              aria-label={gt("Frontmatter YAML")}
+              aria-label={gt`Frontmatter YAML`}
               value={yamlTextareaValue}
               readOnly={!isEditable}
               onCompositionStart={handleCompositionStart}
@@ -780,7 +780,7 @@ export function FrontmatterPropertiesNodeView({
                         type="button"
                         size="icon-tiny"
                         variant="ghost-destructive"
-                        aria-label={gt("Delete property {key}", { key: field.key })}
+                        aria-label={gt`Delete property ${field.key}`}
                         data-testid={`linx-frontmatter-delete-${field.key}`}
                         onClick={() =>
                           commitDiscreteMutation({ type: "delete-field", key: field.key })
@@ -801,8 +801,8 @@ export function FrontmatterPropertiesNodeView({
                   <input
                     type="text"
                     className="h-6 w-28 rounded-sm border border-border bg-background px-1.5 text-xs text-foreground outline-none focus-visible:border-ring"
-                    placeholder={gt("Property name")}
-                    aria-label={gt("Property name")}
+                    placeholder={gt`Property name`}
+                    aria-label={gt`Property name`}
                     value={newKey}
                     onCompositionStart={handleCompositionStart}
                     onCompositionEnd={() => handleCompositionEnd()}
@@ -823,7 +823,7 @@ export function FrontmatterPropertiesNodeView({
                   />
                   <select
                     className="h-6 rounded-sm border border-border bg-background px-1.5 text-xs text-foreground outline-none focus-visible:border-ring"
-                    aria-label={gt("Property type")}
+                    aria-label={gt`Property type`}
                     value={newKind}
                     onChange={(event) => {
                       setNewKind(event.target.value as AddableFieldKind);
@@ -831,25 +831,25 @@ export function FrontmatterPropertiesNodeView({
                     }}
                   >
                     <option value="text">
-                      {gt("Text", { $context: "Frontmatter property type" })}
+                      {gt({ context: "Frontmatter property type" })`Text`}
                     </option>
                     <option value="number">
-                      {gt("Number", { $context: "Frontmatter property type" })}
+                      {gt({ context: "Frontmatter property type" })`Number`}
                     </option>
                     <option value="date">
-                      {gt("Date", { $context: "Frontmatter property type" })}
+                      {gt({ context: "Frontmatter property type" })`Date`}
                     </option>
                     <option value="boolean">
-                      {gt("Boolean", { $context: "Frontmatter property type" })}
+                      {gt({ context: "Frontmatter property type" })`Boolean`}
                     </option>
                     <option value="tags">
-                      {gt("Tags", { $context: "Frontmatter property type" })}
+                      {gt({ context: "Frontmatter property type" })`Tags`}
                     </option>
                   </select>
                   {newKind === "boolean" ? (
                     <Checkbox
                       checked={newBoolValue}
-                      aria-label={gt("Initial boolean value")}
+                      aria-label={gt`Initial boolean value`}
                       onCheckedChange={(checked) => setNewBoolValue(Boolean(checked))}
                     />
                   ) : (
@@ -859,10 +859,10 @@ export function FrontmatterPropertiesNodeView({
                       className="h-6 min-w-32 flex-1 rounded-sm border border-border bg-background px-1.5 text-xs text-foreground outline-none focus-visible:border-ring"
                       placeholder={
                         newKind === "tags"
-                          ? gt("Comma-separated tags")
-                          : gt("Value", { $context: "New frontmatter property initial value" })
+                          ? gt`Comma-separated tags`
+                          : gt({ context: "New frontmatter property initial value" })`Value`
                       }
-                      aria-label={gt("Property value")}
+                      aria-label={gt`Property value`}
                       value={newTextValue}
                       onCompositionStart={handleCompositionStart}
                       onCompositionEnd={() => handleCompositionEnd()}
@@ -889,13 +889,13 @@ export function FrontmatterPropertiesNodeView({
                     data-testid="linx-frontmatter-add-confirm"
                     onClick={handleSubmitNewField}
                   >
-                    {gt("Add", { $context: "Confirm adding a frontmatter property" })}
+                    {gt({ context: "Confirm adding a frontmatter property" })`Add`}
                   </Button>
                   <Button
                     type="button"
                     size="icon-tiny"
                     variant="ghost"
-                    aria-label={gt("Cancel")}
+                    aria-label={gt`Cancel`}
                     onClick={() => {
                       setAddingField(false);
                       setAddError(null);
@@ -923,7 +923,7 @@ export function FrontmatterPropertiesNodeView({
                     }}
                   >
                     <Plus className="size-3.5" />
-                    <span>{gt("Add property")}</span>
+                    <span>{gt`Add property`}</span>
                   </button>
                 </div>
               ) : null}
@@ -1032,7 +1032,7 @@ function FrontmatterFieldControl({
         onClick={onEditComplexInYaml}
       >
         <Braces className="size-3" />
-        <span>{gt("Complex value · Edit in YAML")}</span>
+        <span>{gt`Complex value · Edit in YAML`}</span>
       </button>
     );
   }
@@ -1064,15 +1064,15 @@ function FrontmatterFieldControl({
           seenTags.set(tag, occurrence);
           return (
             <span
-              key={`${tag}\u0000${occurrence}`}
-              data-testid={`linx-frontmatter-tag-${field.key}-${tag}`}
+              key={`${{ tag }}\u0000${occurrence}`}
+              data-testid={`linx-frontmatter-tag-${field.key}-${{ tag }}`}
               className="inline-flex max-w-48 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-xs text-foreground"
             >
               <span className="truncate">{tag}</span>
               {isEditable ? (
                 <button
                   type="button"
-                  aria-label={gt("Remove {tag}", { tag })}
+                  aria-label={gt`Remove ${{ tag }}`}
                   className="inline-flex size-3.5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-background/60 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
                   onClick={() =>
                     onCommitDiscrete({
@@ -1092,7 +1092,7 @@ function FrontmatterFieldControl({
           <input
             type="text"
             className="h-5 min-w-20 flex-1 rounded-sm bg-transparent px-1 text-xs text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset"
-            placeholder={gt("Add tag")}
+            placeholder={gt`Add tag`}
             aria-label={field.key}
             value={tagDraft}
             onCompositionStart={onCompositionStart}
@@ -1139,7 +1139,7 @@ function FrontmatterFieldControl({
           type="button"
           size="icon-tiny"
           variant="ghost-muted"
-          aria-label={gt("Open {key}", { key: field.key })}
+          aria-label={gt`Open ${field.key}`}
           data-testid={`linx-frontmatter-open-${field.key}`}
           onClick={() => onOpenLink(field)}
         >
@@ -1158,7 +1158,7 @@ function FrontmatterFieldControl({
       disabled={!isEditable}
       placeholder={
         field.kind === "text"
-          ? gt("Empty", { $context: "Placeholder for empty frontmatter property" })
+          ? gt({ context: "Placeholder for empty frontmatter property" })`Empty`
           : undefined
       }
       className={cn(
@@ -1265,16 +1265,16 @@ function lockReasonCopy(parsed: FrontmatterParseResult, resolve: MessageResolver
   if (parsed.mode !== "yaml-locked") return null;
   switch (parsed.reason) {
     case "invalid-fence":
-      return resolve(msg("Invalid frontmatter fences; edit raw YAML until fixed."));
+      return resolve(msg`Invalid frontmatter fences; edit raw YAML until fixed.`);
     case "syntax-error":
-      return resolve(msg("YAML syntax error; fix to switch back to Table."));
+      return resolve(msg`YAML syntax error; fix to switch back to Table.`);
     case "non-map-root":
-      return resolve(msg("Frontmatter root must be a YAML mapping to use Table view."));
+      return resolve(msg`Frontmatter root must be a YAML mapping to use Table view.`);
     case "flow-map-root":
-      return resolve(msg("Flow mapping syntax is locked to YAML view."));
+      return resolve(msg`Flow mapping syntax is locked to YAML view.`);
     case "duplicate-key":
-      return resolve(msg("Duplicate YAML keys detected; fix to switch back to Table."));
+      return resolve(msg`Duplicate YAML keys detected; fix to switch back to Table.`);
     case "unsupported-yaml-feature":
-      return resolve(msg("Advanced YAML syntax is locked to YAML view."));
+      return resolve(msg`Advanced YAML syntax is locked to YAML view.`);
   }
 }

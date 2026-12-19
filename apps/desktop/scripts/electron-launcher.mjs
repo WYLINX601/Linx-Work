@@ -18,7 +18,7 @@ const APP_BUNDLE_ID = isDevelopment
   ? `com.linx.work.dev.${devBundleIdSuffix || "local"}`
   : "com.linx.work";
 const APP_PROTOCOL_SCHEMES = isDevelopment ? ["linx-dev"] : ["linx"];
-const LAUNCHER_VERSION = 21;
+const LAUNCHER_VERSION = 22;
 const developmentMacIconPngPath = NodePath.join(
   repoRoot,
   "assets",

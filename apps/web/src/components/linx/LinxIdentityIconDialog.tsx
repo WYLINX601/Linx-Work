@@ -181,11 +181,11 @@ function LinxIdentityIconDialogBody({
     if (file === undefined) return;
     setUploadError(null);
     if (!isSupportedAvatarSource(file)) {
-      setUploadError(gt("Choose a PNG, JPEG, or WebP image."));
+      setUploadError(gt`Choose a PNG, JPEG, or WebP image.`);
       return;
     }
     if (file.size > MAX_AVATAR_SOURCE_BYTES) {
-      setUploadError(gt("Choose an image smaller than 5 MiB."));
+      setUploadError(gt`Choose an image smaller than 5 MiB.`);
       return;
     }
     setUploading(true);
@@ -193,13 +193,13 @@ function LinxIdentityIconDialogBody({
       const base64 = await croppedAvatarBase64(file);
       const result = await upload({ environmentId, input: { base64 } });
       if (result._tag === "Failure") {
-        setUploadError(gt("The image could not be uploaded."));
+        setUploadError(gt`The image could not be uploaded.`);
       } else {
         setUploaded({ kind: "image", assetPath: result.value.assetPath });
         setMode("image");
       }
     } catch {
-      setUploadError(gt("The image could not be read."));
+      setUploadError(gt`The image could not be read.`);
     }
     setUploading(false);
   };
@@ -207,7 +207,7 @@ function LinxIdentityIconDialogBody({
   const save = () => {
     if (mode === "image") {
       if (uploaded === null) {
-        setUploadError(gt("Choose an image first."));
+        setUploadError(gt`Choose an image first.`);
         return;
       }
       onSelect(uploaded);
@@ -245,7 +245,7 @@ function LinxIdentityIconDialogBody({
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-medium">{name}</div>
             <div className="text-xs text-muted-foreground">
-              {kind === "suite" ? gt("Suite identity") : gt("Expert identity")}
+              {kind === "suite" ? gt`Suite identity` : gt`Expert identity`}
             </div>
           </div>
           {current !== null ? (
@@ -264,7 +264,7 @@ function LinxIdentityIconDialogBody({
         </div>
 
         <ToggleGroup
-          aria-label={gt("Icon type")}
+          aria-label={gt`Icon type`}
           variant="segmented"
           value={[mode]}
           onValueChange={(next) => {
@@ -341,7 +341,7 @@ function LinxIdentityIconDialogBody({
             <div className="mb-2 text-xs font-medium text-muted-foreground">
               <T>Color</T>
             </div>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label={gt("Icon color")}>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label={gt`Icon color`}>
               {PROJECT_ICON_COLORS.map((option) => (
                 <button
                   key={option.value}
@@ -367,8 +367,8 @@ function LinxIdentityIconDialogBody({
               type="text"
               role="searchbox"
               value={query}
-              aria-label={gt("Search icons")}
-              placeholder={gt("Search all icons")}
+              aria-label={gt`Search icons`}
+              placeholder={gt`Search all icons`}
               onChange={(event) => setQuery(event.currentTarget.value)}
             />
             <div className="grid max-h-64 grid-cols-8 gap-1 overflow-y-auto p-0.5 sm:grid-cols-10">
@@ -437,8 +437,8 @@ function LinxIdentityIconDialogBody({
             </div>
             <Input
               value={customEmoji}
-              aria-label={gt("Custom emoji")}
-              placeholder={gt("Paste an emoji")}
+              aria-label={gt`Custom emoji`}
+              placeholder={gt`Paste an emoji`}
               onChange={(event) => {
                 const value = event.currentTarget.value;
                 setCustomEmoji(value);

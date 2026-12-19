@@ -60,6 +60,8 @@ export const PROJECT_ID = ProjectId.make("project-render");
 const CODEX = ProviderInstanceId.make("codex");
 const MODEL = { instanceId: CODEX, model: "gpt-5.4" };
 const AT = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
+// After the last visit, so the wake is unseen.
+const WOKE_AT = DateTime.makeUnsafe("2026-03-17T20:12:28.000Z");
 
 const descriptor = {
   environmentId: ENVIRONMENT_ID,
@@ -72,7 +74,9 @@ const descriptor = {
     repositoryIdentity: true,
     sideChats: true,
     freshContext: true,
+    worktreeLaunchWithoutBaseRef: true,
     fileAttachments: { maxUploadBytes: 10_000_000 },
+    threadStop: true,
   },
 };
 const auth = {
@@ -112,8 +116,9 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
-  settings: Partial<ServerConfig["settings"]> = {},
+  settings: Partial<ServerConfig["settings"]> | Record<string, unknown> = {},
   linxSuiteExecution?: boolean,
+  scratchWorkspaceRoot?: string,
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -126,6 +131,7 @@ const makeServerConfig = (
     },
     auth,
     cwd: "/workspace/render",
+    ...(scratchWorkspaceRoot !== undefined ? { scratchWorkspaceRoot } : {}),
     keybindingsConfigPath: "/workspace/.t3/keybindings.json",
     keybindings: [],
     issues: [],
@@ -192,7 +198,7 @@ function userItem(threadId: ThreadId, runId: RunId, id: string, ordinal: number,
   } satisfies OrchestrationV2TurnItem;
 }
 
-export function assistantItem(
+function assistantItem(
   threadId: ThreadId,
   runId: RunId,
   id: string,
@@ -243,6 +249,10 @@ export interface FakeThread {
   readonly providerSubagentOf?: ThreadId;
   /** Makes this an older settled thread the shell leaves out; only its family read returns it. */
   readonly olderSettled?: true;
+  /** Makes this a thread whose snooze has ended, which the sidebar marks Woke until it is visited. */
+  readonly woke?: true;
+  /** Makes this a thread deleted on the server: the shell leaves it out and its detail says so. */
+  readonly deleted?: true;
   readonly id: ThreadId;
   readonly title: string;
   /** Defaults to GPT-5.4 on Codex. */
@@ -250,6 +260,10 @@ export interface FakeThread {
   /** The first is the thread's active provider thread. */
   readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread>;
   readonly issues?: OrchestrationV2ThreadShell["issues"];
+  readonly pullRequests?: OrchestrationV2ThreadShell["pullRequests"];
+  /** Makes this a thread a linked environment's agent started, delegated from that thread. */
+  readonly linkOrigin?: OrchestrationV2ThreadShell["linkOrigin"];
+  readonly delegatedFrom?: OrchestrationV2ThreadShell["delegatedFrom"];
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly runtimeRequests?: OrchestrationV2ThreadProjection["runtimeRequests"];
@@ -340,6 +354,9 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     worktreePath: null,
     activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
     ...(thread.issues === undefined ? {} : { issues: thread.issues }),
+    ...(thread.pullRequests === undefined ? {} : { pullRequests: thread.pullRequests }),
+    ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
+    ...(thread.delegatedFrom === undefined ? {} : { delegatedFrom: thread.delegatedFrom }),
     lineage: {
       rootThreadId: parentOf(thread) ?? thread.id,
       parentThreadId: parentOf(thread) ?? null,
@@ -366,6 +383,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
     settledAt: thread.olderSettled ? AT : null,
     lastVisitedAt: AT,
     deletedAt: null,
+    ...(thread.woke ? { snoozedAt: AT, snoozedUntil: WOKE_AT } : {}),
   };
 }
 
@@ -394,6 +412,8 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
       activeProviderThreadId: shell.activeProviderThreadId,
       lineage: shell.lineage,
       forkedFrom: null,
+      ...(shell.linkOrigin === undefined ? {} : { linkOrigin: shell.linkOrigin }),
+      ...(shell.delegatedFrom === undefined ? {} : { delegatedFrom: shell.delegatedFrom }),
       createdBy: shell.createdBy,
       creationSource: shell.creationSource,
       createdAt: AT,
@@ -402,7 +422,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
       settledOverride: shell.settledOverride,
       settledAt: shell.settledAt,
       lastVisitedAt: AT,
-      deletedAt: null,
+      deletedAt: thread.deleted ? AT : null,
     },
     runs: [...thread.runs],
     attempts: [],
@@ -474,6 +494,23 @@ const publishFakeConfig = () => {
   const snapshot = configSnapshot();
   for (const subscriber of configSubscribers) Queue.offerUnsafe(subscriber, snapshot);
 };
+const shellSnapshot = (): OrchestrationV2ShellStreamItem => ({
+  kind: "snapshot",
+  snapshot: {
+    schemaVersion: 1,
+    snapshotSequence: sequence,
+    projects,
+    threads: threads.filter((thread) => !thread.olderSettled && !thread.deleted).map(shellOf),
+    archivedThreads: [],
+  },
+});
+const publishSnapshots = () => {
+  publishFakeConfig();
+  if (shellSubscriber !== null) {
+    sequence += 1;
+    Effect.runSync(Queue.offerAll(shellSubscriber, [shellSnapshot(), { kind: "synchronized" }]));
+  }
+};
 
 const handlers: Record<string, (input: never) => unknown> = {
   // Recorded, and accepted only when the scenario asks, since a pending command holds every
@@ -520,19 +557,7 @@ const handlers: Record<string, (input: never) => unknown> = {
     }),
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
     subscribe<OrchestrationV2ShellStreamItem>(
-      [
-        {
-          kind: "snapshot",
-          snapshot: {
-            schemaVersion: 1,
-            snapshotSequence: sequence,
-            projects,
-            threads: threads.filter((thread) => !thread.olderSettled).map(shellOf),
-            archivedThreads: [],
-          },
-        },
-        { kind: "synchronized" },
-      ],
+      [shellSnapshot(), { kind: "synchronized" }],
       (queue) => {
         shellSubscriber = queue;
         return () => {
@@ -595,6 +620,7 @@ const session: EnvironmentConnectionLease["session"] = {
   ready: Effect.void,
   probe: Effect.void,
   inboundFrames: Effect.succeed(0),
+  awaitingReply: Effect.succeed(false),
   closed: Effect.never,
 };
 
@@ -603,24 +629,36 @@ export const fakeDriver = {
   connect: (
     entry: ConnectionCatalogEntry,
   ): Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope> =>
-    Effect.succeed({
-      prepared: {
-        environmentId: ENVIRONMENT_ID,
-        label: descriptor.label,
-        httpBaseUrl: window.location.origin,
-        socketUrl: window.location.origin.replace(/^http/, "ws"),
-        httpAuthorization: null,
-        target: entry.target,
-      },
-      session,
-      refusedRouteIds: [],
-    }),
+    // Like the real driver, a connection is not up until its session is ready.
+    session.ready.pipe(
+      Effect.as({
+        prepared: {
+          environmentId: ENVIRONMENT_ID,
+          label: descriptor.label,
+          httpBaseUrl: window.location.origin,
+          socketUrl: window.location.origin.replace(/^http/, "ws"),
+          httpAuthorization: null,
+          target: entry.target,
+        },
+        session,
+        refusedRouteIds: [],
+      }),
+    ),
   preflight: () => Effect.succeed(true),
   checkHost: () => Effect.succeed<RouteCheck>("unchecked"),
 };
 export type FakeDriver = typeof fakeDriver;
 
 const realFetch = globalThis.fetch;
+// The app polls for its environment from import, before a test installs one. Hold that
+// first discovery until then, so it neither asks the dev server nor waits for the next poll.
+let releaseFirstDiscovery = () => {};
+const firstInstall = new Promise<void>((resolve) => (releaseFirstDiscovery = resolve));
+globalThis.fetch = (input, init) =>
+  new URL(input instanceof Request ? input.url : String(input), window.location.href).pathname ===
+  "/.well-known/t3/environment"
+    ? firstInstall.then(() => globalThis.fetch(input, init))
+    : realFetch(input, init);
 const encodedDescriptor = Schema.encodeSync(ExecutionEnvironmentDescriptor)(
   Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor)(descriptor),
 );
@@ -635,8 +673,9 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
-    readonly settings?: Partial<ServerConfig["settings"]>;
+    readonly settings?: Partial<ServerConfig["settings"]> | Record<string, unknown>;
     readonly linxSuiteExecution?: boolean;
+    readonly scratchWorkspaceRoot?: string;
   },
 ): Disposable {
   threads = fixtures;
@@ -646,13 +685,10 @@ export function installFakeEnvironment(
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       options?.settings,
       options?.linxSuiteExecution,
+      options?.scratchWorkspaceRoot,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
-  // The environment lease can outlive the previous render's fixture.
-  if (options?.keybindings !== undefined || options?.linxSuiteExecution !== undefined) {
-    publishFakeConfig();
-  }
   dispatched = [];
   acceptCommands = options?.acceptCommands === true;
   projects = [
@@ -663,6 +699,7 @@ export function installFakeEnvironment(
       workspaceRoot: `/workspace/${extra.title}`,
     })),
   ];
+  publishSnapshots();
   holdCommand = options?.holdCommand ?? (() => false);
   globalThis.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
@@ -681,20 +718,19 @@ export function installFakeEnvironment(
     if (/^\/(api|oauth|\.well-known)\//.test(url.pathname)) return json({}, 404);
     return realFetch(input, init);
   };
+  releaseFirstDiscovery();
   return {
     [Symbol.dispose]: () => {
       globalThis.fetch = realFetch;
       threads = [];
       baseServerConfig = makeServerConfig([CODEX_PROVIDER]);
-      if (options?.keybindings !== undefined || options?.linxSuiteExecution !== undefined) {
-        publishFakeConfig();
-      }
       dispatched = [];
       acceptCommands = false;
       projects = [project];
       holdCommand = () => false;
       pendingDispatches = [];
       pendingAssetUrls = [];
+      publishSnapshots();
     },
   };
 }

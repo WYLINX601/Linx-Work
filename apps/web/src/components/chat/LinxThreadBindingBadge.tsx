@@ -34,7 +34,7 @@ export function LinxThreadBindingBadge({
   if (!canRead) return null;
   const isSuiteLead = suite !== undefined && suite.role === "lead";
   const expertName =
-    readIdentityTitle(binding?.expertTitle, binding?.expertId ?? "") ?? gt("Untitled Expert");
+    readIdentityTitle(binding?.expertTitle, binding?.expertId ?? "") ?? gt`Untitled Expert`;
   const memberTitle = readIdentityTitle(suite?.memberTitle, binding?.expertId ?? "");
   const name = isSuiteLead ? suite.name : (memberTitle ?? expertName);
   const icon = isSuiteLead ? (suite.icon ?? null) : (binding?.expertIcon ?? null);
@@ -59,11 +59,11 @@ export function LinxThreadBindingBadge({
           <Badge
             variant="outline"
             size="sm"
-            title={gt("Native tools")}
-            aria-label={`${gt("Native tools")}: ${gt("Read-only")}`}
+            title={gt`Native tools`}
+            aria-label={`${gt`Native tools`}: ${gt`Read-only`}`}
             data-expert-toolkit-only="true"
           >
-            {gt("Read-only")}
+            {gt`Read-only`}
           </Badge>
         ) : null}
       </span>
@@ -84,9 +84,9 @@ export function LinxThreadBindingBadge({
     >
       {pill ??
         (query.isPending ? (
-          <span className="sr-only">{gt("Loading Expert binding…")}</span>
+          <span className="sr-only">{gt`Loading Expert binding…`}</span>
         ) : query.error ? (
-          <span className="sr-only">{gt("Expert binding could not be read.")}</span>
+          <span className="sr-only">{gt`Expert binding could not be read.`}</span>
         ) : null)}
     </span>
   );

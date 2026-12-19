@@ -63,22 +63,16 @@ export function SuiteWorkspaceSidebarGroup({
     const preview = await previewClose(target);
     if (preview._tag === "Success" && preview.value.status === "open") {
       const confirmed = await requestConfirmDialog(
-        gt(
-          "Close this Suite workspace and stop {runs} runs and {tasks} delegated tasks? Thread history stays available.",
-          {
-            runs: preview.value.pendingRuns,
-            tasks: preview.value.pendingDelegations,
-          },
-        ),
+        gt`Close this Suite workspace and stop ${preview.value.pendingRuns} runs and ${preview.value.pendingDelegations} delegated tasks? Thread history stays available.`,
       );
       if (confirmed) await closeContext(target);
     }
     setBusy(false);
   };
-  const rowId = `suite:${environmentId}:${context.suiteContextId}`;
+  const rowId = `suite:${{ environmentId }}:${context.suiteContextId}`;
   return (
     <li className="list-none">
-      <section aria-label={gt("Suite workspace")}>
+      <section aria-label={gt`Suite workspace`}>
         <div className="flex items-center gap-0.5">
           <button
             type="button"
@@ -111,7 +105,7 @@ export function SuiteWorkspaceSidebarGroup({
                         size="icon-xs"
                         variant="ghost-muted"
                         disabled={busy || !canOpen || !onDraft}
-                        aria-label={gt("Open team member")}
+                        aria-label={gt`Open team member`}
                       />
                     }
                   >
@@ -146,7 +140,7 @@ export function SuiteWorkspaceSidebarGroup({
                         size="icon-xs"
                         variant="ghost-muted"
                         disabled={busy || !canClose}
-                        aria-label={gt("Workspace actions")}
+                        aria-label={gt`Workspace actions`}
                       />
                     }
                   >

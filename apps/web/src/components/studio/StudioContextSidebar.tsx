@@ -53,17 +53,17 @@ export function StudioContextSidebar() {
     }>;
   }> = [
     {
-      heading: gt("Roles"),
+      heading: gt`Roles`,
       items: [
-        { to: "/studio/experts", label: gt("Experts"), icon: BotIcon },
-        { to: "/studio/suites", label: gt("Suites"), icon: UsersRoundIcon },
+        { to: "/studio/experts", label: gt`Experts`, icon: BotIcon },
+        { to: "/studio/suites", label: gt`Suites`, icon: UsersRoundIcon },
       ],
     },
     {
-      heading: gt("Capabilities"),
+      heading: gt`Capabilities`,
       items: [
-        { to: "/studio/skills", label: gt("Skills"), icon: PackageIcon },
-        { to: "/studio/mcp", label: gt("MCP connections"), icon: PlugIcon },
+        { to: "/studio/skills", label: gt`Skills`, icon: PackageIcon },
+        { to: "/studio/mcp", label: gt`MCP connections`, icon: PlugIcon },
       ],
     },
   ];
@@ -72,7 +72,7 @@ export function StudioContextSidebar() {
     <div className="flex h-full min-h-0 flex-1 flex-col">
       <div className="space-y-2 px-2.5 pt-2.5 pb-2">
         <div className="flex h-8 items-center px-1">
-          <h2 className="text-sm font-semibold">{gt("AI Studio")}</h2>
+          <h2 className="text-sm font-semibold">{gt`AI Studio`}</h2>
         </div>
         {showEnvironmentPicker && environments.length > 0 ? (
           <Select
@@ -83,7 +83,7 @@ export function StudioContextSidebar() {
               }
             }}
           >
-            <SelectTrigger size="sm" aria-label={gt("AI Studio environment")} className="w-full">
+            <SelectTrigger size="sm" aria-label={gt`AI Studio environment`} className="w-full">
               <SelectValue>
                 <span className="flex min-w-0 items-center gap-2">
                   <ServerIcon className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
@@ -91,7 +91,7 @@ export function StudioContextSidebar() {
                     {selectedEnvironment?.label ??
                       (resolution.status === "unavailable"
                         ? resolution.requestedEnvironmentId
-                        : gt("Select environment"))}
+                        : gt`Select environment`)}
                   </span>
                   {selectedEnvironment ? (
                     <span

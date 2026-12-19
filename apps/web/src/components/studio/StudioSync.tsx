@@ -175,14 +175,14 @@ function useSync(props: Props) {
     try {
       await work();
     } catch (error) {
-      report(error instanceof Error && error.message ? error.message : gt("Request failed"));
+      report(error instanceof Error && error.message ? error.message : gt`Request failed`);
     }
     setBusy(false);
   }
   const scanOnMount = props.apply === undefined && skill;
   const editor = !!props.editor;
   const checkOnMount = scanOnMount && props.canManage;
-  const loadError = gt("Could not load sync status");
+  const loadError = gt`Could not load sync status`;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Bind the initial RPC reads to the mounted environment and invalidate all pending responses when it disconnects.
   useEffect(() => {
     active.current = true;
@@ -245,12 +245,12 @@ function useSync(props: Props) {
         .flatMap((entry) => [entry, ...(entry.syncResults ?? [])])
         .map(
           (entry) =>
-            verificationError(entry, gt("Verification failed. Retry verification.")) ??
+            verificationError(entry, gt`Verification failed. Retry verification.`) ??
             entry.message ??
             entry.error ??
             entry.status ??
             entry.discoveryStatus ??
-            gt("Done"),
+            gt`Done`,
         )
         .join(" · "),
     );
@@ -371,22 +371,22 @@ function Workspace(props: Props & { expert?: boolean }) {
   const gt = useGT();
   const { open, run, rpc, prefix, skill, panel, canManage, busy, message, review } = s;
   const titles = {
-    local: skill ? gt("Review and import") : gt("Discover local assets"),
-    remote: gt("Remote skills"),
-    detail: s.row ? gt("Skill details") : gt("New skill"),
-    history: gt("Package history"),
-    groups: gt("Skill groups"),
-    settings: gt("Targets and backups"),
-    mcp: gt("MCP configuration"),
-    cell: gt("Sync details"),
-    path: gt("Confirm target path"),
-    conflict: gt("Resolve conflict"),
-    archive: gt("Archive skill"),
-    update: gt("Review update"),
+    local: skill ? gt`Review and import` : gt`Discover local assets`,
+    remote: gt`Remote skills`,
+    detail: s.row ? gt`Skill details` : gt`New skill`,
+    history: gt`Package history`,
+    groups: gt`Skill groups`,
+    settings: gt`Targets and backups`,
+    mcp: gt`MCP configuration`,
+    cell: gt`Sync details`,
+    path: gt`Confirm target path`,
+    conflict: gt`Resolve conflict`,
+    archive: gt`Archive skill`,
+    update: gt`Review update`,
   };
   const status = (
     <div role="status" className="max-h-28 overflow-auto text-xs break-words text-muted-foreground">
-      {busy ? gt("Working…") : message}
+      {busy ? gt`Working…` : message}
     </div>
   );
   const [paste, setPaste] = useState("");
@@ -422,7 +422,7 @@ function Workspace(props: Props & { expert?: boolean }) {
             aria-pressed={!panel}
             onClick={() => open(null)}
           >
-            <span className="truncate">{gt("Managed library")}</span>
+            <span className="truncate">{gt`Managed library`}</span>
           </Button>
           {skill && (
             <Button
@@ -436,7 +436,7 @@ function Workspace(props: Props & { expert?: boolean }) {
               <span className="truncate">{titles.remote}</span>
             </Button>
           )}
-          <Action onClick={scan}>{gt("Scan external agents")}</Action>
+          <Action onClick={scan}>{gt`Scan external agents`}</Action>
           {props.expert && !skill && (
             <Action
               onClick={() => {
@@ -445,16 +445,16 @@ function Workspace(props: Props & { expert?: boolean }) {
                 open("mcp");
               }}
             >
-              {gt("Paste configuration")}
+              {gt`Paste configuration`}
             </Action>
           )}
           {!props.expert && !skill && (
             <>
               <Action disabled={!canManage} onClick={() => review(undefined, undefined, "mcp")}>
-                {gt("Paste or add MCP")}
+                {gt`Paste or add MCP`}
               </Action>
               <Action onClick={() => open("settings")}>{titles.settings}</Action>
-              <Action onClick={() => run(s.reload)}>{gt("Refresh")}</Action>
+              <Action onClick={() => run(s.reload)}>{gt`Refresh`}</Action>
             </>
           )}
         </fieldset>
@@ -486,7 +486,7 @@ function Workspace(props: Props & { expert?: boolean }) {
           {panel === "mcp" && (
             <>
               <Textarea
-                placeholder={gt("JSON / TOML")}
+                placeholder={gt`JSON / TOML`}
                 value={paste}
                 onChange={(e) => {
                   setPaste(e.target.value);
@@ -503,7 +503,7 @@ function Workspace(props: Props & { expert?: boolean }) {
                   )
                 }
               >
-                {gt("Parse")}
+                {gt`Parse`}
               </Action>
               {s.scan.items.length > 0 && s.scan.items.every((i) => i.sourceAgent === "paste") && (
                 <SkillImportReviewDrawer s={s} expert rawText={paste} />
@@ -530,7 +530,7 @@ function Workspace(props: Props & { expert?: boolean }) {
               {(panel === "detail" || panel === "archive" || panel === "mcp") &&
                 !!s.row?.boundExperts?.length && (
                   <p className="truncate text-xs text-muted-foreground">
-                    {gt("Linked Experts")} · {s.row.boundExperts.map((e) => e.name).join(", ")}
+                    {gt`Linked Experts`} · {s.row.boundExperts.map((e) => e.name).join(", ")}
                   </p>
                 )}
               {(busy || message) && status}
@@ -590,7 +590,7 @@ function Workspace(props: Props & { expert?: boolean }) {
                   disabled={busy}
                   onClick={s.cancel}
                 >
-                  {gt("Done")}
+                  {gt`Done`}
                 </Button>
               </div>
             )}
@@ -606,7 +606,7 @@ function Workspace(props: Props & { expert?: boolean }) {
         <header className="flex min-h-14 flex-wrap items-center justify-between gap-2 border-b py-3">
           <h1 className="flex items-center gap-2 text-base font-semibold text-foreground">
             <ScrollTextIcon className="size-4" />
-            {gt("Skills")}
+            {gt`Skills`}
           </h1>
           <SkillActions
             s={s}
@@ -638,13 +638,13 @@ function MatrixStatus({ filters, skill }: { filters: MatrixFilters; skill: boole
   return (
     <select
       className={selectStyle}
-      aria-label={gt("Status")}
+      aria-label={gt`Status`}
       value={state}
       onChange={(e) => setState(e.target.value)}
     >
-      <option value="">{gt("All")}</option>
-      <option value="issues">{gt("Issues")}</option>
-      {skill && <option value="update">{gt("Updates")}</option>}
+      <option value="">{gt`All`}</option>
+      <option value="issues">{gt`Issues`}</option>
+      {skill && <option value="update">{gt`Updates`}</option>}
     </select>
   );
 }
@@ -667,49 +667,49 @@ function SkillActions({
       <Tooltip>
         <TooltipTrigger
           render={<Button type="button" size="sm" variant="ghost" disabled={!s.canManage} />}
-          aria-label={gt("Check for updates")}
+          aria-label={gt`Check for updates`}
           onClick={() =>
             void s.run(async () => s.done(await s.rpc(s.prefix + "checkUpdates", { force: true })))
           }
         >
           <RefreshCwIcon className="size-4" />
-          <span className="hidden min-[500px]:inline">{gt("Check for updates")}</span>
+          <span className="hidden min-[500px]:inline">{gt`Check for updates`}</span>
         </TooltipTrigger>
-        <TooltipPopup>{gt("Check for updates")}</TooltipPopup>
+        <TooltipPopup>{gt`Check for updates`}</TooltipPopup>
       </Tooltip>
       <Menu>
         <MenuTrigger
           render={
-            <Button type="button" size="sm" disabled={!s.canManage} aria-label={gt("Add skill")} />
+            <Button type="button" size="sm" disabled={!s.canManage} aria-label={gt`Add skill`} />
           }
         >
           <PlusIcon />
-          {gt("Add skill")}
+          {gt`Add skill`}
           <ChevronDownIcon className="size-3.5" />
         </MenuTrigger>
         <MenuPopup align="end" width="content">
           <MenuItem onClick={() => add("create")}>
             <ScrollTextIcon />
-            {gt("New skill")}
+            {gt`New skill`}
           </MenuItem>
           <MenuItem onClick={() => add("directory")}>
             <FolderIcon />
-            {gt("Local directory")}
+            {gt`Local directory`}
           </MenuItem>
           <MenuItem onClick={() => add("bundle")}>
             <FileUpIcon />
-            {gt("Portable skill bundle")}
+            {gt`Portable skill bundle`}
           </MenuItem>
           <MenuSeparator />
           <MenuItem onClick={scan}>
             <ScanSearchIcon />
-            {gt("Scan external agents")}
+            {gt`Scan external agents`}
           </MenuItem>
         </MenuPopup>
       </Menu>
       <Menu>
         <MenuTrigger
-          render={<Button type="button" variant="ghost" size="icon-sm" aria-label={gt("More")} />}
+          render={<Button type="button" variant="ghost" size="icon-sm" aria-label={gt`More`} />}
         >
           <EllipsisIcon />
         </MenuTrigger>
@@ -717,17 +717,17 @@ function SkillActions({
           {!remote && (
             <MenuItem onClick={() => void s.run(s.reload)}>
               <RotateCwIcon />
-              {gt("Refresh")}
+              {gt`Refresh`}
             </MenuItem>
           )}
           <MenuItem disabled={!s.canManage} onClick={manage}>
             <GitBranchIcon />
-            {gt("Manage repositories")}
+            {gt`Manage repositories`}
           </MenuItem>
           <MenuSeparator />
           <MenuItem onClick={() => s.review(undefined, undefined, "groups")}>
             <FolderCogIcon />
-            {gt("Skill groups")}
+            {gt`Skill groups`}
           </MenuItem>
           {s.exportPackage && (
             <MenuItem
@@ -739,12 +739,12 @@ function SkillActions({
               }
             >
               <HistoryIcon />
-              {gt("Package history")}
+              {gt`Package history`}
             </MenuItem>
           )}
           <MenuItem onClick={() => s.review(undefined, undefined, "settings")}>
             <SettingsIcon />
-            {gt("Targets and backups")}
+            {gt`Targets and backups`}
           </MenuItem>
         </MenuPopup>
       </Menu>
@@ -762,8 +762,8 @@ function SkillTabs({
 }) {
   const gt = useGT();
   const tabs = [
-    ["installed", gt("Installed")],
-    ["github", gt("Repositories")],
+    ["installed", gt`Installed`],
+    ["github", gt`Repositories`],
     ["skills_sh", "skills.sh"],
   ] as const;
   return (
@@ -798,7 +798,7 @@ function SkillSearch({ filters, count }: { filters: MatrixFilters; count: number
   const gt = useGT();
   const { category, setCategory, query, search, state, setState } = filters;
   const filterCount = Number(!!state) + Number(!!category);
-  const filterLabel = gt("Filter", { $context: "noun, filter menu" });
+  const filterLabel = gt({ context: "noun, filter menu" })`Filter`;
   return (
     <div className="flex min-w-0 items-center gap-2">
       <InputGroup className="min-w-0 max-w-sm flex-1">
@@ -808,8 +808,8 @@ function SkillSearch({ filters, count }: { filters: MatrixFilters; count: number
         <InputGroupInput
           size="compact"
           type="search"
-          aria-label={gt("Search skills")}
-          placeholder={gt("Search name, directory, description or repository")}
+          aria-label={gt`Search skills`}
+          placeholder={gt`Search name, directory, description or repository`}
           value={query}
           onChange={(e) => search(e.target.value)}
         />
@@ -819,7 +819,7 @@ function SkillSearch({ filters, count }: { filters: MatrixFilters; count: number
               type="button"
               size="icon-micro"
               variant="ghost-muted"
-              aria-label={gt("Clear search")}
+              aria-label={gt`Clear search`}
               onClick={() => search("")}
             >
               <XIcon />
@@ -842,22 +842,22 @@ function SkillSearch({ filters, count }: { filters: MatrixFilters; count: number
         <PopoverPopup width="sm" align="end">
           <div className="space-y-3 text-xs">
             <label className="grid gap-1.5">
-              {gt("Status")}
+              {gt`Status`}
               <MatrixStatus filters={filters} skill />
             </label>
             <label className="grid gap-1.5">
-              {gt("Skill category")}
+              {gt`Skill category`}
               <select
                 className={selectStyle}
-                aria-label={gt("Skill category")}
+                aria-label={gt`Skill category`}
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
               >
-                <option value="">{gt("All categories")}</option>
-                <option value="meta">{gt("Meta")}</option>
-                <option value="foundation">{gt("Foundation")}</option>
-                <option value="professional">{gt("Professional")}</option>
-                <option value="execution">{gt("Execution")}</option>
+                <option value="">{gt`All categories`}</option>
+                <option value="meta">{gt`Meta`}</option>
+                <option value="foundation">{gt`Foundation`}</option>
+                <option value="professional">{gt`Professional`}</option>
+                <option value="execution">{gt`Execution`}</option>
               </select>
             </label>
             <div className="flex justify-end">
@@ -868,14 +868,14 @@ function SkillSearch({ filters, count }: { filters: MatrixFilters; count: number
                   setCategory("");
                 }}
               >
-                {gt("Clear")}
+                {gt`Clear`}
               </Action>
             </div>
           </div>
         </PopoverPopup>
       </Popover>
       <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-        {count} {gt("Skills")}
+        {count} {gt`Skills`}
       </span>
     </div>
   );
@@ -889,19 +889,19 @@ function UnmanagedSkillBanner({ s }: { s: Sync }) {
       <Tooltip>
         <TooltipTrigger
           render={<button type="button" />}
-          aria-label={gt("Review and import") + " · " + count}
+          aria-label={gt`Review and import` + " · " + count}
           onClick={() => s.review(undefined, undefined, "local")}
           className="flex h-full items-center gap-1.5 rounded-md ps-2 pe-1 font-medium hover:bg-current/5"
         >
           <AlertTriangleIcon className="size-3.5" />
-          <span className="hidden @[545px]:inline">{gt("Unmanaged skills")}</span>
+          <span className="hidden @[545px]:inline">{gt`Unmanaged skills`}</span>
           <span className="tabular-nums">{count}</span>
         </TooltipTrigger>
-        <TooltipPopup>{gt("Review and import")}</TooltipPopup>
+        <TooltipPopup>{gt`Review and import`}</TooltipPopup>
       </Tooltip>
       <button
         type="button"
-        aria-label={gt("Dismiss")}
+        aria-label={gt`Dismiss`}
         className="grid size-7 place-items-center rounded-md hover:bg-current/10"
         onClick={() => hide(true)}
       >
@@ -923,11 +923,11 @@ function hasSyncIssue(cell: Cell) {
 function useSkillStatusLabels(): Record<string, string> {
   const gt = useGT();
   return {
-    synced: gt("Synced"),
-    disabled: gt("Not synced"),
-    conflict: gt("Conflict"),
-    drifted: gt("Out of sync"),
-    broken_missing: gt("Target unavailable"),
+    synced: gt`Synced`,
+    disabled: gt`Not synced`,
+    conflict: gt`Conflict`,
+    drifted: gt`Out of sync`,
+    broken_missing: gt`Target unavailable`,
   };
 }
 function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters }) {
@@ -976,9 +976,9 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
       {skill && groups.length > 0 && (
         <div className={strip}>
           {[
-            { groupId: "*", displayName: gt("All"), colorToken: "" },
+            { groupId: "*", displayName: gt`All`, colorToken: "" },
             ...groups,
-            { groupId: "", displayName: gt("Ungrouped"), colorToken: "" },
+            { groupId: "", displayName: gt`Ungrouped`, colorToken: "" },
           ].map((g) => (
             <button
               type="button"
@@ -1001,11 +1001,11 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
       )}
       {!skill && (
         <div className={strip}>
-          <strong>{gt("Cross-agent sync")}</strong>
+          <strong>{gt`Cross-agent sync`}</strong>
           <Input
             className="max-w-48"
-            aria-label={gt("Search")}
-            placeholder={gt("Search")}
+            aria-label={gt`Search`}
+            placeholder={gt`Search`}
             value={query}
             onChange={(e) => filters.search(e.target.value)}
           />
@@ -1014,10 +1014,10 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
       )}
       {ids.length > 0 && (
         <div className={strip}>
-          {gt("Selected")} {ids.length}
+          {gt`Selected`} {ids.length}
           {skill && (
             <select
-              aria-label={gt("Move to group")}
+              aria-label={gt`Move to group`}
               className={selectStyle}
               value="*"
               onChange={(e) => {
@@ -1028,9 +1028,9 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
               }}
             >
               <option disabled value="*">
-                {gt("Move to group")}
+                {gt`Move to group`}
               </option>
-              <option value="">{gt("Ungrouped")}</option>
+              <option value="">{gt`Ungrouped`}</option>
               {groups.map((g) => (
                 <option key={g.groupId} value={g.groupId}>
                   {g.displayName}
@@ -1039,9 +1039,9 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
             </select>
           )}
           <AgentSelect agent={agent} change={setAgent} />
-          <Action onClick={() => batch(true)}>{gt("Enable")}</Action>
-          <Action onClick={() => batch(false)}>{gt("Disable")}</Action>
-          <Action onClick={() => select([])}>{gt("Clear")}</Action>
+          <Action onClick={() => batch(true)}>{gt`Enable`}</Action>
+          <Action onClick={() => batch(false)}>{gt`Disable`}</Action>
+          <Action onClick={() => select([])}>{gt`Clear`}</Action>
         </div>
       )}
       <div
@@ -1084,13 +1084,13 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
               <th className="h-10 px-2">
                 <input
                   type="checkbox"
-                  aria-label={gt("Select visible")}
+                  aria-label={gt`Select visible`}
                   disabled={!canManage}
                   checked={!!rows.length && ids.length === rows.length}
                   onChange={(e) => select(e.target.checked ? rows.map(idOf) : [])}
                 />
               </th>
-              <th className="w-full text-muted-foreground">{skill ? gt("Name") : "MCP"}</th>
+              <th className="w-full text-muted-foreground">{skill ? gt`Name` : "MCP"}</th>
               {Object.entries(agents).map(([id, name]) => (
                 <th key={id} className={skill ? "min-w-16 text-center" : "min-w-20 text-center"}>
                   {skill ? (
@@ -1130,7 +1130,7 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
                   {matrix.targets?.find((t) => t.agentId === id)?.exists === false && (
                     <Tooltip>
                       <TooltipTrigger render={<span />}> ·</TooltipTrigger>
-                      <TooltipPopup>{gt("Created on first sync")}</TooltipPopup>
+                      <TooltipPopup>{gt`Created on first sync`}</TooltipPopup>
                     </Tooltip>
                   )}
                 </th>
@@ -1211,7 +1211,7 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
                       className="text-warning-foreground"
                       onClick={() => review(r, undefined, "update")}
                     >
-                      ↑ {gt("Review update")}
+                      ↑ {gt`Review update`}
                     </button>
                   )}
                 </td>
@@ -1275,7 +1275,7 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
                                   ? "absolute start-full inline-flex h-7 w-4 items-center justify-center rounded text-warning-foreground hover:bg-warning-surface focus-visible:outline-ring"
                                   : "ml-1 text-muted-foreground"
                               }
-                              aria-label={gt("Sync details") + " " + label}
+                              aria-label={gt`Sync details` + " " + label}
                               onClick={() => review(r, c, "cell")}
                             >
                               {issue ? <AlertTriangleIcon className="size-3.5" /> : "⋯"}
@@ -1292,7 +1292,7 @@ function CrossAgentSyncMatrix({ s, filters }: { s: Sync; filters: MatrixFilters 
             ))}
           </tbody>
         </table>
-        {!rows.length && <p className="p-4 text-muted-foreground">{gt("No matches")}</p>}
+        {!rows.length && <p className="p-4 text-muted-foreground">{gt`No matches`}</p>}
       </div>
     </fieldset>
   );
@@ -1310,7 +1310,7 @@ function AgentSelect({
   return (
     <select
       className={selectStyle}
-      aria-label={gt("Agent")}
+      aria-label={gt`Agent`}
       value={agent}
       onChange={(e) => change(e.target.value)}
     >
@@ -1319,7 +1319,7 @@ function AgentSelect({
           {name}
         </option>
       ))}
-      {shared && <option value="common">{gt("Shared")}</option>}
+      {shared && <option value="common">{gt`Shared`}</option>}
     </select>
   );
 }
@@ -1329,7 +1329,7 @@ function SkillRowActionMenu({ s, row }: { s: Sync; row: Row }) {
     <select
       className="w-10 cursor-pointer appearance-none rounded-md py-1 text-center hover:bg-muted"
       value=""
-      aria-label={gt("Actions") + " " + row.name}
+      aria-label={gt`Actions` + " " + row.name}
       onChange={(e) => {
         const action = e.target.value;
         if (action === "cell") {
@@ -1355,15 +1355,15 @@ function SkillRowActionMenu({ s, row }: { s: Sync; row: Row }) {
       <option disabled value="">
         ⋯
       </option>
-      <option value="detail">{gt("View or edit")}</option>
-      {row.cells.length > 0 && <option value="cell">{gt("Sync details")}</option>}
+      <option value="detail">{gt`View or edit`}</option>
+      {row.cells.length > 0 && <option value="cell">{gt`Sync details`}</option>}
       {s.exportPackage && row.activePackageId && (
         <option value="export" disabled={!s.canManage}>
-          {gt("Export")}
+          {gt`Export`}
         </option>
       )}
-      <optgroup label={gt("Move to group")} disabled={!s.canManage}>
-        <option value="group:">{gt("Ungrouped")}</option>
+      <optgroup label={gt`Move to group`} disabled={!s.canManage}>
+        <option value="group:">{gt`Ungrouped`}</option>
         {s.matrix.groups?.map((g) => (
           <option key={g.groupId} value={"group:" + g.groupId}>
             {g.displayName}
@@ -1371,7 +1371,7 @@ function SkillRowActionMenu({ s, row }: { s: Sync; row: Row }) {
         ))}
       </optgroup>
       <option disabled={!s.canManage} value="archive">
-        {gt("Archive")}
+        {gt`Archive`}
       </option>
     </select>
   );
@@ -1387,19 +1387,15 @@ function SkillSyncDetails({ s }: { s: Sync }) {
   const issue = hasSyncIssue(current);
   const Icon = issue ? AlertTriangleIcon : current.enabled ? CircleCheckIcon : CircleMinusIcon;
   const hint = {
-    conflict: gt("A different version exists here. Review it before replacing it."),
-    broken_missing: gt(
-      "The target folder is missing or inaccessible. Check the path and permissions.",
-    ),
-    drifted: gt(
-      "The folder or its contents have changed. Repair sync to restore the managed version.",
-    ),
+    conflict: gt`A different version exists here. Review it before replacing it.`,
+    broken_missing: gt`The target folder is missing or inaccessible. Check the path and permissions.`,
+    drifted: gt`The folder or its contents have changed. Repair sync to restore the managed version.`,
   }[current.status];
   const mode =
     current.projectionMode === "symlink"
-      ? gt("Symbolic link")
+      ? gt`Symbolic link`
       : current.projectionMode === "copy"
-        ? gt("File copy")
+        ? gt`File copy`
         : undefined;
   return (
     <>
@@ -1407,7 +1403,7 @@ function SkillSyncDetails({ s }: { s: Sync }) {
         <h3 className="min-w-0 flex-1 text-base font-semibold">{row.name}</h3>
         <select
           className={selectStyle}
-          aria-label={gt("Agent")}
+          aria-label={gt`Agent`}
           value={cell.agentId}
           onChange={(event) => {
             const next = row.cells.find((c) => c.agentId === event.target.value);
@@ -1437,8 +1433,8 @@ function SkillSyncDetails({ s }: { s: Sync }) {
       </div>
       <dl className="divide-y rounded-lg border px-3">
         {[
-          [gt("Managed folder"), row.materializedPath],
-          [gt("Target path"), current.targetPath],
+          [gt`Managed folder`, row.materializedPath],
+          [gt`Target path`, current.targetPath],
         ].map(
           ([label, path]) =>
             path && (
@@ -1456,7 +1452,7 @@ function SkillSyncDetails({ s }: { s: Sync }) {
       </dl>
       {preview?.desired && (
         <details className="text-xs text-muted-foreground">
-          <summary className="cursor-pointer">{gt("Managed version fingerprint")}</summary>
+          <summary className="cursor-pointer">{gt`Managed version fingerprint`}</summary>
           <code className="mt-2 block select-text break-all">{preview.desired}</code>
         </details>
       )}
@@ -1479,7 +1475,7 @@ function SkillSyncDetails({ s }: { s: Sync }) {
           }
         >
           <RefreshCwIcon className="size-3.5" />
-          {gt("Check status")}
+          {gt`Check status`}
         </Button>
         <Button
           type="button"
@@ -1488,7 +1484,7 @@ function SkillSyncDetails({ s }: { s: Sync }) {
           disabled={!canManage || blocked(row, current) || preview?.current === null}
           onClick={() => s.run(() => s.toggle({ ...input, enabled: !current.enabled }))}
         >
-          {current.enabled ? gt("Disable") : gt("Enable")}
+          {current.enabled ? gt`Disable` : gt`Enable`}
         </Button>
         {current.enabled && issue && (
           <Button
@@ -1497,7 +1493,7 @@ function SkillSyncDetails({ s }: { s: Sync }) {
             disabled={!canManage}
             onClick={() => s.run(() => s.toggle({ ...input, targets: [input] }, false, true))}
           >
-            {gt("Repair")}
+            {gt`Repair`}
           </Button>
         )}
       </div>
@@ -1540,20 +1536,20 @@ function McpSyncDetails({ s }: { s: Sync }) {
             )
           }
         >
-          {gt("Preview")}
+          {gt`Preview`}
         </Action>
         <Action
           disabled={!canManage || blocked(row, cell)}
           onClick={() => s.run(() => s.toggle({ ...input, enabled: !cell.enabled }))}
         >
-          {cell.enabled ? gt("Disable") : gt("Enable")}
+          {cell.enabled ? gt`Disable` : gt`Enable`}
         </Action>
         {cell.enabled && (
           <Action
             disabled={!canManage}
             onClick={() => s.run(() => s.toggle({ ...input, enabled: true }, false, true))}
           >
-            {gt("Repair")}
+            {gt`Repair`}
           </Action>
         )}
       </div>
@@ -1581,7 +1577,7 @@ function TargetPathConfirmModal({ s }: { s: Sync }) {
               })
             }
           >
-            {gt("Confirm and retry")}
+            {gt`Confirm and retry`}
           </Action>
         </div>
       ))}
@@ -1598,9 +1594,9 @@ function SyncConflictResolutionModal({ s }: { s: Sync }) {
           s.run(() => s.toggle({ ...s.retry, conflictResolution: "overwrite_with_backup" }))
         }
       >
-        {gt("Back up and overwrite")}
+        {gt`Back up and overwrite`}
       </Action>
-      <Action onClick={s.skip}>{gt("Skip")}</Action>
+      <Action onClick={s.skip}>{gt`Skip`}</Action>
     </>
   );
 }
@@ -1625,7 +1621,7 @@ function VerifyPending({ s }: { s: Sync }) {
               )
             }
           >
-            {gt("Verify")} · {r.name}
+            {gt`Verify`} · {r.name}
           </Action>
         ))}
     </>
@@ -1767,11 +1763,11 @@ function SkillImportReviewDrawer({
             });
             const problem = verificationError(
               verified,
-              gt("Verification failed. Retry verification."),
+              gt`Verification failed. Retry verification.`,
             );
             if (problem) entry.error = problem;
           } catch {
-            entry.error = gt("Verification failed. Retry verification.");
+            entry.error = gt`Verification failed. Retry verification.`;
           }
         }
       }
@@ -1779,13 +1775,13 @@ function SkillImportReviewDrawer({
     await s.done(result);
   }
   const allSelected = visible.length > 0 && visible.every(({ i }) => selected.includes(i));
-  const scopeLabels = { global: gt("Global"), common: gt("Shared"), project: gt("Project") };
+  const scopeLabels = { global: gt`Global`, common: gt`Shared`, project: gt`Project` };
   return (
     <div className={review ? "flex h-full min-h-0 flex-col text-sm" : "min-w-0 space-y-3"}>
       <div className={review ? "shrink-0 space-y-3 px-5 py-3" : "space-y-2"}>
         {review && (
           <div className="flex flex-wrap items-center gap-1">
-            {Object.entries({ "": gt("All"), ...scopeLabels }).map(([id, label]) => {
+            {Object.entries({ "": gt`All`, ...scopeLabels }).map(([id, label]) => {
               const count = groups.filter(
                 (variants) =>
                   !id || variants.some((item) => origins(item).some((o) => o.scope === id)),
@@ -1811,7 +1807,7 @@ function SkillImportReviewDrawer({
               size="xs"
               className="ms-auto"
               aria-expanded={showProject}
-              aria-label={gt("Registered project directory (optional)")}
+              aria-label={gt`Registered project directory (optional)`}
               onClick={() => setShowProject(!showProject)}
             >
               <FolderIcon className="size-4" />
@@ -1823,7 +1819,7 @@ function SkillImportReviewDrawer({
             <Input
               className="min-w-0 flex-1"
               value={project}
-              placeholder={gt("Registered project directory (optional)")}
+              placeholder={gt`Registered project directory (optional)`}
               onChange={(e) => setProject(e.target.value)}
             />
             <Action
@@ -1843,7 +1839,7 @@ function SkillImportReviewDrawer({
                 })
               }
             >
-              {gt("Rescan")}
+              {gt`Rescan`}
             </Action>
           </div>
         )}
@@ -1852,22 +1848,22 @@ function SkillImportReviewDrawer({
             <Input
               className="min-w-24 flex-1"
               type="search"
-              aria-label={gt("Search skills")}
-              placeholder={gt("Search skills")}
+              aria-label={gt`Search skills`}
+              placeholder={gt`Search skills`}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
           )}
           <select
             className={selectStyle + " max-w-32"}
-            aria-label={gt("Agent")}
+            aria-label={gt`Agent`}
             value={agent}
             onChange={(e) => {
               setAgent(e.target.value);
               if (!review) select([]);
             }}
           >
-            <option value="">{gt("All")}</option>
+            <option value="">{gt`All`}</option>
             {Array.from(new Set(scan.items.flatMap((item) => origins(item).map(source))))
               .filter(Boolean)
               .map((id) => (
@@ -1886,7 +1882,7 @@ function SkillImportReviewDrawer({
               )
             }
           >
-            {allSelected ? gt("Clear") : gt("Select visible")} ({visible.length})
+            {allSelected ? gt`Clear` : gt`Select visible`} ({visible.length})
           </Action>
         </div>
       </div>
@@ -1898,7 +1894,7 @@ function SkillImportReviewDrawer({
       >
         <div className="divide-y overflow-hidden rounded-xl border">
           {!visible.length && (
-            <p className="p-6 text-center text-xs text-muted-foreground">{gt("No matches")}</p>
+            <p className="p-6 text-center text-xs text-muted-foreground">{gt`No matches`}</p>
           )}
           {visible.map(({ item, i, variants, needsSource, conflict, targets }) => {
             const checked = selected.includes(i);
@@ -1931,7 +1927,7 @@ function SkillImportReviewDrawer({
                     <span className="truncate">{item.name ?? item.serverKey}</span>
                   </label>
                   {conflict && (
-                    <span className="text-xs text-warning-foreground">{gt("Conflict")}</span>
+                    <span className="text-xs text-warning-foreground">{gt`Conflict`}</span>
                   )}
                   {skill &&
                     Object.entries(scopeLabels).map(
@@ -1953,7 +1949,7 @@ function SkillImportReviewDrawer({
                     <button
                       type="button"
                       aria-label={
-                        (detail ? gt("Hide details") : gt("Show details")) +
+                        (detail ? gt`Hide details` : gt`Show details`) +
                         " " +
                         (item.name ?? item.serverKey)
                       }
@@ -1987,13 +1983,13 @@ function SkillImportReviewDrawer({
                   <div className="ms-6">
                     <select
                       className={selectStyle + " w-full min-w-0"}
-                      aria-label={gt("Source") + " · " + item.name}
+                      aria-label={gt`Source` + " · " + item.name}
                       disabled={!s.canManage}
                       value={edits[i]?.sourcePath ?? ""}
                       onChange={(e) => edit({ ...edits, [i]: { sourcePath: e.target.value } })}
                     >
                       <option value="" disabled>
-                        {gt("Choose a source")}
+                        {gt`Choose a source`}
                       </option>
                       {variants.map((variant) => (
                         <option key={variant.dirDigest ?? variant.path} value={variant.path}>
@@ -2032,13 +2028,13 @@ function SkillImportReviewDrawer({
                           }
                         />
                         {target.agentId === "common"
-                          ? gt("Shared")
+                          ? gt`Shared`
                           : (agents[target.agentId] ?? target.agentId)}
                         {importOnly ? (
-                          <span>· {gt("Import only")}</span>
+                          <span>· {gt`Import only`}</span>
                         ) : different ? (
                           <span className="text-warning-foreground">
-                            · {gt("Replace different version")}
+                            · {gt`Replace different version`}
                           </span>
                         ) : null}
                       </label>
@@ -2047,7 +2043,7 @@ function SkillImportReviewDrawer({
                       ({ target, importOnly }) => target.agentId === "common" && !importOnly,
                     ) && (
                       <p className="w-full text-muted-foreground">
-                        {gt("Managing the shared folder affects all agents that use it.")}
+                        {gt`Managing the shared folder affects all agents that use it.`}
                       </p>
                     )}
                   </div>
@@ -2058,7 +2054,7 @@ function SkillImportReviewDrawer({
                     <p>{item.description}</p>
                     {review && (
                       <label className="flex items-center gap-2">
-                        {gt("Version")}
+                        {gt`Version`}
                         <Input
                           className="max-w-44"
                           disabled={!s.canManage}
@@ -2082,8 +2078,8 @@ function SkillImportReviewDrawer({
                 {skill && conflict && checked && !needsSource && (
                   <div className="ms-6 flex flex-wrap gap-2">
                     {Object.entries({
-                      rename: gt("Rename"),
-                      new_revision: gt("Upgrade revision"),
+                      rename: gt`Rename`,
+                      new_revision: gt`Upgrade revision`,
                     }).map(([key, label]) => (
                       <label
                         key={key}
@@ -2110,13 +2106,13 @@ function SkillImportReviewDrawer({
                         edit({ ...edits, [i]: {} });
                       }}
                     >
-                      {gt("Skip")}
+                      {gt`Skip`}
                     </Action>
                   </div>
                 )}
                 {((checked && resolution === "rename") || !skill) && (
                   <Input
-                    placeholder={gt("New name")}
+                    placeholder={gt`New name`}
                     value={edits[i]?.newName ?? ""}
                     onChange={(e) =>
                       edit({ ...edits, [i]: { ...edits[i], newName: e.target.value } })
@@ -2166,16 +2162,14 @@ function SkillImportReviewDrawer({
                     checked={takeover === manage}
                     onChange={() => take(manage)}
                   />
-                  {manage ? gt("Import and manage") : gt("Import only")}
+                  {manage ? gt`Import and manage` : gt`Import only`}
                 </label>
               ))}
             </div>
             <p className="text-muted-foreground">
               {takeover
-                ? gt(
-                    "LinxWork backs up checked folders and keeps them in sync. Project folders stay unchanged.",
-                  )
-                : gt("Add to the library without taking over source folders.")}
+                ? gt`LinxWork backs up checked folders and keeps them in sync. Project folders stay unchanged.`
+                : gt`Add to the library without taking over source folders.`}
             </p>
           </fieldset>
         )}
@@ -2205,12 +2199,12 @@ function SkillImportReviewDrawer({
                 });
               }}
             >
-              {pending.needsSource ? gt("Choose a source") : gt("Resolve conflict")}
+              {pending.needsSource ? gt`Choose a source` : gt`Resolve conflict`}
             </button>
           )}
           {review && (
             <Button type="button" variant="outline" size="sm" onClick={s.cancel}>
-              {gt("Cancel")}
+              {gt`Cancel`}
             </Button>
           )}
           <Button
@@ -2219,7 +2213,7 @@ function SkillImportReviewDrawer({
             disabled={!s.canManage || !chosen.length || !!pending}
             onClick={() => void s.run(submit)}
           >
-            {expert ? (skill ? gt("Import into draft") : gt("Import and verify")) : gt("Import")} (
+            {expert ? (skill ? gt`Import into draft` : gt`Import and verify`) : gt`Import`} (
             {chosen.length})
           </Button>
         </div>
@@ -2234,13 +2228,13 @@ function SkillGroupSettingsDrawer({ s }: { s: Sync }) {
     <>
       {s.canManage && (
         <div className="space-y-2">
-          <h3 className="text-xs font-medium text-muted-foreground">{gt("Create")}</h3>
+          <h3 className="text-xs font-medium text-muted-foreground">{gt`Create`}</h3>
           <GroupEditor s={s} group={{ groupId: "", displayName: "", colorToken: "blue" }} />
         </div>
       )}
       <div className="space-y-2">
         <h3 className="text-xs font-medium text-muted-foreground">
-          {gt("Skill groups")} · {groups.length}
+          {gt`Skill groups`} · {groups.length}
         </h3>
         <div className="divide-y rounded-xl border">
           {groups.map((g) => (
@@ -2248,7 +2242,7 @@ function SkillGroupSettingsDrawer({ s }: { s: Sync }) {
           ))}
           <div className="flex items-center gap-2 px-3 py-3 text-muted-foreground">
             <span className="mx-2 size-3 rounded-full border border-dashed border-current" />
-            <span className="flex-1">{gt("Ungrouped")}</span>
+            <span className="flex-1">{gt`Ungrouped`}</span>
             <span className="rounded-md bg-muted px-2 py-0.5 text-xs tabular-nums">
               {s.matrix.rows.filter((r) => !r.groupId).length}
             </span>
@@ -2289,7 +2283,7 @@ function GroupEditor({ s, group }: { s: Sync; group: Group }) {
       <Popover open={picking} onOpenChange={setPicking}>
         <PopoverTrigger
           disabled={!s.canManage}
-          aria-label={gt("Color") + " " + name}
+          aria-label={gt`Color` + " " + name}
           render={<Button type="button" size="icon" variant="outline" />}
         >
           <span
@@ -2321,8 +2315,8 @@ function GroupEditor({ s, group }: { s: Sync; group: Group }) {
       <Input
         className="min-w-0 flex-1"
         disabled={!s.canManage}
-        aria-label={creating ? gt("Group name") : gt("Rename") + " " + group.displayName}
-        placeholder={gt("Group name")}
+        aria-label={creating ? gt`Group name` : gt`Rename` + " " + group.displayName}
+        placeholder={gt`Group name`}
         value={name}
         onChange={(e) => rename(e.target.value)}
       />
@@ -2333,7 +2327,7 @@ function GroupEditor({ s, group }: { s: Sync; group: Group }) {
       )}
       {s.canManage && (creating || changed) && (
         <Button type="submit" size="sm" disabled={!name.trim()}>
-          {creating ? gt("Add") : gt("Save")}
+          {creating ? gt`Add` : gt`Save`}
         </Button>
       )}
       {s.canManage && !creating && (
@@ -2341,7 +2335,7 @@ function GroupEditor({ s, group }: { s: Sync; group: Group }) {
           size="xs"
           type="button"
           variant="ghost-destructive"
-          aria-label={gt("Delete group") + " " + group.displayName}
+          aria-label={gt`Delete group` + " " + group.displayName}
           onClick={() => void save("delete")}
         >
           <Trash2Icon className="size-4" />
@@ -2384,13 +2378,13 @@ function SkillDetailPreviewDrawer({ s }: { s: Sync }) {
     <>
       <Input
         disabled={!!row}
-        placeholder={gt("Name")}
+        placeholder={gt`Name`}
         value={name}
         onChange={(e) => rename(e.target.value)}
       />
       {panel === "update" && (
         <>
-          <p>{gt("Running Experts remain pinned to their frozen assembly")}</p>
+          <p>{gt`Running Experts remain pinned to their frozen assembly`}</p>
           <Preview value={row?.availableUpstreamSummary} />
         </>
       )}
@@ -2398,7 +2392,7 @@ function SkillDetailPreviewDrawer({ s }: { s: Sync }) {
         <>
           <select
             className={selectStyle}
-            aria-label={gt("Category")}
+            aria-label={gt`Category`}
             value={category}
             onChange={(e) => setCategory(e.target.value)}
           >
@@ -2410,7 +2404,7 @@ function SkillDetailPreviewDrawer({ s }: { s: Sync }) {
           </select>
           <Textarea
             className="min-h-64"
-            aria-label={gt("Skill details")}
+            aria-label={gt`Skill details`}
             value={body}
             onChange={(e) => {
               write(e.target.value);
@@ -2426,7 +2420,7 @@ function SkillDetailPreviewDrawer({ s }: { s: Sync }) {
                 )
               }
             >
-              {gt("Preview")}
+              {gt`Preview`}
             </Action>
           )}
         </>
@@ -2442,10 +2436,10 @@ function SkillDetailPreviewDrawer({ s }: { s: Sync }) {
         onClick={save}
       >
         {panel === "archive"
-          ? gt("Remove projections and archive")
+          ? gt`Remove projections and archive`
           : panel === "update"
-            ? gt("Apply update")
-            : gt("Save")}
+            ? gt`Apply update`
+            : gt`Save`}
       </Action>
     </>
   );
@@ -2522,20 +2516,20 @@ function GitHubSourceDialog({
       </DialogTrigger>
       <DialogPopup bottomStickOnMobile={false} className="max-w-md">
         <DialogHeader>
-          <DialogTitle>GitHub · {gt("Repository")}</DialogTitle>
+          <DialogTitle>GitHub · {gt`Repository`}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
           {!!repos.length && (
             <select
               className={selectStyle + " w-full"}
-              aria-label={gt("Repositories")}
+              aria-label={gt`Repositories`}
               disabled={s.busy}
               value={editing?.sourceId ?? ""}
               onChange={(event) =>
                 reset(repos.find((item) => item.sourceId === event.target.value))
               }
             >
-              <option value="">+ {gt("Add")}</option>
+              <option value="">+ {gt`Add`}</option>
               {repos.map((item) => (
                 <option value={item.sourceId} key={item.sourceId}>
                   {item.label}
@@ -2545,7 +2539,7 @@ function GitHubSourceDialog({
           )}
           <fieldset className="min-w-0 space-y-3 text-sm" disabled={s.busy || editing?.isBuiltin}>
             <label className="block space-y-1.5">
-              {gt("Repository")}
+              {gt`Repository`}
               <Input
                 placeholder="owner/repo"
                 value={repo}
@@ -2553,7 +2547,7 @@ function GitHubSourceDialog({
               />
             </label>
             <label className="block space-y-1.5">
-              {gt("Branch")}
+              {gt`Branch`}
               <Input
                 placeholder="main"
                 value={branch}
@@ -2561,7 +2555,7 @@ function GitHubSourceDialog({
               />
             </label>
             <label className="block space-y-1.5">
-              {gt("Repository subdirectory")}
+              {gt`Repository subdirectory`}
               <Input
                 placeholder="skills/"
                 value={basePath}
@@ -2575,11 +2569,11 @@ function GitHubSourceDialog({
                 checked={enabled}
                 onChange={(e) => enable(e.target.checked)}
               />
-              {gt("Enabled")}
+              {gt`Enabled`}
             </label>
           </fieldset>
           <label className="block space-y-1.5 text-sm">
-            {gt("Access token")}
+            {gt`Access token`}
             <Input
               disabled={s.busy}
               type="password"
@@ -2605,14 +2599,14 @@ function GitHubSourceDialog({
               className="me-auto"
               onClick={() => void commit(true)}
             >
-              {gt("Delete source")}
+              {gt`Delete source`}
             </Button>
           )}
           <DialogClose render={<Button variant="outline" size="sm" disabled={s.busy} />}>
-            {gt("Cancel")}
+            {gt`Cancel`}
           </DialogClose>
           <Button size="sm" disabled={s.busy || !repo.trim()} onClick={() => void commit(false)}>
-            {gt("Save")}
+            {gt`Save`}
           </Button>
         </DialogFooter>
       </DialogPopup>
@@ -2657,7 +2651,7 @@ function RemoteSkillDiscoveryPanel({
       setHits(after ? [...hits, ...page.items] : page.items);
       setCursor(page.nextCursor);
       if (page.errors?.length)
-        s.report(gt("Some sources are unavailable") + " · " + page.errors.join(", "));
+        s.report(gt`Some sources are unavailable` + " · " + page.errors.join(", "));
     });
   }
   const source = sources.find((o) => o.sourceId === sourceId);
@@ -2673,11 +2667,11 @@ function RemoteSkillDiscoveryPanel({
         <div className={strip}>
           <select
             className={selectStyle + " min-w-0 max-w-full"}
-            aria-label={gt("Source")}
+            aria-label={gt`Source`}
             value={sourceId}
             onChange={(e) => chooseSource(e.target.value)}
           >
-            {!provider && <option value="">{gt("All")}</option>}
+            {!provider && <option value="">{gt`All`}</option>}
             {sources.map((o) => (
               <option key={o.sourceId} value={o.sourceId}>
                 {o.label}
@@ -2707,7 +2701,7 @@ function RemoteSkillDiscoveryPanel({
         <Input
           className="min-w-0 flex-1"
           type="search"
-          placeholder={gt("Search")}
+          placeholder={gt`Search`}
           value={query}
           onChange={(e) => {
             search(e.target.value);
@@ -2717,10 +2711,10 @@ function RemoteSkillDiscoveryPanel({
           }}
         />
         <Button type="submit" size="sm" disabled={!!provider && !source?.enabled}>
-          {gt("Search")}
+          {gt`Search`}
         </Button>
       </form>
-      {cursor && <Action onClick={() => findHits(cursor)}>{gt("Load more")}</Action>}
+      {cursor && <Action onClick={() => findHits(cursor)}>{gt`Load more`}</Action>}
       <div className="max-h-52 overflow-auto">
         {hits.map((h) => (
           <button
@@ -2741,7 +2735,7 @@ function RemoteSkillDiscoveryPanel({
               })
             }
           >
-            {h.name} · {h.skillLocator} {h.installed && gt("Already managed")}
+            {h.name} · {h.skillLocator} {h.installed && gt`Already managed`}
           </button>
         ))}
       </div>
@@ -2767,18 +2761,18 @@ function RemoteSkillDiscoveryPanel({
             </div>
           )}{" "}
           <select
-            aria-label={gt("Resolve conflict")}
+            aria-label={gt`Resolve conflict`}
             value={resolution}
             className={selectStyle}
             onChange={(e) => resolve(e.target.value)}
           >
-            <option value="">{gt("Stop on conflict")}</option>
-            <option value="upgrade_revision">{gt("Upgrade revision")}</option>
-            <option value="rename">{gt("Rename")}</option>
+            <option value="">{gt`Stop on conflict`}</option>
+            <option value="upgrade_revision">{gt`Upgrade revision`}</option>
+            <option value="rename">{gt`Rename`}</option>
           </select>
           {resolution === "rename" && (
             <Input
-              placeholder={gt("New name")}
+              placeholder={gt`New name`}
               value={newName}
               onChange={(e) => rename(e.target.value)}
             />
@@ -2799,7 +2793,7 @@ function RemoteSkillDiscoveryPanel({
               })
             }
           >
-            {s.apply ? gt("Import into draft") : gt("Install")}
+            {s.apply ? gt`Import into draft` : gt`Install`}
           </Action>
         </>
       )}
@@ -2836,7 +2830,7 @@ function SyncSettingsAndBackupDrawer({ s }: { s: Sync }) {
       <p className="break-all">{skill ? target?.skillDir : target?.mcpConfigPath}</p>
       {skill && (
         <label>
-          {gt("Default projection")}{" "}
+          {gt`Default projection`}{" "}
           <select
             className={selectStyle}
             disabled={!canManage}
@@ -2858,11 +2852,11 @@ function SyncSettingsAndBackupDrawer({ s }: { s: Sync }) {
         <>
           <select
             className={selectStyle + " max-w-full"}
-            aria-label={gt("Target path")}
+            aria-label={gt`Target path`}
             value={path}
             onChange={(e) => setPath(e.target.value)}
           >
-            <option value="">{gt("Target path")}</option>
+            <option value="">{gt`Target path`}</option>
             {(skill ? target?.skillCandidates : target?.mcpCandidates)?.map((c) => (
               <option key={c.path} value={c.path}>
                 {c.isRecommended ? "★ " : ""}
@@ -2873,7 +2867,7 @@ function SyncSettingsAndBackupDrawer({ s }: { s: Sync }) {
           {skill && (
             <select
               className={selectStyle}
-              aria-label={gt("Projection")}
+              aria-label={gt`Projection`}
               value={mode}
               onChange={(e) => setMode(e.target.value)}
             >
@@ -2898,7 +2892,7 @@ function SyncSettingsAndBackupDrawer({ s }: { s: Sync }) {
               )
             }
           >
-            {gt("Save")}
+            {gt`Save`}
           </Action>
         </>
       )}
@@ -2920,7 +2914,7 @@ function SyncSettingsAndBackupDrawer({ s }: { s: Sync }) {
           )
         }
       >
-        {gt("List backups")}
+        {gt`List backups`}
       </Action>
       {backups.map((b) => (
         <div key={b.backupId}>
@@ -2942,15 +2936,15 @@ function SyncSettingsAndBackupDrawer({ s }: { s: Sync }) {
           <Preview value={preview} />
           <p>
             {skill
-              ? gt("Restoring turns off sync for this skill.")
-              : gt("Restoring replaces the entire MCP configuration.")}
+              ? gt`Restoring turns off sync for this skill.`
+              : gt`Restoring replaces the entire MCP configuration.`}
           </p>
           <Action disabled={!canManage} onClick={() => op("restore")}>
-            {gt("Restore backup")}
+            {gt`Restore backup`}
           </Action>
           {backups.find((b) => b.backupId === current)?.isBaseline && (
             <Action disabled={!canManage} onClick={() => op("deleteBaseline")}>
-              {gt("Delete baseline")}
+              {gt`Delete baseline`}
             </Action>
           )}
         </>
@@ -2963,7 +2957,7 @@ export function StudioMcpWorkbench(props: Props & { connection: Row | undefined 
   const gt = useGT();
   return (
     <fieldset disabled={state.busy} className="min-w-0 space-y-3">
-      <div role="status">{state.busy ? gt("Working…") : state.message}</div>
+      <div role="status">{state.busy ? gt`Working…` : state.message}</div>
       <McpWorkbenchAndPasteModal s={{ ...state, row: props.connection }} />
     </fieldset>
   );
@@ -3036,9 +3030,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
       <fieldset className="space-y-2" disabled={!canManage || row?.disabled}>
         {row && (
           <p className="text-xs text-muted-foreground">
-            {gt(
-              "Saving replaces configuration. Re-enter required fields or retain secrets by key.",
-            )}
+            {gt`Saving replaces configuration. Re-enter required fields or retain secrets by key.`}
           </p>
         )}
         {!stdio && (
@@ -3052,26 +3044,26 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                 }
               }}
             >
-              <SelectTrigger size="sm" aria-label={gt("Authentication")}>
+              <SelectTrigger size="sm" aria-label={gt`Authentication`}>
                 <SelectValue>
                   {auth === "none"
-                    ? gt("No authentication")
+                    ? gt`No authentication`
                     : auth === "keep"
-                      ? gt("Keep current token")
-                      : gt("Bearer token")}
+                      ? gt`Keep current token`
+                      : gt`Bearer token`}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup>
-                <SelectItem value="none">{gt("No authentication")}</SelectItem>
-                <SelectItem value="bearer">{gt("Bearer token")}</SelectItem>
+                <SelectItem value="none">{gt`No authentication`}</SelectItem>
+                <SelectItem value="bearer">{gt`Bearer token`}</SelectItem>
                 {row?.authKind === "bearer" && (
-                  <SelectItem value="keep">{gt("Keep current token")}</SelectItem>
+                  <SelectItem value="keep">{gt`Keep current token`}</SelectItem>
                 )}
               </SelectPopup>
             </Select>
             {auth === "bearer" && (
               <Input
-                aria-label={gt("Bearer token")}
+                aria-label={gt`Bearer token`}
                 type="password"
                 autoComplete="new-password"
                 value={token}
@@ -3082,7 +3074,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
         )}
         {stdio && (
           <Input
-            placeholder={gt("Working directory (optional)")}
+            placeholder={gt`Working directory (optional)`}
             value={cwd}
             onChange={(e) => setCwd(e.target.value)}
           />
@@ -3090,7 +3082,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
         {!row && (
           <>
             <Textarea
-              placeholder={gt("JSON / TOML")}
+              placeholder={gt`JSON / TOML`}
               value={rawText}
               onChange={(e) => {
                 paste(e.target.value);
@@ -3107,7 +3099,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                 })
               }
             >
-              {gt("Parse")}
+              {gt`Parse`}
             </Action>
             {items.map((i) => (
               <p key={i.serverKey}>
@@ -3128,16 +3120,16 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                   )
                 }
               >
-                {gt("Import")}
+                {gt`Import`}
               </Action>
             )}
             <hr />
           </>
         )}
-        <Input placeholder={gt("Name")} value={name} onChange={(e) => rename(e.target.value)} />
+        <Input placeholder={gt`Name`} value={name} onChange={(e) => rename(e.target.value)} />
         <select
           className={selectStyle}
-          aria-label={gt("Transport")}
+          aria-label={gt`Transport`}
           value={kind}
           onChange={(e) => {
             change(e.target.value);
@@ -3152,13 +3144,13 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
           ))}
         </select>
         <Input
-          placeholder={stdio ? gt("Command") : "https://"}
+          placeholder={stdio ? gt`Command` : "https://"}
           value={address}
           onChange={(e) => setAddress(e.target.value)}
         />
         {stdio && (
           <Textarea
-            placeholder={gt("One argument per line")}
+            placeholder={gt`One argument per line`}
             value={args}
             onChange={(e) => setArgs(e.target.value)}
           />
@@ -3169,13 +3161,13 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
           return (
             <div key={slot.id} className="grid grid-cols-2 gap-1">
               <Input
-                placeholder={stdio ? gt("Variable") : gt("Header")}
+                placeholder={stdio ? gt`Variable` : gt`Header`}
                 value={slot.key}
                 onChange={(e) => update({ key: e.target.value })}
               />
               <select
                 className={selectStyle}
-                aria-label={gt("Value type")}
+                aria-label={gt`Value type`}
                 value={slot.kind}
                 onChange={(e) => update({ kind: e.target.value, value: "" })}
               >
@@ -3187,13 +3179,13 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                 <Input
                   autoComplete="off"
                   type={slot.kind === "secret_set" ? "password" : "text"}
-                  placeholder={gt("Value")}
+                  placeholder={gt`Value`}
                   value={slot.value}
                   onChange={(e) => update({ value: e.target.value })}
                 />
               )}
               <Action onClick={() => setSlots(slots.filter((_, j) => i !== j))}>
-                {gt("Remove")}
+                {gt`Remove`}
               </Action>
             </div>
           );
@@ -3203,7 +3195,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
             setSlots([...slots, { id: randomUUID(), key: "", value: "", kind: "secret_set" }])
           }
         >
-          {stdio ? gt("Add variable") : gt("Add header")}
+          {stdio ? gt`Add variable` : gt`Add header`}
         </Action>
         <div className={strip}>
           <Action
@@ -3222,12 +3214,12 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                   draft(),
                 );
                 s.report(
-                  [gt("Draft test passed"), ...test.tools.map((tool) => tool.name)].join(" · "),
+                  [gt`Draft test passed`, ...test.tools.map((tool) => tool.name)].join(" · "),
                 );
               })
             }
           >
-            {gt("Test draft")}
+            {gt`Test draft`}
           </Action>
           <Action
             disabled={
@@ -3244,14 +3236,14 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
               )
             }
           >
-            {gt("Save as pending")}
+            {gt`Save as pending`}
           </Action>
           {row && !row.disabled && (
             <>
               <Action
                 onClick={() => run(async () => s.done(await rpc("linx.connections.verify", id)))}
               >
-                {gt("Verify saved revision")}
+                {gt`Verify saved revision`}
               </Action>
               <label>
                 <input
@@ -3259,7 +3251,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                   checked={remove}
                   onChange={(e) => setRemove(e.target.checked)}
                 />{" "}
-                {gt("Remove external entries")}
+                {gt`Remove external entries`}
               </label>
               <Action
                 onClick={() =>
@@ -3270,7 +3262,7 @@ function McpWorkbenchAndPasteModal({ s }: { s: Sync }) {
                   )
                 }
               >
-                {gt("Disable connection")}
+                {gt`Disable connection`}
               </Action>
             </>
           )}

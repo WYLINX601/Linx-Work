@@ -2,6 +2,7 @@ import { EnvironmentId } from "@t3tools/contracts";
 import { Cause } from "effect";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
+import type { FileSaveWriteResult } from "./fileSaveSessions";
 
 import {
   createFileSaveSessions,
@@ -35,6 +36,8 @@ function setup() {
   const discardUnsaved = vi.fn();
   const saveCopy = vi.fn<FileSaveSessionDeps["saveCopy"]>(async () => AsyncResult.success({}));
   const onPendingChange = vi.fn();
+  const dismissFailure = vi.fn();
+  const reportFailure = vi.fn<FileSaveSessionDeps["reportFailure"]>(() => dismissFailure);
   const sessions = createFileSaveSessions({
     debounceMs: 500,
     canPersist: () => state.writable,
@@ -46,6 +49,7 @@ function setup() {
     },
     persist,
     confirm,
+    reportFailure,
     readUnsaved: () => state.unsaved,
     readServerRevision: () => state.server,
     discardUnsaved,
@@ -64,6 +68,8 @@ function setup() {
     confirm,
     discardUnsaved,
     saveCopy,
+    reportFailure,
+    dismissFailure,
     onPendingChange,
     writes,
     [Symbol.dispose]: () => vi.useRealTimers(),
@@ -161,6 +167,30 @@ describe("file save sessions", () => {
     finishWrite();
     await vi.runAllTimersAsync();
     expect(h.writes().at(-1)).toEqual([target, "Z"]);
+  });
+
+  it("shows one failure at a time and reports again once it is dismissed", async () => {
+    using h = setup();
+    const failure = AsyncResult.failure<FileSaveWriteResult, unknown>(Cause.fail("permission denied"));
+    h.persist
+      .mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()))
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce(failure);
+    h.sessions.acquire(target, h.onPendingChange);
+    h.sessions.change(target, "a");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.reportFailure).toHaveBeenCalledOnce();
+    h.sessions.change(target, "ab");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.reportFailure).toHaveBeenCalledOnce();
+
+    const [, , dismiss] = h.reportFailure.mock.calls[0]!;
+    dismiss();
+    h.sessions.change(target, "abc");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(h.reportFailure).toHaveBeenCalledTimes(2);
+    expect(h.reportFailure).toHaveBeenLastCalledWith(target, failure, expect.any(Function));
+    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
   });
 
   it("tells a surface joining a session with an unsaved edit that the file is pending", () => {
@@ -266,7 +296,6 @@ describe("file save sessions", () => {
     expect(h.writes()).toEqual([[target, "pending edit"]]);
     expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
   });
-
   it("skips recovery while unwritable and stops watching access after release", async () => {
     using h = setup();
     h.state.writable = false;

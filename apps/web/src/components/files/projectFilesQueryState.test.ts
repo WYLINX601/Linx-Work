@@ -18,7 +18,6 @@ vi.mock("~/rpc/atomRegistry", async () => {
     }),
   };
 });
-
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
@@ -201,5 +200,10 @@ describe("project files queries", () => {
     expect(
       confirmProjectFileQueryData(environmentId, "/repo", "convex.json", '{"nodeVersion":"22"}'),
     ).toBe(true);
+    drainRegistryTasks();
+    // With no preview open, the saved overlay stays after its unsaved mount is released.
+    expect(getOptimisticProjectFileQueryData(environmentId, "/repo", "convex.json")?.contents).toBe(
+      '{"nodeVersion":"22"}',
+    );
   });
 });

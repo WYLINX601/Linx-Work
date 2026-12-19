@@ -89,12 +89,12 @@ export function MarkdownFloatingChrome(props: MarkdownFloatingChromeProps) {
         {props.mode === "source" ? <SourceEscapeCapsule onReturn={props.onToggleMode} /> : null}
         <div
           role="toolbar"
-          aria-label={m(msg("Document tools"))}
+          aria-label={m(msg`Document tools`)}
           className="surface-glass flex h-8 w-fit items-center gap-0.5 rounded-full border border-border/70 px-1 shadow-sm"
         >
           {formatsAvailable ? (
             <CapsuleButton
-              label={m(msg("Text formatting"))}
+              label={m(msg`Text formatting`)}
               pressed={formatBarOpen}
               onClick={() => setFormatBarOpen((open) => !open)}
             >
@@ -105,7 +105,7 @@ export function MarkdownFloatingChrome(props: MarkdownFloatingChromeProps) {
           {host?.onToggleExplorer === undefined ? null : (
             <CapsuleButton
               label={
-                host.explorerOpen ? m(msg("Hide file explorer")) : m(msg("Show file explorer"))
+                host.explorerOpen ? m(msg`Hide file explorer`) : m(msg`Show file explorer`)
               }
               pressed={host.explorerOpen === true}
               onClick={host.onToggleExplorer}
@@ -123,7 +123,7 @@ export function MarkdownFloatingChrome(props: MarkdownFloatingChromeProps) {
       {formatsAvailable && formatBarOpen ? (
         <div
           role="toolbar"
-          aria-label={m(msg("Text formatting"))}
+          aria-label={m(msg`Text formatting`)}
           className="pointer-events-auto surface-glass flex h-8 w-fit max-w-full items-center gap-0.5 overflow-x-auto rounded-full border border-border/70 px-1 shadow-sm [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           <UndoRedoButtons editor={props.editor} disabled={!formatsAvailable} />
@@ -145,12 +145,9 @@ function AnnotationCapsuleButton({
   const label =
     annotation.attentionCount > 0
       ? m(
-          msg("Annotations: {count}, {attention} need attention", {
-            count: annotation.totalCount,
-            attention: annotation.attentionCount,
-          }),
+          msg`Annotations: ${annotation.totalCount}, ${annotation.attentionCount} need attention`,
         )
-      : m(msg("Annotations: {count}", { count: annotation.totalCount }));
+      : m(msg`Annotations: ${annotation.totalCount}`);
   return (
     <Tooltip>
       <TooltipTrigger
@@ -236,14 +233,14 @@ function OutlinePopover({
     <Popover>
       <PopoverTrigger
         render={
-          <Button type="button" size="icon-sm-pill" variant="ghost" aria-label={m(msg("Outline"))}>
+          <Button type="button" size="icon-sm-pill" variant="ghost" aria-label={m(msg`Outline`)}>
             <ListIcon className="size-3.5" />
           </Button>
         }
       />
       <PopoverPopup side="bottom" align="end" width="sm" padding="compact">
         {outline.length === 0 ? (
-          <p className="px-2 py-1.5 text-xs text-muted-foreground">{m(msg("No headings yet."))}</p>
+          <p className="px-2 py-1.5 text-xs text-muted-foreground">{m(msg`No headings yet.`)}</p>
         ) : (
           <ScrollArea className="max-h-72" hideScrollbars>
             <ul className="flex flex-col">
@@ -276,7 +273,7 @@ function SourceEscapeCapsule({ onReturn }: { readonly onReturn: () => void }) {
       className="surface-glass flex h-8 items-center gap-1.5 rounded-full border border-linx-accent/40 bg-linx-accent/12 px-2.5 text-xs font-medium text-linx-accent transition-colors hover:bg-linx-accent/20"
     >
       <Code2Icon className="size-3.5" />
-      {m(msg("Source view · Return to editor"))}
+      {m(msg`Source view · Return to editor`)}
     </button>
   );
 }
@@ -365,15 +362,15 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
   const folder = breadcrumbTrail === null ? null : topFolderOf(breadcrumbTrail);
 
   const frontmatterTooltip = canInsertFrontmatter
-    ? m(msg("Add document properties"))
+    ? m(msg`Add document properties`)
     : props.hasFrontmatter
-      ? m(msg("Document properties already added"))
-      : m(msg("Available in editable view"));
+      ? m(msg`Document properties already added`)
+      : m(msg`Available in editable view`);
   const selectionTooltip = canAddSelection
-    ? m(msg("Add selection to composer"))
-    : m(msg("Select text to add to conversation"));
+    ? m(msg`Add selection to composer`)
+    : m(msg`Select text to add to conversation`);
   const modeLabel =
-    props.mode === "source" ? m(msg("Return to editor")) : m(msg("Switch to Markdown source"));
+    props.mode === "source" ? m(msg`Return to editor`) : m(msg`Switch to Markdown source`);
 
   return (
     <Menu open={open} onOpenChange={setOpen}>
@@ -383,7 +380,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
             type="button"
             size="icon-sm-pill"
             variant="ghost"
-            aria-label={m(msg("More document actions"))}
+            aria-label={m(msg`More document actions`)}
             data-testid="linx-markdown-more"
           >
             <MoreHorizontal className="size-3.5" />
@@ -393,7 +390,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
       <MenuPopup align="end" className="w-[252px]">
         <div
           role="toolbar"
-          aria-label={m(msg("Quick document actions"))}
+          aria-label={m(msg`Quick document actions`)}
           className="flex items-center justify-between gap-1 px-1 py-1"
         >
           <MoreIconButton
@@ -413,7 +410,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
             )}
           </MoreIconButton>
           <MoreIconButton
-            label={m(msg("Add document properties"))}
+            label={m(msg`Add document properties`)}
             tooltip={frontmatterTooltip}
             disabled={!canInsertFrontmatter}
             testId="linx-markdown-add-frontmatter"
@@ -425,7 +422,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
             <TableProperties className="size-3.5" />
           </MoreIconButton>
           <MoreIconButton
-            label={m(msg("Add selection to composer"))}
+            label={m(msg`Add selection to composer`)}
             tooltip={selectionTooltip}
             disabled={!canAddSelection}
             onClick={() => {
@@ -436,8 +433,8 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
             <SendIcon className="size-3.5" />
           </MoreIconButton>
           <MoreIconButton
-            label={m(msg("Copy contents"))}
-            tooltip={copiedKey === "contents" ? m(msg("Copied")) : m(msg("Copy contents"))}
+            label={m(msg`Copy contents`)}
+            tooltip={copiedKey === "contents" ? m(msg`Copied`) : m(msg`Copy contents`)}
             disabled={host?.onCopyContents === undefined}
             onClick={() => {
               host?.onCopyContents?.(fullTextOf(props.editor));
@@ -463,7 +460,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
         <MenuSeparator />
 
         <div
-          aria-label={m(msg("Document path"))}
+          aria-label={m(msg`Document path`)}
           className="flex items-center gap-1.5 px-1.5 py-1.5"
         >
           <Tooltip>
@@ -495,7 +492,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                     type="button"
                     size="icon-xs"
                     variant="ghost"
-                    aria-label={m(msg("Copy relative path"))}
+                    aria-label={m(msg`Copy relative path`)}
                     onClick={() => {
                       void navigator.clipboard?.writeText(props.relativePath);
                       flashCopied("relative");
@@ -510,7 +507,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                 }
               />
               <TooltipPopup side="top">
-                {copiedKey === "relative" ? m(msg("Copied")) : m(msg("Copy relative path"))}
+                {copiedKey === "relative" ? m(msg`Copied`) : m(msg`Copy relative path`)}
               </TooltipPopup>
             </Tooltip>
             {absolutePath === null ? null : (
@@ -521,7 +518,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                       type="button"
                       size="icon-xs"
                       variant="ghost"
-                      aria-label={m(msg("Copy absolute path"))}
+                      aria-label={m(msg`Copy absolute path`)}
                       onClick={() => {
                         void navigator.clipboard?.writeText(absolutePath);
                         flashCopied("absolute");
@@ -536,7 +533,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                   }
                 />
                 <TooltipPopup side="top">
-                  {copiedKey === "absolute" ? m(msg("Copied")) : m(msg("Copy absolute path"))}
+                  {copiedKey === "absolute" ? m(msg`Copied`) : m(msg`Copy absolute path`)}
                 </TooltipPopup>
               </Tooltip>
             )}
@@ -548,7 +545,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                       type="button"
                       size="icon-xs"
                       variant="ghost"
-                      aria-label={m(msg("Show in folder"))}
+                      aria-label={m(msg`Show in folder`)}
                       onClick={() => {
                         host.onNavigateFolder?.(folder);
                         setOpen(false);
@@ -558,7 +555,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                     </Button>
                   }
                 />
-                <TooltipPopup side="top">{m(msg("Show in folder"))}</TooltipPopup>
+                <TooltipPopup side="top">{m(msg`Show in folder`)}</TooltipPopup>
               </Tooltip>
             )}
             {host?.canOpenInBrowser === true && host.onOpenInBrowser !== undefined ? (
@@ -569,7 +566,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                       type="button"
                       size="icon-xs"
                       variant="ghost"
-                      aria-label={m(msg("Open file in preview browser"))}
+                      aria-label={m(msg`Open file in preview browser`)}
                       onClick={() => {
                         host.onOpenInBrowser?.();
                         setOpen(false);
@@ -579,7 +576,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
                     </Button>
                   }
                 />
-                <TooltipPopup side="top">{m(msg("Open file in preview browser"))}</TooltipPopup>
+                <TooltipPopup side="top">{m(msg`Open file in preview browser`)}</TooltipPopup>
               </Tooltip>
             ) : null}
           </div>
@@ -589,7 +586,7 @@ function MoreMenu(props: MarkdownFloatingChromeProps) {
         <div className="px-1 py-1.5">
           <p className="mb-1.5 flex items-center gap-1.5 text-2xs font-medium text-muted-foreground">
             <WrapTextIcon className="size-3" />
-            {m(msg("Reading typography"))}
+            {m(msg`Reading typography`)}
           </p>
           <TypographyInlineControls
             typography={props.typography}

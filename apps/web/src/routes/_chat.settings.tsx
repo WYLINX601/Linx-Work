@@ -1,6 +1,6 @@
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { DomainTitlebarHeader } from "../components/shell/DomainTitlebarHeader";
-import { Outlet, createFileRoute, redirect, useLocation } from "@tanstack/react-router";
+import { Outlet, createFileRoute, useLocation, useRouter } from "@tanstack/react-router";
 import { useRef, useState, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { RotateCcwIcon } from "lucide-react";
@@ -23,7 +23,9 @@ import { useEnvironments } from "../state/environments";
 import { SettingsScopeNotice } from "../components/settings/SettingsScopeNotice";
 import { SETTINGS_DEVICE_ONLY_PATHS } from "../components/settings/SettingsScopeSentence";
 import { SettingsPageContainer } from "../components/settings/settingsLayout";
+import { useRenderedSettingsPathname } from "../components/settings/useRenderedSettingsPathname";
 import {
+  redirectSettingsEntry,
   retainSettingsScope,
   validateSettingsRouteSearch,
 } from "../components/settings/settingsScopeNavigation";
@@ -31,7 +33,6 @@ import {
   getSettingsSearchTargetScope,
   getThreadAutoSettlementSearchAvailability,
   isSettingsSearchScopeAvailable,
-  movedSettingsPath,
 } from "../components/settings/settingsSearch";
 
 function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void }) {
@@ -43,7 +44,7 @@ function RestoreDeviceDefaultsButton({ onRestored }: { onRestored: () => void })
       disabled={changedSettingLabels.length === 0}
       onClick={() => void restoreDefaults()}
     >
-      <RotateCcwIcon className="mx-1 size-3.5" />
+      <RotateCcwIcon className="size-3.5" />
       <span className="max-sm:sr-only">
         <T>Restore device defaults</T>
       </span>
@@ -56,7 +57,10 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
   const { environments } = useEnvironments();
   const gt = useGT();
   const m = useMessages();
-  const hash = useLocation({ select: (location) => location.hash });
+  // A pending navigation's hash targets the page still loading, not the one on screen.
+  const hash = useLocation({
+    select: (location) => (location.pathname === pathname ? location.hash : ""),
+  });
   const searchTarget = getSettingsSearchTargetScope(hash);
   const agentFeedbackAvailability = searchTarget?.agentFeedbackOnly
     ? {
@@ -93,13 +97,8 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         eligibleEnvironmentIds={targetAvailability.eligibleEnvironmentIds}
       >
         {targetAvailability.eligibleEnvironmentIds.length > 0
-          ? gt("{title} requires a supporting environment. Choose one to continue.", {
-              title: m(searchTarget.title),
-            })
-          : gt(
-              "{title} requires a supporting environment. Connect or update an environment to continue.",
-              { title: m(searchTarget.title) },
-            )}
+          ? gt`${{ title: m(searchTarget.title) }} requires a supporting environment. Choose one to continue.`
+          : gt`${{ title: m(searchTarget.title) }} requires a supporting environment. Connect or update an environment to continue.`}
       </SettingsScopeNotice>
     );
   }
@@ -116,14 +115,16 @@ function SettingsScopeBoundary({ pathname, children }: { pathname: string; child
         : "all";
     return (
       <SettingsScopeNotice target={target} targetId={hash}>
-        {gt(
-          "{title} is not available for the selected target. Choose its owning scope to continue.",
-          { title: m(searchTarget.title) },
-        )}
+        {gt`${{ title: m(searchTarget.title) }} is not available for the selected target. Choose its owning scope to continue.`}
       </SettingsScopeNotice>
     );
   }
-  if (SETTINGS_DEVICE_ONLY_PATHS.has(pathname) || pathname === "/settings/projects") {
+  // Scheduled tasks shows disconnected machines itself and must keep an open editor's draft.
+  if (
+    SETTINGS_DEVICE_ONLY_PATHS.has(pathname) ||
+    pathname === "/settings/projects" ||
+    pathname === "/settings/scheduled-tasks"
+  ) {
     return children;
   }
   if (scope.kind === "unavailable")
@@ -151,27 +152,30 @@ function SettingsContentLayout() {
   const contentRef = useRef<HTMLDivElement>(null);
   useBlurFocusedInputOnRouteLeave(contentRef);
   const gt = useGT();
-  const contentArea = workspaceAreaProps("settings", 1, gt("Settings content"));
-  const location = useLocation();
+  const contentArea = workspaceAreaProps("settings", 1, gt`Settings content`);
+  const navPathname = useLocation({ select: (location) => location.pathname });
+  const pathname = useRenderedSettingsPathname();
   const { search, environment } = useSettingsScope();
   const contentScopeKey =
-    location.pathname === "/settings/diagnostics" || location.pathname === "/settings/providers"
+    pathname === "/settings/diagnostics" ||
+    pathname === "/settings/providers" ||
+    pathname === "/settings/tools"
       ? environment?.environmentId
       : JSON.stringify(search);
   const [restoreSignal, setRestoreSignal] = useState(0);
 
   const content = (
     <div className="relative flex min-h-0 flex-1">
-      {isMobile ? <SettingsSidebarNav pathname={location.pathname} /> : null}
+      {isMobile ? <SettingsSidebarNav pathname={navPathname} /> : null}
       <div ref={contentRef} {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
         <DomainTitlebarHeader
           areaProxy="settings"
           disabled={isMobile}
           titlebarContent={
             <>
-              <SettingsBreadcrumb pathname={location.pathname} />
+              <SettingsBreadcrumb pathname={pathname} />
               <div className="ms-auto flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
-                {location.pathname === "/settings/general" ? (
+                {pathname === "/settings/general" ? (
                   <RestoreDeviceDefaultsButton
                     onRestored={() => setRestoreSignal((value) => value + 1)}
                   />
@@ -181,9 +185,9 @@ function SettingsContentLayout() {
           }
           fallback={
             <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
-              <SettingsBreadcrumb pathname={location.pathname} />
+              <SettingsBreadcrumb pathname={pathname} />
               <div className="ms-auto flex shrink-0 items-center gap-1">
-                {location.pathname === "/settings/general" ? (
+                {pathname === "/settings/general" ? (
                   <RestoreDeviceDefaultsButton
                     onRestored={() => setRestoreSignal((value) => value + 1)}
                   />
@@ -194,7 +198,7 @@ function SettingsContentLayout() {
           }
         />
         <div key={`${contentScopeKey}:${restoreSignal}`} className="min-h-0 flex flex-1 flex-col">
-          <SettingsScopeBoundary pathname={location.pathname}>
+          <SettingsScopeBoundary pathname={pathname}>
             <Outlet />
           </SettingsScopeBoundary>
         </div>
@@ -202,22 +206,29 @@ function SettingsContentLayout() {
     </div>
   );
 
-  return isMobile ? <AppRouteModal label={gt("Settings")}>{content}</AppRouteModal> : content;
+  return isMobile ? <AppRouteModal label={gt`Settings`}>{content}</AppRouteModal> : content;
 }
 
 function SettingsRouteLayout() {
   const rawSearch = Route.useSearch();
   const navigate = Route.useNavigate();
-  const pathname = useLocation({ select: (location) => location.pathname });
+  const router = useRouter();
+  const pathname = useRenderedSettingsPathname();
   return (
     <SettingsScopeProvider
       search={rawSearch}
-      singleEnvironment={pathname === "/settings/providers" || pathname === "/settings/secrets"}
+      singleEnvironment={
+        pathname === "/settings/providers" ||
+        pathname === "/settings/secrets" ||
+        pathname === "/settings/tools"
+      }
       deviceOnly={SETTINGS_DEVICE_ONLY_PATHS.has(pathname)}
       onChange={(next) => {
         // Send every axis so retain middleware recognizes "all" as an explicit target.
         void navigate({
-          to: pathname,
+          // Read at call time: subscribing would hand every scope consumer a new context value on
+          // each click. A pending navigation's target wins over the page still on screen.
+          to: router.state.location.pathname,
           search: () => ({
             project: next.project,
             machine: next.machine,
@@ -236,12 +247,6 @@ function SettingsRouteLayout() {
 export const Route = createFileRoute("/_chat/settings")({
   validateSearch: validateSettingsRouteSearch,
   search: { middlewares: [retainSettingsScope] },
-  beforeLoad: async ({ location }) => {
-    if (location.pathname === "/settings") {
-      throw redirect({ to: "/settings/general", replace: true });
-    }
-    const moved = movedSettingsPath(location.pathname, location.hash);
-    if (moved) throw redirect({ to: moved, search: true, hash: true, replace: true });
-  },
+  beforeLoad: redirectSettingsEntry,
   component: SettingsRouteLayout,
 });

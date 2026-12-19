@@ -1,12 +1,21 @@
+import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   AuthFilesystemWriteScope,
   ProjectWriteFileError,
   type EnvironmentId,
 } from "@t3tools/contracts";
-import { type AtomCommandResult, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import {
+  type AtomCommandResult,
+  isAtomCommandInterrupted,
+  runAtomCommand,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
+import { getMessages, msg } from "gt-react";
 import { useEffect, useState } from "react";
+
+import { toastManager } from "~/components/ui/toast";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
@@ -81,6 +90,15 @@ export interface FileSaveSessionDeps {
     contents: string,
     result: FileSaveWriteResult,
   ) => boolean;
+  /**
+   * Shows a failed write until the user or a timeout dismisses it, then calls `onDismissed`.
+   * Returns a function that dismisses it early.
+   */
+  readonly reportFailure: (
+    target: FileSaveTarget,
+    result: AtomCommandResult<FileSaveWriteResult, unknown>,
+    onDismissed: () => void,
+  ) => () => void;
   readonly readUnsaved: (target: FileSaveTarget) => string | null;
   readonly readServerRevision: (target: FileSaveTarget) => FileServerRevision | null;
   readonly discardUnsaved: (target: FileSaveTarget) => void;
@@ -155,6 +173,8 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   // Raw-source drafts the protected-block guard refused to save: they must still block a
   // silent close, yet never reach the save session, which would write them around the guard.
   const blockedDrafts = new Map<string, BlockedFileDraft>();
+  /** Dismisses each file's visible failure; it outlives the session that reported it. */
+  const visibleFailures = new Map<string, () => void>();
 
   const notifyConflict = (key: string, conflict: FileRevisionConflict | null) => {
     for (const listener of conflictListeners.get(key) ?? []) listener(conflict);
@@ -219,6 +239,9 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
           session.revisionPolicy === "required" ? session.revision.expectedSha256 : undefined,
         ),
       onConfirmed: (contents, result) => {
+        const dismissFailure = visibleFailures.get(key);
+        visibleFailures.delete(key);
+        dismissFailure?.();
         const sha256 = result?.sha256;
         session.revision = {
           baseContents: contents,
@@ -228,6 +251,14 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         // Without a digest from the server, a required session degrades until it reloads.
         session.revisionKnown = sha256 !== undefined;
         return deps.confirm(target, contents, result);
+      },
+      onFailed: (result) => {
+        if (deps.isRevisionConflict(result) !== null) return;
+        if (visibleFailures.has(key)) return;
+        const dismiss = deps.reportFailure(target, result, () => {
+          if (visibleFailures.get(key) === dismiss) visibleFailures.delete(key);
+        });
+        visibleFailures.set(key, dismiss);
       },
       onFailure: (result, contents) => {
         const conflict = deps.isRevisionConflict(result);
@@ -515,15 +546,17 @@ const fileSaveSessions = createFileSaveSessions({
   debounceMs: 500,
   canPersist: ({ environmentId }) => readEnvironmentScope(environmentId, AuthFilesystemWriteScope),
   subscribeWritable: ({ environmentId }, onWritable) => {
-    let writable = readEnvironmentScope(environmentId, AuthFilesystemWriteScope);
-    return appAtomRegistry.subscribe(
-      environmentSession.sessionStateAtom(environmentId),
-      (state) => {
-        const next = sessionHasScope(state, AuthFilesystemWriteScope);
-        if (next && !writable) onWritable();
-        writable = next;
-      },
-    );
+    const sessionStateAtom = environmentSession.sessionStateAtom(environmentId);
+    // A dropped connection keeps the stale grant while waiting, and reconnecting
+    // resolves the same grant, so only a settled grant counts as regained access.
+    const settledWritable = (state: Parameters<typeof sessionHasScope>[0]) =>
+      !state.waiting && sessionHasScope(state, AuthFilesystemWriteScope);
+    let writable = settledWritable(appAtomRegistry.get(sessionStateAtom));
+    return appAtomRegistry.subscribe(sessionStateAtom, (state) => {
+      const next = settledWritable(state);
+      if (next && !writable) onWritable();
+      writable = next;
+    });
   },
   persist: ({ environmentId, cwd, relativePath }, contents, expectedSha256) =>
     runAtomCommand(appAtomRegistry, projectEnvironment.writeFile, {
@@ -537,6 +570,28 @@ const fileSaveSessions = createFileSaveSessions({
     }),
   confirm: ({ environmentId, cwd, relativePath }, contents) =>
     confirmProjectFileQueryData(environmentId, cwd, relativePath, contents),
+  reportFailure: (_target, result, onDismissed) => {
+    let closed = false;
+    let dismiss: (() => void) | undefined;
+    void getMessages().then((m) => {
+      if (closed) return;
+      const reason =
+        result._tag === "Failure" && !isAtomCommandInterrupted(result)
+          ? thrownErrorMessage(squashAtomCommandFailure(result), m)
+          : null;
+      const toastId = toastManager.add({
+        type: "error",
+        title: m(msg("Could not save file")),
+        description: reason ?? m(msg("Please try again.")),
+        onRemove: onDismissed,
+      });
+      dismiss = () => toastManager.close(toastId);
+    });
+    return () => {
+      closed = true;
+      dismiss?.();
+    };
+  },
   readUnsaved: ({ environmentId, cwd, relativePath }) =>
     getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.contents ?? null,
   readServerRevision: ({ environmentId, cwd, relativePath }) => {

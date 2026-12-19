@@ -41,6 +41,9 @@ const mocks = vi.hoisted(() => ({
   recordingTabIds: new Set<string>(),
   recordingRuntimeTabId: null as string | null,
   recordVisitForThread: vi.fn(),
+  captureScreenshot: vi.fn(),
+  stopBrowserRecording: vi.fn(),
+  readArtifact: vi.fn(async (_path: string) => new Uint8Array([1, 2, 3])),
 }));
 
 const STUB_BROWSER_DEFAULTS = {
@@ -58,6 +61,9 @@ vi.mock(import("./previewBridge"), async (original) => ({
   previewBridge: {
     navigate: mocks.navigate,
     pickElement: mocks.pickElement,
+    captureScreenshot: mocks.captureScreenshot,
+    readArtifact: mocks.readArtifact,
+    revealArtifact: vi.fn(async () => undefined),
     annotationVoice: { onEvent: () => () => {}, update: async () => {} },
     setAnnotationSendEnabled: mocks.setAnnotationSendEnabled,
     cancelPickElement: mocks.cancelPickElement,
@@ -157,6 +163,7 @@ vi.mock(import("~/browser/browserRecording"), async (original) => ({
   ...(await original()),
   findActiveBrowserRecordingRuntimeTabId: () => mocks.recordingRuntimeTabId,
   useActiveBrowserRecordingTabIds: () => mocks.recordingTabIds,
+  stopBrowserRecording: mocks.stopBrowserRecording,
 }));
 vi.mock(import("./useDiscoveredLocalServers"), async (original) => ({
   ...(await original()),
@@ -165,6 +172,15 @@ vi.mock(import("./useDiscoveredLocalServers"), async (original) => ({
 vi.mock(import("./usePreviewSession"), async (original) => ({
   ...(await original()),
   usePreviewSession: () => {},
+}));
+
+// Capture toasts belong to the capture's thread and only render while it is open.
+vi.mock(import("~/hooks/useThreadRouteTarget"), async (original) => ({
+  ...(await original()),
+  useThreadRouteTarget: () => ({
+    kind: "server" as const,
+    threadRef: { environmentId: "environment-1", threadId: "thread-1" } as never,
+  }),
 }));
 
 vi.mock(import("~/browser/previewRuntime"), async (original) => ({
@@ -191,27 +207,19 @@ import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
 import { HiddenThreadContext } from "../chat/backgroundThread";
 import { ChatCanvas } from "../chat/ChatCanvas";
 import { createChatCanvasStore } from "../chat/canvasStore";
-import { ThreadPreviewMiniPlayer, useThreadPreviewCanvasSource } from "./ThreadPreviewMiniPlayer";
+import { ThreadPreviewMiniPlayer } from "./ThreadPreviewMiniPlayer";
+import { useThreadPreviewCanvasSource } from "./threadPreviewMiniPlayerState";
 import { dispatchPreviewAction } from "./previewActionBus";
 import { PreviewView } from "./PreviewView";
 import { ToastProvider } from "~/components/ui/toast";
+import { ComposerHandleContext } from "~/composerHandleContext";
+import type { ChatComposerHandle } from "../chat/ChatComposer";
 
 const TEST_THREAD_REF = {
   environmentId: EnvironmentId.make("environment-1"),
   threadId: ThreadId.make("thread-1"),
 } as const;
 const TEST_RUNTIME_TAB_ID = previewRuntimeTabId(TEST_THREAD_REF, null, "tab-1");
-
-function view(onSendAnnotation?: ComponentProps<typeof PreviewView>["onSendAnnotation"]) {
-  return (
-    <PreviewView
-      threadRef={TEST_THREAD_REF}
-      tabId="tab-1"
-      visible
-      {...(onSendAnnotation ? { onSendAnnotation } : {})}
-    />
-  );
-}
 
 function annotation(id: string, screenshot: unknown = null) {
   return {
@@ -226,6 +234,17 @@ function annotation(id: string, screenshot: unknown = null) {
     screenshot,
     createdAt: "2026-07-27T00:00:00.000Z",
   };
+}
+
+function view(onSendAnnotation?: ComponentProps<typeof PreviewView>["onSendAnnotation"]) {
+  return (
+    <PreviewView
+      threadRef={TEST_THREAD_REF}
+      tabId="tab-1"
+      visible
+      {...(onSendAnnotation ? { onSendAnnotation } : {})}
+    />
+  );
 }
 
 // The mocked modules and stores are shared by the whole file, so every test starts by
@@ -266,6 +285,7 @@ function BackgroundPreviewHarness({ hidden, panelLast }: { hidden: boolean; pane
     <HiddenThreadContext value={hidden}>
       <ChatCanvas
         store={store}
+        rightPanelOpen={false}
         threadRef={TEST_THREAD_REF}
         preview={preview}
         composerOverlayElement={null}
@@ -539,6 +559,59 @@ describe("PreviewView", () => {
     await expect.element(findBar).not.toBeInTheDocument();
     await screen.rerender(tabView("tab-1"));
     await expect.element(findBar).not.toBeInTheDocument();
+  });
+
+  const savedCapture = (kind: "screenshot" | "recording", sizeBytes = 3) => {
+    const artifact =
+      kind === "screenshot"
+        ? { id: "shot", path: "/artifacts/shot.png", mimeType: "image/png", sizeBytes }
+        : { id: "clip", path: "/artifacts/clip.webm", mimeType: "video/webm", sizeBytes };
+    if (kind === "recording") {
+      mocks.recordingRuntimeTabId = TEST_RUNTIME_TAB_ID;
+      mocks.stopBrowserRecording.mockResolvedValue(artifact);
+    } else {
+      mocks.captureScreenshot.mockResolvedValue(artifact);
+    }
+    return artifact;
+  };
+
+  const renderWithComposer = (handle: Partial<ChatComposerHandle>) =>
+    render(
+      <ComposerHandleContext value={{ current: handle as ChatComposerHandle }}>
+        <ToastProvider timeout={0}>{view()}</ToastProvider>
+      </ComposerHandleContext>,
+    );
+
+  it.each([
+    { kind: "screenshot", capture: "Capture screenshot", saved: "Screenshot saved" },
+  ] as const)("stages a saved $kind in its chat from Attach to chat", async (capture) => {
+    setup();
+    const artifact = savedCapture(capture.kind);
+    const attachFilesToThread = vi.fn(async (_threadRef: unknown, _files: File[]) => true);
+    const attachmentLimitFor = vi.fn(() => ({ maxBytes: 1024 }));
+    await using _screen = await renderWithComposer({ attachFilesToThread, attachmentLimitFor });
+    await userEvent.click(page.getByRole("button", { name: capture.capture }));
+    await expect.element(page.getByText(capture.saved)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Copy path" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Copy image" })).not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Attach to chat" }));
+
+    await vi.waitFor(() => expect(attachFilesToThread).toHaveBeenCalledOnce());
+    expect(attachmentLimitFor).toHaveBeenCalledWith(TEST_THREAD_REF, {
+      name: artifact.path.slice(11),
+      type: artifact.mimeType,
+    });
+    expect(mocks.readArtifact).toHaveBeenCalledWith(artifact.id, 1024);
+    const [threadRef, [file]] = attachFilesToThread.mock.calls[0]!;
+    expect(threadRef).toBe(TEST_THREAD_REF);
+    expect(file).toMatchObject({ name: artifact.path.slice(11), type: artifact.mimeType, size: 3 });
+
+    attachmentLimitFor.mockReturnValue(null as never);
+    await userEvent.click(page.getByRole("button", { name: "Attach to chat" }));
+    await expect
+      .element(page.getByText("Open the chat this capture came from and try again."))
+      .toBeVisible();
+    expect(mocks.readArtifact).toHaveBeenCalledOnce();
   });
 
   it("hands focus to the preview webview after async navigation completes only when focus stayed in panel or fused tabbar", async () => {

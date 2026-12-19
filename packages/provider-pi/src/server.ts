@@ -1,3 +1,3 @@
 export { PiDriver, type PiDriverEnv } from "./server/driver.ts";
-export { PI_PROVIDER, PiAdapterV2Driver, type PiAdapterV2DriverEnv } from "./server/adapter.ts";
+export { PI_PROVIDER, PiAdapterDriver, type PiAdapterDriverEnv } from "./server/adapter.ts";
 export { supportsPiExpert } from "./server/mcpInjection.ts";

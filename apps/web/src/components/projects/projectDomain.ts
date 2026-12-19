@@ -60,7 +60,7 @@ export function useProjectDomainActions() {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: gt("Failed to copy path"),
+          title: gt`Failed to copy path`,
           description: error.message,
         }),
       ),
@@ -91,18 +91,18 @@ export function useProjectDomainActions() {
     const clicked = await settlePromise(() =>
       api.contextMenu.show(
         [
-          ...(!group.archived ? [{ id: "new-thread", label: gt("New thread") }] : []),
-          { id: "copy-path", label: gt("Copy workspace path") },
+          ...(!group.archived ? [{ id: "new-thread", label: gt`New thread` }] : []),
+          { id: "copy-path", label: gt`Copy workspace path` },
           ...(pin.canPinProjectGroup(group)
             ? [
                 {
                   id: "pin",
-                  label: group.pinned ? gt("Unpin project") : gt("Pin project"),
+                  label: group.pinned ? gt`Unpin project` : gt`Pin project`,
                   icon: group.pinned ? "pin-off" : "pin",
                 },
               ]
             : []),
-          { id: "settings", label: gt("Project settings"), icon: "settings" },
+          { id: "settings", label: gt`Project settings`, icon: "settings" },
         ],
         position,
         source,

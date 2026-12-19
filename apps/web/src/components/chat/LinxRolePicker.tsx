@@ -113,12 +113,12 @@ export function LinxRolePicker({
     (selectedExpert === null || selectedExpert === undefined
       ? null
       : (readIdentityTitle(selectedExpert.title, selectedExpert.expertId) ??
-        gt("Untitled Expert"))) ??
+        gt`Untitled Expert`)) ??
     (selectedSuite
       ? [
           selectedSuite.name,
           selectedSuite.workflowTitle ?? selectedSuite.seat.title,
-          selectedSuite.target.kind === "existing" ? gt("Resume conversation") : gt("New Context"),
+          selectedSuite.target.kind === "existing" ? gt`Resume conversation` : gt`New Context`,
         ].join(" · ")
       : null);
   const selectedIcon = selectedExpert?.icon ?? null;
@@ -228,7 +228,7 @@ export function LinxRolePicker({
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const expertLabel = (expert: LinxExpertSummary) =>
-    readIdentityTitle(expert.title, expert.expertId) ?? gt("Untitled Expert");
+    readIdentityTitle(expert.title, expert.expertId) ?? gt`Untitled Expert`;
   const expertOptions = (experts.data ?? []).filter(
     (expert) => !normalizedQuery || expert.title.toLocaleLowerCase().includes(normalizedQuery),
   );
@@ -259,7 +259,7 @@ export function LinxRolePicker({
           render={
             <button
               type="button"
-              aria-label={gt("{name}, choose an Expert or Suite", { name: selectedName })}
+              aria-label={gt`${{ selectedName }}, choose an Expert or Suite`}
               className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             />
           }
@@ -276,7 +276,7 @@ export function LinxRolePicker({
         </PopoverTrigger>
         <button
           type="button"
-          aria-label={gt("Clear selection")}
+          aria-label={gt`Clear selection`}
           onClick={(event) => {
             event.stopPropagation();
             clearSelection();
@@ -294,7 +294,7 @@ export function LinxRolePicker({
               render={
                 <ComposerControl
                   size="xs"
-                  aria-label={gt("Choose an Expert or Suite")}
+                  aria-label={gt`Choose an Expert or Suite`}
                   data-chat-role-picker
                 />
               }
@@ -303,7 +303,7 @@ export function LinxRolePicker({
         >
           <BotIcon className="size-4" strokeWidth={1.75} />
         </TooltipTrigger>
-        <TooltipPopup side="top">{gt("Choose an Expert or Suite")}</TooltipPopup>
+        <TooltipPopup side="top">{gt`Choose an Expert or Suite`}</TooltipPopup>
       </Tooltip>
     );
 
@@ -341,7 +341,7 @@ export function LinxRolePicker({
           <div className="flex flex-col py-1" data-linx-role-picker-menu="root">
             <RoleEntry
               icon={<BotIcon className="size-4" strokeWidth={1.75} />}
-              label={gt("Experts")}
+              label={gt`Experts`}
               onClick={() => {
                 setView("experts");
                 setQuery("");
@@ -349,13 +349,13 @@ export function LinxRolePicker({
             />
             <RoleEntry
               icon={<UsersRoundIcon className="size-4" strokeWidth={1.75} />}
-              label={gt("Suites")}
+              label={gt`Suites`}
               disabledReason={
                 suiteProjectId === undefined
                   ? (suiteUnavailableReason ??
-                    gt("Suites require a project. Choose one to start a team."))
+                    gt`Suites require a project. Choose one to start a team.`)
                   : !canPickSuiteSeat
-                    ? gt("You do not have permission to open Suite members.")
+                    ? gt`You do not have permission to open Suite members.`
                     : undefined
               }
               onClick={() => {
@@ -372,7 +372,7 @@ export function LinxRolePicker({
                   close();
                 }}
               >
-                {gt("Clear selection")}
+                {gt`Clear selection`}
               </button>
             ) : null}
           </div>
@@ -381,7 +381,7 @@ export function LinxRolePicker({
             <div className="flex items-center gap-1 px-1 pb-1">
               <button
                 type="button"
-                aria-label={gt("Back")}
+                aria-label={gt`Back`}
                 className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onClick={stepBack}
               >
@@ -389,10 +389,10 @@ export function LinxRolePicker({
               </button>
               <span className="text-xs font-medium text-foreground">
                 {view === "experts"
-                  ? gt("Experts")
+                  ? gt`Experts`
                   : view === "seats"
                     ? workspaceChoice?.workspace.name
-                    : gt("Suites")}
+                    : gt`Suites`}
               </span>
             </div>
             {showSearch ? (
@@ -400,8 +400,8 @@ export function LinxRolePicker({
                 <SearchIcon className="size-3 shrink-0 text-muted-foreground" />
                 <input
                   value={query}
-                  aria-label={gt("Search")}
-                  placeholder={gt("Search")}
+                  aria-label={gt`Search`}
+                  placeholder={gt`Search`}
                   onChange={(event) => setQuery(event.currentTarget.value)}
                   className="h-full min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
                 />
@@ -411,8 +411,8 @@ export function LinxRolePicker({
               {view === "experts" ? (
                 experts.error ? (
                   <RoleEmpty
-                    message={gt("Experts could not be loaded.")}
-                    actionLabel={gt("Create in AI Studio")}
+                    message={gt`Experts could not be loaded.`}
+                    actionLabel={gt`Create in AI Studio`}
                     onAction={() => {
                       close();
                       void router.navigate({
@@ -422,15 +422,15 @@ export function LinxRolePicker({
                     }}
                   />
                 ) : experts.isPending ? (
-                  <RoleHint>{gt("Loading Experts…")}</RoleHint>
+                  <RoleHint>{gt`Loading Experts…`}</RoleHint>
                 ) : normalizedQuery.length > 0 &&
                   expertOptions.length === 0 &&
                   (experts.data?.length ?? 0) > 0 ? (
-                  <RoleHint>{gt("No matching experts.")}</RoleHint>
+                  <RoleHint>{gt`No matching experts.`}</RoleHint>
                 ) : expertOptions.length === 0 ? (
                   <RoleEmpty
-                    message={gt("No Experts yet")}
-                    actionLabel={gt("Create in AI Studio")}
+                    message={gt`No Experts yet`}
+                    actionLabel={gt`Create in AI Studio`}
                     onAction={() => {
                       close();
                       void router.navigate({
@@ -466,16 +466,16 @@ export function LinxRolePicker({
                   onSeat={selectSeat}
                 />
               ) : workspaceCatalog.error ? (
-                <RoleHint>{gt("Suites could not be loaded.")}</RoleHint>
+                <RoleHint>{gt`Suites could not be loaded.`}</RoleHint>
               ) : workspaceCatalog.isPending ? (
-                <RoleHint>{gt("Loading Suites…")}</RoleHint>
+                <RoleHint>{gt`Loading Suites…`}</RoleHint>
               ) : workspaceOptions.length === 0 ? (
                 normalizedQuery ? (
-                  <RoleHint>{gt("No matching suites.")}</RoleHint>
+                  <RoleHint>{gt`No matching suites.`}</RoleHint>
                 ) : (
                   <RoleEmpty
-                    message={gt("No Suites yet")}
-                    actionLabel={gt("Create in AI Studio")}
+                    message={gt`No Suites yet`}
+                    actionLabel={gt`Create in AI Studio`}
                     onAction={() => {
                       close();
                       void router.navigate({
@@ -504,13 +504,10 @@ export function LinxRolePicker({
                     label={choice.workspace.name}
                     detail={
                       choice.kind === "existing"
-                        ? gt("Resume conversation")
+                        ? gt`Resume conversation`
                         : "workflows" in choice.workspace && choice.workspace.workflows.length > 0
-                          ? gt("{count} members · {workflows} Workflows", {
-                              count: choice.workspace.seats.length,
-                              workflows: choice.workspace.workflows.length,
-                            })
-                          : gt("{count} members", { count: choice.workspace.seats.length })
+                          ? gt`${choice.workspace.seats.length} members · ${choice.workspace.workflows.length} Workflows`
+                          : gt`${choice.workspace.seats.length} members`
                     }
                     onClick={() => chooseWorkspace(choice)}
                   />
@@ -619,21 +616,21 @@ function SuiteSeatChoices({
     <>
       {workflows.length > 0 ? (
         <div className="pb-1">
-          <RoleSectionLabel>{gt("Start Workflow")}</RoleSectionLabel>
+          <RoleSectionLabel>{gt`Start Workflow`}</RoleSectionLabel>
           {workflows.map((workflow) => (
             <RoleRow
               key={workflow.workflowId}
               selected={selectedWorkflowId === workflow.workflowId}
               avatar={<WorkflowIcon className="size-4 shrink-0" strokeWidth={1.75} />}
               label={workflow.title}
-              detail={gt("Read-only runbook")}
+              detail={gt`Read-only runbook`}
               disabled={!coordinator}
               onClick={() => coordinator && onSeat(coordinator, workflow.workflowId)}
             />
           ))}
         </div>
       ) : null}
-      <RoleSectionLabel>{gt("Chat with members")}</RoleSectionLabel>
+      <RoleSectionLabel>{gt`Chat with members`}</RoleSectionLabel>
       {coordinator !== undefined ? (
         <RoleRow
           selected={
@@ -641,7 +638,7 @@ function SuiteSeatChoices({
           }
           avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
           label={coordinator.title}
-          detail={gt("Coordinator")}
+          detail={gt`Coordinator`}
           onClick={() => onSeat(coordinator)}
         />
       ) : null}
@@ -651,7 +648,7 @@ function SuiteSeatChoices({
           selected={selectedWorkflowId === null && selectedSuite?.seat.memberKey === seat.memberKey}
           avatar={<BotIcon className="size-4 shrink-0" strokeWidth={1.75} />}
           label={seat.title}
-          detail={gt("Specialist")}
+          detail={gt`Specialist`}
           onClick={() => onSeat(seat)}
         />
       ))}

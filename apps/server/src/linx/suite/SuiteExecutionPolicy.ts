@@ -5,7 +5,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -68,8 +68,8 @@ export class SuiteExecutionPolicy extends Context.Service<
     readonly resolve: (
       thread: OrchestrationV2AppThread,
       model: ModelSelection,
-      base: ProviderAdapterV2RuntimePolicy,
-    ) => Effect.Effect<ProviderAdapterV2RuntimePolicy, SuiteExecutionRefused>;
+      base: ProviderAdapterRuntimePolicy,
+    ) => Effect.Effect<ProviderAdapterRuntimePolicy, SuiteExecutionRefused>;
     readonly validateCaller: (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
@@ -187,7 +187,7 @@ export const layer = Layer.effect(
     const resolve = Effect.fn("linx.suite.resolveTurnPolicy")(function* (
       thread: OrchestrationV2AppThread,
       model: ModelSelection,
-      base: ProviderAdapterV2RuntimePolicy,
+      base: ProviderAdapterRuntimePolicy,
     ) {
       const role = suiteThreadRole(thread.id);
       if (role === undefined) return base;
@@ -300,7 +300,7 @@ export const layer = Layer.effect(
                 },
               }
             : "never",
-      } satisfies ProviderAdapterV2RuntimePolicy;
+      } satisfies ProviderAdapterRuntimePolicy;
     });
     return SuiteExecutionPolicy.of({ resolve, validateCaller });
   }),
@@ -326,7 +326,7 @@ export const resolveSuitePolicy = Effect.fn("linx.suite.resolvePolicy")(function
   service: Option.Option<SuiteExecutionPolicy["Service"]>,
   thread: OrchestrationV2AppThread,
   model: ModelSelection,
-  base: ProviderAdapterV2RuntimePolicy,
+  base: ProviderAdapterRuntimePolicy,
 ) {
   if (suiteThreadRole(thread.id) === undefined) return base;
   if (Option.isNone(service))

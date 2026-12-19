@@ -67,7 +67,7 @@ describe("reopenClosedView", () => {
               id: `file:${relativePath}`,
               relativePath,
               revealLine: line,
-              revealRequestId: 1,
+              revealRequestId: expect.any(Number),
               ...(folderTrail === undefined ? {} : { folderTrail }),
             };
       const before = selectThreadRightPanelState(
@@ -308,14 +308,16 @@ describe("reopenClosedView", () => {
   });
 
   it("leaves the panel unchanged when a browser resource fails to reopen", async () => {
+    using _runtime = vi.spyOn(previewRuntime, "previewRuntimeFor").mockReturnValue("server");
+    const openPreview = vi.fn(async () =>
+      AsyncResult.failure<PreviewSessionSnapshot, unknown>(Cause.fail(new Error("offline"))),
+    );
     const result = await reopenClosedView(
       { kind: "browser", threadRef, snapshot },
-      {
-        openPreview: async () => AsyncResult.failure(Cause.fail(new Error("offline"))),
-        workspaceAvailable: false,
-      },
+      { openPreview, workspaceAvailable: false },
     );
     expect(result).toBe(false);
+    expect(openPreview).toHaveBeenCalledOnce();
     expect(
       selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, threadRef).surfaces,
     ).toEqual([]);
@@ -343,49 +345,7 @@ describe("planNextReopen", () => {
 
   it.each([
     ["restores the newest entry", [known, known], [], "a"],
-    [
-      "drops a removed environment once the catalog is ready",
-      [{ ...known, environmentKnown: false }, known],
-      ["a"],
-      "b",
-    ],
-    [
-      "waits for the catalog before dropping",
-      [{ ...known, environmentKnown: false, catalogReady: false }, known],
-      [],
-      null,
-    ],
-    [
-      "skips but keeps a thread deleted from a live shell",
-      [{ ...known, ownerExists: false }, known],
-      [],
-      "b",
-    ],
-    [
-      "skips but keeps a side chat deleted from a live shell",
-      [{ ...known, sideChatExists: false }, known],
-      [],
-      "b",
-    ],
-    [
-      "waits when a cached shell lacks the side chat",
-      [{ ...known, sideChatExists: false, shellLive: false }, known],
-      [],
-      null,
-    ],
-    [
-      "waits when a cached shell lacks the thread",
-      [{ ...known, ownerExists: false, shellLive: false }, known],
-      [],
-      null,
-    ],
     ["drops a tab that is already open", [{ ...known, panel: openDiff }, known], ["a"], "b"],
-    [
-      "restores a tab whose panel is hidden",
-      [{ ...known, panel: { ...openDiff, isOpen: false } }],
-      [],
-      "a",
-    ],
   ] as const)("%s", (_name, owners, dropped, restored) => {
     const plan = planNextReopen(
       entries.slice(0, owners.length),

@@ -8,7 +8,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { useLocation, useRouter, type AnyRouter } from "@tanstack/react-router";
+import { useLocation, useMatches, useRouter, type AnyRouter } from "@tanstack/react-router";
 
 import { moveWorkspaceFocus, workspaceAreaProps } from "../lib/workspaceFocus";
 import { isCommandPaletteOpen } from "../commandPaletteBus";
@@ -30,11 +30,11 @@ import { isEditableFocused } from "../lib/editableFocus";
 import { isPreviewFocused } from "../lib/previewFocus";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
-import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+import { isRightPanelOpen, selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { cn, isMacPlatform } from "../lib/utils";
 import { primaryServerKeybindingsAtom } from "../state/server";
-import { useEnvironmentIdentificationMode } from "../hooks/useSettings";
+import { useClientSettings, useEnvironmentIdentificationMode } from "../hooks/useSettings";
 import {
   PanelAnimationSuppressionProvider,
   usePanelAnimationSettings,
@@ -42,6 +42,7 @@ import {
 } from "../panelAnimations";
 import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
+import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
 import { ContextSidebarHost } from "./shell/ContextSidebarHost";
 import { GlobalNavigationRail } from "./shell/GlobalNavigationRail";
 import { TitlebarSlotProvider } from "./shell/TitlebarSlotContext";
@@ -53,8 +54,8 @@ import {
   clampThreadSidebarWidth,
   resolveInitialThreadSidebarWidth,
   resolveThreadSidebarMaximumWidth,
+  resolveThreadSidebarMinimumWidth,
   THREAD_MAIN_CONTENT_MIN_WIDTH,
-  THREAD_SIDEBAR_MIN_WIDTH,
   THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
 } from "./threadSidebarWidth";
 import {
@@ -66,10 +67,10 @@ import {
   useSidebar,
   useSidebarVisibility,
 } from "./ui/sidebar";
-import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { registerCommands, registerMenuAction } from "../shortcuts/dispatcher";
 import { resolveThreadRouteRef } from "../threadRoutes";
+import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
 const MACOS_TRAFFIC_LIGHTS_LEFT_INSET = "var(--desktop-window-controls-inset, 90px)";
 
@@ -86,7 +87,7 @@ function readViewportWidth(): number {
 let windowFullscreenSnapshot: boolean | null = null;
 
 function macosDesktopBridge() {
-  if (!isElectron || !isMacPlatform(navigator.platform)) return null;
+  if (!isMacPlatform(navigator.platform)) return null;
   return window.desktopBridge ?? null;
 }
 
@@ -140,7 +141,7 @@ function isKeybindingCaptureTarget(event: KeyboardEvent) {
 
 function readRoutePanelsOpen(router: AnyRouter) {
   const routeThreadRef = resolveThreadRouteRef(router.state.matches.at(-1)?.params ?? {});
-  if (!routeThreadRef) return { terminalOpen: false, previewOpen: false };
+  if (!routeThreadRef) return { terminalOpen: false, previewOpen: false, rightPanelOpen: false };
   return {
     terminalOpen: selectThreadTerminalUiState(
       useTerminalUiStateStore.getState().terminalUiStateByThreadKey,
@@ -149,10 +150,11 @@ function readRoutePanelsOpen(router: AnyRouter) {
     previewOpen:
       selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, routeThreadRef) ===
       "preview",
+    rightPanelOpen: isRightPanelOpen(routeThreadRef),
   };
 }
 
-export function registerNavigationHistoryCommands(router: AnyRouter): () => void {
+function registerNavigationHistoryCommands(router: AnyRouter): () => void {
   return registerCommands(
     {
       "navigation.back": (event) => {
@@ -167,6 +169,7 @@ export function registerNavigationHistoryCommands(router: AnyRouter): () => void
       },
     },
     {
+      capture: true,
       when: (event) => !isKeybindingCaptureTarget(event),
       context: () => ({
         ...readRoutePanelsOpen(router),
@@ -237,7 +240,8 @@ function registerThreadUndoCommands(
           event,
           appAtomRegistry.get(primaryServerKeybindingsAtom),
           {
-            context: {
+            matchCommand: (candidate) => candidate === "thread.undo",
+            readContext: () => ({
               terminalFocus: isTerminalFocused(),
               previewFocus: isPreviewFocused(),
               ...readRoutePanelsOpen(router),
@@ -246,7 +250,7 @@ function registerThreadUndoCommands(
                 isEditableFocused(event.target) &&
                 !(readSidebarVisible() && threadUndoClaimsShortcut()),
               modelPickerOpen: isModelPickerOpen(),
-            },
+            }),
           },
         );
         if (command !== "thread.undo") {
@@ -323,12 +327,12 @@ function AppShellCommandHost({ showSidebar }: { readonly showSidebar: boolean })
       }
       if (
         !isSidebarToggleShortcut(event, keybindings, {
-          context: {
+          readContext: () => ({
             terminalFocus: isTerminalFocused(),
             previewFocus: isPreviewFocused(),
             ...readRoutePanelsOpen(router),
             usagePageOpen,
-          },
+          }),
         })
       )
         return;
@@ -378,8 +382,7 @@ function MobileSidebarTriggerOverlay() {
       )}
       data-sidebar-control=""
     >
-      <Tooltip>
-        <TooltipTrigger
+      <SharedTooltipTrigger
           render={
             <SidebarTrigger
               variant={isSidebarVisible && stageBackdropVariant ? "media-navigation" : "ghost"}
@@ -387,16 +390,16 @@ function MobileSidebarTriggerOverlay() {
                 "pointer-events-auto",
                 isSidebarVisible && stageBackdropVariant && "relative top-auto translate-y-0",
               )}
-              aria-label={gt("Toggle main sidebar")}
+              aria-label={gt`Toggle main sidebar`}
             />
           }
+          label={
+            shortcutLabel
+              ? gt`Toggle main sidebar (${{ shortcut: shortcutLabel }})`
+              : gt`Toggle main sidebar`
+          }
+          side="bottom"
         />
-        <TooltipPopup side="bottom">
-          {shortcutLabel
-            ? gt("Toggle main sidebar ({shortcut})", { shortcut: shortcutLabel })
-            : gt("Toggle main sidebar")}
-        </TooltipPopup>
-      </Tooltip>
     </div>
   );
 }
@@ -404,6 +407,7 @@ function MobileSidebarTriggerOverlay() {
 function ShellBody({
   children,
   pathname,
+  sidebarMinimumWidth,
   sidebarMaximumWidth,
   setSidebarWidth,
   resetSidebarWidth,
@@ -413,6 +417,7 @@ function ShellBody({
 }: {
   children: ReactNode;
   pathname: string;
+  sidebarMinimumWidth: number;
   sidebarMaximumWidth: number;
   setSidebarWidth: (width: number) => void;
   resetSidebarWidth: () => void;
@@ -425,16 +430,16 @@ function ShellBody({
   const mode = resolveContextSidebarMode(pathname);
   const hideSidebar = !isMobile && mode.kind === "none";
   const sidebarLabel = isMobile
-    ? gt("Threads")
+    ? gt`Threads`
     : mode.kind === "projects-list"
-      ? gt("Projects")
+      ? gt`Projects`
       : mode.kind === "tasks"
-        ? gt("Tasks")
+        ? gt`Tasks`
         : mode.kind === "studio"
-          ? gt("AI Studio")
+          ? gt`AI Studio`
           : mode.kind === "settings"
-            ? gt("Settings")
-            : gt("Threads");
+            ? gt`Settings`
+            : gt`Threads`;
 
   return (
     <TitlebarSlotProvider>
@@ -461,7 +466,7 @@ function ShellBody({
             aria-label={sidebarLabel}
             resizable={{
               maxWidth: sidebarMaximumWidth,
-              minWidth: THREAD_SIDEBAR_MIN_WIDTH,
+              minWidth: sidebarMinimumWidth,
               shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
                 nextWidth <= currentWidth ||
                 wrapper.clientWidth - 48 - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
@@ -494,16 +499,25 @@ export function AppSidebarLayout({
   children: ReactNode;
   showSidebar?: boolean;
 }) {
+
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
-  const pathname = useLocation({ select: (location) => location.pathname });
-  const panelAnimationsSuppressed = usePanelNavigationSuppression(pathname);
+  // The rendered route, not the location: a navigation moves the location one commit before
+  // its route renders, and suppressing from there rendered the outgoing thread once more.
+  const renderedPathname = useMatches({ select: (matches) => matches.at(-1)?.pathname ?? "" });
+  const panelAnimationsSuppressed = usePanelNavigationSuppression(
+    renderedPathname,
+    panelAnimationsActive,
+  );
   const routePanelAnimationsActive = panelAnimationsActive && !panelAnimationsSuppressed;
-  const isMacosDesktop = isElectron && isMacPlatform(navigator.platform);
+  const isMacosDesktop = macosDesktopBridge() !== null;
   const [sidebarWidth, setSidebarWidth] = useState(readInitialThreadSidebarWidth);
   // A clamped drag may not change width, so viewport changes need a separate subscription.
   const viewportWidth = useSyncExternalStore(subscribeToViewportWidth, readViewportWidth);
-  const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth);
+  const interfaceFontSize = useClientSettings((settings) => settings.fontSizeInterface);
+  // The Linx shell keeps its brand in the titlebar, outside the resizable sidebar.
+  const sidebarMinimumWidth = resolveThreadSidebarMinimumWidth(0, interfaceFontSize);
+  const sidebarMaximumWidth = resolveThreadSidebarMaximumWidth(viewportWidth, sidebarMinimumWidth);
   const resetSidebarWidth = () => {
     try {
       removeLocalStorageItem(THREAD_SIDEBAR_WIDTH_STORAGE_KEY);
@@ -522,7 +536,7 @@ export function AppSidebarLayout({
       : {}
   ) as CSSProperties;
   const sidebarProviderStyle = {
-    "--sidebar-width": `${clampThreadSidebarWidth(sidebarWidth, THREAD_SIDEBAR_MIN_WIDTH, sidebarMaximumWidth)}px`,
+    "--sidebar-width": `${clampThreadSidebarWidth(sidebarWidth, sidebarMinimumWidth, sidebarMaximumWidth)}px`,
     "--panel-animation-duration": `${panelAnimationDurationMs}ms`,
     ...windowControlsInsetStyle,
   } as CSSProperties;
@@ -533,13 +547,15 @@ export function AppSidebarLayout({
         className="h-dvh! min-h-0! flex-col"
         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
         data-shell-chrome={showSidebar ? "workspace" : "none"}
+        data-window-fullscreen={isWindowFullscreen ? "" : undefined}
         storageKey="chat_thread_sidebar_open"
         style={sidebarProviderStyle}
       >
         <AppShellCommandHost showSidebar={showSidebar} />
         {showSidebar ? (
           <ShellBody
-            pathname={pathname}
+            pathname={renderedPathname}
+            sidebarMinimumWidth={sidebarMinimumWidth}
             sidebarMaximumWidth={sidebarMaximumWidth}
             setSidebarWidth={setSidebarWidth}
             resetSidebarWidth={resetSidebarWidth}
@@ -553,6 +569,7 @@ export function AppSidebarLayout({
           children
         )}
         <BackgroundThreadAnnouncer />
+        <RecentThreadSwitcher />
         {isElectron ? <HistorySwipeNavigation /> : null}
       </SidebarProvider>
     </PanelAnimationSuppressionProvider>

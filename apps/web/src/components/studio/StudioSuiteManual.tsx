@@ -111,19 +111,17 @@ export function StudioSuiteManual({
           title: fields.title.trim(),
           description: fields.description.trim(),
         };
-        if (!common.title) return fail("title", gt("Enter a title."));
+        if (!common.title) return fail("title", gt`Enter a title.`);
         if (
           !validName(fields.workflowId) ||
           draft.manuals.some((m, i) => i !== index && m.workflowId === fields.workflowId)
         )
           return fail(
             "workflowId",
-            gt(
-              "Use a unique lowercase workflow ID of up to 64 characters with hyphens between words.",
-            ),
+            gt`Use a unique lowercase workflow ID of up to 64 characters with hyphens between words.`,
           );
         if (kind === "bind") {
-          if (!source) return fail("source", gt("Select a Skill"));
+          if (!source) return fail("source", gt`Select a Skill`);
           onApply({ ...common, kind, skillRef: source });
           return;
         }
@@ -134,8 +132,8 @@ export function StudioSuiteManual({
             (m, i) => i !== index && m.kind !== "bind" && m.logicalName === logicalName,
           )
         )
-          return fail("logicalName", gt("This name is unavailable."));
-        if (!entryText.trim()) return fail("entryText", gt("Enter the manual text."));
+          return fail("logicalName", gt`This name is unavailable.`);
+        if (!entryText.trim()) return fail("entryText", gt`Enter the manual text.`);
         if (kind === "create") onApply({ ...common, kind, logicalName, entryText });
         else if (source) onApply({ ...common, kind, logicalName, entryText, sourceRef: source });
       }}
@@ -151,20 +149,20 @@ export function StudioSuiteManual({
               variant={kind === "bind" ? "default" : "outline"}
               onClick={() => setKind("bind")}
             >
-              {gt("Bind existing Skill")}
+              {gt`Bind existing Skill`}
             </Button>
             <Button
               type="button"
               variant={kind === "create" ? "default" : "outline"}
               onClick={() => setKind("create")}
             >
-              {gt("Write manual")}
+              {gt`Write manual`}
             </Button>
           </div>
         )}
         {kind === "bind" && (
           <label>
-            {gt("Skill")}
+            {gt`Skill`}
             <select
               name="source"
               className="h-9 w-full rounded-lg border px-2"
@@ -180,7 +178,7 @@ export function StudioSuiteManual({
                   });
               }}
             >
-              <option value="">{gt("Select a Skill")}</option>
+              <option value="">{gt`Select a Skill`}</option>
               {source && !choices.some((s) => sourceKey(s.ref) === sourceKey(source)) && (
                 <option value={sourceKey(source)}>
                   {exact.data?.name ?? source.packageId} v{source.revision}
@@ -195,7 +193,7 @@ export function StudioSuiteManual({
           </label>
         )}
         <label>
-          {gt("Title")}
+          {gt`Title`}
           <Input
             name="title"
             value={fields.title}
@@ -206,7 +204,7 @@ export function StudioSuiteManual({
           />
         </label>
         <label>
-          {gt("Workflow ID")}
+          {gt`Workflow ID`}
           <Input
             name="workflowId"
             value={fields.workflowId}
@@ -217,7 +215,7 @@ export function StudioSuiteManual({
           />
         </label>
         <label>
-          {gt("Description")}
+          {gt`Description`}
           <Textarea
             value={fields.description}
             onChange={(e) => change({ ...fields, description: e.target.value })}
@@ -226,7 +224,7 @@ export function StudioSuiteManual({
         {source && kind !== "create" && (
           <>
             <details className="break-all">
-              <summary>{gt("Exact version and dependencies")}</summary>
+              <summary>{gt`Exact version and dependencies`}</summary>
               {sourceKey(source)}
               {body?.dependencies.map((d) => (
                 <p key={d.name}>
@@ -241,8 +239,8 @@ export function StudioSuiteManual({
                     exact.error ??
                     bundle.error ??
                     (exact.isPending || bundle.isPending
-                      ? gt("Loading…")
-                      : gt("Manual preview unavailable."))}
+                      ? gt`Loading…`
+                      : gt`Manual preview unavailable.`)}
                 </pre>
                 {canWrite && (
                   <Button
@@ -256,14 +254,14 @@ export function StudioSuiteManual({
                       setKind("fork");
                     }}
                   >
-                    {gt("Save as new manual")}
+                    {gt`Save as new manual`}
                   </Button>
                 )}
               </>
             )}
             {kind === "fork" && (
               <p>
-                {gt("Save as new manual")} · {exact.data?.name ?? source.packageId} → {draft.name}
+                {gt`Save as new manual`} · {exact.data?.name ?? source.packageId} → {draft.name}
               </p>
             )}
           </>
@@ -271,7 +269,7 @@ export function StudioSuiteManual({
         {kind !== "bind" && (
           <>
             <label>
-              {gt("New Skill name")}
+              {gt`New Skill name`}
               <Input
                 name="logicalName"
                 value={logicalName}
@@ -279,7 +277,7 @@ export function StudioSuiteManual({
               />
             </label>
             <label>
-              {gt("Manual text (Markdown)")}
+              {gt`Manual text (Markdown)`}
               <Textarea
                 name="entryText"
                 rows={9}
@@ -293,13 +291,11 @@ export function StudioSuiteManual({
                 variant="outline"
                 onClick={() =>
                   setText(
-                    gt(
-                      "Ask a different read-only specialist to review the same approved requirements draft. Summarize disagreements for the user to decide.",
-                    ),
+                    gt`Ask a different read-only specialist to review the same approved requirements draft. Summarize disagreements for the user to decide.`,
                   )
                 }
               >
-                {gt("Insert review example")}
+                {gt`Insert review example`}
               </Button>
             )}
           </>
@@ -309,7 +305,7 @@ export function StudioSuiteManual({
         {scopeOf(draft)
           .readOnly.filter((s) => s.roleType === "specialist")
           .map((s) => s.title)
-          .join(", ") || gt("Consider adding a read-only specialist for independent review.")}
+          .join(", ") || gt`Consider adding a read-only specialist for independent review.`}
       </p>
       {error && (
         <p role="alert" className="text-destructive">
@@ -318,9 +314,9 @@ export function StudioSuiteManual({
       )}
       <div className="flex justify-end gap-2">
         <Button type="button" variant="ghost" onClick={onCancel}>
-          {gt("Cancel")}
+          {gt`Cancel`}
         </Button>
-        {canWrite && <Button type="submit">{gt("Apply to draft")}</Button>}
+        {canWrite && <Button type="submit">{gt`Apply to draft`}</Button>}
       </div>
     </form>
   );

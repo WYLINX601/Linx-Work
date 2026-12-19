@@ -1,6 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
-import { msg } from "gt-react";
+import { useMessages, msg } from "gt-react";
 import {
   type EnvironmentId,
   type ProjectListEntriesResult,
@@ -14,12 +14,12 @@ import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useEffect } from "react";
 
-import { m, type MessageResolver } from "~/i18n/messages";
+import type { MessageResolver } from "~/i18n/messages";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
-import { revisionedQuery } from "~/state/revisionedQuery";
+import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 
 const EMPTY_PROJECT_FILE_PATH = "";
 const EMPTY_PROJECT_ENTRIES_QUERY_ATOM = Atom.make(
@@ -220,7 +220,10 @@ export function confirmProjectFileQueryData(
     saved: true,
     confirmingQuery: queryAtom,
   });
+  // The overlay now owns the saved bytes; release the draft mount before refreshing
+  // so the read refresh cannot retain a node whose dirty contents are finished.
   releaseUnsavedFile(atom);
+  // Refresh restarts the idle read's TTL, so the read never outlives this overlay.
   appAtomRegistry.refresh(queryAtom);
   return true;
 }
@@ -286,6 +289,18 @@ function errorMessage(cause: unknown, resolve: MessageResolver): string | null {
 
 const isProjectReadFileError = Schema.is(ProjectReadFileError);
 
+/**
+ * The host rejected this path (renamed, deleted, escaped the workspace, or turned binary), so
+ * retained contents would leave the editor live and let autosave recreate the file. A folder
+ * surfaces through `isNotFile`, and an operation-less `operation_failed` is a transient refresh
+ * failure that keeps its previous success so the mounted editor survives the outage.
+ */
+function dropsPreviousReadData(error: ProjectReadFileError): boolean {
+  if (error.failure === "path_not_file") return false;
+  if (error.failure === "operation_failed") return error.operation !== undefined;
+  return true;
+}
+
 // A dropped connection or a reconnect in progress is not the file disappearing. Keeping the
 // last server-confirmed read here lets a mounted editor stay mounted with its undo history.
 const lastServerFileReads = new Map<string, ProjectReadFileResult>();
@@ -299,8 +314,10 @@ export function useProjectEntriesQuery(
   cwd: string,
   directoryPath?: string,
   revision?: string | null,
-  resolve: MessageResolver = m,
+  providedResolve?: MessageResolver,
 ): ProjectQueryState<ProjectListEntriesResult> {
+  const currentMessages = useMessages();
+  const resolve = providedResolve ?? currentMessages;
   const fileAccess = useFilesystemReadAccess(environmentId, resolve);
   const { canReadFiles } = fileAccess;
   const atom = canReadFiles
@@ -328,8 +345,10 @@ export function useProjectFilePickerQuery(
   query: string,
   limit: number,
   options?: { readonly imageOnly?: boolean },
-  resolve: MessageResolver = m,
+  providedResolve?: MessageResolver,
 ) {
+  const currentMessages = useMessages();
+  const resolve = providedResolve ?? currentMessages;
   const search = useProjectPathSearch(
     {
       environmentId,
@@ -344,7 +363,8 @@ export function useProjectFilePickerQuery(
   );
 
   return {
-    entries: search.isPending ? [] : search.entries,
+    // Kept entries answer the earlier query, so pickers must not open one while this is pending.
+    entries: search.entries,
     error: search.error,
     isPending: search.isPending,
     matchedQuery: search.searchedQuery,
@@ -356,8 +376,10 @@ export function useProjectFileQuery(
   cwd: string,
   relativePath: string | null,
   enabled = true,
-  resolve: MessageResolver = m,
+  providedResolve?: MessageResolver,
 ): ProjectFileQueryState {
+  const currentMessages = useMessages();
+  const resolve = providedResolve ?? currentMessages;
   // Read media-like paths too; a failed read is how folders with those names are detected.
   const fileAccess = useFilesystemReadAccess(environmentId, resolve);
   const { canReadFiles } = fileAccess;
@@ -369,25 +391,33 @@ export function useProjectFileQuery(
   const result = useAtomValue(atom);
   const refreshAtom = useAtomRefresh(atom);
   const refresh = () => refreshAtom();
-  const readData = AsyncResult.getOrElse(result, () => null);
+  const cause = failureCause(result);
+  const readError = isProjectReadFileError(cause) ? cause : null;
+  const readData =
+    readError !== null && dropsPreviousReadData(readError)
+      ? null
+      : AsyncResult.getOrElse(result, () => null);
   const isMissing = readData?.exists === false;
   const optimisticResult = useAtomValue(
     optimisticFileAtom(environmentId, cwd, relativePath ?? EMPTY_PROJECT_FILE_PATH),
   );
   const optimisticFile = relativePath === null ? null : optimisticResult;
-  const cause = failureCause(result);
-  const readError = isProjectReadFileError(cause) ? cause : null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the retention map mirrors the external query cache for a later outage.
   useEffect(() => {
-    if (readData === null || relativePath === null) return;
+    if (relativePath === null) return;
     const key = retainedReadKey(environmentId, cwd, relativePath);
+    if (readError !== null && (readData === null || readError.failure === "path_not_file")) {
+      lastServerFileReads.delete(key);
+      return;
+    }
+    if (readData === null) return;
     lastServerFileReads.delete(key);
     lastServerFileReads.set(key, readData);
     if (lastServerFileReads.size > MAX_RETAINED_FILE_READS) {
       const oldest = lastServerFileReads.keys().next().value;
       if (oldest !== undefined) lastServerFileReads.delete(oldest);
     }
-  }, [environmentId, cwd, relativePath, readData]);
+  }, [environmentId, cwd, relativePath, readData, readError]);
   const transientReadLoss = !canReadFiles && (fileAccess.isPending || fileAccess.error !== null);
   const retainedRead =
     transientReadLoss && relativePath !== null
@@ -407,7 +437,7 @@ export function useProjectFileQuery(
         ? null
         : canReadFiles
           ? isMissing && !optimisticFile
-            ? resolve(msg("''{path}'' does not exist.", { path: relativePath }))
+            ? resolve(msg`'${{ path: relativePath }}' does not exist.`)
             : errorMessage(cause, resolve)
           : retainedRead !== null
             ? null
@@ -415,7 +445,6 @@ export function useProjectFileQuery(
     isPending: isQueryEnabled && (fileAccess.isPending || result.waiting),
     readError,
     isNotFile,
-    // A folder error overrides cached contents retained across failed refreshes.
     isFile: !isNotFile && (data !== null || readError?.failure === "binary_file"),
     refresh,
   };

@@ -26,7 +26,7 @@ export function StudioRevisionTabs({
         onClick={() => onChange(null)}
         className={style}
       >
-        {gt("Settings")}
+        {gt`Settings`}
       </button>
       {current ? (
         <button
@@ -35,7 +35,7 @@ export function StudioRevisionTabs({
           onClick={() => onChange(current)}
           className={style}
         >
-          {gt("Version history")}
+          {gt`Version history`}
         </button>
       ) : null}
       {current && revision !== null ? (
@@ -47,7 +47,7 @@ export function StudioRevisionTabs({
             disabled={revision <= 1}
             onClick={() => onChange(revision - 1)}
           >
-            {gt("Older")}
+            {gt`Older`}
           </Button>
           <span>{`v${revision}`}</span>
           <Button
@@ -57,7 +57,7 @@ export function StudioRevisionTabs({
             disabled={revision >= current}
             onClick={() => onChange(revision + 1)}
           >
-            {gt("Newer")}
+            {gt`Newer`}
           </Button>
         </div>
       ) : null}
@@ -224,7 +224,7 @@ export function StudioPermissionNotice() {
       role="status"
       className="rounded-lg border border-border/70 bg-muted/40 px-3.5 py-2.5 text-xs text-muted-foreground"
     >
-      {gt("Managing AI Studio needs the providers:manage scope.")}
+      {gt`Managing AI Studio needs the providers:manage scope.`}
     </p>
   );
 }

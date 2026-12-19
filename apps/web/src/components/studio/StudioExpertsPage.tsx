@@ -231,40 +231,40 @@ function ExpertEditor({
           (loadedV2 === null || loadedV2.currentRevision === loaded.currentRevision))));
   const [pending = null, setPending] = useStudioValue<string | null>(
     environmentId,
-    `expert:pending:${selectionKey}`,
+    `expert:pending:${{ selectionKey }}`,
   );
   const [metadataAttempt, rememberMetadata] = useStudioValue<{ payload: string; id: string }>(
     environmentId,
-    `expert:metadata-request:${selectionKey}`,
+    `expert:metadata-request:${{ selectionKey }}`,
   );
   const canEdit = canManage && !archived && pending === null && revisionReady;
   const canUpgrade = v2Enabled && loaded !== null && loadedV2 === null && v2Detail.isSuccess;
   const upgradeBlocked = canUpgrade && loaded.references.length > 0;
   const [publication = null, setPublication] = useStudioValue<ExpertPublication | null>(
     environmentId,
-    `expert:publication:${selectionKey}`,
+    `expert:publication:${{ selectionKey }}`,
   );
   const selectedPublication = publication?.selectionKey === selectionKey ? publication : null;
-  const editorKey = `expert:form:${selectionKey}`;
+  const editorKey = `expert:form:${{ selectionKey }}`;
   const [edit, storeEdit] = useStudioValue<ExpertEditorForm>(environmentId, editorKey);
   const [baseline, setBaseline] = useStudioValue<{
     form: ExpertEditorForm;
     revision: number;
     metadataRevision: number;
     configuration?: LinxExpertConfiguration | undefined;
-  }>(environmentId, `expert:baseline:${selectionKey}`);
+  }>(environmentId, `expert:baseline:${{ selectionKey }}`);
   const [error = null, setError] = useStudioValue<string | null>(
     environmentId,
-    `expert:error:${selectionKey}`,
+    `expert:error:${{ selectionKey }}`,
   );
   const [revision = null, setRevision] = useStudioValue<number | null>(
     environmentId,
-    `expert:history:${selectionKey}`,
+    `expert:history:${{ selectionKey }}`,
   );
   const history = revision !== null;
   const [scrollTop = 0, saveScroll] = useStudioValue<number>(
     environmentId,
-    `expert:scroll:${selectionKey}:${history}`,
+    `expert:scroll:${{ selectionKey }}:${{ history }}`,
   );
   const previous = useEnvironmentQuery(
     history && revision !== null && loadedV2 && revision < loadedV2.currentRevision
@@ -327,17 +327,17 @@ function ExpertEditor({
   };
   const changes = (
     [
-      ["title", gt("Title")],
-      ["icon", gt("Icon")],
-      ["roleType", gt("Expert role")],
-      ["description", gt("Responsibilities")],
-      ["persona", gt("Persona")],
-      ["instructions", gt("Instructions")],
-      ["preferredModel", gt("Execution model")],
-      ["skills", gt("Skills")],
-      ["grants", gt("MCP tools")],
-      ["nativeTools", gt("Native tools")],
-      ["base", gt("Version history")],
+      ["title", gt`Title`],
+      ["icon", gt`Icon`],
+      ["roleType", gt`Expert role`],
+      ["description", gt`Responsibilities`],
+      ["persona", gt`Persona`],
+      ["instructions", gt`Instructions`],
+      ["preferredModel", gt`Execution model`],
+      ["skills", gt`Skills`],
+      ["grants", gt`MCP tools`],
+      ["nativeTools", gt`Native tools`],
+      ["base", gt`Version history`],
     ] as const
   )
     .filter(([field]) => JSON.stringify(form[field]) !== JSON.stringify(original[field]))
@@ -412,11 +412,11 @@ function ExpertEditor({
     }
     if (v2Mode) {
       if (upgradeBlocked) {
-        setError(gt("Migrate this expert’s legacy references before upgrading."));
+        setError(gt`Migrate this expert’s legacy references before upgrading.`);
         return;
       }
       if (form.persona.trim() === "") {
-        setError(gt("Enter a persona for the expert."));
+        setError(gt`Enter a persona for the expert.`);
         return;
       }
       const source = form.base ?? baseline?.configuration ?? loadedV2?.configuration;
@@ -499,7 +499,7 @@ function ExpertEditor({
         preview,
         error:
           preview !== null && preview.baseRevision !== (input.expectedRevision ?? null)
-            ? gt("The expert changed. Close the preview and reload the current revision.")
+            ? gt`The expert changed. Close the preview and reload the current revision.`
             : errorText(result),
         resolution: failure?.resolution,
       });
@@ -547,10 +547,10 @@ function ExpertEditor({
         ? {}
         : { input: { ...review.input, clientRequestId: randomUUID() }, preview: stalePreview }),
       error: revisionChanged
-        ? gt("The expert changed. Close the preview and reload the current revision.")
+        ? gt`The expert changed. Close the preview and reload the current revision.`
         : stalePreview === undefined
           ? errorText(result)
-          : gt("The skill assembly changed. Review the updated closure before publishing."),
+          : gt`The skill assembly changed. Review the updated closure before publishing.`,
       resolution: failure?.resolution,
       ...(failure?.resolution === undefined && !revisionChanged ? {} : { preview: null }),
     });
@@ -565,7 +565,7 @@ function ExpertEditor({
   const showEditor = creating || effectiveSelectedId !== null;
   const cancelEdit = () => {
     if (creating) {
-      void selection.discard(form.title.trim() || gt("Untitled expert"));
+      void selection.discard(form.title.trim() || gt`Untitled expert`);
       return;
     }
     setEdit(undefined);
@@ -583,13 +583,13 @@ function ExpertEditor({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <StudioViewHeader
-        title={gt("Experts")}
+        title={gt`Experts`}
         titlebarOnly={v2Enabled}
         actions={
           v2Enabled ? null : (
             <Button size="sm" disabled={!canManage || pending !== null} onClick={startNew}>
               <PlusIcon className="size-3.5" />
-              {gt("New expert")}
+              {gt`New expert`}
             </Button>
           )
         }
@@ -603,8 +603,8 @@ function ExpertEditor({
                 <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <input
                   type="text"
-                  aria-label={gt("Search experts")}
-                  placeholder={gt("Search experts")}
+                  aria-label={gt`Search experts`}
+                  placeholder={gt`Search experts`}
                   value={searchQuery}
                   onChange={(event) => setSearchQuery(event.target.value)}
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
@@ -613,7 +613,7 @@ function ExpertEditor({
                   <Button
                     size="icon-sm"
                     variant="ghost"
-                    aria-label={gt("New expert")}
+                    aria-label={gt`New expert`}
                     onClick={startNew}
                   >
                     <PlusIcon />
@@ -622,7 +622,7 @@ function ExpertEditor({
                 {searchQuery ? (
                   <button
                     type="button"
-                    aria-label={gt("Clear search")}
+                    aria-label={gt`Clear search`}
                     onClick={() => setSearchQuery("")}
                     className="text-muted-foreground hover:text-foreground"
                   >
@@ -637,7 +637,7 @@ function ExpertEditor({
                       checked={showArchived}
                       onCheckedChange={(checked) => setShowArchived(checked === true)}
                     />
-                    <span>{gt("Show archived ({count})", { count: archivedCount })}</span>
+                    <span>{gt`Show archived (${{ archivedCount }})`}</span>
                   </label>
                 </div>
               ) : null}
@@ -658,7 +658,7 @@ function ExpertEditor({
                         target={{
                           kind: "expert",
                           id: draftId,
-                          name: gt("Untitled expert"),
+                          name: gt`Untitled expert`,
                           revision: 0,
                         }}
                         selected={selection.draftId === draftId}
@@ -685,14 +685,14 @@ function ExpertEditor({
                       />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">
-                          {form.title.trim() || gt("Untitled expert")}
+                          {form.title.trim() || gt`Untitled expert`}
                         </span>
                         <span className="block truncate text-xs text-muted-foreground">
-                          {gt("Unsaved draft")}
+                          {gt`Unsaved draft`}
                         </span>
                       </span>
                       <Badge size="sm" variant="secondary">
-                        {gt("Draft")}
+                        {gt`Draft`}
                       </Badge>
                     </StudioIndexItem>
                   </li>
@@ -722,7 +722,7 @@ function ExpertEditor({
                       </span>
                       {expert.archived ? (
                         <Badge size="sm" variant="secondary">
-                          {gt("Archived")}
+                          {gt`Archived`}
                         </Badge>
                       ) : null}
                     </StudioIndexItem>
@@ -732,8 +732,8 @@ function ExpertEditor({
               {!definitions.isPending && !creating && visibleExperts.length === 0 ? (
                 <p className="px-2 py-6 text-center text-xs text-muted-foreground">
                   {normalizedQuery
-                    ? gt("No matching experts.")
-                    : gt("No experts yet. Create one to use it from the composer.")}
+                    ? gt`No matching experts.`
+                    : gt`No experts yet. Create one to use it from the composer.`}
                 </p>
               ) : null}
             </div>
@@ -746,14 +746,14 @@ function ExpertEditor({
                 <BotIcon />
               </EmptyMedia>
               <EmptyHeader>
-                <EmptyTitle>{gt("No experts yet")}</EmptyTitle>
+                <EmptyTitle>{gt`No experts yet`}</EmptyTitle>
                 <EmptyDescription>
-                  {gt("Create an expert to freeze a persona, skill set, and MCP tool grants.")}
+                  {gt`Create an expert to freeze a persona, skill set, and MCP tool grants.`}
                 </EmptyDescription>
               </EmptyHeader>
               <Button size="sm" disabled={!canManage} onClick={startNew}>
                 <PlusIcon className="size-3.5" />
-                {gt("New expert")}
+                {gt`New expert`}
               </Button>
             </Empty>
           ) : !creating && !revisionReady && (detail.isPending || v2Detail.isPending) ? (
@@ -778,9 +778,7 @@ function ExpertEditor({
                       baseline.metadataRevision !== loadedV2.metadataRevision)) ? (
                     <details role="alert" className="text-sm text-destructive">
                       <summary>
-                        {gt(
-                          "The expert changed. Close the preview and reload the current revision.",
-                        )}
+                        {gt`The expert changed. Close the preview and reload the current revision.`}
                       </summary>
                       <pre className="whitespace-pre-wrap">
                         {JSON.stringify({ current: latest, draft: form }, null, 2)}
@@ -795,7 +793,7 @@ function ExpertEditor({
                     >
                       {detail.error ??
                         v2Detail.error ??
-                        gt("The current expert revision is unavailable.")}
+                        gt`The current expert revision is unavailable.`}
                       <Button
                         size="xs"
                         variant="outline"
@@ -804,13 +802,13 @@ function ExpertEditor({
                           v2Detail.refresh();
                         }}
                       >
-                        {gt("Reload")}
+                        {gt`Reload`}
                       </Button>
                     </div>
                   ) : null}
                   {upgradeBlocked ? (
                     <p role="status" className="text-sm text-muted-foreground">
-                      {gt("Migrate this expert’s legacy references before upgrading.")}
+                      {gt`Migrate this expert’s legacy references before upgrading.`}
                     </p>
                   ) : null}
                   {v2Mode ? (
@@ -830,9 +828,9 @@ function ExpertEditor({
                           <div className="min-w-0 flex-1 space-y-1">
                             <textarea
                               ref={titleRef}
-                              aria-label={gt("Title")}
+                              aria-label={gt`Title`}
                               rows={1}
-                              placeholder={gt("Untitled expert")}
+                              placeholder={gt`Untitled expert`}
                               value={form.title}
                               disabled={!canEdit}
                               onKeyDown={(event) => {
@@ -861,39 +859,39 @@ function ExpertEditor({
                                 <SelectTrigger
                                   variant="ghost"
                                   size="compact"
-                                  aria-label={gt("Expert role")}
+                                  aria-label={gt`Expert role`}
                                 >
                                   <SelectValue>
                                     {form.roleType === "specialist"
-                                      ? gt("Specialist")
-                                      : gt("Coordinator")}
+                                      ? gt`Specialist`
+                                      : gt`Coordinator`}
                                   </SelectValue>
                                 </SelectTrigger>
                                 <SelectContent
                                   alignItemWithTrigger={false}
                                   matchTriggerWidth={false}
                                 >
-                                  <SelectItem value="specialist">{gt("Specialist")}</SelectItem>
-                                  <SelectItem value="coordinator">{gt("Coordinator")}</SelectItem>
+                                  <SelectItem value="specialist">{gt`Specialist`}</SelectItem>
+                                  <SelectItem value="coordinator">{gt`Coordinator`}</SelectItem>
                                 </SelectContent>
                               </Select>
                               {loaded ? <span>{`v${loaded.currentRevision}`}</span> : null}
                               {archived
-                                ? gt("Archived")
+                                ? gt`Archived`
                                 : creating || edit
-                                  ? gt("Draft")
-                                  : gt("Published")}
+                                  ? gt`Draft`
+                                  : gt`Published`}
                             </div>
                           </div>
                         </div>
                         <label className="min-w-0 border-t border-border p-4 @[660px]:border-s @[660px]:border-t-0">
                           <span className="block pe-9 text-xs font-medium">
-                            {gt("Responsibilities")}
+                            {gt`Responsibilities`}
                           </span>
                           <textarea
                             rows={3}
-                            aria-label={gt("Description")}
-                            placeholder={gt("Describe what this expert is responsible for.")}
+                            aria-label={gt`Description`}
+                            placeholder={gt`Describe what this expert is responsible for.`}
                             value={form.description}
                             disabled={!canEdit}
                             onChange={(event) =>
@@ -913,7 +911,7 @@ function ExpertEditor({
                                 kind: "expert",
                                 id: loaded?.expertId ?? "",
                                 revision: loaded?.currentRevision ?? 0,
-                                name: form.title || gt("New expert"),
+                                name: form.title || gt`New expert`,
                                 archived,
                                 archivedAt: loadedV2?.archivedAt,
                               }}
@@ -933,7 +931,7 @@ function ExpertEditor({
                       </section>
                       {archived ? (
                         <p className="text-sm text-muted-foreground">
-                          {gt("This expert is archived. Existing chats keep their snapshot.")}
+                          {gt`This expert is archived. Existing chats keep their snapshot.`}
                         </p>
                       ) : null}
                       <StudioRevisionTabs
@@ -944,7 +942,7 @@ function ExpertEditor({
                         }}
                       />
                       {history && loadedV2 ? (
-                        <StudioSectionCard title={gt("Version history")}>
+                        <StudioSectionCard title={gt`Version history`}>
                           {historical ? (
                             <>
                               <h3 className="font-semibold">{historical.title}</h3>
@@ -983,7 +981,7 @@ function ExpertEditor({
                                     setRevision(null);
                                   }}
                                 >
-                                  {gt("Load as draft")}
+                                  {gt`Load as draft`}
                                 </Button>
                               ) : null}
                             </>
@@ -991,7 +989,7 @@ function ExpertEditor({
                             <Spinner />
                           ) : (
                             <p role="status">
-                              {previous.error ?? gt("This revision is unavailable.")}
+                              {previous.error ?? gt`This revision is unavailable.`}
                             </p>
                           )}
                         </StudioSectionCard>
@@ -999,11 +997,11 @@ function ExpertEditor({
                     </>
                   ) : (
                     <StudioSectionCard
-                      title={creating ? gt("New expert") : (loaded?.title ?? gt("Expert editor"))}
+                      title={creating ? gt`New expert` : (loaded?.title ?? gt`Expert editor`)}
                       description={
                         archived
-                          ? gt("This expert is archived. Existing chats keep their snapshot.")
-                          : gt("Saving appends a new immutable revision; saved chats do not move.")
+                          ? gt`This expert is archived. Existing chats keep their snapshot.`
+                          : gt`Saving appends a new immutable revision; saved chats do not move.`
                       }
                       headerRight={
                         loaded ? (
@@ -1027,7 +1025,7 @@ function ExpertEditor({
                         />
                         <label className="block min-w-0 flex-1 space-y-1.5">
                           <span className="text-xs font-medium text-muted-foreground">
-                            {gt("Title")}
+                            {gt`Title`}
                           </span>
                           <Input
                             value={form.title}
@@ -1040,7 +1038,7 @@ function ExpertEditor({
                       </div>
                       <label className="block space-y-1.5">
                         <span className="text-xs font-medium text-muted-foreground">
-                          {gt("Persona")}
+                          {gt`Persona`}
                         </span>
                         <Textarea
                           rows={8}
@@ -1065,13 +1063,13 @@ function ExpertEditor({
                       {v2Mode ? (
                         <div className="min-w-0 space-y-3">
                           <h2 className="text-sm font-semibold">
-                            {gt("Persona and instructions")}
+                            {gt`Persona and instructions`}
                           </h2>
                           <div className="divide-y divide-border rounded-xl border border-border bg-card">
                             {(["persona", "instructions"] as const).map((field) => (
                               <ExpertText
                                 key={field}
-                                title={field === "persona" ? gt("Persona") : gt("Instructions")}
+                                title={field === "persona" ? gt`Persona` : gt`Instructions`}
                                 value={form[field]}
                                 disabled={!canEdit}
                                 onSave={(value) =>
@@ -1084,7 +1082,7 @@ function ExpertEditor({
                       ) : null}
                       <div className="min-w-0 space-y-3">
                         {v2Mode ? (
-                          <h2 className="text-sm font-semibold">{gt("Model and capabilities")}</h2>
+                          <h2 className="text-sm font-semibold">{gt`Model and capabilities`}</h2>
                         ) : null}
                         <div
                           className={
@@ -1124,17 +1122,15 @@ function ExpertEditor({
                             }
                             count={form.skills.length}
                             total={packages.length}
-                            title={gt("Skills")}
-                            description={gt(
-                              "Select imported skill packages to freeze into this expert's snapshot.",
-                            )}
+                            title={gt`Skills`}
+                            description={gt`Select imported skill packages to freeze into this expert's snapshot.`}
                             headerRight={
                               <Button
                                 size="xs"
                                 variant="ghost"
                                 render={<Link to="/studio/skills" search={studioSearch} />}
                               >
-                                {gt("Manage skills")}
+                                {gt`Manage skills`}
                               </Button>
                             }
                           >
@@ -1154,8 +1150,8 @@ function ExpertEditor({
                               {v2Mode ? (
                                 <div className="flex flex-wrap items-center gap-3">
                                   <Input
-                                    aria-label={gt("Search skills")}
-                                    placeholder={gt("Search skills")}
+                                    aria-label={gt`Search skills`}
+                                    placeholder={gt`Search skills`}
                                     value={skillFilter}
                                     onChange={(event) => setSkillFilter(event.target.value)}
                                   />
@@ -1166,19 +1162,19 @@ function ExpertEditor({
                                         setOnlySelected(checked === true)
                                       }
                                     />
-                                    {gt("Selected only")}
+                                    {gt`Selected only`}
                                   </label>
                                 </div>
                               ) : null}
                               {packages.length === 0 ? (
                                 <p className="text-sm text-muted-foreground">
-                                  {gt("No skill packages imported yet.")}
+                                  {gt`No skill packages imported yet.`}
                                 </p>
                               ) : (
                                 <ul className="space-y-2">
                                   {filteredPackages.length === 0 ? (
                                     <li className="text-sm text-muted-foreground">
-                                      {gt("No matches")}
+                                      {gt`No matches`}
                                     </li>
                                   ) : null}
                                   {filteredPackages.map((installed) => {
@@ -1220,7 +1216,7 @@ function ExpertEditor({
                                         ) : null}
                                         {installed.archived ? (
                                           <Badge size="sm" variant="secondary">
-                                            {gt("Archived")}
+                                            {gt`Archived`}
                                           </Badge>
                                         ) : null}
                                       </li>
@@ -1238,21 +1234,19 @@ function ExpertEditor({
                             summary={
                               <span className="mt-1 block text-xs text-muted-foreground">
                                 {mcpConnections.length === 0
-                                  ? gt("No MCP connections yet")
-                                  : gt("Manage tool grants")}
+                                  ? gt`No MCP connections yet`
+                                  : gt`Manage tool grants`}
                               </span>
                             }
-                            title={gt("MCP tools")}
-                            description={gt(
-                              "Grant specific approved tools from configured MCP connections.",
-                            )}
+                            title={gt`MCP tools`}
+                            description={gt`Grant specific approved tools from configured MCP connections.`}
                             headerRight={
                               <Button
                                 size="xs"
                                 variant="ghost"
                                 render={<Link to="/studio/mcp" search={studioSearch} />}
                               >
-                                {gt("Manage connections")}
+                                {gt`Manage connections`}
                               </Button>
                             }
                           >
@@ -1264,9 +1258,7 @@ function ExpertEditor({
                             >
                               {mcpConnections.length === 0 ? (
                                 <p className="text-sm text-muted-foreground">
-                                  {gt(
-                                    "No MCP connections yet. Add one in MCP connections to grant tools.",
-                                  )}
+                                  {gt`No MCP connections yet. Add one in MCP connections to grant tools.`}
                                 </p>
                               ) : (
                                 <ul className="space-y-3">
@@ -1333,7 +1325,7 @@ function ExpertEditor({
                           disabled={pending !== null}
                           onClick={cancelEdit}
                         >
-                          {gt("Cancel")}
+                          {gt`Cancel`}
                         </Button>
                       ) : null}
                       {canUpgrade && !upgradeBlocked && !wantsUpgrade ? (
@@ -1352,7 +1344,7 @@ function ExpertEditor({
                             }
                           }}
                         >
-                          {gt("Upgrade to v2")}
+                          {gt`Upgrade to v2`}
                         </Button>
                       ) : null}
                       <Button
@@ -1363,11 +1355,11 @@ function ExpertEditor({
                       >
                         {v2Mode
                           ? metadataOnly
-                            ? gt("Apply")
-                            : gt("Publish")
+                            ? gt`Apply`
+                            : gt`Publish`
                           : creating
-                            ? gt("Create expert")
-                            : gt("Save revision")}
+                            ? gt`Create expert`
+                            : gt`Save revision`}
                       </Button>
                     </div>
                   </div>
@@ -1403,7 +1395,7 @@ function ExpertEditor({
       <LinxIdentityIconDialog
         environmentId={environmentId}
         kind="expert"
-        name={form.title.trim() || gt("Expert")}
+        name={form.title.trim() || gt`Expert`}
         entityId={loaded?.expertId}
         current={form.icon}
         open={iconDialogOpen}
@@ -1462,11 +1454,11 @@ function ExpertText({
     <>
       <ExpertSettingRow
         title={title}
-        action={disabled ? gt("View") : gt("Edit")}
+        action={disabled ? gt`View` : gt`Edit`}
         onClick={() => setDraft(value)}
       >
         <span className="mt-1.5 line-clamp-4 text-xs leading-relaxed break-words text-muted-foreground">
-          {value || gt("Not set")}
+          {value || gt`Not set`}
         </span>
       </ExpertSettingRow>
       <Dialog
@@ -1490,7 +1482,7 @@ function ExpertText({
           </DialogPanel>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDraft(null)}>
-              {gt("Cancel")}
+              {gt`Cancel`}
             </Button>
             {!disabled ? (
               <Button
@@ -1499,7 +1491,7 @@ function ExpertText({
                   setDraft(null);
                 }}
               >
-                {gt("Apply")}
+                {gt`Apply`}
               </Button>
             ) : null}
           </DialogFooter>
@@ -1539,11 +1531,11 @@ function CapabilityPanel({
           <>
             {props.title}
             <Badge size="sm" variant="secondary">
-              {total === undefined ? count : `${count} / ${total}`}
+              {total === undefined ? count : `${{ count }} / ${{ total }}`}
             </Badge>
           </>
         }
-        action={gt("Manage")}
+        action={gt`Manage`}
         onClick={() => {
           onOpen();
           setOpen(true);
@@ -1577,7 +1569,7 @@ function CapabilityPanel({
                 setOpen(false);
               }}
             >
-              {gt("Cancel")}
+              {gt`Cancel`}
             </Button>
             <Button
               onClick={() => {
@@ -1585,7 +1577,7 @@ function CapabilityPanel({
                 setOpen(false);
               }}
             >
-              {gt("Apply")}
+              {gt`Apply`}
             </Button>
           </DialogFooter>
         </DialogPopup>
@@ -1647,12 +1639,12 @@ function StudioMcpGrantPicker({
         </span>
         {connection.discoveryStatus && connection.discoveryStatus !== "verified" && (
           <Badge size="sm" variant="secondary">
-            {gt("Verification required")}
+            {gt`Verification required`}
           </Badge>
         )}
         {connection.disabled ? (
           <Badge size="sm" variant="secondary">
-            {gt("Disabled")}
+            {gt`Disabled`}
           </Badge>
         ) : null}
         {grant !== undefined && grant.revision !== connection.currentRevision ? (
@@ -1664,9 +1656,9 @@ function StudioMcpGrantPicker({
         ) : null}
       </div>
       {grant === undefined ? null : detail.isPending ? (
-        <p className="pl-6 text-xs text-muted-foreground">{gt("Loading tools…")}</p>
+        <p className="pl-6 text-xs text-muted-foreground">{gt`Loading tools…`}</p>
       ) : detail.error ? (
-        <p className="pl-6 text-xs text-destructive">{gt("Tools could not be loaded.")}</p>
+        <p className="pl-6 text-xs text-destructive">{gt`Tools could not be loaded.`}</p>
       ) : (
         <ul className="space-y-1 pl-6">
           {tools.map((tool) => (

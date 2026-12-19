@@ -1,30 +1,43 @@
+import type { ScopedThreadRef } from "@t3tools/contracts";
 import { use, useId } from "react";
 
+import { previewRuntimeTabId } from "../../browser/previewRuntimeTabId";
 import { usePreviewPanelInlineSize } from "../../hooks/usePreviewPanelInlineSize";
-import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
+import { useThreadPreviewState } from "../../previewStateStore";
 import { useTitlebarGeometryBridge } from "../shell/TitlebarSlotContext";
+import { BackgroundThreadContext, HiddenThreadContext } from "./backgroundThread";
 import { RightPanelSheet } from "../RightPanelSheet";
 import { RightPanelTabs, type RightPanelTabsProps } from "../RightPanelTabs";
 
 type ChatRightPanelProps = Omit<
   RightPanelTabsProps,
-  "mode" | "inlineSize" | "maximized" | "titlebarMode" | "geometryOwnerId"
+  | "mode"
+  | "inlineSize"
+  | "maximized"
+  | "titlebarMode"
+  | "geometryOwnerId"
+  | "previewSessions"
+  | "desktopByTabId"
+  | "previewRuntimeTabId"
+  | "widthStorageKey"
 > & {
+  readonly threadRef: ScopedThreadRef;
   readonly sheet: boolean;
   readonly maximized: boolean;
   readonly workspaceLayoutElement: HTMLElement | null;
-  readonly widthStorageKey: string;
+  readonly widthStorageKey: string | undefined;
   readonly sheetAnimationDurationMs: number;
   readonly onCloseSheet: () => void;
 };
 
 /**
  * The right panel, inline beside the chat column or as a sheet on narrow
- * layouts. Its width follows a resize drag every frame, so the width state
- * lives here rather than in ChatView.
+ * layouts. Resize drag width and browser preview session state live here rather
+ * than in ChatView so frequent updates stay localized to the panel.
  */
 export function ChatRightPanel(props: ChatRightPanelProps) {
   const {
+    threadRef,
     sheet,
     workspaceLayoutElement,
     widthStorageKey,
@@ -50,6 +63,9 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
       if (syncGeometry) titlebarGeometry.setRightDragging(geometryOwnerId, dragging);
     },
   });
+  const previewState = useThreadPreviewState(threadRef);
+  const resolvePreviewRuntimeTabId = (tabId: string) =>
+    previewRuntimeTabId(threadRef, previewState.serverEpoch, tabId);
   if (!sheet) {
     return (
       <RightPanelTabs
@@ -59,6 +75,9 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
         inlineSize={inlineSize}
         titlebarMode={syncGeometry ? "fused" : "inline"}
         geometryOwnerId={geometryOwnerId}
+        previewSessions={previewState.sessions}
+        desktopByTabId={previewState.desktopByTabId}
+        previewRuntimeTabId={resolvePreviewRuntimeTabId}
       />
     );
   }
@@ -73,6 +92,9 @@ export function ChatRightPanel(props: ChatRightPanelProps) {
         mode="sheet"
         inlineSize={inlineSize}
         layoutControls={layoutControls}
+        previewSessions={previewState.sessions}
+        desktopByTabId={previewState.desktopByTabId}
+        previewRuntimeTabId={resolvePreviewRuntimeTabId}
       />
     </RightPanelSheet>
   );

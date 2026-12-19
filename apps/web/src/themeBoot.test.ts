@@ -3,26 +3,27 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import indexHtml from "../index.html?raw";
 import {
   CUSTOM_THEMES_STORAGE_KEY,
-  ENVIRONMENT_THEMES_STORAGE_KEY,
-  getDefaultThemeColors,
   getThemeColorsForMode,
   invalidateCustomThemes,
   isKnownThemePreference,
   publishedThemeDefinitions,
   resolveThemeAppearance,
-  T3_CHAT_THEME,
   EMBER_THEME,
   GROVE_THEME,
   IRIS_THEME,
   LINX_THEME,
   OCEAN_THEME,
+  T3_CHAT_THEME,
   THEME_APPEARANCE_MODE_STORAGE_KEY,
   THEME_FOLLOW_SYSTEM_STORAGE_KEY,
+  THEME_HALVES_STORAGE_KEY,
   toCanonicalThemeColor,
 } from "./themePalette";
 
 const THEME_STORAGE_KEY = "t3code:theme";
-const DEFAULT_DARK_CHROME = getDefaultThemeColors("dark").chrome;
+const ENVIRONMENT_THEMES_STORAGE_KEY = "t3code:environment-themes:v1";
+const DEFAULT_DARK_COLORS = getThemeColorsForMode(T3_CHAT_THEME, "dark")!;
+const DEFAULT_DARK_CHROME = DEFAULT_DARK_COLORS.chrome;
 
 const bootScript = (() => {
   const match = indexHtml.match(/<script>([\s\S]*?)<\/script>/);
@@ -134,6 +135,13 @@ function runtimeResolvedAppearance(
   }
 }
 
+const ROSEWOOD_DUAL = {
+  id: "rosewood",
+  label: "Rosewood",
+  appearance: "light",
+  colors: { canvas: "#f8fbff", text: "#10243d", accent: "#5b6cff" },
+  variants: { dark: { canvas: "#101827", text: "#eef5ff", accent: "#7c93ff" } },
+};
 const AURORA_DUAL = {
   id: "aurora",
   label: "Aurora",
@@ -202,6 +210,15 @@ describe("index.html boot script", () => {
     },
     {
       name: "a dual-mode custom theme follows the OS",
+      storage: {
+        [THEME_STORAGE_KEY]: "rosewood",
+        [THEME_FOLLOW_SYSTEM_STORAGE_KEY]: "true",
+        [CUSTOM_THEMES_STORAGE_KEY]: JSON.stringify([ROSEWOOD_DUAL]),
+      },
+      prefersDark: true,
+    },
+    {
+      name: "an Aurora dual-mode custom theme follows the OS",
       storage: {
         [THEME_STORAGE_KEY]: "aurora",
         [THEME_FOLLOW_SYSTEM_STORAGE_KEY]: "true",
@@ -346,7 +363,7 @@ describe("index.html boot script", () => {
     const storage = {
       [THEME_STORAGE_KEY]: "t3-chat",
       [THEME_APPEARANCE_MODE_STORAGE_KEY]: "system",
-      "t3code:theme-halves:v1": JSON.stringify({ dark: GROVE_THEME.id }),
+      [THEME_HALVES_STORAGE_KEY]: JSON.stringify({ dark: GROVE_THEME.id }),
     };
 
     const dark = runBootScript({ storage, prefersDark: true });
@@ -369,7 +386,7 @@ describe("index.html boot script", () => {
       storage: {
         [THEME_STORAGE_KEY]: "gone-theme",
         [THEME_APPEARANCE_MODE_STORAGE_KEY]: "system",
-        "t3code:theme-halves:v1": JSON.stringify({ dark: GROVE_THEME.id }),
+        [THEME_HALVES_STORAGE_KEY]: JSON.stringify({ dark: GROVE_THEME.id }),
       },
       prefersDark: true,
     });
@@ -399,9 +416,9 @@ describe("index.html boot script", () => {
     });
 
     expect(boot.themeId).toBe("partial");
-    expect(boot.bootVariables["--boot-background"]).toBe(getDefaultThemeColors("dark").canvas);
+    expect(boot.bootVariables["--boot-background"]).toBe(DEFAULT_DARK_COLORS.canvas);
     expect(boot.bootVariables["--boot-foreground"]).toBe("#fffaff");
-    expect(boot.bootVariables["--boot-accent"]).toBe(getDefaultThemeColors("dark").accent);
+    expect(boot.bootVariables["--boot-accent"]).toBe(DEFAULT_DARK_COLORS.accent);
     expect(boot.backgroundColor).toBe(DEFAULT_DARK_CHROME);
     expect(boot.metaContent).toBe(DEFAULT_DARK_CHROME);
   });

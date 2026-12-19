@@ -70,10 +70,8 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <StudioViewHeader
-        title={gt("MCP connections")}
-        description={gt(
-          "Manage stdio, SSE and Streamable HTTP connections. Syncing a connection does not grant Expert access.",
-        )}
+        title={gt`MCP connections`}
+        description={gt`Manage stdio, SSE and Streamable HTTP connections. Syncing a connection does not grant Expert access.`}
         actions={
           <Button
             size="sm"
@@ -85,7 +83,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
             }}
           >
             <PlusIcon className="size-3.5" />
-            {gt("New connection")}
+            {gt`New connection`}
           </Button>
         }
       />
@@ -96,7 +94,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
           aria-pressed={!matrix}
           onClick={() => setMatrix(false)}
         >
-          {gt("MCP connections")}
+          {gt`MCP connections`}
         </Button>
         <Button
           size="sm"
@@ -104,7 +102,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
           aria-pressed={matrix}
           onClick={() => setMatrix(true)}
         >
-          {gt("Cross-agent sync")}
+          {gt`Cross-agent sync`}
         </Button>
       </div>
       {matrix && (
@@ -126,8 +124,8 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                   <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                   <input
                     type="text"
-                    aria-label={gt("Search MCP connections")}
-                    placeholder={gt("Search MCP connections")}
+                    aria-label={gt`Search MCP connections`}
+                    placeholder={gt`Search MCP connections`}
                     value={searchQuery}
                     onChange={(event) => setSearchQuery(event.target.value)}
                     className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
@@ -135,7 +133,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                   {searchQuery ? (
                     <button
                       type="button"
-                      aria-label={gt("Clear search")}
+                      aria-label={gt`Clear search`}
                       onClick={() => setSearchQuery("")}
                       className="text-muted-foreground hover:text-foreground"
                     >
@@ -156,14 +154,14 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                       <StudioIndexItem selected draft onClick={() => setCreating(true)}>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate text-sm font-medium">
-                            {gt("New connection")}
+                            {gt`New connection`}
                           </span>
                           <span className="block truncate text-xs text-muted-foreground">
-                            {gt("Unsaved draft")}
+                            {gt`Unsaved draft`}
                           </span>
                         </span>
                         <Badge size="sm" variant="secondary">
-                          {gt("Draft")}
+                          {gt`Draft`}
                         </Badge>
                       </StudioIndexItem>
                     </li>
@@ -186,7 +184,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                               v<Var>{connection.currentRevision}</Var> ·{" "}
                               <Var>{connection.toolCount}</Var> tools ·{" "}
                               <Var>
-                                {connection.authKind === "bearer" ? gt("Bearer") : gt("No auth")}
+                                {connection.authKind === "bearer" ? gt`Bearer` : gt`No auth`}
                               </Var>
                             </T>
                           </span>
@@ -196,7 +194,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                         </span>
                         {connection.disabled ? (
                           <Badge size="sm" variant="secondary">
-                            {gt("Disabled")}
+                            {gt`Disabled`}
                           </Badge>
                         ) : null}
                       </StudioIndexItem>
@@ -206,8 +204,8 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                 {!connections.isPending && !creating && visibleConnections.length === 0 ? (
                   <p className="px-2 py-6 text-center text-xs text-muted-foreground">
                     {normalizedQuery
-                      ? gt("No matching MCP connections.")
-                      : gt("No MCP connections configured.")}
+                      ? gt`No matching MCP connections.`
+                      : gt`No MCP connections configured.`}
                   </p>
                 ) : null}
               </div>
@@ -220,11 +218,9 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                   <PlugIcon />
                 </EmptyMedia>
                 <EmptyHeader>
-                  <EmptyTitle>{gt("No MCP connections yet")}</EmptyTitle>
+                  <EmptyTitle>{gt`No MCP connections yet`}</EmptyTitle>
                   <EmptyDescription>
-                    {gt(
-                      "Add a Streamable HTTP MCP connection to discover and grant tools to Experts.",
-                    )}
+                    {gt`Add a Streamable HTTP MCP connection to discover and grant tools to Experts.`}
                   </EmptyDescription>
                 </EmptyHeader>
                 <Button
@@ -236,7 +232,7 @@ export function StudioMcpPage({ environmentId }: { readonly environmentId: Envir
                   }}
                 >
                   <PlusIcon className="size-3.5" />
-                  {gt("New connection")}
+                  {gt`New connection`}
                 </Button>
               </Empty>
             ) : (
@@ -327,7 +323,7 @@ function StudioMcpEditor({
       return;
     }
     if (authMode === "keep" && !canTestKeptToken) {
-      setError(gt("This server requires an entered bearer token to test the connection."));
+      setError(gt`This server requires an entered bearer token to test the connection.`);
       return;
     }
     setPending("test");
@@ -424,11 +420,11 @@ function StudioMcpEditor({
       <div className="min-h-0 flex-1 scrollbar-gutter-both overflow-auto px-6 py-5">
         <div className="mx-auto max-w-3xl space-y-4">
           {!canManage && <StudioPermissionNotice />}
-          <h2 className="font-medium">{initial?.name ?? gt("New connection")}</h2>
+          <h2 className="font-medium">{initial?.name ?? gt`New connection`}</h2>
           {initial && (
             <p className="text-xs">
               {initial.transportKind} · v{initial.currentRevision} ·{" "}
-              {initial.disabled ? gt("Disabled") : initial.discoveryStatus}
+              {initial.disabled ? gt`Disabled` : initial.discoveryStatus}
             </p>
           )}
           <StudioMcpWorkbench
@@ -446,7 +442,7 @@ function StudioMcpEditor({
           ))}
           {onCancel && (
             <Button size="sm" variant="ghost" onClick={onCancel}>
-              {gt("Cancel")}
+              {gt`Cancel`}
             </Button>
           )}
         </div>
@@ -461,16 +457,14 @@ function StudioMcpEditor({
           {!canManage ? <StudioPermissionNotice /> : null}
 
           <StudioSectionCard
-            title={initial === null ? gt("New connection") : initial.name}
-            description={gt(
-              "Only loopback or public HTTPS Streamable HTTP endpoints are accepted.",
-            )}
+            title={initial === null ? gt`New connection` : initial.name}
+            description={gt`Only loopback or public HTTPS Streamable HTTP endpoints are accepted.`}
             headerRight={
               initial ? (
                 <div className="flex items-center gap-1.5">
                   {initial.disabled ? (
                     <Badge size="sm" variant="secondary">
-                      {gt("Disabled")}
+                      {gt`Disabled`}
                     </Badge>
                   ) : null}
                   <Badge size="sm" variant="outline">
@@ -485,10 +479,10 @@ function StudioMcpEditor({
             <div className="grid grid-cols-1 gap-3 @[560px]:grid-cols-3">
               <label className="block space-y-1.5">
                 <span className="text-xs font-medium text-muted-foreground">
-                  {gt("Connection name")}
+                  {gt`Connection name`}
                 </span>
                 <Input
-                  placeholder={gt("Connection name")}
+                  placeholder={gt`Connection name`}
                   value={name}
                   disabled={!canManage || pending !== null}
                   onChange={(event) => setName(event.target.value)}
@@ -496,10 +490,10 @@ function StudioMcpEditor({
               </label>
               <label className="block space-y-1.5 @[560px]:col-span-2">
                 <span className="text-xs font-medium text-muted-foreground">
-                  {gt("Endpoint URL")}
+                  {gt`Endpoint URL`}
                 </span>
                 <Input
-                  placeholder={gt("http://127.0.0.1:3000/mcp")}
+                  placeholder={gt`http://127.0.0.1:3000/mcp`}
                   value={endpoint}
                   disabled={!canManage || pending !== null}
                   onChange={(event) => {
@@ -512,11 +506,11 @@ function StudioMcpEditor({
             </div>
             <label className="block space-y-1.5">
               <span className="text-xs font-medium text-muted-foreground">
-                {gt("Trusted read-only Suite tools")}
+                {gt`Trusted read-only Suite tools`}
               </span>
               <Input
-                aria-label={gt("Trusted read-only Suite tools")}
-                placeholder={gt("Trusted read-only Suite tools (comma-separated names)")}
+                aria-label={gt`Trusted read-only Suite tools`}
+                placeholder={gt`Trusted read-only Suite tools (comma-separated names)`}
                 value={readOnlyTools ?? savedReadOnlyTools}
                 disabled={!canManage || pending !== null}
                 onChange={(event) => setReadOnlyTools(event.target.value)}
@@ -525,10 +519,8 @@ function StudioMcpEditor({
           </StudioSectionCard>
 
           <StudioSectionCard
-            title={gt("Authentication")}
-            description={gt(
-              "Bearer tokens are stored in the server’s system credential store and never shown again.",
-            )}
+            title={gt`Authentication`}
+            description={gt`Bearer tokens are stored in the server’s system credential store and never shown again.`}
           >
             <div className="flex flex-wrap items-center gap-2">
               <Select
@@ -540,22 +532,22 @@ function StudioMcpEditor({
                   }
                 }}
               >
-                <SelectTrigger size="sm" aria-label={gt("Authentication")}>
+                <SelectTrigger size="sm" aria-label={gt`Authentication`}>
                   <SelectValue>
                     {(value: "none" | "bearer" | "keep" | null) =>
                       value === "bearer"
-                        ? gt("Bearer token")
+                        ? gt`Bearer token`
                         : value === "keep"
-                          ? gt("Keep current token")
-                          : gt("No authentication")
+                          ? gt`Keep current token`
+                          : gt`No authentication`
                     }
                   </SelectValue>
                 </SelectTrigger>
                 <SelectPopup align="start">
-                  <SelectItem value="none">{gt("No authentication")}</SelectItem>
-                  <SelectItem value="bearer">{gt("Bearer token")}</SelectItem>
+                  <SelectItem value="none">{gt`No authentication`}</SelectItem>
+                  <SelectItem value="bearer">{gt`Bearer token`}</SelectItem>
                   {initial === null ? null : (
-                    <SelectItem value="keep">{gt("Keep current token")}</SelectItem>
+                    <SelectItem value="keep">{gt`Keep current token`}</SelectItem>
                   )}
                 </SelectPopup>
               </Select>
@@ -564,8 +556,8 @@ function StudioMcpEditor({
                   className="min-w-0 flex-1"
                   type="password"
                   autoComplete="off"
-                  aria-label={gt("Bearer token")}
-                  placeholder={gt("Bearer token")}
+                  aria-label={gt`Bearer token`}
+                  placeholder={gt`Bearer token`}
                   value={bearerToken}
                   disabled={!canManage || pending !== null}
                   onChange={(event) => setBearerToken(event.target.value)}
@@ -575,10 +567,8 @@ function StudioMcpEditor({
           </StudioSectionCard>
 
           <StudioSectionCard
-            title={gt("Connection test & approved tools")}
-            description={gt(
-              "Test the endpoint to inspect the tools returned by the server before saving.",
-            )}
+            title={gt`Connection test & approved tools`}
+            description={gt`Test the endpoint to inspect the tools returned by the server before saving.`}
             headerRight={
               <Button
                 size="sm"
@@ -586,7 +576,7 @@ function StudioMcpEditor({
                 disabled={!canManage || pending !== null}
                 onClick={() => void testEndpoint()}
               >
-                {gt("Test")}
+                {gt`Test`}
               </Button>
             }
           >
@@ -615,7 +605,7 @@ function StudioMcpEditor({
               </ul>
             ) : (
               <p className="text-xs text-muted-foreground">
-                {gt("Run a connection test to discover available tools.")}
+                {gt`Run a connection test to discover available tools.`}
               </p>
             )}
           </StudioSectionCard>
@@ -635,7 +625,7 @@ function StudioMcpEditor({
                 disabled={!canManage || pending !== null}
                 onClick={() => void disable()}
               >
-                {gt("Disable")}
+                {gt`Disable`}
               </Button>
             ) : null}
             {error !== null ? (
@@ -648,11 +638,11 @@ function StudioMcpEditor({
             {pending !== null ? <Spinner /> : null}
             {onCancel ? (
               <Button size="sm" variant="ghost" disabled={pending !== null} onClick={onCancel}>
-                {gt("Cancel")}
+                {gt`Cancel`}
               </Button>
             ) : null}
             <Button size="sm" disabled={!canManage || pending !== null} onClick={() => void save()}>
-              {initial === null ? gt("Add connection") : gt("Save connection")}
+              {initial === null ? gt`Add connection` : gt`Save connection`}
             </Button>
           </div>
         </div>

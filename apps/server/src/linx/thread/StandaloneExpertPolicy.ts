@@ -1,7 +1,7 @@
 import { StandaloneExpertRefused, assertStandaloneExpertProvider } from "./ExpertEngine.ts";
 export { StandaloneExpertRefused, assertStandaloneExpertProvider };
 import { type ModelSelection, type OrchestrationV2AppThread, ThreadId } from "@t3tools/contracts";
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -39,7 +39,7 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
     providers: ProviderInstanceRegistry["Service"],
     thread: OrchestrationV2AppThread,
     model: ModelSelection,
-    base: ProviderAdapterV2RuntimePolicy,
+    base: ProviderAdapterRuntimePolicy,
   ) {
     const bindings = yield* ThreadBindingRepository;
     const snapshots = yield* ExpertSnapshotService;
@@ -125,7 +125,7 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
       frozenSkillExecutionInstructions(effectiveRuntimeMode, base.interactionMode),
       frozenIdentity,
     ].join("\n\n");
-    const nativePolicy: ProviderAdapterV2RuntimePolicy = native
+    const nativePolicy: ProviderAdapterRuntimePolicy = native
       ? {
           ...base,
           runtimeMode: effectiveRuntimeMode,

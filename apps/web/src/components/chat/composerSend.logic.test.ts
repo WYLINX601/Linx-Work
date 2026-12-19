@@ -8,6 +8,7 @@ import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
 import {
   approvalRedirectNotice,
   composerDraftContentChanged,
+  environmentsReadingEveryThread,
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
@@ -19,9 +20,18 @@ const localThread = threadContextRecord(scopeThreadRef(local, ThreadId.make("a")
 const remoteThread = threadContextRecord(scopeThreadRef(remote, ThreadId.make("b")), "Remote");
 
 it("detects draft edits during upload preparation without treating upload metadata as an edit", () => {
+  const image = {
+    type: "image" as const,
+    id: "image",
+    name: "a.png",
+    mimeType: "image/png",
+    sizeBytes: 1,
+    previewUrl: "blob:image",
+    file: new File(["before"], "a.png", { type: "image/png" }),
+  };
   const draft: ComposerThreadDraftState = {
     prompt: "before",
-    images: [],
+    images: [image],
     files: [
       {
         type: "file",
@@ -77,6 +87,13 @@ it("detects draft edits during upload preparation without treating upload metada
       ],
     }),
   ).toBe(true);
+  expect(composerDraftContentChanged(draft, { ...draft, images: [{ ...image }] })).toBe(false);
+  expect(
+    composerDraftContentChanged(draft, {
+      ...draft,
+      images: [{ ...image, file: new File(["after"], "a.png", { type: "image/png" }) }],
+    }),
+  ).toBe(true);
 });
 
 describe("referencedThreadContexts", () => {
@@ -94,6 +111,8 @@ describe("loadBalancingSendWarning", () => {
       loadBalancingSendWarning({
         pending: true,
         threadContexts: [localThread, remoteThread],
+        draftEnvironmentId: null,
+        linkedEnvironments: new Map(),
         candidateEnvironmentIds: [],
       }).title,
     ).toBe("Checking machine resources");
@@ -104,6 +123,8 @@ describe("loadBalancingSendWarning", () => {
       loadBalancingSendWarning({
         pending: false,
         threadContexts: [localThread, remoteThread],
+        draftEnvironmentId: null,
+        linkedEnvironments: new Map(),
         candidateEnvironmentIds: [local, remote],
       }).description,
     ).toMatch(/No machine can read every attached thread/);
@@ -114,6 +135,8 @@ describe("loadBalancingSendWarning", () => {
       loadBalancingSendWarning({
         pending: false,
         threadContexts: [localThread],
+        draftEnvironmentId: null,
+        linkedEnvironments: new Map(),
         candidateEnvironmentIds: [remote, local],
       }).description,
     ).toMatch(/No eligible machine has available resources/);
@@ -150,6 +173,30 @@ describe("multipleModelSendBlock", () => {
     { selectionCount: 0 },
   ])("needs a new Git thread with a branch and models (%o)", (override) => {
     expect(multipleModelSendBlock({ ...ready, ...override })).toBe("needs-new-git-thread");
+  });
+});
+
+describe("environmentsReadingEveryThread", () => {
+  const readers = (
+    threadContexts: ReadonlyArray<typeof localThread>,
+    draftEnvironmentId: EnvironmentId,
+    linked: ReadonlyArray<EnvironmentId>,
+  ) =>
+    environmentsReadingEveryThread({
+      threadContexts,
+      candidateEnvironmentIds: [local, remote],
+      draftEnvironmentId,
+      linkedEnvironments: new Map(linked.map((id) => [id, id])),
+    });
+
+  it("keeps only a machine holding every thread, even when the draft's machine links to it", () => {
+    expect(readers([remoteThread], local, [remote])).toEqual([remote]);
+  });
+
+  it("counts the draft's machine through its links when the threads are split", () => {
+    expect(readers([localThread, remoteThread], local, [remote])).toEqual([local]);
+    expect(readers([localThread, remoteThread], local, [])).toEqual([]);
+    expect(readers([localThread, remoteThread], remote, [])).toEqual([]);
   });
 });
 

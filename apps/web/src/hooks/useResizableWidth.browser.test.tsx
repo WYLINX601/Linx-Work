@@ -44,7 +44,6 @@ describe("useResizableWidth", () => {
       else localStorage.setItem(STORAGE_KEY, previous);
     }
   });
-
   it("keeps the default responsive after a stationary click and persists an actual drag", async () => {
     const previous = localStorage.getItem(STORAGE_KEY);
     localStorage.removeItem(STORAGE_KEY);

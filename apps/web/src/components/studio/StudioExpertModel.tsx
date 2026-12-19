@@ -60,13 +60,13 @@ export function StudioExpertModel({
   const active = current ? savedInstance : entries[0]?.instanceId;
   const empty = !active;
   const unavailable = value !== null && !current;
-  const placeholder = unavailable ? value.instanceId + " · " + value.model : gt("No preset");
+  const placeholder = unavailable ? value.instanceId + " · " + value.model : gt`No preset`;
 
   return (
     <div className="min-w-0 space-y-1.5">
       <div className="flex min-w-0 items-center gap-1">
         <span className="me-auto max-w-[45%] shrink-0 pe-2 text-sm font-medium break-words">
-          {gt("Execution model")}
+          {gt`Execution model`}
         </span>
         {active ? (
           <ProviderModelPicker
@@ -78,7 +78,7 @@ export function StudioExpertModel({
             modelOptionsByInstance={options}
             disabled={!!disabled}
             popupAlign="end"
-            triggerAriaLabel={gt("Execution model")}
+            triggerAriaLabel={gt`Execution model`}
             triggerClassName="max-w-none text-sm font-normal text-foreground sm:max-w-none"
             triggerSuffix={
               <ChevronDownIcon aria-hidden="true" className="size-3.5 text-muted-foreground" />
@@ -95,7 +95,7 @@ export function StudioExpertModel({
             disabled
             variant="ghost"
             size="sm"
-            aria-label={gt("Execution model")}
+            aria-label={gt`Execution model`}
             className="min-w-0 shrink"
           >
             <span className="truncate">{placeholder}</span>
@@ -118,7 +118,7 @@ export function StudioExpertModel({
       </div>
       {unavailable && (
         <p role="status" className="text-xs text-muted-foreground">
-          {gt("The saved model is unavailable. Choose a replacement or clear the preset.")}
+          {gt`The saved model is unavailable. Choose a replacement or clear the preset.`}
         </p>
       )}
       {empty && (

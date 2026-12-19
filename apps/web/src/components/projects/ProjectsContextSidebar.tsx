@@ -142,7 +142,7 @@ export function ProjectsContextSidebar() {
             <Button
               variant="ghost-muted"
               size="icon-xs"
-              aria-label={gt("New thread in {project}", { project: group.displayName })}
+              aria-label={gt`New thread in ${group.displayName}`}
               onClick={(event) => {
                 // The second click of a double click already found its new thread.
                 if (event.detail > 1) return;
@@ -155,7 +155,7 @@ export function ProjectsContextSidebar() {
           <Button
             variant="ghost-muted"
             size="icon-xs"
-            aria-label={gt("Project actions for {project}", { project: group.displayName })}
+            aria-label={gt`Project actions for ${group.displayName}`}
             onClick={(event) => {
               const rect = event.currentTarget.getBoundingClientRect();
               void actions.showMenu(
@@ -175,11 +175,11 @@ export function ProjectsContextSidebar() {
     <SidebarFolderDrop>
       <div className="space-y-2 px-2.5 pt-2.5 pb-2">
         <div className="flex h-8 items-center justify-between px-1">
-          <h2 className="text-sm font-semibold">{gt("Projects")}</h2>
+          <h2 className="text-sm font-semibold">{gt`Projects`}</h2>
           <Button
             variant="ghost-muted"
             size="icon-sm"
-            aria-label={gt("Add project")}
+            aria-label={gt`Add project`}
             onClick={() => openCommandPalette({ open: "add-project" })}
           >
             <FolderPlusIcon className="size-4" />
@@ -188,8 +188,8 @@ export function ProjectsContextSidebar() {
         <div className="flex h-8 min-w-0 items-center gap-2 rounded-md bg-sidebar-control-surface px-2">
           <SearchIcon className="size-3.5 shrink-0 text-sidebar-muted-foreground" />
           <SidebarInput
-            aria-label={gt("Search projects")}
-            placeholder={gt("Search projects")}
+            aria-label={gt`Search projects`}
+            placeholder={gt`Search projects`}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
@@ -197,7 +197,7 @@ export function ProjectsContextSidebar() {
             <Button
               variant="ghost-muted"
               size="icon-micro"
-              aria-label={gt("Clear project search")}
+              aria-label={gt`Clear project search`}
               onClick={() => setQuery("")}
             >
               <XIcon className="size-3" />
@@ -209,12 +209,12 @@ export function ProjectsContextSidebar() {
         {pinned.length ? (
           <>
             <div className="px-2 pb-1 text-2xs font-medium text-sidebar-muted-foreground/75">
-              {gt("Pinned")}
+              {gt`Pinned`}
             </div>
             <ul>{pinned.map(renderProject)}</ul>
             {unpinned.length > 0 ? (
               <div className="px-2 pt-3 pb-1 text-2xs font-medium text-sidebar-muted-foreground/75">
-                {gt("All projects")}
+                {gt`All projects`}
               </div>
             ) : null}
           </>
@@ -227,14 +227,14 @@ export function ProjectsContextSidebar() {
               onClick={() => setArchivedExpanded(!archivedExpanded)}
               accessory={<span className="tabular-nums">{archived.length}</span>}
             >
-              {gt("Archived")}
+              {gt`Archived`}
             </CollapsibleSectionHeader>
             {archivedExpanded ? <ul>{archived.map(renderProject)}</ul> : null}
           </div>
         ) : null}
         {ready && filtered.length === 0 ? (
           <p className="px-2 py-4 text-xs text-sidebar-muted-foreground">
-            {search ? gt("No matching projects") : gt("No projects yet")}
+            {search ? gt`No matching projects` : gt`No projects yet`}
           </p>
         ) : null}
       </div>

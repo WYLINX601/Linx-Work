@@ -39,11 +39,6 @@ vi.mock(
   },
 );
 
-vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
-  ...(await original()),
-  trackRpcRequestSent: () => {},
-}));
-
 const noop = () => {};
 
 function setupClientDefaults() {
@@ -101,6 +96,7 @@ function InlineFallbackInsideProvider(props: { shortcutCtx: ShortcutMatchContext
         onCloseOtherSurfaces={noop}
         onCloseSurfacesToRight={noop}
         onCloseAllSurfaces={noop}
+        onCloseSelectedSurfaces={noop}
         onCopyFilePath={noop}
         onAddBrowser={noop}
         onAddBrowserInProfile={noop}
@@ -627,6 +623,7 @@ describe("Fused titlebar portal slot", () => {
         onCloseOtherSurfaces={noop}
         onCloseSurfacesToRight={noop}
         onCloseAllSurfaces={noop}
+        onCloseSelectedSurfaces={noop}
         onCopyFilePath={noop}
         onAddBrowser={noop}
         onAddBrowserInProfile={noop}

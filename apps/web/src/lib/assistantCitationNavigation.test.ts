@@ -1,4 +1,13 @@
-import { EnvironmentId, MessageId, ThreadId, type AssistantCitation } from "@t3tools/contracts";
+import {
+  ASSISTANT_CITATION_CONTEXT_LENGTH,
+  ASSISTANT_CITATION_MAX_COMMENT_LENGTH,
+  ASSISTANT_CITATION_MAX_ID_LENGTH,
+  ASSISTANT_CITATION_MAX_TEXT_LENGTH,
+  EnvironmentId,
+  MessageId,
+  ThreadId,
+  type AssistantCitation,
+} from "@t3tools/contracts";
 import {
   createMemoryHistory,
   createRootRoute,
@@ -13,6 +22,9 @@ import {
   assistantCitationFromLocation,
   assistantCitationNavigation,
   revealSideChatCitation,
+  selectAssistantCitationHref,
+  selectAssistantCitationKey,
+  sideChatParentId,
 } from "./assistantCitationNavigation";
 
 const citation: AssistantCitation = {
@@ -42,10 +54,18 @@ describe("assistant citation navigation", () => {
     await router.navigate(assistantCitationNavigation(citation, null));
 
     expect(assistantCitationFromLocation(router.state.location.href)).toEqual(citation);
+    expect(selectAssistantCitationHref(router.state.location)).toBe(router.state.location.href);
+    expect(selectAssistantCitationKey(router.state.location)).toBe(
+      router.state.location.state.assistantCitationActivation,
+    );
     let href = router.history.location.href;
     for (let reload = 0; reload < 3; reload++) {
       const reloaded = createCitationRouter(href);
       await reloaded.load();
+      // A reload loses the activation, so the history key stands in.
+      expect(selectAssistantCitationKey(reloaded.state.location)).toBe(
+        reloaded.state.location.state.__TSR_key ?? null,
+      );
       await reloaded.navigate({
         to: "/$environmentId/$threadId",
         params: { environmentId: citation.environmentId, threadId: citation.threadId },
@@ -55,6 +75,22 @@ describe("assistant citation navigation", () => {
       href = reloaded.history.location.href;
       expect(assistantCitationFromLocation(href)).toEqual(citation);
     }
+
+    // Each CJK character percent-encodes to nine href characters before base64url.
+    const cjk = (length: number) => "引".repeat(length);
+    const longest: AssistantCitation = {
+      ...citation,
+      environmentId: EnvironmentId.make(cjk(ASSISTANT_CITATION_MAX_ID_LENGTH)),
+      threadId: ThreadId.make(cjk(ASSISTANT_CITATION_MAX_ID_LENGTH)),
+      messageId: MessageId.make(cjk(ASSISTANT_CITATION_MAX_ID_LENGTH)),
+      text: cjk(ASSISTANT_CITATION_MAX_TEXT_LENGTH),
+      comment: cjk(ASSISTANT_CITATION_MAX_COMMENT_LENGTH),
+      end: citation.start + ASSISTANT_CITATION_MAX_TEXT_LENGTH,
+      prefix: cjk(ASSISTANT_CITATION_CONTEXT_LENGTH),
+      suffix: cjk(ASSISTANT_CITATION_CONTEXT_LENGTH),
+    };
+    await router.navigate(assistantCitationNavigation(longest, null));
+    expect(assistantCitationFromLocation(router.state.location.href)).toEqual(longest);
   });
 
   it("reactivates an identical citation instead of deduplicating its navigation", async () => {
@@ -74,7 +110,9 @@ describe("assistant citation navigation", () => {
   it("opens a side chat citation as a tab of its parent thread", async () => {
     resetRightPanels();
     const router = createCitationRouter("/environment-one/thread-parent");
-    await router.navigate(assistantCitationNavigation(sideChatCitation, sideChatShell));
+    await router.navigate(
+      assistantCitationNavigation(sideChatCitation, sideChatParentId(sideChatShell)),
+    );
     expect(router.state.location.pathname).toBe("/environment-one/thread-parent");
     await revealAtRoute(router);
 
@@ -109,7 +147,13 @@ describe("assistant citation navigation", () => {
   it("keeps quotes from forks on their own thread", () => {
     const forkShell = { lineage: { ...sideChatShell.lineage, sideChat: false } };
 
+    expect(sideChatParentId(forkShell)).toBeNull();
     expect(assistantCitationNavigation(sideChatCitation, forkShell)).toMatchObject({
+      params: { threadId: sideChatCitation.threadId },
+    });
+    expect(
+      assistantCitationNavigation(sideChatCitation, sideChatParentId(forkShell)),
+    ).toMatchObject({
       params: { threadId: sideChatCitation.threadId },
     });
   });

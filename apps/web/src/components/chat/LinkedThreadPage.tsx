@@ -4,6 +4,7 @@ import { Navigate } from "@tanstack/react-router";
 import { useGT } from "gt-react";
 
 import { isElectron } from "~/env";
+import { textDirection } from "~/textDirection";
 import { linkedThreadSurface } from "../../linkedThreadSurface";
 import { useEnvironment } from "../../state/environments";
 import { useLinkedEnvironments } from "../../state/peerLinks";
@@ -22,6 +23,8 @@ export function LinkedThreadPage(props: {
   readonly viaEnvironmentId: EnvironmentId;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  /** Pair with the thread's environment at once instead of waiting for "Connect to interact". */
+  readonly autoConnect?: boolean;
 }) {
   const { viaEnvironmentId, environmentId, threadId } = props;
   const gt = useGT();
@@ -43,12 +46,12 @@ export function LinkedThreadPage(props: {
     viaEnvironmentId,
     environmentId,
     threadId,
-    label: own?.label ?? linkedLabel ?? gt("a linked environment"),
+    label: own?.label ?? linkedLabel ?? gt`a linked environment`,
     title: null,
   });
   return (
     <SidebarInset
-      {...workspaceAreaProps("linked-thread", 1, gt("Linked thread"))}
+      {...workspaceAreaProps("linked-thread", 1, gt`Linked thread`)}
       className="h-full min-h-0 overflow-hidden overscroll-y-none"
     >
       <LinkedThread
@@ -56,6 +59,7 @@ export function LinkedThreadPage(props: {
         panelRef={null}
         surface={surface}
         visible
+        autoConnect={props.autoConnect === true}
         renderHeader={(title) => (
           <WorkspacePageHeader
             electron={isElectron}
@@ -63,9 +67,11 @@ export function LinkedThreadPage(props: {
             fuseToTitlebar
             areaProxy="linked-thread"
           >
-            <WorkspaceBreadcrumb ariaLabel={gt("Thread breadcrumb")}>
+            <WorkspaceBreadcrumb ariaLabel={gt`Thread breadcrumb`}>
               <WorkspaceBreadcrumbItem current>
-                <h1 className="truncate">{title}</h1>
+                <h1 className="truncate" dir={textDirection(title)}>
+                  {title}
+                </h1>
               </WorkspaceBreadcrumbItem>
             </WorkspaceBreadcrumb>
           </WorkspacePageHeader>

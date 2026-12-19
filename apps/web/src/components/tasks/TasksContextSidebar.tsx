@@ -23,7 +23,7 @@ export function TasksContextSidebar() {
     <div className="flex h-full min-h-0 flex-1 flex-col">
       <div className="px-2.5 pt-2.5 pb-2">
         <div className="flex h-8 items-center px-1">
-          <h2 className="text-sm font-semibold">{gt("Tasks")}</h2>
+          <h2 className="text-sm font-semibold">{gt`Tasks`}</h2>
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2">
@@ -45,10 +45,10 @@ export function TasksContextSidebar() {
               }
             >
               <PullRequestGlyph.pullRequest className="size-4 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{gt("Pull requests")}</span>
+              <span className="min-w-0 flex-1 truncate">{gt`Pull requests`}</span>
               {!pullRequestsSupported ? (
                 <span className="shrink-0 text-2xs font-normal text-sidebar-muted-foreground/75">
-                  {gt("Unavailable")}
+                  {gt`Unavailable`}
                 </span>
               ) : null}
             </SidebarMenuButton>
@@ -71,11 +71,11 @@ export function TasksContextSidebar() {
             >
               <CircleDotIcon className="size-4 shrink-0" strokeWidth={1.75} />
               <span className="min-w-0 flex-1 truncate">
-                {gt("Issues", { $context: "sidebar link to the list of issues" })}
+                {gt({ context: "sidebar link to the list of issues" })`Issues`}
               </span>
               {!issuesSupported ? (
                 <span className="shrink-0 text-2xs font-normal text-sidebar-muted-foreground/75">
-                  {gt("Unavailable")}
+                  {gt`Unavailable`}
                 </span>
               ) : null}
             </SidebarMenuButton>

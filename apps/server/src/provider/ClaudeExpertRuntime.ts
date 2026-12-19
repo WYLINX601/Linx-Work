@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as Effect from "effect/Effect";
 
-import type { ClaudeAgentSdkQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import type { ClaudeAgentSdkQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
 import { suiteContextTools, suiteV2ReferenceTools } from "../linx/expert/ExpertToolkit.ts";
 import { expertNativeToolCapability } from "../linx/expert/ExpertNativeTools.ts";
 

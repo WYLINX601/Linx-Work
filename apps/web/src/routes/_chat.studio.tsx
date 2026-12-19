@@ -55,16 +55,16 @@ function StudioMobileHeader() {
     readonly label: string;
     readonly icon: typeof BotIcon;
   }> = [
-    { to: "/studio/experts", label: gt("Experts"), icon: BotIcon },
-    { to: "/studio/suites", label: gt("Suites"), icon: UsersRoundIcon },
-    { to: "/studio/skills", label: gt("Skills"), icon: PackageIcon },
-    { to: "/studio/mcp", label: gt("MCP connections"), icon: PlugIcon },
+    { to: "/studio/experts", label: gt`Experts`, icon: BotIcon },
+    { to: "/studio/suites", label: gt`Suites`, icon: UsersRoundIcon },
+    { to: "/studio/skills", label: gt`Skills`, icon: PackageIcon },
+    { to: "/studio/mcp", label: gt`MCP connections`, icon: PlugIcon },
   ];
 
   return (
     <div className="flex shrink-0 flex-col border-b border-border/60 bg-background px-3 pb-1 md:hidden">
       <div className="flex min-h-[var(--workspace-topbar-height)] items-center justify-between gap-2 ps-10">
-        <span className="text-sm font-semibold">{gt("AI Studio")}</span>
+        <span className="text-sm font-semibold">{gt`AI Studio`}</span>
         {showEnvironmentPicker && environments.length > 0 ? (
           <Select
             value={selectedEnvironmentId}
@@ -74,12 +74,12 @@ function StudioMobileHeader() {
               }
             }}
           >
-            <SelectTrigger size="sm" aria-label={gt("AI Studio environment")} className="max-w-48">
+            <SelectTrigger size="sm" aria-label={gt`AI Studio environment`} className="max-w-48">
               <SelectValue>
                 {selectedEnvironment?.label ??
                   (resolution.status === "unavailable"
                     ? resolution.requestedEnvironmentId
-                    : gt("Select environment"))}
+                    : gt`Select environment`)}
               </SelectValue>
             </SelectTrigger>
             <SelectPopup align="end">
@@ -93,7 +93,7 @@ function StudioMobileHeader() {
         ) : null}
       </div>
       <nav
-        aria-label={gt("AI Studio sections")}
+        aria-label={gt`AI Studio sections`}
         className="flex items-center justify-between gap-1 overflow-x-auto [scrollbar-width:none]"
       >
         {tabs.map((tab) => {
@@ -126,7 +126,7 @@ function StudioLayout() {
 
   return (
     <main
-      {...workspaceAreaProps("studio", 1, gt("AI Studio"))}
+      {...workspaceAreaProps("studio", 1, gt`AI Studio`)}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
     >
       <StudioMobileHeader />
@@ -140,11 +140,9 @@ function StudioLayout() {
             <ServerIcon />
           </EmptyMedia>
           <EmptyHeader>
-            <EmptyTitle>{gt("Environment disconnected")}</EmptyTitle>
+            <EmptyTitle>{gt`Environment disconnected`}</EmptyTitle>
             <EmptyDescription>
-              {gt("Reconnect {label} to manage AI Studio.", {
-                label: resolution.environment.label,
-              })}
+              {gt`Reconnect ${resolution.environment.label} to manage AI Studio.`}
             </EmptyDescription>
           </EmptyHeader>
           <div className="flex flex-wrap items-center justify-center gap-2">
@@ -153,11 +151,11 @@ function StudioLayout() {
                 size="sm"
                 onClick={() => selectEnvironment(resolution.fallbackEnvironment!.environmentId)}
               >
-                {gt("Switch to {label}", { label: resolution.fallbackEnvironment.label })}
+                {gt`Switch to ${resolution.fallbackEnvironment.label}`}
               </Button>
             ) : null}
             <Button size="sm" variant="outline" render={<Link to="/settings/connections" />}>
-              {gt("Open environments")}
+              {gt`Open environments`}
             </Button>
           </div>
         </Empty>
@@ -167,11 +165,9 @@ function StudioLayout() {
             <ServerIcon />
           </EmptyMedia>
           <EmptyHeader>
-            <EmptyTitle>{gt("Environment unavailable")}</EmptyTitle>
+            <EmptyTitle>{gt`Environment unavailable`}</EmptyTitle>
             <EmptyDescription>
-              {gt('Environment "{environmentId}" is not available.', {
-                environmentId: resolution.requestedEnvironmentId,
-              })}
+              {gt`Environment "${resolution.requestedEnvironmentId}" is not available.`}
             </EmptyDescription>
           </EmptyHeader>
           <div className="flex flex-wrap items-center justify-center gap-2">
@@ -180,11 +176,11 @@ function StudioLayout() {
                 size="sm"
                 onClick={() => selectEnvironment(resolution.fallbackEnvironment!.environmentId)}
               >
-                {gt("Switch to {label}", { label: resolution.fallbackEnvironment.label })}
+                {gt`Switch to ${resolution.fallbackEnvironment.label}`}
               </Button>
             ) : null}
             <Button size="sm" variant="outline" render={<Link to="/settings/connections" />}>
-              {gt("Open environments")}
+              {gt`Open environments`}
             </Button>
           </div>
         </Empty>
@@ -194,11 +190,11 @@ function StudioLayout() {
             <ServerIcon />
           </EmptyMedia>
           <EmptyHeader>
-            <EmptyTitle>{gt("No connected environment")}</EmptyTitle>
-            <EmptyDescription>{gt("Connect an environment to manage AI Studio.")}</EmptyDescription>
+            <EmptyTitle>{gt`No connected environment`}</EmptyTitle>
+            <EmptyDescription>{gt`Connect an environment to manage AI Studio.`}</EmptyDescription>
           </EmptyHeader>
           <Button size="sm" variant="outline" render={<Link to="/settings/connections" />}>
-            {gt("Open environments")}
+            {gt`Open environments`}
           </Button>
         </Empty>
       ) : (

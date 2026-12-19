@@ -24,7 +24,7 @@ import {
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type {
-  ProviderAdapterV2RuntimePolicy,
+  ProviderAdapterRuntimePolicy,
   ProviderInputEvidence,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
@@ -209,12 +209,12 @@ type PolicyEffect<A> = Effect.Effect<A, SuiteV2ExecutionRefused>;
 
 export interface SuiteRuntimePolicyIntersectionInput {
   readonly base: Pick<
-    ProviderAdapterV2RuntimePolicy,
+    ProviderAdapterRuntimePolicy,
     "runtimeMode" | "interactionMode" | "maxRuntimeMode" | "approvalPolicy"
   >;
   readonly seat: {
-    readonly runtimeMode?: ProviderAdapterV2RuntimePolicy["runtimeMode"];
-    readonly interactionMode?: ProviderAdapterV2RuntimePolicy["interactionMode"];
+    readonly runtimeMode?: ProviderAdapterRuntimePolicy["runtimeMode"];
+    readonly interactionMode?: ProviderAdapterRuntimePolicy["interactionMode"];
   };
   readonly entry: "coordinator-root" | "direct-member-root" | "delegated-child" | undefined;
   readonly verifiedWorktreeRoot?: string | undefined;
@@ -229,7 +229,7 @@ export interface SuiteRuntimePolicyIntersectionInput {
 export function intersectSuiteRuntimePolicy(
   input: SuiteRuntimePolicyIntersectionInput,
 ): Pick<
-  ProviderAdapterV2RuntimePolicy,
+  ProviderAdapterRuntimePolicy,
   | "runtimeMode"
   | "maxRuntimeMode"
   | "interactionMode"
@@ -237,7 +237,7 @@ export function intersectSuiteRuntimePolicy(
   | "sandboxPolicy"
   | "expertNativeExecution"
 > {
-  const interactionMode: ProviderAdapterV2RuntimePolicy["interactionMode"] =
+  const interactionMode: ProviderAdapterRuntimePolicy["interactionMode"] =
     input.base.interactionMode === "plan" || input.seat.interactionMode === "plan"
       ? "plan"
       : "default";
@@ -246,7 +246,7 @@ export function intersectSuiteRuntimePolicy(
     runtimeModeRank(seatMode) > runtimeModeRank(input.base.runtimeMode)
       ? input.base.runtimeMode
       : seatMode;
-  const runtimeMode: ProviderAdapterV2RuntimePolicy["runtimeMode"] =
+  const runtimeMode: ProviderAdapterRuntimePolicy["runtimeMode"] =
     input.replayFrozen || interactionMode === "plan"
       ? "approval-required"
       : input.entry === "delegated-child" &&
@@ -298,8 +298,8 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
     readonly resolve: (
       thread: OrchestrationV2AppThread,
       model: ModelSelection,
-      base: ProviderAdapterV2RuntimePolicy,
-    ) => PolicyEffect<ProviderAdapterV2RuntimePolicy>;
+      base: ProviderAdapterRuntimePolicy,
+    ) => PolicyEffect<ProviderAdapterRuntimePolicy>;
     readonly validateModel: (
       projectId: ProjectId,
       model: ModelSelection,
@@ -2199,7 +2199,7 @@ export const layer = Layer.effect(
     const resolve = Effect.fn("linx.suiteV2.resolve")(function* (
       thread: OrchestrationV2AppThread,
       model: ModelSelection,
-      base: ProviderAdapterV2RuntimePolicy,
+      base: ProviderAdapterRuntimePolicy,
     ) {
       if (suiteV2ThreadRole(thread.id) === undefined) return base;
       const identity = yield* readIdentity(thread);
@@ -2388,7 +2388,7 @@ export const layer = Layer.effect(
         standaloneExpertInstructions,
         recordProviderInputEvidence: true,
         ...(replay === null ? {} : { isolatedReplayInputSha256: replay.input_sha256 }),
-      } satisfies ProviderAdapterV2RuntimePolicy;
+      } satisfies ProviderAdapterRuntimePolicy;
     });
 
     return SuiteV2ExecutionPolicy.of({

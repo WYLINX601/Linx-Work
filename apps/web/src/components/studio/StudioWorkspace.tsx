@@ -87,7 +87,7 @@ function SessionWorkspace({ children }: { children: ReactNode }) {
       )
         return false;
       return !(await requestConfirmDialog(
-        gt("Leave without saving? Your changes to this file are lost."),
+        gt`Leave without saving? Your changes to this file are lost.`,
       ));
     },
     enableBeforeUnload: () => dirty,
@@ -106,7 +106,7 @@ export function useStudioSearch(environmentId: EnvironmentId, needle: string) {
   const values = useStore(store, (state) => (needle ? state : null));
   return (kind: Kind, key: string, name: string) => {
     if (!values) return true;
-    const draft = values[JSON.stringify([environmentId, `${kind}:form:${key}`])] as
+    const draft = values[JSON.stringify([environmentId, `${{ kind }}:form:${{ key }}`])] as
       | { name?: string; title?: string; description?: string }
       | undefined;
     return [name, draft?.name, draft?.title, draft?.description].some((value) =>
@@ -129,7 +129,7 @@ export function useStudioSelection(environmentId: EnvironmentId, kind: Kind) {
     readonly { id: string; form: unknown; name: string }[]
   >(environmentId, kind + ":removed");
   const [selection = emptySelection, set] = useStudioValue<Selection>(environmentId, kind);
-  const [drafts = [], setDrafts] = useStudioValue<readonly string[]>(environmentId, `${kind}:new`);
+  const [drafts = [], setDrafts] = useStudioValue<readonly string[]>(environmentId, `${{ kind }}:new`);
   const select = (id: string | null, focus = false) =>
     set({ id, draftId: null, ...(focus ? { focus: randomUUID() } : {}) });
   const resume = (draftId: string) => set({ id: null, draftId, focus: randomUUID() });
@@ -143,7 +143,7 @@ export function useStudioSelection(environmentId: EnvironmentId, kind: Kind) {
     const current =
       (state[JSON.stringify([environmentId, kind])] as Selection | undefined) ?? emptySelection;
     if (selection.draftId) {
-      const live = state[JSON.stringify([environmentId, `${kind}:new`])] as
+      const live = state[JSON.stringify([environmentId, `${{ kind }}:new`])] as
         | readonly string[]
         | undefined;
       setDrafts((live ?? []).filter((draft) => draft !== selection.draftId));
@@ -158,7 +158,7 @@ export function useStudioSelection(environmentId: EnvironmentId, kind: Kind) {
     const state = store.getState();
     const form = state[slot];
     if (
-      !(await requestConfirmDialog(gt("Discard draft {name}?", { name }))) ||
+      !(await requestConfirmDialog(gt`Discard draft ${{ name }}?`)) ||
       store.getState() !== state
     )
       return;

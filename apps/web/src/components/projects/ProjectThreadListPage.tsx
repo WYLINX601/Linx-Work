@@ -27,13 +27,13 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
     return (
       <Empty className="flex-1">
         <EmptyHeader>
-          <EmptyTitle>{gt("Project not found")}</EmptyTitle>
+          <EmptyTitle>{gt`Project not found`}</EmptyTitle>
           <Button
             variant="outline"
             size="sm"
             onClick={() => void router.navigate({ to: "/projects" })}
           >
-            {gt("Back to projects")}
+            {gt`Back to projects`}
           </Button>
         </EmptyHeader>
       </Empty>
@@ -70,7 +70,7 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
                 <Button
                   variant="ghost-muted"
                   size="icon-sm"
-                  aria-label={group.pinned ? gt("Unpin project") : gt("Pin project")}
+                  aria-label={group.pinned ? gt`Unpin project` : gt`Pin project`}
                   onClick={() => actions.toggleProjectGroupPin(group)}
                 >
                   {group.pinned ? (
@@ -82,11 +82,11 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
               ) : null}
               <Button variant="outline" size="sm" onClick={() => actions.openSettings(group)}>
                 <SettingsIcon className="size-3.5" />
-                {gt("Project settings")}
+                {gt`Project settings`}
               </Button>
               <Button size="sm" onClick={() => actions.newThread(group)}>
                 <SquarePenIcon className="size-3.5" />
-                {gt("New thread")}
+                {gt`New thread`}
               </Button>
             </div>
           </>
@@ -116,7 +116,7 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
                       <Button
                         variant="ghost-muted"
                         size="icon-micro"
-                        aria-label={gt("Copy workspace path")}
+                        aria-label={gt`Copy workspace path`}
                         onClick={() => actions.copyPath(group)}
                       >
                         <CopyIcon className="size-3" />
@@ -130,7 +130,7 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
                   <Button
                     variant="ghost-muted"
                     size="icon-sm"
-                    aria-label={group.pinned ? gt("Unpin project") : gt("Pin project")}
+                    aria-label={group.pinned ? gt`Unpin project` : gt`Pin project`}
                     onClick={() => actions.toggleProjectGroupPin(group)}
                   >
                     {group.pinned ? (
@@ -142,11 +142,11 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
                 ) : null}
                 <Button variant="outline" size="sm" onClick={() => actions.openSettings(group)}>
                   <SettingsIcon className="size-3.5" />
-                  {gt("Project settings")}
+                  {gt`Project settings`}
                 </Button>
                 <Button size="sm" onClick={() => actions.newThread(group)}>
                   <SquarePenIcon className="size-3.5" />
-                  {gt("New thread")}
+                  {gt`New thread`}
                 </Button>
               </div>
             </div>
@@ -163,7 +163,7 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
               <Button
                 variant="ghost-muted"
                 size="icon-micro"
-                aria-label={gt("Copy workspace path")}
+                aria-label={gt`Copy workspace path`}
                 onClick={() => actions.copyPath(group)}
               >
                 <CopyIcon className="size-3" />
@@ -171,14 +171,10 @@ export function ProjectThreadListPage({ projectKey }: { projectKey: string }) {
             </span>
           </div>
           <p className="shrink-0 tabular-nums">
-            {gt("{active} active · {running} running · {pinned} pinned", {
-              active,
-              running,
-              pinned,
-            })}
+            {gt`${{ active }} active · ${{ running }} running · ${{ pinned }} pinned`}
           </p>
         </div>
-        <Sidebar key={`project-page:${projectKey}`} lockedProjectKey={projectKey} projectPage />
+        <Sidebar key={`project-page:${{ projectKey }}`} lockedProjectKey={projectKey} projectPage />
       </div>
     </main>
   );

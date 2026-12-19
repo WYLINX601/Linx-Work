@@ -56,9 +56,8 @@ function actionsFor(onReady: (actions: ReturnType<typeof useRightPanelActions>) 
       activeThreadRef: THREAD_REF,
       activeProject: { projectKey: scopedThreadKey(THREAD_REF) } as unknown as EnvironmentProject,
       activeRightPanelSurface: FILE_SURFACE,
-      activePreviewState: { sessions: {}, activeTabId: null } as never,
-      deviceState: { onboardingCompleted: true, hostStatus: "ready" } as never,
-      deviceStateLoaded: true,
+      subagentsSurfaceAvailable: true,
+      serverSettings: { enableDeviceSupport: true, deviceOnboardingCompleted: true } as never,
       pullRequestPanelTarget: null,
       threadPanelPresentation: "inline" as never,
       isServerThread: true,
@@ -77,7 +76,6 @@ function actionsFor(onReady: (actions: ReturnType<typeof useRightPanelActions>) 
       activeProjectCwd: "/workspace",
       effectiveCwd: "/workspace",
       onDiffPanelOpen: undefined,
-      closeRightPanelSurface: () => undefined,
     });
     onReady(actions);
     return null;

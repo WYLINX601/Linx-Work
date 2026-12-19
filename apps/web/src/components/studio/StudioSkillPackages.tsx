@@ -78,9 +78,9 @@ export function NewSkillPanel({
     <>
       <div className="flex flex-wrap gap-1 border-b pb-3">
         {Object.entries({
-          create: gt("Create"),
-          directory: gt("Local directory"),
-          bundle: gt("Portable skill bundle"),
+          create: gt`Create`,
+          directory: gt`Local directory`,
+          bundle: gt`Portable skill bundle`,
         }).map(([id, label]) => (
           <Button
             type="button"
@@ -110,20 +110,18 @@ export function NewSkillPanel({
         }}
       >
         <label className="block space-y-2">
-          {gt("Skill package directory")}
+          {gt`Skill package directory`}
           <Input
-            placeholder={gt("/path/to/skill-package")}
+            placeholder={gt`/path/to/skill-package`}
             value={path}
             onChange={(e) => setPath(e.target.value)}
           />
         </label>
         <p className="text-xs text-muted-foreground">
-          {gt(
-            "Provide an absolute directory path on the target environment. A standard SKILL.md directory without linx-skill.json imports with category unset.",
-          )}
+          {gt`Provide an absolute directory path on the target environment. A standard SKILL.md directory without linx-skill.json imports with category unset.`}
         </p>
         <Button type="submit" size="sm" disabled={!path.trim()}>
-          {gt("Import")}
+          {gt`Import`}
         </Button>
       </form>
       <form
@@ -146,11 +144,11 @@ export function NewSkillPanel({
         <Input
           type="file"
           accept="application/json,.json"
-          aria-label={gt("Linx skill bundle")}
+          aria-label={gt`Linx skill bundle`}
           onChange={(e) => setFile(e.target.files?.[0])}
         />
         <Button type="submit" size="sm" disabled={!file}>
-          {gt("Import bundle")}
+          {gt`Import bundle`}
         </Button>
       </form>
     </>
@@ -202,8 +200,8 @@ export function SkillPackageHistory({
   return (
     <>
       <Input
-        aria-label={gt("Search skills")}
-        placeholder={gt("Search skills")}
+        aria-label={gt`Search skills`}
+        placeholder={gt`Search skills`}
         value={query}
         onChange={(e) => setQuery(e.target.value)}
       />
@@ -214,7 +212,7 @@ export function SkillPackageHistory({
       ) : !packages.length ? (
         <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed px-4 py-12 text-center text-sm text-muted-foreground">
           <HistoryIcon className="size-6 opacity-60" />
-          {gt("No matching skill packages.")}
+          {gt`No matching skill packages.`}
         </div>
       ) : (
         <ul className="divide-y rounded-xl border px-3">
@@ -226,7 +224,7 @@ export function SkillPackageHistory({
               </div>
               {pkg.archived ? (
                 <Badge size="sm" variant="secondary">
-                  {gt("Archived")}
+                  {gt`Archived`}
                 </Badge>
               ) : (
                 <>
@@ -236,7 +234,7 @@ export function SkillPackageHistory({
                     disabled={!canManage}
                     onClick={() => void run(() => exportPackage(pkg.packageId, pkg.name))}
                   >
-                    {gt("Export")}
+                    {gt`Export`}
                   </Button>
                   <Button
                     size="xs"
@@ -258,7 +256,7 @@ export function SkillPackageHistory({
                       })
                     }
                   >
-                    {gt("Archive")}
+                    {gt`Archive`}
                   </Button>
                 </>
               )}

@@ -71,11 +71,9 @@ export function LinxSuiteSettings({
 
   return (
     <>
-      <SettingsSection title={gt("Suites")}>
+      <SettingsSection title={gt`Suites`}>
         <p className="px-4 pt-3 text-sm text-muted-foreground">
-          {gt(
-            "A Suite freezes a Lead and its members. Members are delegated work through T3's native tasks.",
-          )}
+          {gt`A Suite freezes a Lead and its members. Members are delegated work through T3's native tasks.`}
         </p>
         <div className="flex flex-wrap items-center gap-2 px-4 py-3">
           <Button
@@ -84,13 +82,13 @@ export function LinxSuiteSettings({
             disabled={!canManage || pending !== null}
             onClick={() => setEditing({ id: "new" })}
           >
-            {gt("New suite")}
+            {gt`New suite`}
           </Button>
           {suites.isPending ? <Spinner /> : null}
         </div>
         <ul className="divide-y divide-border/60 border-t border-border/60">
           {rows.length === 0 && !suites.isPending ? (
-            <li className="px-4 py-3 text-sm text-muted-foreground">{gt("No suites yet.")}</li>
+            <li className="px-4 py-3 text-sm text-muted-foreground">{gt`No suites yet.`}</li>
           ) : null}
           {rows.map((suite) => (
             <li key={suite.suiteId} className="flex items-center gap-2 px-4 py-3 text-sm">
@@ -103,7 +101,7 @@ export function LinxSuiteSettings({
                 </span>
               </span>
               {suite.archived ? (
-                <span className="text-xs text-muted-foreground">{gt("Archived")}</span>
+                <span className="text-xs text-muted-foreground">{gt`Archived`}</span>
               ) : null}
               <Button
                 size="xs"
@@ -111,7 +109,7 @@ export function LinxSuiteSettings({
                 disabled={!canManage || pending !== null}
                 onClick={() => setEditing({ id: suite.suiteId })}
               >
-                {gt("Edit")}
+                {gt`Edit`}
               </Button>
               <Button
                 size="xs"
@@ -119,7 +117,7 @@ export function LinxSuiteSettings({
                 disabled={!canManage || pending !== null || suite.archived}
                 onClick={() => void archive(suite)}
               >
-                {gt("Archive")}
+                {gt`Archive`}
               </Button>
             </li>
           ))}
@@ -197,15 +195,15 @@ function SuiteEditor({
   );
   const lead = experts.find((expert) => expert.expertId === leadExpertId);
   const workspaceWrite = policy.sandbox === "workspace-write";
-  const sandboxLabel = gt("Sandbox");
-  const isolationLabel = gt("Workspace isolation");
-  const approvalLabel = gt("Approval");
-  const readOnlyLabel = gt("Read-only");
-  const workspaceWriteLabel = gt("Workspace write");
-  const sharedLabel = gt("Shared");
-  const worktreeLabel = gt("Worktree");
-  const neverLabel = gt("Never");
-  const onRequestLabel = gt("On request");
+  const sandboxLabel = gt`Sandbox`;
+  const isolationLabel = gt`Workspace isolation`;
+  const approvalLabel = gt`Approval`;
+  const readOnlyLabel = gt`Read-only`;
+  const workspaceWriteLabel = gt`Workspace write`;
+  const sharedLabel = gt`Shared`;
+  const worktreeLabel = gt`Worktree`;
+  const neverLabel = gt`Never`;
+  const onRequestLabel = gt`On request`;
 
   const toggleMember = (expert: LinxExpertDefinitionSummary, checked: boolean) => {
     setMembers((current) => {
@@ -258,14 +256,14 @@ function SuiteEditor({
   };
 
   return (
-    <SettingsSection title={initial === null ? gt("New suite") : gt("Edit suite")}>
+    <SettingsSection title={initial === null ? gt`New suite` : gt`Edit suite`}>
       <div className="space-y-4 px-4 py-4">
         <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-muted-foreground">{gt("Name")}</span>
+          <span className="text-xs font-medium text-muted-foreground">{gt`Name`}</span>
           <Input value={name} onChange={(event) => setName(event.target.value)} />
         </label>
         <div className="space-y-1.5">
-          <span className="text-xs font-medium text-muted-foreground">{gt("Lead expert")}</span>
+          <span className="text-xs font-medium text-muted-foreground">{gt`Lead expert`}</span>
           <div className="flex flex-wrap items-center gap-2">
             <Select
               value={leadExpertId ?? null}
@@ -278,14 +276,11 @@ function SuiteEditor({
                 setMembers((current) => current.filter((member) => member.expertId !== value));
               }}
             >
-              <SelectTrigger size="sm" aria-label={gt("Lead expert")}>
+              <SelectTrigger size="sm" aria-label={gt`Lead expert`}>
                 <SelectValue>
                   {leadExpertId !== undefined && leadRevision !== undefined
-                    ? gt("{expert} · v{revision}", {
-                        expert: lead?.title ?? leadExpertId,
-                        revision: leadRevision,
-                      })
-                    : gt("Choose a Lead")}
+                    ? gt`${lead?.title ?? leadExpertId} · v${leadRevision}`
+                    : gt`Choose a Lead`}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup align="start">
@@ -301,21 +296,18 @@ function SuiteEditor({
                 variant="outline"
                 size="xs"
                 disabled={pending}
-                aria-label={gt("Use version {revision} of {expert}", {
-                  revision: lead.currentRevision,
-                  expert: lead.title,
-                })}
+                aria-label={gt`Use version ${lead.currentRevision} of ${lead.title}`}
                 onClick={() => setLeadRevision(lead.currentRevision)}
               >
-                {gt("Use v{revision}", { revision: lead.currentRevision })}
+                {gt`Use v${lead.currentRevision}`}
               </Button>
             ) : null}
           </div>
         </div>
         <div className="space-y-2">
-          <span className="text-xs font-medium text-muted-foreground">{gt("Members")}</span>
+          <span className="text-xs font-medium text-muted-foreground">{gt`Members`}</span>
           {memberOptions.length === 0 ? (
-            <p className="text-sm text-muted-foreground">{gt("No other experts available.")}</p>
+            <p className="text-sm text-muted-foreground">{gt`No other experts available.`}</p>
           ) : (
             <ul className="space-y-2">
               {memberOptions.map((expert) => {
@@ -347,10 +339,7 @@ function SuiteEditor({
                         variant="outline"
                         size="xs"
                         disabled={pending}
-                        aria-label={gt("Use version {revision} of {expert}", {
-                          revision: expert.currentRevision,
-                          expert: expert.title,
-                        })}
+                        aria-label={gt`Use version ${expert.currentRevision} of ${expert.title}`}
                         onClick={() =>
                           setMembers((current) =>
                             current.map((member) =>
@@ -361,7 +350,7 @@ function SuiteEditor({
                           )
                         }
                       >
-                        {gt("Use v{revision}", { revision: expert.currentRevision })}
+                        {gt`Use v${expert.currentRevision}`}
                       </Button>
                     ) : null}
                   </li>
@@ -372,7 +361,7 @@ function SuiteEditor({
         </div>
         <fieldset className="space-y-2">
           <legend className="text-xs font-medium text-muted-foreground">
-            {gt("Member execution policy")}
+            {gt`Member execution policy`}
           </legend>
           <div className="flex flex-wrap gap-3">
             <div className="space-y-1.5">
@@ -452,8 +441,8 @@ function SuiteEditor({
           </div>
           <p className="text-xs text-muted-foreground">
             {workspaceWrite
-              ? gt("Workspace write requires a worktree. Approvals cannot expand sandbox access.")
-              : gt("Read-only members cannot request approvals.")}
+              ? gt`Workspace write requires a worktree. Approvals cannot expand sandbox access.`
+              : gt`Read-only members cannot request approvals.`}
           </p>
         </fieldset>
         {error !== null ? (
@@ -463,10 +452,10 @@ function SuiteEditor({
         ) : null}
         <div className="flex items-center gap-2">
           <Button size="sm" disabled={pending} onClick={() => void save()}>
-            {initial === null ? gt("Create suite") : gt("Save revision")}
+            {initial === null ? gt`Create suite` : gt`Save revision`}
           </Button>
           <Button size="sm" variant="ghost" disabled={pending} onClick={onCancel}>
-            {gt("Cancel")}
+            {gt`Cancel`}
           </Button>
           {pending ? <Spinner /> : null}
         </div>

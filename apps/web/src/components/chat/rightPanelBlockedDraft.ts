@@ -1,7 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
-import { m } from "../../i18n/messages";
+import { mSource } from "gt-react";
 import { readLocalApi } from "../../localApi";
 
 import type { RightPanelSurface } from "../../rightPanelStore";
@@ -45,12 +45,12 @@ export function confirmBlockedRightPanelDraft(
   const localApi = readLocalApi();
   if (localApi === undefined) return null;
   const message = hasDiscardableBlockedFileDraft(target)
-    ? m(
+    ? mSource(
         msg(
           "This canvas is larger than the 10 MiB save limit. Switching tabs will discard its unsaved changes.",
         ),
       )
-    : m(
+    : mSource(
         msg(
           "A protected block prevents these changes from being saved. Switch tabs anyway? Your draft is kept until you reopen it.",
         ),

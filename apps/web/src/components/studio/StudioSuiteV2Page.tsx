@@ -54,10 +54,10 @@ export function StudioSuiteV2Page({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <StudioViewHeader title={gt("Team suites")} titlebarOnly />
+      <StudioViewHeader title={gt`Team suites`} titlebarOnly />
       {canWrite ? null : (
         <p role="status" className="border-b border-border bg-muted/40 px-5 py-2 text-sm">
-          {gt("Published configurations are read-only.")}
+          {gt`Published configurations are read-only.`}
         </p>
       )}
       <StudioMasterDetailLayout
@@ -68,8 +68,8 @@ export function StudioSuiteV2Page({
               <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-border/70 bg-background px-2">
                 <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <input
-                  aria-label={gt("Search suites")}
-                  placeholder={gt("Search suites")}
+                  aria-label={gt`Search suites`}
+                  placeholder={gt`Search suites`}
                   value={search}
                   onChange={(event) => setSearch(event.currentTarget.value)}
                   className="min-w-0 flex-1 bg-transparent text-xs outline-none"
@@ -79,7 +79,7 @@ export function StudioSuiteV2Page({
                 <Button
                   size="icon-sm"
                   variant="ghost"
-                  aria-label={gt("New suite")}
+                  aria-label={gt`New suite`}
                   onClick={selection.create}
                 >
                   <PlusIcon />
@@ -103,7 +103,7 @@ export function StudioSuiteV2Page({
                     <DirectoryRow
                       environmentId={environmentId}
                       draftId={draftId}
-                      target={{ kind: "suite", id: draftId, name: gt("New suite"), revision: 0 }}
+                      target={{ kind: "suite", id: draftId, name: gt`New suite`, revision: 0 }}
                       selected={selection.draftId === draftId}
                       open={() => selection.resume(draftId)}
                       onChanged={() => {}}
@@ -127,7 +127,7 @@ export function StudioSuiteV2Page({
                       </span>
                       {suite.archived ? (
                         <Badge size="sm" variant="secondary">
-                          {gt("Archived")}
+                          {gt`Archived`}
                         </Badge>
                       ) : null}
                     </StudioIndexItem>
@@ -136,7 +136,7 @@ export function StudioSuiteV2Page({
               </ul>
               {!suites.isPending && visibleRows.length === 0 && !editingNew ? (
                 <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  {searchText ? gt("No matching suites.") : gt("No suites yet.")}
+                  {searchText ? gt`No matching suites.` : gt`No suites yet.`}
                 </p>
               ) : null}
             </div>
@@ -181,13 +181,13 @@ export function StudioSuiteV2Page({
               </div>
             ) : (
               <p className="p-5 text-sm text-destructive" role="alert">
-                {detail.error ?? gt("This Suite revision is unavailable.")}
+                {detail.error ?? gt`This Suite revision is unavailable.`}
               </p>
             )
           ) : (
             <div className="m-auto space-y-3 text-center">
-              <p>{suites.error ?? gt("No suites yet.")}</p>
-              {canWrite ? <Button onClick={selection.create}>{gt("New suite")}</Button> : null}
+              <p>{suites.error ?? gt`No suites yet.`}</p>
+              {canWrite ? <Button onClick={selection.create}>{gt`New suite`}</Button> : null}
             </div>
           )
         }

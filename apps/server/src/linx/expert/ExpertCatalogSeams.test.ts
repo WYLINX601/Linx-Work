@@ -45,8 +45,8 @@ it("keeps ProviderRegistry as the only Expert model catalog owner", () => {
 
 it("keeps provider adapters from writing or refreshing the Expert catalog", () => {
   const adapters = [
-    "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts",
-    "../../orchestration-v2/Adapters/CodexAdapterV2.ts",
+    "../../orchestration-v2/Adapters/ClaudeAdapter.ts",
+    "../../orchestration-v2/Adapters/CodexAdapter.ts",
     "../../../../../packages/provider-pi/src/server/adapter.ts",
   ];
   for (const file of adapters) {

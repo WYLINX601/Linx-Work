@@ -1,14 +1,10 @@
 import {
   isRuntimeModeAbove,
-  managedRuntimeModeCeilingMessage,
-  ModelSelection,
   OrchestrationV2AppThread,
   ProjectId,
   ProviderInstanceId,
   RuntimeMode,
-  ThreadId,
 } from "@t3tools/contracts";
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -38,6 +34,15 @@ import {
   SuiteV2ExecutionRefused,
   suiteV2ThreadRole,
 } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import {
+  RuntimePolicyAboveCeilingError,
+  RuntimePolicyV2,
+  type RuntimePolicyV2Shape,
+} from "./RuntimePolicyService.ts";
+
+export { isRuntimePolicyAboveCeilingError } from "./RuntimePolicyService.ts";
+export { RuntimePolicyAboveCeilingError, RuntimePolicyV2 };
+export type { RuntimePolicyV2Shape };
 
 export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyResolveError>()(
   "RuntimePolicyResolveError",
@@ -51,27 +56,6 @@ export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyR
     return `Failed to resolve runtime policy for provider instance ${this.providerInstanceId} in project ${this.projectId}.`;
   }
 }
-
-/**
- * A turn would start in a mode above the policy's ceiling. The orchestrator refuses those when
- * they are dispatched; this catches the ones it never saw, such as a run resumed after a restart
- * on a thread whose mode predates the policy.
- */
-export class RuntimePolicyAboveCeilingError extends Schema.TaggedError<RuntimePolicyAboveCeilingError>()(
-  "RuntimePolicyAboveCeilingError",
-  {
-    threadId: ThreadId,
-    runtimeMode: RuntimeMode,
-    maxRuntimeMode: RuntimeMode,
-    organization: Schema.String,
-  },
-) {
-  override get message(): string {
-    return `${managedRuntimeModeCeilingMessage(this.organization, this.maxRuntimeMode)} Switch this thread's mode to continue.`;
-  }
-}
-
-export const isRuntimePolicyAboveCeilingError = Schema.is(RuntimePolicyAboveCeilingError);
 
 export const RuntimePolicyV2Error = Schema.Union([
   RuntimePolicyResolveError,
@@ -89,17 +73,6 @@ export const RuntimePolicyV2Override = Schema.Struct({
   reasoningEffort: Schema.optional(Schema.String),
 });
 export type RuntimePolicyV2Override = typeof RuntimePolicyV2Override.Type;
-
-export interface RuntimePolicyV2Shape {
-  readonly resolve: (input: {
-    readonly thread: OrchestrationV2AppThread;
-    readonly modelSelection: ModelSelection;
-  }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
-}
-
-export class RuntimePolicyV2 extends Context.Service<RuntimePolicyV2, RuntimePolicyV2Shape>()(
-  "t3/orchestration-v2/RuntimePolicy/RuntimePolicyV2",
-) {}
 
 export function providerRuntimeMode(
   runtimeMode: RuntimeMode,
@@ -206,6 +179,14 @@ export const layerFromProjectStore: Layer.Layer<
               }),
             ),
           ));
+        const policy = {
+          runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
+          interactionMode: input.thread.interactionMode,
+          cwd,
+          ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+        };
+        if (input.includeWorkspace === false)
+          return ProviderAdapter.ProviderAdapterRuntimePolicy.make(policy);
         // The turn can still run in its own cwd, as a single-folder thread does.
         const workspace = yield* workspaceFolders
           .forThread({
@@ -219,11 +200,8 @@ export const layerFromProjectStore: Layer.Layer<
               ),
             ),
           );
-        const base = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
-          interactionMode: input.thread.interactionMode,
-          cwd,
-          ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+        const base = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+          ...policy,
           ...(workspace === undefined || workspace.folders.length === 0 ? {} : { workspace }),
         });
         if (isStandaloneExpertThread(input.thread.id)) {
@@ -273,7 +251,7 @@ export function layerWithOverride(
         resolve: (input) =>
           base.resolve(input).pipe(
             Effect.map((policy) =>
-              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                 ...policy,
                 ...(override.cwd === undefined ? {} : { cwd: override.cwd }),
                 ...(override.approvalPolicy === undefined

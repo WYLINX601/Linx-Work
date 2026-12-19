@@ -24,7 +24,7 @@ import {
 import { Spinner } from "../ui/spinner";
 
 const refKey = ({ packageId, revision, contentHash }: LinxSkillRef) =>
-  `${packageId}:${revision}:${contentHash}`;
+  `${{ packageId }}:${{ revision }}:${{ contentHash }}`;
 
 function describeClosure(preview: LinxExpertSkillPreview) {
   const children = new Map<string, LinxSkillRef[]>();
@@ -115,12 +115,12 @@ export function ExpertClosurePreviewModal({
     >
       <DialogPopup className="sm:max-w-3xl" finalFocus={triggerRef} showCloseButton={!busy}>
         <DialogHeader>
-          <DialogTitle>{gt("Review skill assembly")}</DialogTitle>
+          <DialogTitle>{gt`Review skill assembly`}</DialogTitle>
           <DialogDescription>
-            {gt("Review the exact skill versions and dependencies before publishing this expert.")}
+            {gt`Review the exact skill versions and dependencies before publishing this expert.`}
           </DialogDescription>
           <p className="text-sm text-muted-foreground">
-            {gt("Selected skills may run commands under the current session's permissions.")}
+            {gt`Selected skills may run commands under the current session's permissions.`}
           </p>
         </DialogHeader>
         <DialogPanel>
@@ -130,10 +130,10 @@ export function ExpertClosurePreviewModal({
                 {title} {revision ? `· v${revision}` : null}
               </p>
               <p className="text-muted-foreground">
-                {changes?.length ? changes.join(" · ") : gt("No configuration changes.")}
+                {changes?.length ? changes.join(" · ") : gt`No configuration changes.`}
               </p>
               <p className="text-xs text-muted-foreground">
-                {gt("Existing chats keep their current version.")}
+                {gt`Existing chats keep their current version.`}
               </p>
             </div>
           ) : null}
@@ -165,7 +165,7 @@ export function ExpertClosurePreviewModal({
                 >
                   <p className="flex items-center gap-2 font-medium">
                     <TriangleAlertIcon className="size-4 shrink-0" />
-                    {gt("Transitive meta skills included. Review before publishing.")}
+                    {gt`Transitive meta skills included. Review before publishing.`}
                   </p>
                   <ul className="space-y-1 text-xs text-muted-foreground">
                     {closure.rows
@@ -184,20 +184,13 @@ export function ExpertClosurePreviewModal({
                         setAcknowledgedRequest(checked === true ? requestId : null)
                       }
                     />
-                    {gt(
-                      "I reviewed the transitive meta skills. They are limited to drafts for review.",
-                    )}
+                    {gt`I reviewed the transitive meta skills. They are limited to drafts for review.`}
                   </label>
                 </div>
               ) : null}
               <div className="space-y-1">
                 <p className="text-sm">
-                  {gt("{roots} roots · {packages} packages · {edges} edges · depth {depth}", {
-                    roots: preview.assembly.roots.length,
-                    packages: preview.assembly.nodes.length,
-                    edges: preview.assembly.edges.length,
-                    depth: closure.maxDepth,
-                  })}
+                  {gt`${preview.assembly.roots.length} roots · ${preview.assembly.nodes.length} packages · ${preview.assembly.edges.length} edges · depth ${closure.maxDepth}`}
                 </p>
                 <div className="flex min-w-0 items-center gap-2">
                   <code className="wrap-anywhere font-mono text-xs text-muted-foreground">
@@ -206,7 +199,7 @@ export function ExpertClosurePreviewModal({
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    aria-label={gt("Copy assembly hash")}
+                    aria-label={gt`Copy assembly hash`}
                     onClick={() => copyToClipboard(preview.assembly.assemblyHash, undefined)}
                   >
                     {isCopied ? <CheckIcon /> : <CopyIcon />}
@@ -215,10 +208,10 @@ export function ExpertClosurePreviewModal({
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
                 <section className="min-w-0 space-y-2">
-                  <h3 className="text-sm font-medium">{gt("Dependency tree")}</h3>
+                  <h3 className="text-sm font-medium">{gt`Dependency tree`}</h3>
                   {closure.rows.length === 0 ? (
                     <p className="text-xs text-muted-foreground">
-                      {gt("No skill roots selected.")}
+                      {gt`No skill roots selected.`}
                     </p>
                   ) : null}
                   <ul className="space-y-1">
@@ -231,12 +224,12 @@ export function ExpertClosurePreviewModal({
                         <span className="wrap-anywhere">{describe(ref)}</span>
                         {repeated ? (
                           <Badge size="sm" variant="secondary">
-                            {gt("Reused")}
+                            {gt`Reused`}
                           </Badge>
                         ) : null}
                         {indirect.has(refKey(ref)) ? (
                           <Badge size="sm" variant="outline">
-                            {gt("Indirect")}
+                            {gt`Indirect`}
                           </Badge>
                         ) : null}
                       </li>
@@ -244,23 +237,20 @@ export function ExpertClosurePreviewModal({
                   </ul>
                 </section>
                 <section className="min-w-0 space-y-2">
-                  <h3 className="text-sm font-medium">{gt("Changes from the current revision")}</h3>
+                  <h3 className="text-sm font-medium">{gt`Changes from the current revision`}</h3>
                   {!hasChanges ? (
-                    <p className="text-xs text-muted-foreground">{gt("No skill changes.")}</p>
+                    <p className="text-xs text-muted-foreground">{gt`No skill changes.`}</p>
                   ) : null}
                   <ul className="space-y-1 text-xs">
                     {diff?.added.map((ref) => (
-                      <li key={refKey(ref)}>{gt("Added {skill}", { skill: describe(ref) })}</li>
+                      <li key={refKey(ref)}>{gt`Added ${describe(ref)}`}</li>
                     ))}
                     {diff?.removed.map((ref) => (
-                      <li key={refKey(ref)}>{gt("Removed {skill}", { skill: describe(ref) })}</li>
+                      <li key={refKey(ref)}>{gt`Removed ${describe(ref)}`}</li>
                     ))}
                     {diff?.changed.map(({ before, after }) => (
                       <li key={refKey(after)}>
-                        {gt("Changed {before} to {after}", {
-                          before: describe(before),
-                          after: describe(after),
-                        })}
+                        {gt`Changed ${describe(before)} to ${describe(after)}`}
                       </li>
                     ))}
                   </ul>
@@ -271,14 +261,14 @@ export function ExpertClosurePreviewModal({
         </DialogPanel>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={onClose}>
-            {gt("Cancel")}
+            {gt`Cancel`}
           </Button>
           <DialogAction
             disabled={busy || !canPublish || preview === null || (meta.size > 0 && !acknowledged)}
             onClick={onConfirm}
           >
             {busy ? <Spinner /> : null}
-            {gt("Publish expert")}
+            {gt`Publish expert`}
           </DialogAction>
         </DialogFooter>
       </DialogPopup>

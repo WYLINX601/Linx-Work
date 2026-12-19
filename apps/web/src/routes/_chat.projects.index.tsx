@@ -21,15 +21,15 @@ function ProjectsIndexPage() {
       />
     );
   return (
-    <main {...workspaceAreaProps("projects", 1, gt("Projects"))} className="flex min-h-0 flex-1">
+    <main {...workspaceAreaProps("projects", 1, gt`Projects`)} className="flex min-h-0 flex-1">
       <Empty size="hero" className="flex-1">
         <EmptyHeader>
-          <EmptyTitle>{gt("No projects yet")}</EmptyTitle>
-          <EmptyDescription>{gt("Add a project to start your first thread.")}</EmptyDescription>
+          <EmptyTitle>{gt`No projects yet`}</EmptyTitle>
+          <EmptyDescription>{gt`Add a project to start your first thread.`}</EmptyDescription>
           <div className="mt-4">
             <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
               <FolderPlusIcon className="size-4" />
-              {gt("Add project")}
+              {gt`Add project`}
             </Button>
           </div>
         </EmptyHeader>

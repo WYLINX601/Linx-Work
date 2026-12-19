@@ -41,7 +41,7 @@ function MergeContextToMainAction({
       error:
         typeof cause?.message === "string"
           ? cause.message
-          : gt("Failed to merge Suite changes to main."),
+          : gt`Failed to merge Suite changes to main.`,
     });
   };
   return (
@@ -52,28 +52,23 @@ function MergeContextToMainAction({
         disabled={mergeState === "pending" || leaseBusy}
         onClick={() => void start()}
       >
-        {mergeState === "pending" ? gt("Merging…") : gt("Merge to main")}
+        {mergeState === "pending" ? gt`Merging…` : gt`Merge to main`}
       </Button>
       {typeof mergeState === "string" ? null : "error" in mergeState ? (
         <span className="text-destructive">{mergeState.error}</span>
       ) : mergeState.status === "merged" ? (
         <span>
-          {gt("Merged into {branch} ({sha})", {
-            branch: mergeState.targetBranch ?? "main",
-            sha: (mergeState.commitSha ?? "").slice(0, 8),
-          })}
+          {gt`Merged into ${mergeState.targetBranch ?? "main"} (${(mergeState.commitSha ?? "").slice(0, 8)})`}
         </span>
       ) : mergeState.status === "noop" ? (
         <span>
-          {gt("Already up to date with {branch}", { branch: mergeState.targetBranch ?? "main" })}
+          {gt`Already up to date with ${mergeState.targetBranch ?? "main"}`}
         </span>
       ) : mergeState.status === "dirty-main" ? (
-        <span>{gt("Main workspace has uncommitted changes; commit or stash them first")}</span>
+        <span>{gt`Main workspace has uncommitted changes; commit or stash them first`}</span>
       ) : (
         <span className="text-destructive">
-          {gt("Merge conflict in: {files}", {
-            files: mergeState.conflictingFiles.join(", "),
-          })}
+          {gt`Merge conflict in: ${mergeState.conflictingFiles.join(", ")}`}
         </span>
       )}
     </>
@@ -97,7 +92,7 @@ export function SuiteThreadLifecycle({
   if (replay)
     return (
       <p role="status" className="px-3 pb-2 text-xs text-muted-foreground">
-        {gt("Historical replay · Read-only")}
+        {gt`Historical replay · Read-only`}
       </p>
     );
   if (state === null) return null;
@@ -105,20 +100,17 @@ export function SuiteThreadLifecycle({
     return (
       <p className="px-3 pb-2 text-xs text-muted-foreground" role="status">
         {state.status === "draining"
-          ? gt("Closing workspace. {runs} runs and {tasks} delegated tasks remain.", {
-              runs: state.pendingRuns,
-              tasks: state.pendingDelegations,
-            })
-          : gt("This Suite workspace is closed. Thread history is read-only.")}
+          ? gt`Closing workspace. ${state.pendingRuns} runs and ${state.pendingDelegations} delegated tasks remain.`
+          : gt`This Suite workspace is closed. Thread history is read-only.`}
       </p>
     );
   }
   const mode =
     readOnly || !worktreePath
-      ? gt("Read-only")
+      ? gt`Read-only`
       : worktreePath === state.contextWorktreePath
-        ? gt("Shared serial worktree")
-        : gt("Isolated parallel worktree");
+        ? gt`Shared serial worktree`
+        : gt`Isolated parallel worktree`;
   const pendingParallel = state.pendingParallelMerges ?? 0;
 
   return (
@@ -133,12 +125,12 @@ export function SuiteThreadLifecycle({
       {state.contextHeadSha ? (
         <code className="font-mono">{state.contextHeadSha.slice(0, 8)}</code>
       ) : null}
-      {state.writeLeaseThreadId != null ? <span>{gt("Write lock active")}</span> : null}
+      {state.writeLeaseThreadId != null ? <span>{gt`Write lock active`}</span> : null}
       {pendingParallel > 0 ? (
-        <span>{gt("{count} parallel branches pending merge", { count: pendingParallel })}</span>
+        <span>{gt`${{ pendingParallel }} parallel branches pending merge`}</span>
       ) : null}
       {state.mainWorkspaceDirty ? (
-        <span>{gt("Created from clean HEAD: main workspace had uncommitted changes")}</span>
+        <span>{gt`Created from clean HEAD: main workspace had uncommitted changes`}</span>
       ) : null}
       {environmentId !== undefined && state.contextBranch != null ? (
         <MergeContextToMainAction environmentId={environmentId} state={state} />

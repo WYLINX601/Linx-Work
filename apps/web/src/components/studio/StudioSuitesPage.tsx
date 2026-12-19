@@ -73,7 +73,7 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
           aria-pressed={showV2}
           onClick={() => setEdition("v2")}
         >
-          {gt("Team suites")}
+          {gt`Team suites`}
         </Button>
         <Button
           variant={showV2 ? "ghost" : "secondary"}
@@ -81,7 +81,7 @@ export function StudioSuitesPage({ environmentId }: { readonly environmentId: En
           aria-pressed={!showV2}
           onClick={() => setEdition("legacy")}
         >
-          {gt("Legacy suites")}
+          {gt`Legacy suites`}
         </Button>
       </div>
       {showV2 ? (
@@ -172,10 +172,8 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <StudioViewHeader
-        title={gt("Suites")}
-        description={gt(
-          "A Suite freezes a Lead and its members. Members are delegated work through T3's native tasks.",
-        )}
+        title={gt`Suites`}
+        description={gt`A Suite freezes a Lead and its members. Members are delegated work through T3's native tasks.`}
         actions={
           <Button
             size="sm"
@@ -187,7 +185,7 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
             }}
           >
             <PlusIcon className="size-3.5" />
-            {gt("New suite")}
+            {gt`New suite`}
           </Button>
         }
       />
@@ -199,8 +197,8 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                 <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
                 <input
                   type="text"
-                  aria-label={gt("Search suites")}
-                  placeholder={gt("Search suites")}
+                  aria-label={gt`Search suites`}
+                  placeholder={gt`Search suites`}
                   value={searchQuery}
                   onChange={(event) => setSearchQuery(event.target.value)}
                   className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
@@ -208,7 +206,7 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                 {searchQuery ? (
                   <button
                     type="button"
-                    aria-label={gt("Clear search")}
+                    aria-label={gt`Clear search`}
                     onClick={() => setSearchQuery("")}
                     className="text-muted-foreground hover:text-foreground"
                   >
@@ -222,7 +220,7 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                     checked={showArchived}
                     onCheckedChange={(checked) => setShowArchived(checked === true)}
                   />
-                  <span>{gt("Show archived ({count})", { count: archivedCount })}</span>
+                  <span>{gt`Show archived (${{ archivedCount }})`}</span>
                 </label>
               ) : null}
             </div>
@@ -239,20 +237,20 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                       <LinxIdentityAvatar
                         environmentId={environmentId}
                         icon={null}
-                        name={gt("New suite")}
+                        name={gt`New suite`}
                         kind="suite"
                         className="size-6"
                       />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">
-                          {gt("New suite")}
+                          {gt`New suite`}
                         </span>
                         <span className="block truncate text-xs text-muted-foreground">
-                          {gt("Unsaved draft")}
+                          {gt`Unsaved draft`}
                         </span>
                       </span>
                       <Badge size="sm" variant="secondary">
-                        {gt("Draft")}
+                        {gt`Draft`}
                       </Badge>
                     </StudioIndexItem>
                   </li>
@@ -286,7 +284,7 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                       </span>
                       {suite.archived ? (
                         <Badge size="sm" variant="secondary">
-                          {gt("Archived")}
+                          {gt`Archived`}
                         </Badge>
                       ) : null}
                     </StudioIndexItem>
@@ -295,7 +293,7 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
               </ul>
               {!suites.isPending && !creating && visibleSuites.length === 0 ? (
                 <p className="px-2 py-6 text-center text-xs text-muted-foreground">
-                  {normalizedQuery ? gt("No matching suites.") : gt("No suites yet.")}
+                  {normalizedQuery ? gt`No matching suites.` : gt`No suites yet.`}
                 </p>
               ) : null}
             </div>
@@ -308,11 +306,9 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                 <UsersRoundIcon />
               </EmptyMedia>
               <EmptyHeader>
-                <EmptyTitle>{gt("No suites yet")}</EmptyTitle>
+                <EmptyTitle>{gt`No suites yet`}</EmptyTitle>
                 <EmptyDescription>
-                  {gt(
-                    "Create a Suite to pair a Lead expert with delegated specialist members and execution policies.",
-                  )}
+                  {gt`Create a Suite to pair a Lead expert with delegated specialist members and execution policies.`}
                 </EmptyDescription>
               </EmptyHeader>
               <Button
@@ -324,7 +320,7 @@ function StudioLegacySuitesPage({ environmentId }: { readonly environmentId: Env
                 }}
               >
                 <PlusIcon className="size-3.5" />
-                {gt("New suite")}
+                {gt`New suite`}
               </Button>
             </Empty>
           ) : !creating && (detail.isPending || detail.data == null) ? (
@@ -427,15 +423,15 @@ function StudioSuiteEditor({
   );
   const lead = experts.find((expert) => expert.expertId === leadExpertId);
   const workspaceWrite = policy.sandbox === "workspace-write";
-  const sandboxLabel = gt("Sandbox");
-  const isolationLabel = gt("Workspace isolation");
-  const approvalLabel = gt("Approval");
-  const readOnlyLabel = gt("Read-only");
-  const workspaceWriteLabel = gt("Workspace write");
-  const sharedLabel = gt("Shared");
-  const worktreeLabel = gt("Worktree");
-  const neverLabel = gt("Never");
-  const onRequestLabel = gt("On request");
+  const sandboxLabel = gt`Sandbox`;
+  const isolationLabel = gt`Workspace isolation`;
+  const approvalLabel = gt`Approval`;
+  const readOnlyLabel = gt`Read-only`;
+  const workspaceWriteLabel = gt`Workspace write`;
+  const sharedLabel = gt`Shared`;
+  const worktreeLabel = gt`Worktree`;
+  const neverLabel = gt`Never`;
+  const onRequestLabel = gt`On request`;
 
   const toggleMember = (expert: LinxExpertDefinitionSummary, checked: boolean) => {
     setMembers((current) => {
@@ -497,11 +493,11 @@ function StudioSuiteEditor({
         <div className="mx-auto w-full max-w-3xl space-y-5">
           {!canManage ? <StudioPermissionNotice /> : null}
           <StudioSectionCard
-            title={initial === null ? gt("New suite") : initial.name}
+            title={initial === null ? gt`New suite` : initial.name}
             description={
               archived
-                ? gt("This suite is archived. Existing chats keep their snapshot.")
-                : gt("Saving appends a new immutable Suite revision.")
+                ? gt`This suite is archived. Existing chats keep their snapshot.`
+                : gt`Saving appends a new immutable Suite revision.`
             }
             headerRight={
               initial ? (
@@ -524,7 +520,7 @@ function StudioSuiteEditor({
                 onClick={() => setIconDialogOpen(true)}
               />
               <label className="block min-w-0 flex-1 space-y-1.5">
-                <span className="text-xs font-medium text-muted-foreground">{gt("Name")}</span>
+                <span className="text-xs font-medium text-muted-foreground">{gt`Name`}</span>
                 <Input
                   value={name}
                   disabled={readOnly}
@@ -533,7 +529,7 @@ function StudioSuiteEditor({
               </label>
             </div>
             <div className="space-y-1.5">
-              <span className="text-xs font-medium text-muted-foreground">{gt("Lead expert")}</span>
+              <span className="text-xs font-medium text-muted-foreground">{gt`Lead expert`}</span>
               <div className="flex flex-wrap items-center gap-2">
                 <Select
                   disabled={readOnly}
@@ -547,14 +543,11 @@ function StudioSuiteEditor({
                     setMembers((current) => current.filter((member) => member.expertId !== value));
                   }}
                 >
-                  <SelectTrigger size="sm" aria-label={gt("Lead expert")}>
+                  <SelectTrigger size="sm" aria-label={gt`Lead expert`}>
                     <SelectValue>
                       {leadExpertId !== undefined && leadRevision !== undefined
-                        ? gt("{expert} · v{revision}", {
-                            expert: lead?.title ?? leadExpertId,
-                            revision: leadRevision,
-                          })
-                        : gt("Choose a Lead")}
+                        ? gt`${lead?.title ?? leadExpertId} · v${leadRevision}`
+                        : gt`Choose a Lead`}
                     </SelectValue>
                   </SelectTrigger>
                   <SelectPopup align="start">
@@ -570,13 +563,10 @@ function StudioSuiteEditor({
                     variant="outline"
                     size="xs"
                     disabled={readOnly}
-                    aria-label={gt("Use version {revision} of {expert}", {
-                      revision: lead.currentRevision,
-                      expert: lead.title,
-                    })}
+                    aria-label={gt`Use version ${lead.currentRevision} of ${lead.title}`}
                     onClick={() => setLeadRevision(lead.currentRevision)}
                   >
-                    {gt("Use v{revision}", { revision: lead.currentRevision })}
+                    {gt`Use v${lead.currentRevision}`}
                   </Button>
                 ) : null}
               </div>
@@ -584,11 +574,11 @@ function StudioSuiteEditor({
           </StudioSectionCard>
 
           <StudioSectionCard
-            title={gt("Members")}
-            description={gt("Select the specialist experts the Lead can delegate tasks to.")}
+            title={gt`Members`}
+            description={gt`Select the specialist experts the Lead can delegate tasks to.`}
           >
             {memberOptions.length === 0 ? (
-              <p className="text-sm text-muted-foreground">{gt("No other experts available.")}</p>
+              <p className="text-sm text-muted-foreground">{gt`No other experts available.`}</p>
             ) : (
               <ul className="space-y-2">
                 {memberOptions.map((expert) => {
@@ -629,10 +619,7 @@ function StudioSuiteEditor({
                           variant="outline"
                           size="xs"
                           disabled={readOnly}
-                          aria-label={gt("Use version {revision} of {expert}", {
-                            revision: expert.currentRevision,
-                            expert: expert.title,
-                          })}
+                          aria-label={gt`Use version ${expert.currentRevision} of ${expert.title}`}
                           onClick={() =>
                             setMembers((current) =>
                               current.map((member) =>
@@ -643,7 +630,7 @@ function StudioSuiteEditor({
                             )
                           }
                         >
-                          {gt("Use v{revision}", { revision: expert.currentRevision })}
+                          {gt`Use v${expert.currentRevision}`}
                         </Button>
                       ) : null}
                     </li>
@@ -654,11 +641,11 @@ function StudioSuiteEditor({
           </StudioSectionCard>
 
           <StudioSectionCard
-            title={gt("Member execution policy")}
+            title={gt`Member execution policy`}
             description={
               workspaceWrite
-                ? gt("Workspace write requires a worktree. Approvals cannot expand sandbox access.")
-                : gt("Read-only members cannot request approvals.")
+                ? gt`Workspace write requires a worktree. Approvals cannot expand sandbox access.`
+                : gt`Read-only members cannot request approvals.`
             }
           >
             <div className="grid grid-cols-1 gap-3 @[520px]:grid-cols-3">
@@ -760,7 +747,7 @@ function StudioSuiteEditor({
                 disabled={!canManage || pending || pendingArchive}
                 onClick={onArchive}
               >
-                {gt("Archive suite")}
+                {gt`Archive suite`}
               </Button>
             ) : null}
             {combinedError !== null ? (
@@ -773,11 +760,11 @@ function StudioSuiteEditor({
             {pending || pendingArchive ? <Spinner /> : null}
             {onCancel ? (
               <Button size="sm" variant="ghost" disabled={pending} onClick={onCancel}>
-                {gt("Cancel")}
+                {gt`Cancel`}
               </Button>
             ) : null}
             <Button size="sm" disabled={readOnly} onClick={() => void save()}>
-              {initial === null ? gt("Create suite") : gt("Save revision")}
+              {initial === null ? gt`Create suite` : gt`Save revision`}
             </Button>
           </div>
         </div>
@@ -785,7 +772,7 @@ function StudioSuiteEditor({
       <LinxIdentityIconDialog
         environmentId={environmentId}
         kind="suite"
-        name={name.trim() || gt("Suite")}
+        name={name.trim() || gt`Suite`}
         entityId={initial?.suiteId}
         current={icon}
         open={iconDialogOpen}

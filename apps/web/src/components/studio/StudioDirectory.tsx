@@ -84,9 +84,7 @@ export function StudioMenu({
     if (busy || disabled || (target.archived && !archivedAt)) return;
     setBusy(true);
     if (action === "archive") {
-      let message = gt("Archive {name}? It will be unavailable for new sessions.", {
-        name: target.name,
-      });
+      let message = gt`Archive ${target.name}? It will be unavailable for new sessions.`;
       if (isExpert) {
         const impact = await preview({ environmentId, input: { affectedExpertId: target.id } });
         if (impact._tag !== "Success") {
@@ -96,7 +94,7 @@ export function StudioMenu({
         if (impact.value.length)
           message +=
             "\n" +
-            gt("Affected teams ({count})", { count: impact.value.length }) +
+            gt`Affected teams (${impact.value.length})` +
             "\n" +
             impact.value.map((row) => row.name).join("\n");
       }
@@ -121,8 +119,8 @@ export function StudioMenu({
       type: "success",
       title:
         action === "restore"
-          ? gt("Restored {name}", { name: target.name })
-          : gt("Archived {name}", { name: target.name }),
+          ? gt`Restored ${target.name}`
+          : gt`Archived ${target.name}`,
     });
   };
   return (
@@ -141,7 +139,7 @@ export function StudioMenu({
             size="icon-sm"
             variant="ghost"
             disabled={disabled || busy}
-            aria-label={gt("Manage {name}", { name: target.name })}
+            aria-label={gt`Manage ${target.name}`}
           />
         }
       >
@@ -155,7 +153,7 @@ export function StudioMenu({
             }}
           >
             <PlusIcon />
-            {isExpert ? gt("New expert") : gt("New suite")}
+            {isExpert ? gt`New expert` : gt`New suite`}
           </MenuItem>
         ) : null}
         {!target.archived ? (
@@ -165,24 +163,24 @@ export function StudioMenu({
             }}
           >
             <PencilIcon />
-            {gt("Edit details")}
+            {gt`Edit details`}
           </MenuItem>
         ) : null}
         {onDiscard ? (
           <MenuItem variant="destructive" onClick={onDiscard}>
             <Trash2Icon />
-            {gt("Discard draft")}
+            {gt`Discard draft`}
           </MenuItem>
         ) : target.archived ? (
           <MenuItem disabled={!archivedAt} onClick={() => void change("restore")}>
             <ArchiveRestoreIcon />
-            {gt("Restore")}
+            {gt`Restore`}
           </MenuItem>
         ) : (
           <>
             <MenuItem onClick={() => void change("archive")}>
               <ArchiveIcon />
-              {isExpert ? gt("Archive expert") : gt("Archive suite")}
+              {isExpert ? gt`Archive expert` : gt`Archive suite`}
             </MenuItem>
           </>
         )}
@@ -212,7 +210,7 @@ export function DirectoryRow({
   const key = draftId ?? target.id;
   const [draft] = useStudioValue<{ title?: string; name?: string; icon?: LinxIdentityIcon | null }>(
     environmentId,
-    `${target.kind}:form:${key}`,
+    `${target.kind}:form:${{ key }}`,
   );
   const name = draft?.title?.trim() || draft?.name?.trim() || target.name;
   const [shortName, job] = name.split(/\s+\u2014\s+/, 2);
@@ -240,12 +238,12 @@ export function DirectoryRow({
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{job ? shortName : name}</span>
           <span className="block truncate text-xs text-muted-foreground">
-            {draftId ? gt("Unsaved draft") : job || target.subtitle || `v${target.revision}`}
+            {draftId ? gt`Unsaved draft` : job || target.subtitle || `v${target.revision}`}
           </span>
         </span>
         {draft || draftId ? (
           <span className="size-1.5 shrink-0 rounded-full bg-primary">
-            {!draftId ? <span className="sr-only">{gt("Unsaved draft")}</span> : null}
+            {!draftId ? <span className="sr-only">{gt`Unsaved draft`}</span> : null}
           </span>
         ) : null}
       </button>
@@ -304,10 +302,10 @@ export function StudioDirectory({
       legacy: !item.roleType,
       subtitle:
         item.roleType === "coordinator"
-          ? gt("Coordinator")
+          ? gt`Coordinator`
           : item.roleType === "specialist"
-            ? gt("Specialist")
-            : gt("Legacy"),
+            ? gt`Specialist`
+            : gt`Legacy`,
     })),
     ...(suites.data ?? []).map((item) => ({
       kind: "suite" as const,
@@ -322,17 +320,17 @@ export function StudioDirectory({
   const groups = [
     {
       key: "expert",
-      label: gt("Experts"),
+      label: gt`Experts`,
       items: targets.filter((item) => item.kind === "expert" && !item.archived),
     },
     {
       key: "suite",
-      label: gt("Suites"),
+      label: gt`Suites`,
       items: targets.filter((item) => item.kind === "suite" && !item.archived),
     },
     {
       key: "archive",
-      label: gt("Archived"),
+      label: gt`Archived`,
       items: targets.filter((item) => item.archived),
     },
   ];
@@ -346,8 +344,8 @@ export function StudioDirectory({
         <SearchIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <input
           type="search"
-          aria-label={gt("Search experts and suites")}
-          placeholder={gt("Search experts and suites")}
+          aria-label={gt`Search experts and suites`}
+          placeholder={gt`Search experts and suites`}
           value={query}
           onChange={(event) => {
             setQuery(event.target.value);
@@ -357,7 +355,7 @@ export function StudioDirectory({
       </div>
       {needle ? (
         <Button variant="ghost" onClick={() => setQuery("")}>
-          {gt("Clear search")}
+          {gt`Clear search`}
         </Button>
       ) : null}
       <div className="min-h-0 flex-1 space-y-3 overflow-auto px-2">
@@ -367,7 +365,7 @@ export function StudioDirectory({
           const selection = kind === "expert" ? expert : suite;
           const expanded = !!needle || !collapsed.includes(key);
           const visible = items.filter((item) => matches(item.kind, item.id, item.name));
-          const draftTitle = kind === "expert" ? gt("Untitled expert") : gt("New suite");
+          const draftTitle = kind === "expert" ? gt`Untitled expert` : gt`New suite`;
           const drafts = kind
             ? selection.drafts.filter((draftId) => matches(kind, draftId, draftTitle))
             : [];
@@ -399,7 +397,7 @@ export function StudioDirectory({
                   <Button
                     size="icon-sm"
                     variant="ghost"
-                    aria-label={kind === "expert" ? gt("New expert") : gt("New suite")}
+                    aria-label={kind === "expert" ? gt`New expert` : gt`New suite`}
                     onClick={() => {
                       setQuery("");
                       setCollapsed(collapsed.filter((entry) => entry !== key));
@@ -425,7 +423,7 @@ export function StudioDirectory({
                       }}
                     >
                       <span className="truncate">
-                        {gt("Undo discard of {name}", { name: selection.discarded.name })}
+                        {gt`Undo discard of ${selection.discarded.name}`}
                       </span>
                     </Button>
                   )}
@@ -443,7 +441,7 @@ export function StudioDirectory({
                           }}
                           selected={
                             selection.draftId === draftId &&
-                            path === `/studio/${kind}s` &&
+                            path === `/studio/${{ kind }}s` &&
                             (kind !== "suite" || edition !== "legacy")
                           }
                           open={() => {
@@ -490,12 +488,12 @@ export function StudioDirectory({
                       className="block px-3 py-2 text-xs text-muted-foreground hover:underline"
                     >
                       {needle
-                        ? gt("No matches")
+                        ? gt`No matches`
                         : kind === "expert"
-                          ? gt("No experts yet")
+                          ? gt`No experts yet`
                           : useTeams
-                            ? gt("No suites yet.")
-                            : gt("Legacy suites")}
+                            ? gt`No suites yet.`
+                            : gt`Legacy suites`}
                     </Link>
                   ) : null}
                 </div>
@@ -512,7 +510,7 @@ export function StudioDirectory({
                 suites.refresh();
               }}
             >
-              {gt("Retry")}
+              {gt`Retry`}
             </Button>
           </p>
         ) : null}
@@ -520,8 +518,8 @@ export function StudioDirectory({
       <div className="mx-2 border-t border-sidebar-border py-2">
         {(
           [
-            { to: "/studio/skills", label: gt("Skills"), icon: PackageIcon },
-            { to: "/studio/mcp", label: gt("MCP connections"), icon: PlugIcon },
+            { to: "/studio/skills", label: gt`Skills`, icon: PackageIcon },
+            { to: "/studio/mcp", label: gt`MCP connections`, icon: PlugIcon },
           ] as const
         ).map(({ to, label, icon: Icon }) => (
           <Link

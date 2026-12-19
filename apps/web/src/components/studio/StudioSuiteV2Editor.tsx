@@ -123,7 +123,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
     currentExpert.currentRevision > seat.expertRevision;
   const selectedOption = experts.some(({ expertId }) => expertId === seat.expertId);
   const expertChoices = [
-    { value: "", label: gt("Select an Expert") },
+    { value: "", label: gt`Select an Expert` },
     ...(seat.expertId && !selectedOption ? [{ value: seat.expertId, label: selectedName }] : []),
     ...experts.map(({ expertId, title }) => ({ value: expertId, label: title })),
   ];
@@ -133,7 +133,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <h3 className="text-sm font-medium">
-            {seat.roleType === "coordinator" ? gt("Coordinator") : gt("Specialist")}
+            {seat.roleType === "coordinator" ? gt`Coordinator` : gt`Specialist`}
           </h3>
           <span className="break-all font-mono text-xs text-muted-foreground">
             {seat.memberKey}
@@ -147,12 +147,12 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
                 checked={seat.enabled}
                 onCheckedChange={(checked) => onChange({ ...seat, enabled: checked === true })}
               />
-              {gt("Enabled")}
+              {gt`Enabled`}
             </label>
           ) : null}
           {onRemove ? (
             <Button
-              aria-label={gt("Remove specialist")}
+              aria-label={gt`Remove specialist`}
               type="button"
               size="icon-xs"
               variant="ghost"
@@ -165,7 +165,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
       </div>
       <div className="grid grid-cols-1 gap-3 @[520px]:grid-cols-2">
         <Choice
-          label={gt("Expert")}
+          label={gt`Expert`}
           value={seat.expertId}
           options={expertChoices}
           onChange={(expertId) => {
@@ -182,7 +182,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
             });
           }}
         />
-        <Field label={gt("Seat title")}>
+        <Field label={gt`Seat title`}>
           <Input
             value={seat.title}
             onChange={(event) => onChange({ ...seat, title: event.currentTarget.value })}
@@ -191,7 +191,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
       </div>
       {seat.expertId ? (
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>{gt("Expert revision {revision}", { revision: seat.expertRevision })}</span>
+          <span>{gt`Expert revision ${seat.expertRevision}`}</span>
           {canUpdateRevision ? (
             <Button
               type="button"
@@ -199,7 +199,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
               size="xs"
               onClick={() => onChange({ ...seat, expertRevision: currentExpert.currentRevision })}
             >
-              {gt("Use latest Expert revision")}
+              {gt`Use latest Expert revision`}
             </Button>
           ) : null}
         </div>
@@ -216,7 +216,7 @@ function SuiteSeatEditor<T extends LinxSuiteV2Seat>({
           onChange(next);
         }}
       />
-      <Field label={gt("Responsibilities")}>
+      <Field label={gt`Responsibilities`}>
         <Input
           value={seat.responsibilities}
           onChange={(event) => onChange({ ...seat, responsibilities: event.currentTarget.value })}
@@ -338,17 +338,17 @@ export function StudioSuiteV2Editor({
   const active = specialists.filter((s) => s.enabled);
   const { project, required, readOnly, enabled } = scopeOf(draft);
   const scope = project
-    ? gt("Project required")
+    ? gt`Project required`
     : required.length
-      ? gt("Some seats require project files") + " · " + required.map((s) => s.title).join(", ")
-      : gt("Supports collaboration without a project");
+      ? gt`Some seats require project files` + " · " + required.map((s) => s.title).join(", ")
+      : gt`Supports collaboration without a project`;
   const locked = policy.sandbox === "read-only";
   const avatar = (s: Seat) => (
     <LinxIdentityAvatar
       environmentId={environmentId}
       kind="expert"
       icon={experts.find((e) => e.expertId === s.expertId)?.icon ?? null}
-      name={s.title || gt("Expert")}
+      name={s.title || gt`Expert`}
       entityId={s.expertId}
       className="size-[26px]"
     />
@@ -358,20 +358,18 @@ export function StudioSuiteV2Editor({
     const input = previewInput(draft, base);
     if (!input.configuration.name) {
       focusTeamName();
-      fail(gt("Enter a team name."));
+      fail(gt`Enter a team name.`);
       return;
     }
     if (!isConfig({ ...input.configuration, workflows: [] })) {
-      fail(gt("Check the seats, policy and references."));
+      fail(gt`Check the seats, policy and references.`);
       return;
     }
     if (
       !review &&
       base?.legacyGates &&
       !(await requestConfirmDialog(
-        gt(
-          "Publishing removes the following historical rules. No rules will be converted into manuals.",
-        ) +
+        gt`Publishing removes the following historical rules. No rules will be converted into manuals.` +
           "\n" +
           JSON.stringify(base.legacyGates, null, 2),
       ))
@@ -423,8 +421,8 @@ export function StudioSuiteV2Editor({
       {error}
     </p>
   );
-  const pin = gt("Pin at open"),
-    follow = gt("Follow each turn");
+  const pin = gt`Pin at open`,
+    follow = gt`Follow each turn`;
   const specialist = (i: number) =>
     enter({ kind: "seat", index: i, seat: specialists[i] ?? blankSeat("specialist") }, "members");
   const seat = panel?.kind === "seat" ? panel.seat : null;
@@ -437,14 +435,14 @@ export function StudioSuiteV2Editor({
     if (panel?.kind === "seat") {
       const s = panel.seat;
       if (!s.expertId || !s.title.trim() || !s.responsibilities.trim())
-        return fail(gt("Choose an Expert and complete the seat title and responsibilities."));
+        return fail(gt`Choose an Expert and complete the seat title and responsibilities.`);
       const prior = panel.index < 0 ? coordinator : specialists[panel.index];
       if (
         prior &&
         prior.memberKey !== s.memberKey &&
         referenceSelectors.some((r) => r.requiredFor.includes(prior.memberKey)) &&
         !(await requestConfirmDialog(
-          gt("Changing the Expert clears this seat’s required files. Continue?"),
+          gt`Changing the Expert clears this seat’s required files. Continue?`,
         ))
       )
         return;
@@ -454,21 +452,21 @@ export function StudioSuiteV2Editor({
         responsibilities: s.responsibilities.trim(),
       });
       if (!next.specialists.some((s) => s.enabled))
-        return fail(gt("Keep at least one specialist enabled."));
+        return fail(gt`Keep at least one specialist enabled.`);
       update(next);
     } else if (panel?.kind === "refs") {
       if (refs.some((r) => !r.relativePath.trim() || !isPath(r.relativePath)))
-        return fail(gt("Enter a relative path within scope, such as docs/brief.md."));
+        return fail(gt`Enter a relative path within scope, such as docs/brief.md.`);
       update({ ...draft, referenceSelectors: refs });
     }
     leave();
   };
   const origin = (kind: string) =>
     kind === "bind"
-      ? gt("Shared Skill")
+      ? gt`Shared Skill`
       : kind === "fork"
-        ? gt("Pending copy")
-        : gt("Pending creation");
+        ? gt`Pending copy`
+        : gt`Pending creation`;
   const setting = (
     label: string,
     value: string,
@@ -519,14 +517,14 @@ export function StudioSuiteV2Editor({
       {panel ? (
         <section className="mx-auto max-w-[740px] space-y-4">
           <Button variant="ghost" onClick={leave}>
-            ← {gt("Team settings")}
+            ← {gt`Team settings`}
           </Button>
           <h2 tabIndex={-1} className="text-lg font-semibold">
             {seat
-              ? seat.title || gt("Seat settings")
+              ? seat.title || gt`Seat settings`
               : panel.kind === "refs"
-                ? gt("References")
-                : gt("Workflow")}
+                ? gt`References`
+                : gt`Workflow`}
           </h2>
           <div className="space-y-4 rounded-xl border p-4.5">
             {panel.kind === "manual" ? (
@@ -570,13 +568,13 @@ export function StudioSuiteV2Editor({
                         }
                       />
                       <Choice
-                        label={gt("Workspace permission")}
+                        label={gt`Workspace permission`}
                         value={seat.sandbox ?? ""}
                         options={[
-                          { value: "", label: gt("Follow team") },
-                          { value: "read-only", label: gt("Read only") },
+                          { value: "", label: gt`Follow team` },
+                          { value: "read-only", label: gt`Read only` },
                           ...(seat.sandbox === "workspace-write"
-                            ? [{ value: "workspace-write", label: gt("Allow writes") }]
+                            ? [{ value: "workspace-write", label: gt`Allow writes` }]
                             : []),
                         ]}
                         onChange={(v) => {
@@ -588,13 +586,13 @@ export function StudioSuiteV2Editor({
                         }}
                       />
                       <Choice
-                        label={gt("Execution mode")}
+                        label={gt`Execution mode`}
                         value={seat.runtimeMode ?? ""}
                         options={[
-                          { value: "", label: gt("Follow defaults") },
-                          { value: "approval-required", label: gt("Approval required") },
+                          { value: "", label: gt`Follow defaults` },
+                          { value: "approval-required", label: gt`Approval required` },
                           ...(!locked && seat.sandbox !== "read-only"
-                            ? [{ value: "auto-accept-edits", label: gt("Auto-accept edits") }]
+                            ? [{ value: "auto-accept-edits", label: gt`Auto-accept edits` }]
                             : []),
                         ]}
                         onChange={(v) => {
@@ -606,8 +604,8 @@ export function StudioSuiteV2Editor({
                         }}
                       />
                       <details>
-                        <summary>{gt("Seat and model details")}</summary>
-                        {seat.memberKey} · {seat.modelSelection?.model ?? gt("Session default")}
+                        <summary>{gt`Seat and model details`}</summary>
+                        {seat.memberKey} · {seat.modelSelection?.model ?? gt`Session default`}
                         {referenceSelectors
                           .filter((r) => r.requiredFor.includes(seat.memberKey))
                           .map((r) => (
@@ -622,23 +620,23 @@ export function StudioSuiteV2Editor({
                           changeRefs(refs.map((x) => (x === r ? { ...x, ...patch } : x)));
                         return (
                           <div key={r.key} className="grid gap-3 rounded-lg border p-3">
-                            <Field label={gt("Relative path")}>
+                            <Field label={gt`Relative path`}>
                               <Input
                                 value={r.relativePath}
                                 onChange={(e) => edit({ relativePath: e.target.value })}
                               />
                             </Field>
                             <Choice
-                              label={gt("Base")}
+                              label={gt`Base`}
                               value={r.base}
                               options={[
-                                { value: "project", label: gt("Project") },
-                                { value: "workScope", label: gt("Work scope") },
+                                { value: "project", label: gt`Project` },
+                                { value: "workScope", label: gt`Work scope` },
                               ]}
                               onChange={(base) => edit({ base })}
                             />
                             <Choice
-                              label={gt("Version policy")}
+                              label={gt`Version policy`}
                               value={r.versionPolicy}
                               options={[
                                 { value: "pinAtOpen", label: pin },
@@ -646,7 +644,7 @@ export function StudioSuiteV2Editor({
                               ]}
                               onChange={(versionPolicy) => edit({ versionPolicy })}
                             />
-                            {gt("Required for")}
+                            {gt`Required for`}
                             {seats.map((s) => (
                               <label key={s.memberKey}>
                                 <Checkbox
@@ -667,7 +665,7 @@ export function StudioSuiteV2Editor({
                                 variant="outline"
                                 onClick={() => changeRefs(refs.filter((_, j) => j !== i))}
                               >
-                                {gt("Remove")}
+                                {gt`Remove`}
                               </Button>
                             )}
                           </div>
@@ -689,7 +687,7 @@ export function StudioSuiteV2Editor({
                             ])
                           }
                         >
-                          {gt("Add reference")}
+                          {gt`Add reference`}
                         </Button>
                       )}
                     </>
@@ -698,9 +696,9 @@ export function StudioSuiteV2Editor({
                 {alert}
                 <div className="flex justify-end gap-2">
                   <Button variant="ghost" onClick={leave}>
-                    {gt("Cancel")}
+                    {gt`Cancel`}
                   </Button>
-                  {canWrite && <Button onClick={apply}>{gt("Apply to draft")}</Button>}
+                  {canWrite && <Button onClick={apply}>{gt`Apply to draft`}</Button>}
                 </div>
               </>
             )}
@@ -712,12 +710,12 @@ export function StudioSuiteV2Editor({
           className="mx-auto flex min-h-full min-w-0 max-w-[1180px] flex-col gap-5"
         >
           {base?.revision !== initial?.revision && (
-            <p role="alert">{gt("A newer revision is available. Review it before publishing.")}</p>
+            <p role="alert">{gt`A newer revision is available. Review it before publishing.`}</p>
           )}
           <header className="relative grid rounded-xl border @[691px]:grid-cols-[38%_1fr]">
             <div className="flex items-center gap-3 p-4">
               <button
-                aria-label={gt("Team avatar")}
+                aria-label={gt`Team avatar`}
                 disabled={!canWrite}
                 className="relative"
                 onClick={() => setIcon(true)}
@@ -728,7 +726,7 @@ export function StudioSuiteV2Editor({
                   entityId={initial?.suiteId}
                   icon={draft.icon}
                   size="lg"
-                  name={draft.name || gt("Suite")}
+                  name={draft.name || gt`Suite`}
                 />
                 {canWrite && (
                   <CameraIcon className="absolute right-0 bottom-0 size-4 rounded bg-background" />
@@ -740,7 +738,7 @@ export function StudioSuiteV2Editor({
                   disabled={!canWrite}
                   ref={nameRef}
                   className="w-full resize-none text-base font-semibold [field-sizing:content]"
-                  aria-label={gt("Suite name")}
+                  aria-label={gt`Suite name`}
                   value={draft.name}
                   onChange={(e) =>
                     update({ ...draft, name: e.target.value.replace(/[\r\n]+/g, " ") })
@@ -748,12 +746,12 @@ export function StudioSuiteV2Editor({
                 />
                 <small>
                   {base && "v" + base.revision + " · "}
-                  {archived ? gt("Archived") : dirty || !base ? gt("Draft") : gt("Published")}
+                  {archived ? gt`Archived` : dirty || !base ? gt`Draft` : gt`Published`}
                 </small>
               </div>
             </div>
             <label className="border-border p-4 pe-10 text-xs @[691px]:border-s">
-              {gt("Instructions")}
+              {gt`Instructions`}
               <textarea
                 rows={2}
                 disabled={!canWrite}
@@ -780,7 +778,7 @@ export function StudioSuiteV2Editor({
                     initial
                       ? undefined
                       : () => {
-                          onCancel?.(draft.name.trim() || gt("New suite"));
+                          onCancel?.(draft.name.trim() || gt`New suite`);
                         }
                   }
                   disabled={busy}
@@ -797,7 +795,7 @@ export function StudioSuiteV2Editor({
           )}
           {base?.legacyGates && (
             <details className="rounded-lg border p-3">
-              <summary>{gt("Historical rules (read only)")}</summary>
+              <summary>{gt`Historical rules (read only)`}</summary>
               <pre className="whitespace-pre-wrap break-all">
                 {JSON.stringify(base.legacyGates, null, 2)}
               </pre>
@@ -824,14 +822,14 @@ export function StudioSuiteV2Editor({
                           !target ||
                           (dirty &&
                             !(await requestConfirmDialog(
-                              gt("Replace unsaved configuration changes?"),
+                              gt`Replace unsaved configuration changes?`,
                             )))
                         )
                           return;
                         if (
                           target.legacyGates &&
                           !(await requestConfirmDialog(
-                            gt("Load without historical rules?") +
+                            gt`Load without historical rules?` +
                               "\n" +
                               JSON.stringify(target.legacyGates, null, 2),
                           ))
@@ -841,12 +839,12 @@ export function StudioSuiteV2Editor({
                         setRevision(null);
                       }}
                     >
-                      {gt("Load as draft")}
+                      {gt`Load as draft`}
                     </Button>
                   )}
                 </>
               ) : (
-                (history.error ?? gt("Loading…"))
+                (history.error ?? gt`Loading…`)
               )}
             </div>
           ) : (
@@ -854,7 +852,7 @@ export function StudioSuiteV2Editor({
               <div className="grid gap-5.5 @[691px]:grid-cols-[minmax(0,1fr)_clamp(310px,39%,376px)]">
                 <div className="min-w-0 space-y-5.5">
                   <section>
-                    <h3 className="mb-2 font-semibold">{gt("Team members")}</h3>
+                    <h3 className="mb-2 font-semibold">{gt`Team members`}</h3>
                     <div className="divide-y rounded-xl border">
                       <button
                         data-return="lead"
@@ -863,12 +861,12 @@ export function StudioSuiteV2Editor({
                           enter({ kind: "seat", index: -1, seat: coordinator }, "lead")
                         }
                       >
-                        <span className="w-[76px] text-muted-foreground">{gt("Coordinator")}</span>
+                        <span className="w-[76px] text-muted-foreground">{gt`Coordinator`}</span>
                         {avatar(coordinator)}
-                        {coordinator.title || gt("Select an Expert")} · Pi
+                        {coordinator.title || gt`Select an Expert`} · Pi
                       </button>
                       <div className="flex min-h-[51px] items-center gap-2 px-3.5">
-                        <span className="w-[76px] text-muted-foreground">{gt("Specialists")}</span>
+                        <span className="w-[76px] text-muted-foreground">{gt`Specialists`}</span>
                         <Popover open={menu} onOpenChange={toggle}>
                           <PopoverTrigger
                             data-return="members"
@@ -896,7 +894,7 @@ export function StudioSuiteV2Editor({
                                 indeterminate={active.length < specialists.length}
                                 onCheckedChange={() => {
                                   if (active.length === specialists.length)
-                                    fail(gt("Keep at least one specialist enabled."));
+                                    fail(gt`Keep at least one specialist enabled.`);
                                   else {
                                     fail("");
                                     update({
@@ -909,7 +907,7 @@ export function StudioSuiteV2Editor({
                                   }
                                 }}
                               />
-                              {gt("All specialists")}
+                              {gt`All specialists`}
                             </label>
                             {specialists.map((s, i) => (
                               <div className="flex min-h-10 items-center gap-2" key={s.memberKey}>
@@ -927,7 +925,7 @@ export function StudioSuiteV2Editor({
                                   onClick={() => specialist(i)}
                                 >
                                   {avatar(s)}
-                                  {s.title || gt("Select an Expert")}
+                                  {s.title || gt`Select an Expert`}
                                   {(locked || s.sandbox === "read-only") && (
                                     <LockIcon className="size-3" />
                                   )}
@@ -940,7 +938,7 @@ export function StudioSuiteV2Editor({
                                 variant="ghost"
                                 onClick={() => specialist(specialists.length)}
                               >
-                                {gt("Add specialist")}
+                                {gt`Add specialist`}
                               </Button>
                             )}
                           </PopoverPopup>
@@ -951,7 +949,7 @@ export function StudioSuiteV2Editor({
                   <section>
                     <div className="mb-2 flex items-center justify-between">
                       <h3 className="font-semibold">
-                        {gt("Workflows")} · {manuals.length || gt("Optional")}
+                        {gt`Workflows`} · {manuals.length || gt`Optional`}
                       </h3>
                       {canWrite && manuals.length < 32 && (
                         <Button
@@ -959,13 +957,13 @@ export function StudioSuiteV2Editor({
                           variant="ghost"
                           onClick={() => enter({ kind: "manual", index: manuals.length }, "add")}
                         >
-                          {gt("Add workflow")}
+                          {gt`Add workflow`}
                         </Button>
                       )}
                     </div>
                     <div className="divide-y rounded-xl border">
                       {!manuals.length && (
-                        <p className="p-3 text-muted-foreground">{gt("Collaboration manual")}</p>
+                        <p className="p-3 text-muted-foreground">{gt`Collaboration manual`}</p>
                       )}
                       {manuals.map((m, i) => (
                         <div key={m.workflowId} className="flex items-center px-3.5">
@@ -983,11 +981,11 @@ export function StudioSuiteV2Editor({
                           {canWrite && (
                             <Button
                               variant="ghost"
-                              aria-label={gt("Remove workflow")}
+                              aria-label={gt`Remove workflow`}
                               onClick={async () => {
                                 if (
                                   await requestConfirmDialog(
-                                    gt("Remove {title} from this draft?", { title: m.title }),
+                                    gt`Remove ${m.title} from this draft?`,
                                   )
                                 )
                                   update({ ...draft, manuals: manuals.filter((x) => x !== m) });
@@ -1002,21 +1000,21 @@ export function StudioSuiteV2Editor({
                   </section>
                 </div>
                 <aside
-                  aria-label={gt("Work settings")}
+                  aria-label={gt`Work settings`}
                   className="min-w-0 self-start rounded-xl border px-4.75 py-4.25 shadow-sm @[691px]:sticky @[691px]:top-4"
                 >
-                  <h3 className="font-semibold">{gt("Execution policy")}</h3>
+                  <h3 className="font-semibold">{gt`Execution policy`}</h3>
                   <p className="my-2 text-xs text-muted-foreground">{scope}</p>
                   {setting(
-                    gt("Team permission"),
+                    gt`Team permission`,
                     policy.sandbox,
-                    { "read-only": gt("Read only"), "workspace-write": gt("Allow writes") },
+                    { "read-only": gt`Read only`, "workspace-write": gt`Allow writes` },
                     (v) => update(changeSandbox(draft, v === "read-only" ? v : "workspace-write")),
                   )}
                   {setting(
-                    gt("Isolation"),
+                    gt`Isolation`,
                     policy.workspaceIsolation,
-                    { shared: gt("Shared"), worktree: gt("Worktree") },
+                    { shared: gt`Shared`, worktree: gt`Worktree` },
                     (v) =>
                       update({
                         ...draft,
@@ -1025,11 +1023,11 @@ export function StudioSuiteV2Editor({
                     !locked,
                   )}
                   {setting(
-                    gt("Approval"),
+                    gt`Approval`,
                     policy.approval,
                     {
-                      never: gt("Reject actions requiring approval"),
-                      "on-request": gt("On request"),
+                      never: gt`Reject actions requiring approval`,
+                      "on-request": gt`On request`,
                     },
                     (v) =>
                       update({
@@ -1039,7 +1037,7 @@ export function StudioSuiteV2Editor({
                     locked,
                   )}
                   {setting(
-                    gt("Parallel limit"),
+                    gt`Parallel limit`,
                     String(policy.maxActiveDelegations),
                     { 1: "1", 2: "2", 3: "3", 4: "4" },
                     (v) =>
@@ -1051,8 +1049,8 @@ export function StudioSuiteV2Editor({
                     onClick={() => enter({ kind: "refs", refs: referenceSelectors }, "refs")}
                   >
                     <span className="flex justify-between font-semibold">
-                      {gt("References")}
-                      <span>{canWrite ? gt("Manage") : gt("View")}</span>
+                      {gt`References`}
+                      <span>{canWrite ? gt`Manage` : gt`View`}</span>
                     </span>
                     {referenceSelectors.map((r) => (
                       <span className="mt-2 flex items-center gap-2 text-xs" key={r.key}>
@@ -1083,10 +1081,10 @@ export function StudioSuiteV2Editor({
                         fail("");
                       }}
                     >
-                      {gt("Restore draft")}
+                      {gt`Restore draft`}
                     </Button>
                   )}
-                  <Button onClick={submit}>{gt("Preview team configuration")}</Button>
+                  <Button onClick={submit}>{gt`Preview team configuration`}</Button>
                 </footer>
               )}
             </>
@@ -1097,7 +1095,7 @@ export function StudioSuiteV2Editor({
         <LinxIdentityIconDialog
           environmentId={environmentId}
           kind="suite"
-          name={draft.name || gt("Suite")}
+          name={draft.name || gt`Suite`}
           entityId={initial?.suiteId}
           current={draft.icon}
           open
@@ -1113,7 +1111,7 @@ export function StudioSuiteV2Editor({
           }}
         >
           <DialogPopup className="max-w-[540px]">
-            <DialogTitle>{gt("Preview team configuration")}</DialogTitle>
+            <DialogTitle>{gt`Preview team configuration`}</DialogTitle>
             <DialogPanel>
               <div className="space-y-3 break-words">
                 <h3>
@@ -1123,7 +1121,7 @@ export function StudioSuiteV2Editor({
                   {enabled.length} · {enabled.map((s) => s.title).join(", ")}
                 </p>
                 <p>
-                  {gt("Read only")} · {readOnly.map((s) => s.title).join(", ")}
+                  {gt`Read only`} · {readOnly.map((s) => s.title).join(", ")}
                 </p>
                 {manuals.map((m) => (
                   <p key={m.workflowId}>
@@ -1151,7 +1149,7 @@ export function StudioSuiteV2Editor({
                   </p>
                 ))}
                 <details>
-                  <summary>{gt("Configuration changes")}</summary>
+                  <summary>{gt`Configuration changes`}</summary>
                   <pre className="whitespace-pre-wrap break-all">
                     {JSON.stringify(original, null, 2)} → {JSON.stringify(draft, null, 2)}
                   </pre>
@@ -1164,7 +1162,7 @@ export function StudioSuiteV2Editor({
                 {review.meta.length > 0 && (
                   <label>
                     <Checkbox checked={accepted} onCheckedChange={(v) => accept(v === true)} />{" "}
-                    {gt("I reviewed the meta dependencies.")}
+                    {gt`I reviewed the meta dependencies.`}
                   </label>
                 )}
                 {alert}
@@ -1172,13 +1170,13 @@ export function StudioSuiteV2Editor({
             </DialogPanel>
             <DialogFooter>
               <Button disabled={busy} variant="ghost" onClick={() => setReview(null)}>
-                {gt("Cancel")}
+                {gt`Cancel`}
               </Button>
               <Button
                 disabled={!canWrite || busy || (review.meta.length > 0 && !accepted)}
                 onClick={submit}
               >
-                {gt("Publish revision")}
+                {gt`Publish revision`}
               </Button>
             </DialogFooter>
           </DialogPopup>

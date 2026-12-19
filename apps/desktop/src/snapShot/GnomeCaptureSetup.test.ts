@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Native extension installation uses isolated filesystem fixtures.
+// oxlint-disable effecttsgo/node-builtin-import -- Native extension installation uses isolated filesystem fixtures.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -111,7 +111,6 @@ it("refuses to replace symlinks or downgrade a newer extension", async () => {
   );
   await expect(installGnomeCaptureBundle({ bundle, dataHome })).rejects.toThrow("newer extension");
 });
-
 it.each([
   [{ state: 1, version: 3 }, "enabled"],
   [{ state: 1, version: 2, shell: "51.0" }, "update-required"],

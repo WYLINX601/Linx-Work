@@ -2,20 +2,20 @@
 import * as NodePath from "node:path";
 import type { Schema } from "effect";
 
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 
 export interface CodexExpertPermissionProfile {
   readonly id: string;
   readonly config: Readonly<Record<string, Schema.Json>>;
   readonly cwd: string;
   readonly writable: boolean;
-  readonly runtimeMode: ProviderAdapterV2RuntimePolicy["runtimeMode"];
-  readonly interactionMode: ProviderAdapterV2RuntimePolicy["interactionMode"];
+  readonly runtimeMode: ProviderAdapterRuntimePolicy["runtimeMode"];
+  readonly interactionMode: ProviderAdapterRuntimePolicy["interactionMode"];
 }
 
 const absolute = (path: string) => NodePath.resolve(path);
 
-function sandboxType(policy: ProviderAdapterV2RuntimePolicy): string | undefined {
+function sandboxType(policy: ProviderAdapterRuntimePolicy): string | undefined {
   const sandbox = policy.sandboxPolicy;
   return typeof sandbox === "object" &&
     sandbox !== null &&
@@ -25,7 +25,7 @@ function sandboxType(policy: ProviderAdapterV2RuntimePolicy): string | undefined
     : undefined;
 }
 
-function sandboxNetworkAccess(policy: ProviderAdapterV2RuntimePolicy): boolean | undefined {
+function sandboxNetworkAccess(policy: ProviderAdapterRuntimePolicy): boolean | undefined {
   const sandbox = policy.sandboxPolicy;
   return typeof sandbox === "object" &&
     sandbox !== null &&
@@ -44,7 +44,7 @@ function sandboxNetworkAccess(policy: ProviderAdapterV2RuntimePolicy): boolean |
 export function buildCodexExpertPermissionProfile(input: {
   readonly id: string;
   readonly cwd: string;
-  readonly policy: ProviderAdapterV2RuntimePolicy;
+  readonly policy: ProviderAdapterRuntimePolicy;
   readonly stateDir: string;
   readonly projection?: string | undefined;
 }): CodexExpertPermissionProfile {

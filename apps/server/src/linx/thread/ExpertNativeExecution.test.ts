@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 
 import { resolveExpertNativeExecution } from "./ExpertNativeExecution.ts";
@@ -22,7 +22,7 @@ const makeBinding = (overrides: Partial<LinxThreadBinding> = {}): LinxThreadBind
   ...overrides,
 });
 
-const basePolicy: ProviderAdapterV2RuntimePolicy = {
+const basePolicy: ProviderAdapterRuntimePolicy = {
   runtimeMode: "full-access",
   interactionMode: "default",
   cwd: "/project",
@@ -39,7 +39,7 @@ describe("resolveExpertNativeExecution", () => {
           "auto",
           "full-access",
         ] as const) {
-          const policy: ProviderAdapterV2RuntimePolicy = { ...basePolicy, runtimeMode: mode };
+          const policy: ProviderAdapterRuntimePolicy = { ...basePolicy, runtimeMode: mode };
           const current = yield* resolveExpertNativeExecution({
             binding: makeBinding({ commandPolicyVersion: 2 }),
             policy,

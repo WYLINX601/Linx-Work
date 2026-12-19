@@ -44,13 +44,13 @@ export function SuiteDetailsDrawer({
   const next = page?.nextCursor;
   return (
     <section className="space-y-2 px-3 py-2 text-xs">
-      <h3 className="font-medium">{gt("Delegated tasks")}</h3>
+      <h3 className="font-medium">{gt`Delegated tasks`}</h3>
       {!page ? (
         <p role="status">
-          {query.isPending ? gt("Loading tasks…") : gt("Task details unavailable")}
+          {query.isPending ? gt`Loading tasks…` : gt`Task details unavailable`}
         </p>
       ) : page.delegations?.length === 0 ? (
-        <p>{gt("No delegated tasks")}</p>
+        <p>{gt`No delegated tasks`}</p>
       ) : (
         <ul>
           {page.delegations?.map((task) => (
@@ -68,12 +68,12 @@ export function SuiteDetailsDrawer({
       )}
       {cursor && (
         <Button size="sm" variant="outline" onClick={() => setCursors(cursors.slice(0, -1))}>
-          {gt("Previous")}
+          {gt`Previous`}
         </Button>
       )}
       {next && (
         <Button size="sm" variant="outline" onClick={() => setCursors([...cursors, next])}>
-          {gt("Next")}
+          {gt`Next`}
         </Button>
       )}
     </section>

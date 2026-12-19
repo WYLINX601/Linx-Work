@@ -1,17 +1,17 @@
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 
 import type { LinxThreadBinding } from "./ThreadBindingRepository.ts";
 
 export interface ExpertNativeExecutionInput {
   readonly binding: LinxThreadBinding;
-  readonly policy: ProviderAdapterV2RuntimePolicy;
+  readonly policy: ProviderAdapterRuntimePolicy;
 }
 
 export type ExpertNativeExecution =
   | {
       readonly mode: "native";
-      readonly policy: ProviderAdapterV2RuntimePolicy;
+      readonly policy: ProviderAdapterRuntimePolicy;
     }
   | { readonly mode: "toolkit"; readonly reason: string };
 

@@ -213,11 +213,11 @@ export function GlobalNavigationRail() {
     const result = await settlePromise(() =>
       api.contextMenu.show(
         [
-          { id: "new-thread", label: gt("New thread") },
-          { id: "settings", label: gt("Open project settings"), icon: "settings" },
+          { id: "new-thread", label: gt`New thread` },
+          { id: "settings", label: gt`Open project settings`, icon: "settings" },
           {
             id: "unpin",
-            label: gt("Unpin"),
+            label: gt`Unpin`,
             icon: "pin-off",
             disabled: !canPinProjectGroup(group),
           },
@@ -266,35 +266,35 @@ export function GlobalNavigationRail() {
     <nav
       {...workspaceAreaProps("global-nav-rail", -1)}
       role="navigation"
-      aria-label={gt("Primary navigation")}
+      aria-label={gt`Primary navigation`}
       className="relative z-25 flex h-full min-h-0 w-12 shrink-0 flex-col items-center bg-sidebar px-1.5 py-2"
     >
       <div className="flex shrink-0 flex-col gap-1">
         <RailItem
-          label={gt("Home · {appName}", { appName: APP_BASE_NAME })}
+          label={gt`Home · ${{ APP_BASE_NAME }}`}
           active={domainActive("home")}
           onClick={() => click({ kind: "domain", domain: "home" })}
           dot={attention ? "attention" : null}
-          {...(attention ? { description: gt("Threads need your attention") } : {})}
+          {...(attention ? { description: gt`Threads need your attention` } : {})}
         >
           <LinxMark size={22} tone="auto" decorative />
         </RailItem>
         <RailItem
-          label={gt("Projects")}
+          label={gt`Projects`}
           active={domainActive("projects")}
           onClick={() => click({ kind: "domain", domain: "projects" })}
         >
           <FoldersIcon size={18} strokeWidth={1.75} />
         </RailItem>
         <RailItem
-          label={gt("Tasks")}
+          label={gt`Tasks`}
           active={domainActive("tasks")}
           onClick={() => click({ kind: "domain", domain: "tasks" })}
         >
           <ListTodoIcon size={18} strokeWidth={1.75} />
         </RailItem>
         <RailItem
-          label={gt("AI Studio")}
+          label={gt`AI Studio`}
           active={domainActive("studio")}
           onClick={() => click({ kind: "domain", domain: "studio" })}
         >
@@ -306,7 +306,7 @@ export function GlobalNavigationRail() {
           <div aria-hidden="true" className="my-1.5 h-px w-5 shrink-0 bg-sidebar-border/60" />
           <ul
             role="list"
-            aria-label={gt("Pinned projects")}
+            aria-label={gt`Pinned projects`}
             className="flex min-h-0 w-full flex-col items-center gap-1 overflow-y-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {pinned.map((group) => {
@@ -326,7 +326,7 @@ export function GlobalNavigationRail() {
                 <li key={group.projectKey} className="shrink-0">
                   <RailItem
                     label={group.displayName}
-                    description={gt("{count} unsettled threads", { count: unsettled.length })}
+                    description={gt`${unsettled.length} unsettled threads`}
                     active={
                       active.kind === "pinned-project" && active.projectKey === group.projectKey
                     }
@@ -352,14 +352,14 @@ export function GlobalNavigationRail() {
       <div aria-hidden="true" className="my-1.5 h-px w-5 shrink-0 bg-sidebar-border/60" />
       <div className="flex shrink-0 flex-col items-center gap-1">
         <RailItem
-          label={gt("Usage")}
+          label={gt`Usage`}
           active={domainActive("usage")}
           onClick={() => click({ kind: "domain", domain: "usage" })}
         >
           <ChartNoAxesColumnIcon size={18} strokeWidth={1.75} />
         </RailItem>
         <RailItem
-          label={gt("Settings ({shortcut})", { shortcut: settingsShortcut })}
+          label={gt`Settings (${{ settingsShortcut }})`}
           active={domainActive("settings")}
           onClick={() => click({ kind: "domain", domain: "settings" })}
         >

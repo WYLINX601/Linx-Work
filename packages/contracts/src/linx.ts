@@ -17,17 +17,15 @@ import { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "./orchestrationV2.
 import { ProviderInteractionMode } from "./providerPolicy.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { ProjectIconColor, ProjectMonogramText } from "./project.ts";
+import {
+  LINX_AVATAR_MAX_BASE64_LENGTH,
+  LINX_AVATAR_MAX_BYTES,
+  LinxAvatarAssetPath,
+} from "./linxAssetSchema.ts";
 
 const Sha256Hex = Schema.String.pipe(Schema.check(Schema.isPattern(/^[0-9a-f]{64}$/)));
 
-export const LINX_AVATAR_MAX_BYTES = 512 * 1024;
-const LINX_AVATAR_MAX_BASE64_LENGTH = Math.ceil((LINX_AVATAR_MAX_BYTES * 4) / 3) + 4;
-
-/** Content-addressed avatar file written by `LinxResourceStore.put`. */
-export const LinxAvatarAssetPath = TrimmedNonEmptyString.pipe(
-  Schema.check(Schema.isPattern(/^avatars\/[0-9a-f]{2}\/[0-9a-f]{64}\.(?:png|jpg|webp)$/)),
-);
-export type LinxAvatarAssetPath = typeof LinxAvatarAssetPath.Type;
+export { LINX_AVATAR_MAX_BYTES, LinxAvatarAssetPath } from "./linxAssetSchema.ts";
 
 export const LinxIdentityIconImage = Schema.Struct({
   kind: Schema.Literal("image"),

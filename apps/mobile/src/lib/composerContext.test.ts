@@ -29,8 +29,8 @@ import {
   reidentifyComposerContext,
   uploadedComposerContext,
   serializeComposerMessageForServer,
-  pullRequestComposerContext,
 } from "./composerContext";
+import { pullRequestComposerContext } from "@t3tools/client-runtime/pull-request-agent-tasks";
 
 const terminal = {
   version: 1 as const,
@@ -163,6 +163,7 @@ describe("mobile composer context", () => {
     expect(restore("deleted")?.records ?? []).toEqual([]);
     expect(createComposerContextHistory()(source)).toBeUndefined();
   });
+
   it("chips a model reference only once it is complete and names a known model", () => {
     const known = new Set(["model:codex/gpt-6.1"]);
     const modelTokens = (text: string) =>
@@ -398,7 +399,6 @@ describe("host context compatibility", () => {
     );
     expect(composerContextSendBlockReason({ version: 1, records: [large] })).toBeNull();
   });
-
   it("describes the change request with its host's term", () => {
     const metadata = {
       number: 42,

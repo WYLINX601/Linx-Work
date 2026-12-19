@@ -76,8 +76,8 @@ export function WindowTitlebar({
       ? resolveEnvironmentIdentificationPillLabel(stageLabel)
       : null;
   const sidebarLabel = sidebarUnavailable
-    ? gt("Sidebar is unavailable in Usage")
-    : gt("Toggle main sidebar");
+    ? gt`Sidebar is unavailable in Usage`
+    : gt`Toggle main sidebar`;
 
   return (
     <div
@@ -156,7 +156,7 @@ export function WindowTitlebar({
           <div
             role="separator"
             aria-orientation="vertical"
-            aria-label={gt("Resize workspace panel")}
+            aria-label={gt`Resize workspace panel`}
             data-slot="titlebar-split-divider"
             className="group relative z-20 flex h-full w-px shrink-0 cursor-col-resize touch-none select-none items-center justify-center [-webkit-app-region:no-drag] [[data-track-collapsed=true]_&]:hidden"
             {...slotHost?.rightResizeHandlers}
