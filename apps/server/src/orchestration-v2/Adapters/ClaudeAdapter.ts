@@ -6924,6 +6924,28 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
         }, Effect.mapError(incompatible));
         if (frozen !== undefined) yield* verifyProfile(true);
+        // Claude passes the complete Bash program as one argument to its shell prefix.
+        // Start with a clean environment before the user program or any descendant runs.
+        let shellPrefix: string | undefined;
+        if (
+          frozen !== undefined &&
+          hostPlatform === "darwin" &&
+          input.runtimePolicy.expertNativeExecution
+        ) {
+          const state = yield* fileSystem.realPath(path.dirname(attachmentsDir));
+          shellPrefix = path.join(expertHome, "expert-shell");
+          const wrapper = [
+            "#!/bin/sh",
+            'exec /usr/bin/env -i PATH="$PATH" HOME="$PWD" TMPDIR="${TMPDIR:-/tmp}" ' +
+              "/usr/bin/sandbox-exec -D STATE='" +
+              state.replaceAll("'", "'\\''") +
+              '\' -p \'(version 1)(allow default)(deny file-read* file-write* (subpath (param "STATE")))\' /bin/bash --noprofile --norc -c "$1"',
+          ].join("\n");
+          const temp = yield* fileSystem.makeTempFile({ directory: expertHome });
+          yield* fileSystem.writeFileString(temp, wrapper);
+          yield* fileSystem.chmod(temp, 0o700);
+          yield* fileSystem.rename(temp, shellPrefix);
+        }
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         const backgroundCompactionEnabled = input.backgroundCompaction ?? Effect.succeed(false);
         const sessionScope = yield* Effect.scope;
@@ -15743,6 +15765,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                         ...(turnInput.runtimePolicy.cwd === null
                           ? {}
                           : { cwd: turnInput.runtimePolicy.cwd }),
+                        ...(shellPrefix ? { shellPrefix } : {}),
                         denyPath: (value) =>
                           value.includes(expertHome) ||
                           value.includes(path.join(expertHome, ".claude")),

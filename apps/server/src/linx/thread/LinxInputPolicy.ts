@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - POSIX path checks use node:path.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- POSIX path checks use node:path.
 import * as NodePath from "node:path";
 
 import {
@@ -8,6 +8,7 @@ import {
   LinxSuiteContextScope,
   type LinxFailure,
   ProjectId,
+  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -30,10 +31,16 @@ import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { suiteThreadRole } from "../suite/SuiteExecutionPolicy.ts";
+import { SuiteV2ExecutionPolicy } from "../suite/SuiteV2ExecutionPolicy.ts";
 import { suiteV2ThreadRole } from "../suite/SuiteThreadRole.ts";
 import { type LinxInputMessage } from "./LinxInputDigest.ts";
 import { isStandaloneExpertThread } from "./StandaloneExpertPolicy.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
+import {
+  isMalformedStoredTaskPermission,
+  taskPermissionAllowsRead,
+  type StoredTaskPermission,
+} from "../suite/SuiteTaskPermission.ts";
 
 export { serializeLinxInitialMessage, type LinxInputMessage } from "./LinxInputDigest.ts";
 
@@ -56,6 +63,7 @@ export interface LinxInputPolicyInput {
   readonly suiteContextId?: string | undefined;
   readonly memberKey?: string | undefined;
   readonly actor: LinxInputActor | undefined;
+  readonly taskPermission?: StoredTaskPermission;
   readonly message: LinxInputMessage;
 }
 
@@ -63,6 +71,11 @@ const forbidden = (message: string): LinxFailure => ({
   code: "forbidden",
   message,
 });
+
+const assertTaskPermissionStoredValid = (raw: string | null | undefined): LinxFailure | undefined =>
+  isMalformedStoredTaskPermission(raw)
+    ? forbidden("The task permission record is invalid. Start a new task.")
+    : undefined;
 
 const invalid = (message: string): LinxFailure => ({
   code: "invalid_request",
@@ -175,12 +188,17 @@ const threadSeatFor = Effect.fn("LinxInputPolicy.threadSeatFor")(function* (thre
     member_key: string;
     actor: string;
     environment_id: string;
+    instance_id: string | null;
   }>`
-    SELECT suite_context_id, member_key, actor, environment_id FROM suite_frontstage_slots WHERE thread_id = ${threadId}
+    SELECT suite_context_id, member_key, actor, environment_id, instance_id
+    FROM suite_frontstage_slots WHERE thread_id = ${threadId}
     UNION ALL
-    SELECT suite_context_id, member_key, actor, environment_id FROM suite_isolated_replays WHERE thread_id = ${threadId}
+    SELECT suite_context_id, member_key, actor, environment_id,
+      json_extract(model_json, '$.instanceId') AS instance_id
+    FROM suite_isolated_replays WHERE thread_id = ${threadId}
     UNION ALL
-    SELECT suite_context_id, member_key, actor, environment_id FROM suite_v2_delegations WHERE child_thread_id = ${threadId}
+    SELECT suite_context_id, member_key, actor, environment_id, instance_id
+    FROM suite_v2_delegations WHERE child_thread_id = ${threadId}
   `.pipe(Effect.orElseSucceed(() => []));
   return rows[0] ?? null;
 });
@@ -190,8 +208,7 @@ const linkedEnvironment = Effect.fn("LinxInputPolicy.linkedEnvironment")(functio
 ) {
   const links = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   if (Option.isNone(links)) return false;
-  const enabled = yield* links.value.enabled.pipe(Effect.orElseSucceed(() => false));
-  if (!enabled) return false;
+  if (links.value.disabled !== undefined) return false;
   const found = yield* links.value
     .get(EnvironmentId.make(environmentId))
     .pipe(Effect.orElseSucceed(() => Option.none()));
@@ -280,6 +297,9 @@ export const validateLinxInput = Effect.fn("LinxInputPolicy.validateLinxInput")(
 ) {
   const attachments = input.message.attachments ?? [];
   const context = input.message.context;
+  if (input.taskPermission != null && !input.taskPermission.chat) {
+    return yield* Effect.fail(forbidden("This task does not allow chat messages."));
+  }
   if (
     input.message.text.trim().length === 0 &&
     attachments.length === 0 &&
@@ -332,19 +352,20 @@ export const validateLinxInput = Effect.fn("LinxInputPolicy.validateLinxInput")(
   const actor = input.actor;
   const scope = input.scope ?? { kind: "project" as const };
   const projects = yield* Effect.serviceOption(ProjectStoreV2);
-  const workspaceRoot = yield* Effect.gen(function* () {
-    if (scope.kind === "scratch") return null;
-    if (Option.isNone(projects)) return null;
+  let workspaceRoot: string | null = null;
+  if (scope.kind !== "scratch" && Option.isSome(projects)) {
     const project = yield* projects.value
       .get(input.projectId)
       .pipe(Effect.orElseSucceed(() => Option.none()));
-    if (Option.isNone(project) || project.value.deletedAt !== null) return null;
-    return project.value.workspaceRoot;
-  });
+    if (Option.isSome(project) && project.value.deletedAt === null) {
+      workspaceRoot = project.value.workspaceRoot;
+    }
+  }
   const skillNames = context.records.some((record) => record.kind === "skill")
     ? yield* frozenSkillNames(input.snapshotId)
     : new Set<string>();
-  const canReadFiles = actor.canReadProjectFiles === true;
+  const canReadFiles =
+    actor.canReadProjectFiles === true && taskPermissionAllowsRead(input.taskPermission);
 
   for (const record of context.records) {
     if (isContextKind(record, "image") || isContextKind(record, "file")) {
@@ -437,18 +458,15 @@ export const validateLinxThreadMessage = Effect.fn("LinxInputPolicy.validateLinx
     const role = suiteV2ThreadRole(id);
     const suiteThread = role !== undefined || isLegacySuiteThread(id);
     if (!suiteThread && !isStandaloneExpertThread(id) && !isLegacyExpertThread(id)) return;
-    if (
-      input.message.context === undefined &&
-      (input.message.attachments === undefined || input.message.attachments.length === 0)
-    )
-      return;
     const bindings = yield* Effect.serviceOption(ThreadBindingRepository);
     if (Option.isNone(bindings)) return yield* Effect.fail(unavailableContext());
     const binding = yield* bindings.value
       .getBinding(input.threadId)
       .pipe(Effect.orElseSucceed(() => null));
     if (binding === null) return yield* Effect.fail(unavailableContext());
-    let scope: LinxInputScope = { kind: "project" };
+    const storedPermissionError = assertTaskPermissionStoredValid(binding.taskPermissionJson);
+    if (storedPermissionError !== undefined) return yield* Effect.fail(storedPermissionError);
+    let taskPermission: StoredTaskPermission = binding.taskPermission;
     let suiteContextId: string | undefined;
     let memberKey: string | undefined;
     if (role !== undefined) {
@@ -456,6 +474,26 @@ export const validateLinxThreadMessage = Effect.fn("LinxInputPolicy.validateLinx
       if (seat === null) return yield* Effect.fail(unavailableContext());
       suiteContextId = seat.suite_context_id;
       memberKey = seat.member_key;
+      if (seat.instance_id !== null) {
+        const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+        if (Option.isNone(policy)) return yield* Effect.fail(unavailableContext());
+        const effective = yield* policy.value
+          .effectiveTaskPermission(id, ProviderInstanceId.make(seat.instance_id))
+          .pipe(Effect.result);
+        if (effective._tag === "Failure") return yield* Effect.fail(unavailableContext());
+        taskPermission = effective.success.taskPermission;
+      }
+    }
+    if (taskPermission != null && !taskPermission.chat) {
+      return yield* Effect.fail(forbidden("This task does not allow chat messages."));
+    }
+    if (
+      input.message.context === undefined &&
+      (input.message.attachments === undefined || input.message.attachments.length === 0)
+    )
+      return;
+    let scope: LinxInputScope = { kind: "project" };
+    if (role !== undefined) {
       const sql = yield* Effect.serviceOption(LinxSqlClient);
       if (Option.isSome(sql)) {
         const [row] = yield* sql.value<{ scope_json: string }>`
@@ -476,6 +514,7 @@ export const validateLinxThreadMessage = Effect.fn("LinxInputPolicy.validateLinx
       suiteContextId,
       memberKey,
       actor: input.actor,
+      taskPermission,
       message: input.message,
     });
   },

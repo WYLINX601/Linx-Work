@@ -334,15 +334,18 @@ export function StudioSuiteV2Editor({
     }
   }, [page, root, back]);
   const { coordinator, specialists, policy, referenceSelectors, manuals } = draft;
-  const seats = [coordinator, ...specialists];
+  const seats = [...(coordinator === undefined ? [] : [coordinator]), ...specialists];
   const active = specialists.filter((s) => s.enabled);
+  const enabledSeats = seats.filter((s) => s.enabled);
   const { project, required, readOnly, enabled } = scopeOf(draft);
   const scope = project
     ? gt`Project required`
     : required.length
       ? gt`Some seats require project files` + " · " + required.map((s) => s.title).join(", ")
       : gt`Supports collaboration without a project`;
-  const locked = policy.sandbox === "read-only";
+  const locked = (policy.sandbox ?? "read-only") === "read-only";
+  const effectiveSandbox = policy.sandbox ?? "read-only";
+  const effectiveIsolation = policy.workspaceIsolation ?? "shared";
   const avatar = (s: Seat) => (
     <LinxIdentityAvatar
       environmentId={environmentId}
@@ -451,8 +454,11 @@ export function StudioSuiteV2Editor({
         title: s.title.trim(),
         responsibilities: s.responsibilities.trim(),
       });
-      if (!next.specialists.some((s) => s.enabled))
-        return fail(gt`Keep at least one specialist enabled.`);
+      const nextSeats = [
+        ...(next.coordinator === undefined ? [] : [next.coordinator]),
+        ...next.specialists,
+      ];
+      if (!nextSeats.some((s) => s.enabled)) return fail(gt`Keep at least one member enabled.`);
       update(next);
     } else if (panel?.kind === "refs") {
       if (refs.some((r) => !r.relativePath.trim() || !isPath(r.relativePath)))
@@ -462,11 +468,7 @@ export function StudioSuiteV2Editor({
     leave();
   };
   const origin = (kind: string) =>
-    kind === "bind"
-      ? gt`Shared Skill`
-      : kind === "fork"
-        ? gt`Pending copy`
-        : gt`Pending creation`;
+    kind === "bind" ? gt`Shared Skill` : kind === "fork" ? gt`Pending copy` : gt`Pending creation`;
   const setting = (
     label: string,
     value: string,
@@ -551,8 +553,8 @@ export function StudioSuiteV2Editor({
                         seat={seat}
                         options={experts}
                         locked={
-                          active.length === 1 &&
-                          active[0]?.memberKey === specialists[panel.index]?.memberKey
+                          enabledSeats.length === 1 &&
+                          enabledSeats[0]?.memberKey === specialists[panel.index]?.memberKey
                         }
                         onChange={changeSeat}
                         onRemove={
@@ -854,17 +856,19 @@ export function StudioSuiteV2Editor({
                   <section>
                     <h3 className="mb-2 font-semibold">{gt`Team members`}</h3>
                     <div className="divide-y rounded-xl border">
-                      <button
-                        data-return="lead"
-                        className="flex min-h-[51px] w-full items-center gap-2 px-3.5 text-start hover:bg-muted"
-                        onClick={() =>
-                          enter({ kind: "seat", index: -1, seat: coordinator }, "lead")
-                        }
-                      >
-                        <span className="w-[76px] text-muted-foreground">{gt`Coordinator`}</span>
-                        {avatar(coordinator)}
-                        {coordinator.title || gt`Select an Expert`} · Pi
-                      </button>
+                      {coordinator !== undefined ? (
+                        <button
+                          data-return="lead"
+                          className="flex min-h-[51px] w-full items-center gap-2 px-3.5 text-start hover:bg-muted"
+                          onClick={() =>
+                            enter({ kind: "seat", index: -1, seat: coordinator }, "lead")
+                          }
+                        >
+                          <span className="w-[76px] text-muted-foreground">{gt`Coordinator`}</span>
+                          {avatar(coordinator)}
+                          {coordinator.title || gt`Select an Expert`} · Pi
+                        </button>
+                      ) : null}
                       <div className="flex min-h-[51px] items-center gap-2 px-3.5">
                         <span className="w-[76px] text-muted-foreground">{gt`Specialists`}</span>
                         <Popover open={menu} onOpenChange={toggle}>
@@ -894,7 +898,7 @@ export function StudioSuiteV2Editor({
                                 indeterminate={active.length < specialists.length}
                                 onCheckedChange={() => {
                                   if (active.length === specialists.length)
-                                    fail(gt`Keep at least one specialist enabled.`);
+                                    fail(gt`Keep at least one member enabled.`);
                                   else {
                                     fail("");
                                     update({
@@ -907,13 +911,13 @@ export function StudioSuiteV2Editor({
                                   }
                                 }}
                               />
-                              {gt`All specialists`}
+                              {gt`All members`}
                             </label>
                             {specialists.map((s, i) => (
                               <div className="flex min-h-10 items-center gap-2" key={s.memberKey}>
                                 <Checkbox
                                   aria-label={s.title || s.memberKey}
-                                  disabled={!canWrite || (s.enabled && active.length === 1)}
+                                  disabled={!canWrite || (s.enabled && enabledSeats.length === 1)}
                                   checked={s.enabled}
                                   onCheckedChange={(v) => {
                                     fail("");
@@ -938,7 +942,7 @@ export function StudioSuiteV2Editor({
                                 variant="ghost"
                                 onClick={() => specialist(specialists.length)}
                               >
-                                {gt`Add specialist`}
+                                {gt`Add member`}
                               </Button>
                             )}
                           </PopoverPopup>
@@ -984,9 +988,7 @@ export function StudioSuiteV2Editor({
                               aria-label={gt`Remove workflow`}
                               onClick={async () => {
                                 if (
-                                  await requestConfirmDialog(
-                                    gt`Remove ${m.title} from this draft?`,
-                                  )
+                                  await requestConfirmDialog(gt`Remove ${m.title} from this draft?`)
                                 )
                                   update({ ...draft, manuals: manuals.filter((x) => x !== m) });
                               }}
@@ -1007,13 +1009,13 @@ export function StudioSuiteV2Editor({
                   <p className="my-2 text-xs text-muted-foreground">{scope}</p>
                   {setting(
                     gt`Team permission`,
-                    policy.sandbox,
+                    effectiveSandbox,
                     { "read-only": gt`Read only`, "workspace-write": gt`Allow writes` },
                     (v) => update(changeSandbox(draft, v === "read-only" ? v : "workspace-write")),
                   )}
                   {setting(
                     gt`Isolation`,
-                    policy.workspaceIsolation,
+                    effectiveIsolation,
                     { shared: gt`Shared`, worktree: gt`Worktree` },
                     (v) =>
                       update({
@@ -1024,7 +1026,7 @@ export function StudioSuiteV2Editor({
                   )}
                   {setting(
                     gt`Approval`,
-                    policy.approval,
+                    policy.approval ?? "never",
                     {
                       never: gt`Reject actions requiring approval`,
                       "on-request": gt`On request`,

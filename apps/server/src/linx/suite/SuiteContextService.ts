@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalJsonInEffect:off - verifies persisted canonical Suite snapshots.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- verifies persisted canonical Suite snapshots.
 import * as NodeCrypto from "node:crypto";
 import {
   LinxSuiteWorkScope,
@@ -20,6 +20,7 @@ import {
   type LinxRunAudit,
   type LinxSuiteWorkspaceCatalog,
   type LinxSuiteV2Configuration,
+  type LinxResolvedTaskPermission,
   type RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -46,6 +47,13 @@ import { LinxResourceStore } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 import { parseChangedFilesJson } from "./SuiteWorktreeManager.ts";
+import {
+  decodeStoredTaskPermission,
+  encodeTaskPermission,
+  isMalformedStoredTaskPermission,
+  resolveRequestedTaskPermission,
+  taskPermissionDenialReasons,
+} from "./SuiteTaskPermission.ts";
 import {
   canReadSuiteReference,
   incomingSuiteReferenceGrant,
@@ -80,6 +88,7 @@ interface ContextRow {
   readonly scope_root: string;
   readonly workspace_root: string | null;
   readonly launch_model_json: string | null;
+  readonly task_permission_json: string | null;
   readonly context_revision: number;
   readonly closed_at: string | null;
 }
@@ -130,8 +139,12 @@ export interface ResolvedSuiteContext {
   readonly workspaceRoot: string | null;
   readonly snapshot: SuiteV2SnapshotContent;
   readonly modelSelection: ModelSelection | null;
+  readonly taskPermission: LinxResolvedTaskPermission | null;
   readonly contextRevision: number;
 }
+
+const canReadContextReferences = (context: ResolvedSuiteContext): boolean =>
+  context.taskPermission === null || context.taskPermission.read;
 
 export interface SuiteReferenceRun {
   readonly threadId: ThreadId;
@@ -502,6 +515,9 @@ export const layer = Layer.effect(
         };
       }
       if (snapshot === null) return yield* Effect.fail(integrity);
+      if (isMalformedStoredTaskPermission(row.task_permission_json)) {
+        return yield* Effect.fail(integrity);
+      }
       return {
         suiteContextId: id,
         environmentId: row.environment_id,
@@ -513,6 +529,7 @@ export const layer = Layer.effect(
         workspaceRoot: row.workspace_root,
         snapshot,
         modelSelection: model?.value ?? null,
+        taskPermission: decodeStoredTaskPermission(row.task_permission_json),
         contextRevision: row.context_revision,
       } satisfies ResolvedSuiteContext;
     });
@@ -801,12 +818,14 @@ export const layer = Layer.effect(
       suiteId: string,
       configuration: LinxSuiteV2Configuration,
     ) {
-      const available = yield* Effect.filter(
-        [configuration.coordinator, ...configuration.specialists],
-        (seat) =>
-          seat.enabled
-            ? suite.assertActiveSeat(suiteId, seat).pipe(Effect.isSuccess)
-            : Effect.succeed(false),
+      const seats = [
+        ...(configuration.coordinator === undefined ? [] : [configuration.coordinator]),
+        ...configuration.specialists,
+      ];
+      const available = yield* Effect.filter(seats, (seat) =>
+        seat.enabled
+          ? suite.assertActiveSeat(suiteId, seat).pipe(Effect.isSuccess)
+          : Effect.succeed(false),
       );
       return available.map(({ memberKey, title, roleType }) => ({ memberKey, title, roleType }));
     });
@@ -822,8 +841,7 @@ export const layer = Layer.effect(
       const native = yield* Effect.fromOption(projection, () => storageFailure);
       const mayOpenWorkspace = (configuration: LinxSuiteV2Configuration) =>
         scope.kind === "scratch"
-          ? configuration.policy.sandbox === "read-only" &&
-            configuration.policy.workspaceIsolation === "shared"
+          ? true
           : configuration.policy.sandbox !== "workspace-write" || actor.canWriteProjectFiles;
       const revisions = yield* suite.listActive().pipe(Effect.mapError(() => storageFailure));
       const suites = yield* Effect.forEach(
@@ -832,13 +850,14 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const seats = yield* workspaceSeats(revision.suiteId, revision.configuration);
             const totalEnabled =
-              revision.configuration.specialists.filter((seat) => seat.enabled).length + 1;
+              revision.configuration.specialists.filter((seat) => seat.enabled).length +
+              (revision.configuration.coordinator?.enabled === true ? 1 : 0);
             return {
               suiteId: revision.suiteId,
               revision: revision.revision,
               name: revision.configuration.name,
               seats: seats.length === totalEnabled ? seats : [],
-              workflows: revision.configuration.workflows.map(({ workflowId, title }) => ({
+              workflows: (revision.configuration.workflows ?? []).map(({ workflowId, title }) => ({
                 workflowId,
                 title,
               })),
@@ -893,7 +912,7 @@ export const layer = Layer.effect(
                   active:
                     member.active === 1 && row.closed_at === null && shell.archivedAt === null,
                   entryKind:
-                    member.member_key === configuration.coordinator.memberKey
+                    member.member_key === configuration.coordinator?.memberKey
                       ? ("coordinator-root" as const)
                       : ("direct-member-root" as const),
                   createdAt: DateTime.toEpochMillis(shell.createdAt),
@@ -901,9 +920,119 @@ export const layer = Layer.effect(
               }),
             { concurrency: 6 },
           );
+          const delegationRows = yield* sql<{
+            parent_thread_id: string;
+            child_thread_id: string;
+            member_key: string;
+            task_id: string;
+            parent_run_id: string;
+            instance_id: string;
+            driver_kind: string | null;
+            state: string;
+            workspace_mode: LinxSuiteDelegationWorkspaceMode | null;
+            base_commit_sha: string | null;
+            result_commit_sha: string | null;
+            changed_files_json: string | null;
+            merge_status: LinxSuiteDelegationMergeStatus | null;
+            recovery_diagnostic: string | null;
+            updated_at: string | null;
+          }>`
+            SELECT parent_thread_id, child_thread_id, member_key, task_id,
+                   parent_run_id, instance_id, driver_kind, state,
+                   workspace_mode, base_commit_sha, result_commit_sha, changed_files_json,
+                   merge_status, recovery_diagnostic, updated_at
+            FROM suite_v2_delegations
+            WHERE suite_context_id = ${row.suite_context_id} AND environment_id = ${actor.environmentId}
+              AND actor = ${actor.actor}
+              AND EXISTS (
+                SELECT 1 FROM thread_expert_bindings AS parent_binding
+                WHERE parent_binding.t3_thread_id = suite_v2_delegations.parent_thread_id
+                  AND parent_binding.suite_context_id = ${row.suite_context_id}
+                  AND parent_binding.member_key IS NOT NULL
+              )
+            ORDER BY created_at ASC, task_id ASC
+          `.pipe(Effect.mapError(() => storageFailure));
+          const children = yield* Effect.forEach(delegationRows, (delegation) =>
+            Effect.gen(function* () {
+              const shell = yield* native
+                .getThreadShell(ThreadId.make(delegation.child_thread_id))
+                .pipe(Effect.mapError(() => storageFailure));
+              const parentShell = yield* native
+                .getThreadShell(ThreadId.make(delegation.parent_thread_id))
+                .pipe(Effect.mapError(() => storageFailure));
+              if (
+                parentShell === null ||
+                parentShell.deletedAt !== null ||
+                parentShell.projectId !== projectId ||
+                (shell !== null && (shell.deletedAt !== null || shell.projectId !== projectId))
+              )
+                return null;
+              const records = yield* native
+                .getThreadRecords(ThreadId.make(delegation.parent_thread_id), ["subagents"], {
+                  subagentIds: [NodeId.make(delegation.task_id)],
+                })
+                .pipe(Effect.orElseSucceed(() => ({ subagents: [] }) as never));
+              const task = records.subagents.find((entry) => entry.id === delegation.task_id);
+              if (
+                task !== undefined &&
+                (task.origin !== "app_owned" ||
+                  task.threadId !== delegation.parent_thread_id ||
+                  task.runId !== delegation.parent_run_id ||
+                  task.childThreadId !== delegation.child_thread_id)
+              ) {
+                return null;
+              }
+              if (task === undefined && shell === null) return null;
+              const binding = yield* sql<{ snapshot_id: string; suite_context_id: string }>`
+                SELECT snapshot_id, suite_context_id FROM thread_expert_bindings
+                WHERE t3_thread_id = ${delegation.child_thread_id}
+              `.pipe(Effect.orElseSucceed(() => []));
+              const childBinding = binding[0];
+              if (
+                childBinding !== undefined &&
+                (childBinding.suite_context_id !== row.suite_context_id ||
+                  childBinding.snapshot_id === "")
+              ) {
+                return null;
+              }
+              const failureReason =
+                delegation.recovery_diagnostic ??
+                (delegation.state === "failed" ? "delegation_failed" : undefined);
+              return {
+                threadId: ThreadId.make(delegation.child_thread_id),
+                title: shell?.title ?? delegation.task_id,
+                memberKey: delegation.member_key,
+                active:
+                  delegation.state !== "failed" &&
+                  delegation.state !== "released" &&
+                  (shell?.archivedAt ?? null) === null,
+                entryKind: "delegated-child" as const,
+                parentThreadId: ThreadId.make(delegation.parent_thread_id),
+                taskId: delegation.task_id,
+                status: task?.status ?? delegation.state,
+                ...(failureReason === undefined ? {} : { failureReason }),
+                result: task?.result ?? null,
+                ...(delegation.workspace_mode !== null
+                  ? { workspaceMode: delegation.workspace_mode }
+                  : {}),
+                ...(delegation.merge_status !== null
+                  ? { mergeStatus: delegation.merge_status }
+                  : {}),
+                changedFiles: [...parseChangedFilesJson(delegation.changed_files_json)],
+                baseCommitSha: delegation.base_commit_sha,
+                resultCommitSha: delegation.result_commit_sha,
+                ...(delegation.updated_at !== null
+                  ? { updatedAt: String(delegation.updated_at) }
+                  : {}),
+              };
+            }),
+          );
           const visible = threads
             .filter((item) => item !== null)
             .sort((a, b) => a.createdAt - b.createdAt);
+          const visibleChildren = children
+            .filter((item): item is NonNullable<typeof item> => item !== null)
+            .sort((a, b) => a.title.localeCompare(b.title));
           return {
             suiteContextId: row.suite_context_id,
             suiteId,
@@ -916,7 +1045,10 @@ export const layer = Layer.effect(
                   ? ("draining" as const)
                   : ("closed" as const),
             seats,
-            threads: visible.map(({ createdAt: _createdAt, ...thread }) => thread),
+            threads: [
+              ...visible.map(({ createdAt: _createdAt, ...thread }) => thread),
+              ...visibleChildren,
+            ],
           };
         }),
       );
@@ -994,7 +1126,12 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       memberKey?: string,
     ) {
-      if (resolved.kind !== "work" || !actor.canReadProjectFiles) return null;
+      if (
+        resolved.kind !== "work" ||
+        !actor.canReadProjectFiles ||
+        !canReadContextReferences(context)
+      )
+        return null;
       const seat =
         memberKey === undefined ? undefined : { suiteId: context.snapshot.suiteId, memberKey };
       const grant = suiteReferenceGrant(resolved.configuration, resolved.work, entry.relative_path);
@@ -1030,7 +1167,7 @@ export const layer = Layer.effect(
     ) {
       const resolved = yield* resolveContextWork(context, actor);
       const entries =
-        resolved.kind === "work" && actor.canReadProjectFiles
+        resolved.kind === "work" && actor.canReadProjectFiles && canReadContextReferences(context)
           ? yield* references(context.suiteContextId)
           : [];
       const visible = yield* Effect.filter(entries, (entry) =>
@@ -1078,6 +1215,9 @@ export const layer = Layer.effect(
     ) {
       if (actor === undefined)
         return yield* Effect.fail(failure("forbidden", "Authentication is required."));
+      if (input.taskPermission?.chat === false) {
+        return yield* Effect.fail(failure("forbidden", "A Suite task requires chat capability."));
+      }
       const requestHash = yield* Effect.try({
         try: () => hash(canonicalExpertV2Json(input)),
         catch: () => failure("invalid_request", "The Suite Context request is invalid."),
@@ -1131,22 +1271,12 @@ export const layer = Layer.effect(
         );
       }
       if (scratch) {
-        if (
-          revision.configuration.policy.sandbox !== "read-only" ||
-          revision.configuration.policy.workspaceIsolation !== "shared"
-        ) {
-          return yield* Effect.fail(
-            failure(
-              "incompatible",
-              "Suite sessions without a project require read-only shared isolation.",
-            ),
-          );
-        }
         yield* assertScratchProject(input.projectId);
       }
       let cwd: string | null = null;
       let scopeRoot = "";
       let registryRevision = 0;
+      const directoryWorkScope = input.scope.kind === "scratch" ? null : input.scope;
       const directory: ReadonlyArray<{
         readonly entry: {
           readonly key: string;
@@ -1157,74 +1287,75 @@ export const layer = Layer.effect(
         readonly available: boolean;
         readonly bytes: Uint8Array | null;
         readonly linkSource: string | null;
-      }> = yield* Effect.gen(function* () {
-        if (input.scope.kind === "scratch") return [];
-        const resolved = yield* resolveWork(input.projectId, input.scope, actor);
-        cwd = resolved.cwd;
-        registryRevision = resolved.revision;
-        const { configuration, work } = resolved;
-        scopeRoot = work.folder?.root ?? "";
-        const builtin = (key: string, relativePath: string) =>
-          ({
-            key,
-            relativePath,
-            versionPolicy: "pinAtOpen",
-            requiredFor: [],
-          }) as const;
-        const builtins = [
-          builtin("$project", configuration?.projectEntry ?? "PROJECT.md"),
-          builtin("$index", configuration?.projectIndex ?? "index.md"),
-        ];
-        if (work.folder !== undefined) {
-          builtins.push(
-            builtin("$scope-definition", scopeRoot + "/" + work.folder.definition),
-            builtin("$scope-index", scopeRoot + "/" + work.folder.index),
-          );
-        }
-        const builtinKeys = new Set(builtins.map(({ key }) => key));
-        if (revision.configuration.referenceSelectors.some(({ key }) => builtinKeys.has(key))) {
-          return yield* Effect.fail(
-            failure("invalid_request", "A reference selector uses a reserved project key."),
-          );
-        }
-        const selectors = revision.configuration.referenceSelectors.map((entry) => ({
-          ...entry,
-          relativePath:
-            entry.base === "workScope" && scopeRoot !== ""
-              ? scopeRoot + "/" + entry.relativePath
-              : entry.relativePath,
-        }));
-        return yield* Effect.forEach([...builtins, ...selectors], (entry) =>
-          Effect.gen(function* () {
-            // A caller's own grant does not determine which approved entries get pinned.
-            const sourceGrant = suiteReferenceGrant(configuration, work, entry.relativePath);
-            const outgoing = outgoingSuiteReference(configuration, entry.relativePath);
-            const linked =
-              outgoing?.alias === entry.relativePath && sourceGrant !== undefined
-                ? yield* resolveLinkedSource(
-                    input.projectId,
-                    resolved.cwd,
-                    actor.environmentId,
-                    outgoing,
-                  )
-                : null;
-            const target =
-              outgoing === undefined
-                ? { cwd: resolved.cwd, relativePath: entry.relativePath }
-                : linked;
-            const bytes =
-              sourceGrant === undefined || target === null
-                ? null
-                : yield* readProjectReference(target.cwd, target.relativePath);
-            return {
-              entry,
-              available: bytes !== null,
-              bytes: entry.versionPolicy === "pinAtOpen" ? bytes : null,
-              linkSource: outgoing === undefined ? null : (linked?.binding ?? "null"),
-            };
-          }),
-        );
-      });
+      }> = yield* directoryWorkScope === null
+        ? Effect.succeed([])
+        : Effect.gen(function* () {
+            const resolved = yield* resolveWork(input.projectId, directoryWorkScope, actor);
+            cwd = resolved.cwd;
+            registryRevision = resolved.revision;
+            const { configuration, work } = resolved;
+            scopeRoot = work.folder?.root ?? "";
+            const builtin = (key: string, relativePath: string) =>
+              ({
+                key,
+                relativePath,
+                versionPolicy: "pinAtOpen",
+                requiredFor: [],
+              }) as const;
+            const builtins = [
+              builtin("$project", configuration?.projectEntry ?? "PROJECT.md"),
+              builtin("$index", configuration?.projectIndex ?? "index.md"),
+            ];
+            if (work.folder !== undefined) {
+              builtins.push(
+                builtin("$scope-definition", scopeRoot + "/" + work.folder.definition),
+                builtin("$scope-index", scopeRoot + "/" + work.folder.index),
+              );
+            }
+            const builtinKeys = new Set(builtins.map(({ key }) => key));
+            if (revision.configuration.referenceSelectors.some(({ key }) => builtinKeys.has(key))) {
+              return yield* Effect.fail(
+                failure("invalid_request", "A reference selector uses a reserved project key."),
+              );
+            }
+            const selectors = revision.configuration.referenceSelectors.map((entry) => ({
+              ...entry,
+              relativePath:
+                entry.base === "workScope" && scopeRoot !== ""
+                  ? scopeRoot + "/" + entry.relativePath
+                  : entry.relativePath,
+            }));
+            return yield* Effect.forEach([...builtins, ...selectors], (entry) =>
+              Effect.gen(function* () {
+                // A caller's own grant does not determine which approved entries get pinned.
+                const sourceGrant = suiteReferenceGrant(configuration, work, entry.relativePath);
+                const outgoing = outgoingSuiteReference(configuration, entry.relativePath);
+                const linked =
+                  outgoing?.alias === entry.relativePath && sourceGrant !== undefined
+                    ? yield* resolveLinkedSource(
+                        input.projectId,
+                        resolved.cwd,
+                        actor.environmentId,
+                        outgoing,
+                      )
+                    : null;
+                const target =
+                  outgoing === undefined
+                    ? { cwd: resolved.cwd, relativePath: entry.relativePath }
+                    : linked;
+                const bytes =
+                  sourceGrant === undefined || target === null
+                    ? null
+                    : yield* readProjectReference(target.cwd, target.relativePath);
+                return {
+                  entry,
+                  available: bytes !== null,
+                  bytes: entry.versionPolicy === "pinAtOpen" ? bytes : null,
+                  linkSource: outgoing === undefined ? null : (linked?.binding ?? "null"),
+                };
+              }),
+            );
+          });
 
       const opened = yield* sql
         .withTransaction(
@@ -1298,10 +1429,43 @@ export const layer = Layer.effect(
               return yield* Effect.fail(integrity);
             }
             const id = `sctx_${NodeCrypto.randomUUID().replaceAll("-", "")}`;
+            let taskPermission = resolveRequestedTaskPermission(input.taskPermission, {
+              scope: scratch ? "scratch" : "project",
+              canReadProjectFiles: actor.canReadProjectFiles,
+              canWriteProjectFiles: actor.canWriteProjectFiles === true,
+              seat: {},
+            });
+            if (revision.configuration.policy.sandbox === "read-only") {
+              taskPermission = {
+                ...taskPermission,
+                projectWrite: false,
+                scratchWrite: false,
+              };
+              if (
+                input.taskPermission?.projectWrite === true ||
+                input.taskPermission?.scratchWrite === true
+              ) {
+                return yield* Effect.fail(
+                  failure(
+                    "forbidden",
+                    "Requested task capabilities are unavailable under this Suite's read-only policy.",
+                  ),
+                );
+              }
+            }
+            const reasons = taskPermissionDenialReasons(input.taskPermission, taskPermission);
+            if (reasons.length > 0) {
+              return yield* Effect.fail(
+                failure(
+                  "forbidden",
+                  `Requested task capabilities are unavailable: ${reasons.join(", ")}.`,
+                ),
+              );
+            }
             yield* sql`
-        INSERT INTO suite_contexts (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id, scope_json, scope_root, workspace_root, launch_model_json, created_at)
+        INSERT INTO suite_contexts (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id, scope_json, scope_root, workspace_root, launch_model_json, task_permission_json, created_at)
         VALUES (${id}, ${actor.environmentId}, ${input.projectId}, ${actor.actor}, ${fixed.suiteSnapshotId},
-          ${canonicalExpertV2Json(input.scope)}, ${scopeRoot}, ${cwd}, ${input.modelSelection === undefined ? null : canonicalExpertV2Json(input.modelSelection)}, ${now})
+          ${canonicalExpertV2Json(input.scope)}, ${scopeRoot}, ${cwd}, ${input.modelSelection === undefined ? null : canonicalExpertV2Json(input.modelSelection)}, ${encodeTaskPermission(taskPermission)}, ${now})
       `;
             for (const { entry, available, bytes, linkSource } of directory) {
               const pin =
@@ -1336,6 +1500,7 @@ export const layer = Layer.effect(
       documentPath: string,
       memberKey?: string,
     ) {
+      if (!canReadContextReferences(context)) return false;
       const resolved = yield* resolveContextWork(context, actor);
       if (resolved.kind === "scratch") return false;
       const { configuration, work } = resolved;
@@ -1357,7 +1522,7 @@ export const layer = Layer.effect(
       memberKey?: string,
       version?: number,
     ) {
-      if (context.scope.kind === "scratch") return null;
+      if (context.scope.kind === "scratch" || !canReadContextReferences(context)) return null;
       const [row] = yield* sql<{
         version: number;
         sha256: string;
@@ -1420,7 +1585,7 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
     ) {
       const resolved = yield* resolveContextWork(context, actor);
-      if (resolved.kind === "scratch") return [];
+      if (resolved.kind === "scratch" || !canReadContextReferences(context)) return [];
       const entries = yield* references(context.suiteContextId);
       const visible = yield* Effect.filter(entries, (entry) =>
         Effect.gen(function* () {
@@ -1471,6 +1636,7 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       run: SuiteReferenceRun,
     ) {
+      if (!canReadContextReferences(context)) return { references: [], withheld: true };
       const resolved = yield* resolveContextWork(context, actor);
       const directory = new Map(
         (yield* references(context.suiteContextId)).map((entry) => [entry.selector_key, entry]),
@@ -1578,6 +1744,7 @@ export const layer = Layer.effect(
       actor: SuiteContextActor,
       run: SuiteReferenceRun,
     ) {
+      if (!canReadContextReferences(context)) return [];
       return yield* sql
         .withTransaction(
           Effect.gen(function* () {
@@ -1646,6 +1813,7 @@ export const layer = Layer.effect(
       refId: string,
       version?: string,
     ) {
+      if (!canReadContextReferences(context)) return yield* Effect.fail(missingReference);
       return yield* sql
         .withTransaction(
           Effect.gen(function* () {

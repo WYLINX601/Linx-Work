@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - preview batch revisions hash canonical JSON.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- preview batch revisions hash canonical JSON.
 import * as NodeCrypto from "node:crypto";
 
 import { studioCommand, studioError } from "./sync/StudioCommand.ts";
@@ -750,7 +750,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
             Effect.map((rows) =>
               rows
                 .filter(({ configuration: c }) =>
-                  [c.coordinator, ...c.specialists].some(
+                  [...(c.coordinator === undefined ? [] : [c.coordinator]), ...c.specialists].some(
                     (seat) => seat.enabled && seat.expertId === affectedExpertId,
                   ),
                 )
@@ -772,7 +772,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
               const { legacyGates: _legacy, configuration, ...header } = value;
               const publicSeat = <
                 T extends
-                  | typeof configuration.coordinator
+                  | NonNullable<typeof configuration.coordinator>
                   | (typeof configuration.specialists)[number],
               >(
                 seat: T,
@@ -785,7 +785,9 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
                 configuration: {
                   ...configuration,
                   referenceSelectors: [],
-                  coordinator: publicSeat(configuration.coordinator),
+                  ...(configuration.coordinator === undefined
+                    ? {}
+                    : { coordinator: publicSeat(configuration.coordinator) }),
                   specialists: configuration.specialists.map(publicSeat),
                 },
               };
@@ -891,9 +893,10 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
               };
             }).pipe(Effect.mapError(() => denied));
             const config = snapshot.configuration;
-            const seat = [config.coordinator, ...config.specialists].find(
-              (s) => s.memberKey === target.memberKey,
-            );
+            const seat = [
+              ...(config.coordinator === undefined ? [] : [config.coordinator]),
+              ...config.specialists,
+            ].find((s) => s.memberKey === target.memberKey);
             snapshotId = snapshot.resolvedSeats.find(
               (s) => s.memberKey === target.memberKey,
             )?.snapshotId;

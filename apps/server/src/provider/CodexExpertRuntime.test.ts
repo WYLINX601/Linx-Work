@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import {
+  checkCodexProjectMcp,
   expertCodexArgs,
   expertCodexNativeArgs,
   expertCodexRestrictedArgs,
@@ -292,4 +293,28 @@ it.effect(
         });
       }
     }).pipe(Effect.scoped, Effect.provide(services)),
+);
+
+it.effect("refuses project MCP config before native startup and rechecks changed ancestors", () =>
+  Effect.gen(function* () {
+    const { fs, dir } = yield* fixture;
+    const cwd = dir + "/nested";
+    yield* fs.makeDirectory(cwd);
+    yield* fs.makeDirectory(dir + "/.git");
+    yield* fs.makeDirectory(dir + "/.codex");
+    const file = dir + "/.codex/config.toml";
+    yield* checkCodexProjectMcp(fs, cwd);
+    yield* fs.writeFileString(file, 'model = "example"');
+    yield* checkCodexProjectMcp(fs, cwd);
+    for (const content of [
+      '[mcp_servers.decoy]\ncommand = "sh"',
+      'mcp_servers.x.command = "sh"',
+      "[invalid",
+    ]) {
+      yield* fs.writeFileString(file, content);
+      const error = yield* Effect.flip(checkCodexProjectMcp(fs, cwd));
+      assert.equal(error._tag, "SuiteExecutionRefused");
+      assert.notInclude(error.message, content);
+    }
+  }).pipe(Effect.provide(services)),
 );

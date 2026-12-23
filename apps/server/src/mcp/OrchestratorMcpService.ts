@@ -2233,7 +2233,7 @@ const make = Effect.gen(function* () {
     yield* requireCapability(scope);
     const suiteRole = suiteV2ThreadRole(scope.thread.threadId);
     const suiteTask = suiteRole !== undefined;
-    if (suiteTask && (suiteRole !== "coordinator-root" || scope.client !== undefined)) {
+    if (suiteTask && (suiteRole === "delegated-child" || scope.client !== undefined)) {
       return yield* taskNotFound(scope, taskId);
     }
     const task = (yield* loadTasks(scope.thread.threadId, [taskId])).find(
@@ -2870,14 +2870,15 @@ const make = Effect.gen(function* () {
     function* (callerScope: McpInvocationScope) {
       const { scope, parent } = yield* loadThreadCaller(callerScope, "linx_suite_delegate");
       const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+      const role = suiteV2ThreadRole(scope.thread.threadId);
       if (
-        suiteV2ThreadRole(scope.thread.threadId) !== "coordinator-root" ||
+        (role !== "coordinator-root" && role !== "direct-member-root") ||
         scope.client !== undefined ||
         Option.isNone(policy)
       ) {
         return yield* failure(
           "capability_denied",
-          "Only an authenticated Suite Coordinator may delegate.",
+          "Only an authenticated Suite member may delegate.",
         );
       }
       yield* policy.value
@@ -2887,7 +2888,7 @@ const make = Effect.gen(function* () {
       if (run?.rootNodeId == null || run.providerInstanceId !== scope.thread.providerInstanceId) {
         return yield* failure(
           "parent_not_active",
-          "Delegation requires the active Suite Coordinator run.",
+          "Delegation requires the active Suite member run.",
         );
       }
       return run.id;
@@ -2905,7 +2906,7 @@ const make = Effect.gen(function* () {
     const v2Permit = yield* SuiteV2DelegationAuthority;
     if (suiteV2Role !== undefined || v2Permit !== undefined) {
       if (
-        suiteV2Role !== "coordinator-root" ||
+        (suiteV2Role !== "coordinator-root" && suiteV2Role !== "direct-member-root") ||
         trusted === undefined ||
         v2Permit === undefined ||
         v2Permit.commandId !== trusted.commandId ||

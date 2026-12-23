@@ -413,7 +413,7 @@ it("keeps the settings card sticky at 876px and stacks it at 690px without overf
   }
 });
 
-it("keeps the roster open with mixed selection and protects the last active specialist", async () => {
+it("keeps the roster open with mixed selection and allows coordinator-only Suite", async () => {
   const seats = Array.from({ length: 5 }, (_, i) => ({
     ...configuration.configuration.specialists[0]!,
     memberKey: "s" + i,
@@ -430,8 +430,8 @@ it("keeps the roster open with mixed selection and protects the last active spec
       .element(screen.getByRole("button", { name: String(4 - i), exact: true }))
       .toBeVisible();
   }
-  await expect.element(page.getByRole("checkbox", { name: "Reviewer 4" })).toBeDisabled();
-  const all = page.getByRole("checkbox", { name: "All specialists" });
+  await expect.element(page.getByRole("checkbox", { name: "Reviewer 4" })).toBeEnabled();
+  const all = page.getByRole("checkbox", { name: "All members" });
   await expect.element(all).toHaveAttribute("aria-checked", "mixed");
   await all.click();
   await expect.element(screen.getByRole("button", { name: "5", exact: true })).toBeVisible();

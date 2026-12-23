@@ -39,6 +39,7 @@ it("uses just the frozen identity, a private profile and authenticated T3 on res
   assert.equal(controlled.effort, "low");
   assert.equal(controlled.resume, "native-id");
   assert.isUndefined(controlled.env?.UNTRUSTED);
+  assert.isUndefined(controlled.env?.CLAUDE_CODE_SHELL_PREFIX);
   assert.isUndefined(controlled.extraArgs?.["plugin-dir"]);
   assert.equal(controlled.systemPrompt, "role");
   assert.equal(controlled.permissionMode, "default");
@@ -68,6 +69,7 @@ it("admits native Claude execution only with tools and approvals intact and no i
     "/private",
     {
       nativeExecution: true,
+      shellPrefix: "/private/expert-shell",
       cwd: "/project",
       denyPath: (path) => path.includes("/private/linx-claude"),
     },
@@ -76,6 +78,8 @@ it("admits native Claude execution only with tools and approvals intact and no i
   assert.equal(controlled.permissionMode, "acceptEdits");
   assert.deepEqual(controlled.allowedTools, ["Bash(git status)"]);
   assert.equal(controlled.cwd, "/project");
+  assert.equal(controlled.env?.CLAUDE_CODE_SHELL_PREFIX, "/private/expert-shell");
+  assert.equal(controlled.env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, "1");
 });
 
 it.effect("verifies the Claude CLI is an executable file on supported hosts", () =>

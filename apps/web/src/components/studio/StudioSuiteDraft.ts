@@ -51,7 +51,7 @@ export function fromRevision(
   return {
     ...configuration,
     icon: initial?.icon ?? null,
-    manuals: workflows.map((entry) => ({ ...entry, kind: "bind" })),
+    manuals: (workflows ?? []).map((entry) => ({ ...entry, kind: "bind" })),
   };
 }
 export function previewInput(
@@ -73,15 +73,20 @@ export function restrictSeat<T extends Seat>(seat: T): T {
 }
 export function changeSandbox(draft: Draft, sandbox: Draft["policy"]["sandbox"]): Draft {
   const locked = sandbox === "read-only";
+  const nextSandbox = sandbox ?? "read-only";
   return {
     ...draft,
     policy: {
       ...draft.policy,
-      sandbox,
+      sandbox: nextSandbox,
       workspaceIsolation: locked ? "shared" : "worktree",
       approval: "never",
     },
-    coordinator: locked ? restrictSeat(draft.coordinator) : draft.coordinator,
+    ...(draft.coordinator === undefined
+      ? {}
+      : {
+          coordinator: locked ? restrictSeat(draft.coordinator) : draft.coordinator,
+        }),
     specialists: locked ? draft.specialists.map(restrictSeat) : draft.specialists,
   };
 }
@@ -89,11 +94,18 @@ export function setSeat(draft: Draft, index: number, seat: Seat | null): Draft {
   const old = index < 0 ? draft.coordinator : draft.specialists[index];
   const specialists = [...draft.specialists];
   if (seat?.roleType === "specialist") specialists[index] = seat;
-  if (!seat) specialists.splice(index, 1);
-  return {
-    ...draft,
+  if (!seat && index >= 0) specialists.splice(index, 1);
+  const { coordinator: _coordinator, ...rest } = draft;
+  const next: Draft = {
+    ...rest,
+    ...(seat?.roleType === "coordinator"
+      ? { coordinator: seat }
+      : !seat && index < 0
+        ? {}
+        : draft.coordinator === undefined
+          ? {}
+          : { coordinator: draft.coordinator }),
     specialists,
-    coordinator: seat?.roleType === "coordinator" ? seat : draft.coordinator,
     referenceSelectors:
       old && old.memberKey !== seat?.memberKey
         ? draft.referenceSelectors.map((ref) => ({
@@ -102,16 +114,22 @@ export function setSeat(draft: Draft, index: number, seat: Seat | null): Draft {
           }))
         : draft.referenceSelectors,
   };
+  return next;
 }
 export function scopeOf(draft: Draft) {
-  const enabled = [draft.coordinator, ...draft.specialists].filter((s) => s.enabled);
+  const enabled = [
+    ...(draft.coordinator === undefined ? [] : [draft.coordinator]),
+    ...draft.specialists,
+  ].filter((s) => s.enabled);
   const required = enabled.filter((s) =>
     draft.referenceSelectors.some((r) => r.requiredFor.includes(s.memberKey)),
   );
+  const sandbox = draft.policy.sandbox ?? "read-only";
+  const isolation = draft.policy.workspaceIsolation ?? "shared";
   return {
     enabled,
     required,
-    project: draft.policy.sandbox !== "read-only" || draft.policy.workspaceIsolation !== "shared",
-    readOnly: enabled.filter((s) => (s.sandbox ?? draft.policy.sandbox) === "read-only"),
+    project: sandbox !== "read-only" || isolation !== "shared",
+    readOnly: enabled.filter((s) => (s.sandbox ?? sandbox) === "read-only"),
   };
 }

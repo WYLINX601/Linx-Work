@@ -1,8 +1,10 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test allocates a temporary Linx resource root.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test allocates a temporary Linx resource root.
 import * as NodeCrypto from "node:crypto";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test allocates a temporary Linx resource root.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- native path resolution builds temporary fixture roots.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -382,17 +384,6 @@ it.effect("rejects invalid seat, workflow and selector configurations before per
           error: "LinxSuitePolicyError",
         },
         {
-          value: { ...configuration, specialists: [{ ...specialist, enabled: false }] },
-          error: "LinxSuitePolicyError",
-        },
-        {
-          value: {
-            ...configuration,
-            specialists: [{ ...specialist, expertId: "coordinator" }],
-          },
-          error: "LinxDependencyMissingError",
-        },
-        {
           value: { ...configuration, specialists: [{ ...specialist, persona: "Shadow role." }] },
           error: "LinxSuitePolicyError",
         },
@@ -719,6 +710,57 @@ it.effect("rejects Workflows whose closures collide with the Coordinator or each
   ),
 );
 
+it.effect(
+  "publishes member-only suites without fixed coordinator, workflows or policy fields",
+  () =>
+    withServices(() =>
+      Effect.gen(function* () {
+        const service = yield* SuiteV2Service;
+        const minimal = {
+          name: "Minimal team",
+          instructions: "Collaborate on the task.",
+          specialists: [specialist],
+          policy: { maxActiveDelegations: 4 },
+          referenceSelectors: [],
+        } satisfies LinxSuiteV2Configuration;
+        const published = yield* service.publish(
+          { clientRequestId: "minimal", configuration: minimal },
+          authority,
+        );
+        assert.equal(published.configuration.coordinator, undefined);
+        assert.deepEqual(published.configuration.workflows, undefined);
+        assert.equal(published.configuration.policy.sandbox, undefined);
+        assert.equal(published.configuration.policy.workspaceIsolation, undefined);
+        assert.equal(published.configuration.policy.approval, undefined);
+        assert.deepEqual(published.configuration.specialists, [specialist]);
+      }),
+    ),
+);
+
+it.effect("rejects a Suite with no enabled members", () =>
+  withServices(() =>
+    Effect.gen(function* () {
+      const service = yield* SuiteV2Service;
+      const error = yield* Effect.flip(
+        service.publish(
+          {
+            clientRequestId: "all-disabled",
+            configuration: {
+              name: "All disabled",
+              instructions: "No enabled members.",
+              specialists: [{ ...specialist, enabled: false }],
+              policy: { maxActiveDelegations: 4 },
+              referenceSelectors: [],
+            },
+          },
+          authority,
+        ),
+      );
+      assert.equal(error._tag, "LinxSuitePolicyError");
+    }),
+  ),
+);
+
 it.effect("reads mixed legacy and current revisions without rewriting gate bytes", () =>
   withServices(() =>
     Effect.gen(function* () {
@@ -782,7 +824,9 @@ it.effect(
         const first = yield* service.publishSuiteManuals(request, authority);
         assert.deepEqual(yield* service.publishSuiteManuals(request, authority), first);
         yield* Effect.flip(service.previewSuiteManuals(input, authority));
-        const sourceRef = first.configuration.workflows[0]!.skillRef;
+        const firstWorkflow = first.configuration.workflows?.[0];
+        assert.isDefined(firstWorkflow);
+        const sourceRef = firstWorkflow.skillRef;
         const conflict = yield* Effect.flip(
           service.publishSuiteManuals({ ...request, icon: null }, authority),
         );
@@ -791,7 +835,7 @@ it.effect(
           configuration: base,
           manuals: [
             {
-              ...first.configuration.workflows[0]!,
+              ...firstWorkflow,
               kind: "bind" as const,
               title: "Different title",
             },
@@ -802,7 +846,7 @@ it.effect(
           { ...bind, previewHash: bound.previewHash, clientRequestId: "manual-bind" },
           authority,
         );
-        assert.deepEqual(shared.configuration.workflows[0]?.skillRef, sourceRef);
+        assert.deepEqual(shared.configuration.workflows?.[0]?.skillRef, sourceRef);
         yield* Effect.flip(
           service.previewSuiteManuals(bind, { ...authority, canManageExperts: false }),
         );
@@ -817,7 +861,10 @@ it.effect(
         const confirm = { ...fork, previewHash: copy.previewHash, clientRequestId: "manual-copy" };
         const second = yield* service.publishSuiteManuals(confirm, authority);
         assert.deepEqual(yield* service.publishSuiteManuals(confirm, authority), second);
-        assert.notEqual(second.configuration.workflows[0]?.skillRef.packageId, sourceRef.packageId);
+        assert.notEqual(
+          second.configuration.workflows?.[0]?.skillRef.packageId,
+          sourceRef.packageId,
+        );
         assert.lengthOf(yield* sql`SELECT * FROM skill_packages`, 2);
         assert.deepEqual(yield* service.getRevision(first.suiteId, 1), first);
       }),

@@ -8,7 +8,7 @@ import type {
   ProjectId,
   ScopedThreadRef,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -52,6 +52,7 @@ export function SuiteWorkspaceSidebarGroup({
   const gt = useGT();
   const { environmentId, context } = workspace;
   const [collapsed, setCollapsed] = useState(false);
+  const [expandedChildren, setExpandedChildren] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const canOpen = useAtomValue(openSuiteMember.permissionAtom(environmentId));
   const canClose = useAtomValue(closeSuiteContext.permissionAtom(environmentId));
@@ -70,6 +71,21 @@ export function SuiteWorkspaceSidebarGroup({
     setBusy(false);
   };
   const rowId = `suite:${{ environmentId }}:${context.suiteContextId}`;
+  const rootThreads = context.threads.filter((thread) => thread.entryKind !== "delegated-child");
+  const childThreads = context.threads.filter((thread) => thread.entryKind === "delegated-child");
+  const childrenByParent = new Map<string, typeof childThreads>();
+  for (const child of childThreads) {
+    const parent = child.parentThreadId ?? "unassigned";
+    const current = childrenByParent.get(parent) ?? [];
+    childrenByParent.set(parent, [...current, child]);
+  }
+  const toggleChildren = (key: string) =>
+    setExpandedChildren((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   return (
     <li className="list-none">
       <section aria-label={gt`Suite workspace`}>
@@ -158,10 +174,12 @@ export function SuiteWorkspaceSidebarGroup({
         </div>
         {!collapsed && (
           <ul role="presentation">
-            {context.threads.map((thread) => {
+            {rootThreads.map((thread) => {
               const ref = scopeThreadRef(environmentId, thread.threadId);
               const key = scopedThreadKey(ref);
               const shell = threadByKey.get(key);
+              const children = childrenByParent.get(thread.threadId) ?? [];
+              const childrenExpanded = expandedChildren.has(key);
               return (
                 <li key={key} className="list-none">
                   <button
@@ -189,10 +207,92 @@ export function SuiteWorkspaceSidebarGroup({
                       </span>
                     )}
                   </button>
+                  {children.length > 0 && (
+                    <div className="pl-8">
+                      <button
+                        type="button"
+                        aria-expanded={childrenExpanded}
+                        className="flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-xs text-muted-foreground hover:bg-sidebar-row-hover"
+                        onClick={() => toggleChildren(key)}
+                      >
+                        {childrenExpanded ? (
+                          <ChevronDownIcon className="size-3 shrink-0" />
+                        ) : (
+                          <ChevronRightIcon className="size-3 shrink-0" />
+                        )}
+                        <span>
+                          {childrenExpanded ? (
+                            <T>Hide delegated tasks</T>
+                          ) : (
+                            <T>
+                              Show delegated tasks (<Var>{children.length}</Var>)
+                            </T>
+                          )}
+                        </span>
+                      </button>
+                      {childrenExpanded && (
+                        <ul role="presentation">
+                          {children.map((child) => {
+                            const childRef = scopeThreadRef(environmentId, child.threadId);
+                            const childKey = scopedThreadKey(childRef);
+                            const childShell = threadByKey.get(childKey);
+                            return (
+                              <li key={childKey} className="list-none">
+                                <button
+                                  type="button"
+                                  data-sidebar-row={childKey}
+                                  data-sidebar-parent={key}
+                                  aria-current={activeThreadKey === childKey ? "page" : undefined}
+                                  className={cn(
+                                    "flex w-full flex-col gap-0.5 rounded-md px-2 py-1 text-left text-xs hover:bg-sidebar-row-hover",
+                                    activeThreadKey === childKey && "bg-sidebar-row-hover",
+                                  )}
+                                  onClick={() => onNavigate(childRef)}
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <span className="min-w-0 flex-1 truncate">
+                                      {childShell?.title ?? child.title}
+                                    </span>
+                                    <span className="shrink-0 text-2xs text-muted-foreground">
+                                      <T>Delegated</T>
+                                    </span>
+                                  </span>
+                                  <span className="truncate text-2xs text-muted-foreground">
+                                    <T>From</T> {thread.title}
+                                    {child.status === undefined ? "" : ` · ${child.status}`}
+                                  </span>
+                                  {child.failureReason !== undefined && (
+                                    <span className="truncate text-2xs text-destructive">
+                                      {child.failureReason}
+                                    </span>
+                                  )}
+                                  {child.result != null && child.result !== "" && (
+                                    <span className="line-clamp-2 text-2xs text-muted-foreground">
+                                      {child.result}
+                                    </span>
+                                  )}
+                                  {(child.changedFiles?.length ?? 0) > 0 && (
+                                    <span className="truncate text-2xs text-muted-foreground">
+                                      {child.changedFiles?.join(", ")}
+                                    </span>
+                                  )}
+                                  {child.mergeStatus !== undefined && (
+                                    <span className="text-2xs text-muted-foreground">
+                                      <T>Merge</T>: {child.mergeStatus}
+                                    </span>
+                                  )}
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                 </li>
               );
             })}
-            {context.threads.length === 0 && (
+            {rootThreads.length === 0 && (
               <li className="px-8 py-1 text-xs text-muted-foreground">
                 <T>Choose a member to start</T>
               </li>

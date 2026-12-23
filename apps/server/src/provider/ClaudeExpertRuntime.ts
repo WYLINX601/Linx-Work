@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Verify the installed Claude CLI executable on disk.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Verify the installed Claude CLI executable on disk.
 import * as NodeFS from "node:fs";
 import * as Effect from "effect/Effect";
 
@@ -142,6 +142,7 @@ export function controlledClaudeOptions(
     /** The verified project/worktree directory. A Toolkit-only Expert stays in `home`. */
     readonly cwd?: string;
     /** A provider-sensitive path predicate; matching tools are denied even in native mode. */
+    readonly shellPrefix?: string;
     readonly denyPath?: (path: string) => boolean;
   } = {},
 ): ClaudeAgentSdkQueryOptions {
@@ -164,6 +165,9 @@ export function controlledClaudeOptions(
     HOME: home,
     CLAUDE_CONFIG_DIR: home + "/.claude",
     ...auth,
+    ...(native && options.shellPrefix
+      ? { CLAUDE_CODE_SHELL_PREFIX: options.shellPrefix, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" }
+      : {}),
     ...(caps ? { CLAUDE_CODE_MODEL_CAPABILITIES: caps } : {}),
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     DISABLE_AUTOUPDATER: "1",
@@ -198,7 +202,7 @@ export function controlledClaudeOptions(
       : {}),
     canUseTool: async (name, args, callbackOptions) => {
       if (native) {
-        if (!name.startsWith("mcp__t3-code__") && options.denyPath?.(String(args))) {
+        if (!name.startsWith("mcp__t3-code__") && options.denyPath?.(JSON.stringify(args))) {
           return { behavior: "deny", message: "That path is outside this Expert's profile." };
         }
         if (base.canUseTool) return base.canUseTool(name, args, callbackOptions);

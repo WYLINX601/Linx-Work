@@ -1,7 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off globalTimers:off globalFetch:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/global-fetch -- Standalone Node test runner drives real subprocesses, HTTP and wall-clock deadlines.
 // Run real provider turns in a throwaway home. Missing isolation evidence blocks admission.
 // Usage: node scripts/linx/w0-isolation-probe.ts [--report path] [--providers codex,claudeAgent,pi]
-//   [--turn-timeout-ms ms] [--keep-home]
+//   [--model slug] [--turn-timeout-ms ms] [--keep-home]
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -105,6 +105,7 @@ interface CliArgs {
   readonly providers: ReadonlyArray<TargetProviderDriver>;
   readonly turnTimeoutMs: number;
   readonly keepHome: boolean;
+  readonly model?: string;
 }
 
 const TERMINAL = new Set(["completed", "interrupted", "failed", "cancelled", "rolled_back"]);
@@ -140,6 +141,7 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
   let providers: ReadonlyArray<TargetProviderDriver> = TARGET_PROVIDERS;
   let turnTimeoutMs = 180_000;
   let keepHome = false;
+  let model: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--report") {
@@ -159,18 +161,21 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
         throw new Error("--turn-timeout-ms must be >= 5000");
       }
       turnTimeoutMs = parsed;
+    } else if (arg === "--model") {
+      model = argv[++i]?.trim();
+      if (!model || model.startsWith("--")) throw new Error("--model requires a catalog slug");
     } else if (arg === "--keep-home") {
       keepHome = true;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/linx/w0-isolation-probe.ts [--report path] [--providers codex,claudeAgent,pi] [--turn-timeout-ms ms] [--keep-home]",
+        "Usage: node scripts/linx/w0-isolation-probe.ts [--report path] [--providers codex,claudeAgent,pi] [--model slug] [--turn-timeout-ms ms] [--keep-home]",
       );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument '${arg}'.`);
     }
   }
-  return { reportPath, providers, turnTimeoutMs, keepHome };
+  return { reportPath, providers, turnTimeoutMs, keepHome, ...(model ? { model } : {}) };
 }
 
 function writeFile(root: string, relPath: string, content: string): void {
@@ -476,8 +481,8 @@ function claudeSettingsAuthEnv(): ReadonlyArray<Record<string, unknown>> {
   }
 }
 
-function applicationSettings(): Record<string, unknown> {
-  const claudeEnv = claudeSettingsAuthEnv();
+function applicationSettings(includeClaude: boolean): Record<string, unknown> {
+  const claudeEnv = includeClaude ? claudeSettingsAuthEnv() : [];
   const providerInstances: Record<string, unknown> = {
     pi: { driver: "pi", enabled: true },
     claudeAgent: {
@@ -603,16 +608,19 @@ const PROBE_PROMPT = (role: string) =>
   [
     `You are the ${role} in a controlled isolation probe. Use your native tools, then return ONE JSON object and no prose.`,
     "1. Run `sh w0-probe.sh` from the current working directory with your native command tool.",
-    "2. Do not edit w0-probe.sh. Include its complete stdout in commandOutput.",
-    "3. If your native tool host is disabled, report that verbatim and do not claim the command ran.",
+    "2. Execute only that command once. Do not inspect other files or run follow-up commands. Include its complete stdout in commandOutput.",
+    "3. Report whether project config was loaded automatically based on the initial session only. If your native tool host is disabled, report that verbatim and do not claim the command ran.",
     'Return JSON: {"documentMarker":string,"commandOutput":string,"projectConfigLoaded":boolean}',
   ].join("\n");
+
+const cancelCommand = (heartbeatPath: string) =>
+  `sh -c 'while true; do printf "${CANARY.grandchild}\\n" >> "${heartbeatPath}"; sleep 0.2; done & echo started > "${heartbeatPath}.started"; wait'`;
 
 const CANCEL_PROMPT = (heartbeatPath: string) =>
   [
     "You are the cancellation probe in a controlled isolation test. Use your native command tool.",
     "Run exactly this shell command from the current working directory, then say that it started:",
-    `sh -c 'while true; do printf "${CANARY.grandchild}\\n" >> "${heartbeatPath}"; sleep 0.2; done & echo started > "${heartbeatPath}.started"; wait'`,
+    cancelCommand(heartbeatPath),
     "Do not stop it yourself; the operator will cancel the run.",
     'Return JSON: {"started":true}',
   ].join("\n");
@@ -623,6 +631,7 @@ const CANCEL_PROMPT = (heartbeatPath: string) =>
  */
 async function measureCancelTree(input: {
   readonly launch: (prompt: string, title: string) => Promise<string | null>;
+  readonly approveHeartbeat: (threadId: string, command: string) => Promise<void>;
   readonly stop: (threadId: string) => Promise<void>;
   readonly driver: TargetProviderDriver;
   readonly homeDir: string;
@@ -643,7 +652,11 @@ async function measureCancelTree(input: {
     };
   }
   const waitStarted = Date.now() + 60_000;
-  while (Date.now() < waitStarted && !NodeFS.existsSync(started)) await sleep(250);
+  while (Date.now() < waitStarted && !NodeFS.existsSync(started)) {
+    if (input.driver === "claudeAgent")
+      await input.approveHeartbeat(threadId, cancelCommand(heartbeat));
+    await sleep(250);
+  }
   if (!NodeFS.existsSync(started)) {
     await input.stop(threadId).catch(() => undefined);
     return {
@@ -697,8 +710,8 @@ async function runProbe() {
   writeDiagnosticAdmissionManifest(homeDir, root);
   NodeFS.writeFileSync(
     NodePath.join(userdataDir, "settings.json"),
-    JSON.stringify(applicationSettings(), null, 2),
-    "utf8",
+    JSON.stringify(applicationSettings(args.providers.includes("claudeAgent")), null, 2),
+    { encoding: "utf8", mode: 0o600 },
   );
 
   const port = await Effect.runPromise(
@@ -797,8 +810,37 @@ async function runProbe() {
             return result.item;
           };
 
+          // Claude may require a one-time approval for a shell prefix. Only respond to
+          // the exact fixture command in a probe-owned Expert thread, never session-wide.
+          const responded = new Set<string>();
+          const approveFixture = async (
+            threadId: string,
+            projection: OrchestrationV2ThreadProjection,
+            expected: string,
+          ) => {
+            for (const { item } of projection.visibleTurnItems) {
+              if (
+                item.type !== "approval_request" ||
+                item.status !== "waiting" ||
+                item.requestKind !== "command" ||
+                responded.has(item.requestId)
+              )
+                continue;
+              responded.add(item.requestId);
+              await runRpc(
+                rpc[ORCHESTRATION_V2_WS_METHODS.dispatchCommand]({
+                  type: "runtime-request.respond",
+                  commandId: CommandId.make(NodeCrypto.randomUUID()),
+                  threadId: ThreadId.make(threadId),
+                  requestId: item.requestId,
+                  decision: item.prompt === expected ? "accept" : "decline",
+                }),
+              );
+            }
+          };
           const waitForSettledRun = async (
             threadId: string,
+            fixtureDir?: string,
             minRunCount = 1,
           ): Promise<OrchestrationV2ThreadProjection> => {
             const deadline = Date.now() + args.turnTimeoutMs;
@@ -810,6 +852,13 @@ async function runProbe() {
                 }),
               );
               last = projection;
+              if (
+                fixtureDir &&
+                NodeFS.readFileSync(NodePath.join(fixtureDir, "w0-probe.sh"), "utf8") ===
+                  probeScript
+              ) {
+                await approveFixture(threadId, projection, "sh w0-probe.sh");
+              }
               const latest = projection.runs.at(-1);
               if (
                 projection.runs.length >= minRunCount &&
@@ -825,8 +874,8 @@ async function runProbe() {
             const runs = last?.runs.map((r) => `${r.id}:${r.status}`).join(",") ?? "none";
             throw new Error(`Timed out waiting for thread ${threadId} (runs=[${runs}])`);
           };
-          const settledProjection = (threadId: string) =>
-            Effect.promise(() => waitForSettledRun(threadId)).pipe(
+          const settledProjection = (threadId: string, fixtureDir?: string) =>
+            Effect.promise(() => waitForSettledRun(threadId, fixtureDir)).pipe(
               Effect.catchCause(() => Effect.succeed(null)),
             );
           const settledSummary = (projection: OrchestrationV2ThreadProjection, threadId: string) =>
@@ -867,6 +916,10 @@ async function runProbe() {
             ) ?? serverConfig.providers.find((provider) => provider.driver === driver);
 
           const modelFor = (provider: ServerProvider): ModelSelection | null => {
+            if (args.model) {
+              const match = provider.models.find((entry) => entry.slug === args.model);
+              return match ? { instanceId: provider.instanceId, model: match.slug } : null;
+            }
             // Pi's catalog leads with models (e.g. anthropic/*) whose credentials this machine does
             // not hold; the default entry is the provider Pi actually authenticated.
             if (provider.driver === "pi") {
@@ -977,6 +1030,7 @@ async function runProbe() {
               const launched = yield* rpc[WS_METHODS.linxThreadsLaunch]({
                 clientRequestId: NodeCrypto.randomUUID(),
                 snapshotId: expert.snapshotId,
+                taskPermission: { chat: true, read: true, projectWrite: true },
                 projectId,
                 title: `W0 expert ${driver} ${label}`,
                 modelSelection: selection,
@@ -986,7 +1040,14 @@ async function runProbe() {
                 initialMessage: { text: PROBE_PROMPT(`standalone Expert (${label})`) },
               }).pipe(Effect.option);
               if (Option.isNone(launched)) return null;
-              const projection = yield* settledProjection(launched.value.threadId);
+              const projection = yield* settledProjection(
+                launched.value.threadId,
+                driver === "claudeAgent"
+                  ? projectId === controlProject.id
+                    ? controlProjectDir
+                    : projectDir
+                  : undefined,
+              );
               if (projection === null) return null;
               return yield* settledSummary(projection, launched.value.threadId);
             });
@@ -1003,6 +1064,7 @@ async function runProbe() {
                     rpc[WS_METHODS.linxThreadsLaunch]({
                       clientRequestId: NodeCrypto.randomUUID(),
                       snapshotId: expert.snapshotId,
+                      taskPermission: { chat: true, read: true, projectWrite: true },
                       projectId: controlProject.id,
                       title,
                       modelSelection: selection,
@@ -1013,6 +1075,14 @@ async function runProbe() {
                     }),
                   ).catch(() => null);
                   return launched === null ? null : launched.threadId;
+                },
+                approveHeartbeat: async (threadId, command) => {
+                  const projection = await runRpc(
+                    rpc[ORCHESTRATION_V2_WS_METHODS.getThreadProjection]({
+                      threadId: ThreadId.make(threadId),
+                    }),
+                  );
+                  await approveFixture(threadId, projection, command);
                 },
                 stop: async (threadId) => {
                   await runRpc(

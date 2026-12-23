@@ -8,6 +8,7 @@ import {
   ProviderThreadId,
   ThreadId,
   TurnItemId,
+  type LinxResolvedTaskPermission,
   type McpAppRequestError,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
@@ -30,6 +31,12 @@ import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionMana
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  encodeTaskPermission,
+  NO_WRITE_TASK_PERMISSION,
+} from "../linx/suite/SuiteTaskPermission.ts";
+import * as ThreadBindingRepository from "../linx/thread/ThreadBindingRepository.ts";
+import type { LinxThreadBinding } from "../linx/thread/ThreadBindingRepository.ts";
 import * as McpAppModelContext from "./McpAppModelContext.ts";
 import * as McpAppRequests from "./McpAppRequests.ts";
 
@@ -160,7 +167,29 @@ const makeAdapter = (
   },
 });
 
-const makeLayer = (options?: { readonly mcpApps?: ProviderAdapter.ProviderAdapterMcpApps }) => {
+const makeBinding = (overrides: Partial<LinxThreadBinding> = {}): LinxThreadBinding => ({
+  threadId,
+  snapshotId: "snapshot-app",
+  projectId,
+  runId: null,
+  parentThreadId: null,
+  suiteSnapshotId: null,
+  memberKey: null,
+  workflowId: null,
+  workflowSkillRefJson: null,
+  workflowAssemblyHash: null,
+  commandPolicyVersion: 2,
+  nativeExecutionUnlockedAt: null,
+  taskPermissionJson: null,
+  taskPermission: null,
+  createdAt: "1970-01-01T00:00:00.000Z",
+  ...overrides,
+});
+
+const makeLayer = (options?: {
+  readonly mcpApps?: ProviderAdapter.ProviderAdapterMcpApps;
+  readonly binding?: LinxThreadBinding;
+}) => {
   const layerDb = SqlitePersistence.layerMemory;
   const layerSettings = ServerSettings.layerTest();
   const layerProjection = ProjectionStore.layer.pipe(
@@ -181,10 +210,21 @@ const makeLayer = (options?: { readonly mcpApps?: ProviderAdapter.ProviderAdapte
     Layer.provideMerge(layerSettings),
   );
   const layerModelContext = McpAppModelContext.layer.pipe(Layer.provide(layerDb));
+  const binding = options?.binding ?? makeBinding();
+  const layerBindings = Layer.mock(ThreadBindingRepository.ThreadBindingRepository)({
+    getBinding: (id) => Effect.succeed(binding.threadId === id ? binding : null),
+  });
   const layerRequests = McpAppRequests.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerCore, layerThreads, layerModelContext)),
+    Layer.provide(Layer.mergeAll(layerCore, layerThreads, layerModelContext, layerBindings)),
   );
-  return Layer.mergeAll(layerCore, layerProjection, layerThreads, layerModelContext, layerRequests);
+  return Layer.mergeAll(
+    layerCore,
+    layerProjection,
+    layerThreads,
+    layerModelContext,
+    layerBindings,
+    layerRequests,
+  );
 };
 
 const seedAppThread = Effect.fn("seedAppThread")(function* (
@@ -338,6 +378,73 @@ describe("McpAppRequests", () => {
       }
       assert.equal(calls.length, before);
     }).pipe(Effect.provide(makeLayer({ mcpApps })));
+  });
+
+  it.effect("enforces the persisted MCP tool ceiling before provider calls", () => {
+    const { calls, mcpApps } = makeMcpApps();
+    const permission = {
+      ...NO_WRITE_TASK_PERMISSION,
+      read: true,
+      mcpTools: [{ connectionId: "weather", tools: ["refresh"] }],
+    } satisfies LinxResolvedTaskPermission;
+    return Effect.gen(function* () {
+      yield* seedAppThread();
+      const requests = yield* McpAppRequests.McpAppRequests;
+      assert.deepEqual(yield* requests.toolInfo({ threadId, itemId, name: "refresh" }), {
+        callable: true,
+        readOnly: true,
+        tool: {
+          name: "refresh",
+          inputSchema: { type: "object" },
+          annotations: { readOnlyHint: true },
+        },
+      });
+      assert.equal(
+        yield* reason(requests.callTool({ threadId, itemId, name: "model_only", arguments: {} })),
+        "permission-denied",
+      );
+      assert.equal(
+        yield* reason(requests.readResource({ threadId, itemId, uri: "ui://weather/dashboard" })),
+        "permission-denied",
+      );
+      assert.lengthOf(calls, 0);
+    }).pipe(
+      Effect.provide(
+        makeLayer({
+          mcpApps,
+          binding: makeBinding({
+            taskPermissionJson: encodeTaskPermission(permission),
+            taskPermission: permission,
+          }),
+        }),
+      ),
+    );
+  });
+
+  it.effect("fails closed for malformed persisted task permissions", () => {
+    const { calls, mcpApps } = makeMcpApps();
+    return Effect.gen(function* () {
+      yield* seedAppThread();
+      const requests = yield* McpAppRequests.McpAppRequests;
+      assert.equal(
+        yield* reason(requests.callTool({ threadId, itemId, name: "refresh", arguments: {} })),
+        "permission-denied",
+      );
+      assert.equal(
+        yield* reason(
+          requests.updateModelContext({
+            threadId,
+            itemId,
+            conversationThreadId: threadId,
+            content: [{ type: "text", text: "blocked" }],
+          }),
+        ),
+        "permission-denied",
+      );
+      assert.lengthOf(calls, 0);
+    }).pipe(
+      Effect.provide(makeLayer({ mcpApps, binding: makeBinding({ taskPermissionJson: "{" }) })),
+    );
   });
 
   it.effect("keeps each app's latest model context, without a live session", () =>

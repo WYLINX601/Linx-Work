@@ -1,6 +1,11 @@
 import { StandaloneExpertRefused, assertStandaloneExpertProvider } from "./ExpertEngine.ts";
 export { StandaloneExpertRefused, assertStandaloneExpertProvider };
-import { type ModelSelection, type OrchestrationV2AppThread, ThreadId } from "@t3tools/contracts";
+import {
+  type ModelSelection,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadShell,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -15,13 +20,78 @@ import {
   frozenSkillIsolationMessage,
   frozenSkillPreparationMessage,
 } from "../skill/SkillPackageService.ts";
-import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
+import { isMalformedStoredTaskPermission } from "../suite/SuiteTaskPermission.ts";
+import { ThreadBindingRepository, type LinxThreadBinding } from "./ThreadBindingRepository.ts";
 import { resolveExpertNativeExecution } from "./ExpertNativeExecution.ts";
 
 const prefix = "linx:standalone-expert:";
 const encodeInstructions = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 export const standaloneExpertThreadId = (commandId: string) => ThreadId.make(prefix + commandId);
 export const isStandaloneExpertThread = (id: ThreadId) => id.startsWith(prefix);
+
+type StandaloneBindingIdentity = Pick<
+  LinxThreadBinding,
+  | "threadId"
+  | "projectId"
+  | "snapshotId"
+  | "suiteSnapshotId"
+  | "suiteContextId"
+  | "memberKey"
+  | "parentThreadId"
+  | "workflowId"
+  | "workflowSkillRefJson"
+  | "workflowAssemblyHash"
+  | "taskPermissionJson"
+>;
+
+type StandaloneThreadIdentity = Pick<
+  OrchestrationV2AppThread,
+  "id" | "projectId" | "lineage" | "forkedFrom" | "delegatedFrom" | "workflowRun"
+>;
+
+/** A historical or current standalone binding with no Suite, workflow, or parent identity. */
+export const isStandaloneExpertBindingIdentity = (
+  binding: StandaloneBindingIdentity | null,
+  projectId?: string,
+): binding is StandaloneBindingIdentity =>
+  binding !== null &&
+  (projectId === undefined || binding.projectId === projectId) &&
+  binding.snapshotId.length > 0 &&
+  binding.suiteSnapshotId === null &&
+  binding.suiteContextId == null &&
+  binding.memberKey === null &&
+  binding.parentThreadId === null &&
+  binding.workflowId === null &&
+  binding.workflowSkillRefJson === null &&
+  binding.workflowAssemblyHash === null &&
+  !isMalformedStoredTaskPermission(binding.taskPermissionJson);
+
+/** A standalone Expert is a pure root thread, not a side chat, workflow step, fork, or delegation. */
+export const isStandaloneExpertThreadIdentity = (thread: StandaloneThreadIdentity): boolean =>
+  thread.lineage.parentThreadId === null &&
+  thread.lineage.relationshipToParent === null &&
+  thread.lineage.rootThreadId === thread.id &&
+  thread.lineage.sideChat !== true &&
+  thread.lineage.workflowStep !== true &&
+  thread.forkedFrom === null &&
+  thread.delegatedFrom == null &&
+  thread.workflowRun == null;
+
+/** Shared structural check for Suite root threads and shells. */
+export const isPureRootThreadIdentity = (
+  thread: Pick<
+    StandaloneThreadIdentity | OrchestrationV2ThreadShell,
+    "id" | "lineage" | "forkedFrom" | "delegatedFrom" | "workflowRun"
+  >,
+): boolean =>
+  thread.lineage.parentThreadId === null &&
+  thread.lineage.relationshipToParent === null &&
+  thread.lineage.rootThreadId === thread.id &&
+  thread.lineage.sideChat !== true &&
+  thread.lineage.workflowStep !== true &&
+  thread.forkedFrom === null &&
+  thread.delegatedFrom == null &&
+  thread.workflowRun == null;
 
 const unavailable = () =>
   new StandaloneExpertRefused({
@@ -47,12 +117,11 @@ export const resolveStandaloneExpertPolicy = Effect.fn("linx.expert.resolveStand
     yield* assertStandaloneExpertProvider(providers, model);
     const binding = yield* bindings.getBinding(thread.id).pipe(Effect.mapError(unavailable));
     if (
-      binding === null ||
-      binding.projectId !== thread.projectId ||
-      binding.suiteSnapshotId !== null ||
-      binding.memberKey !== null ||
-      binding.parentThreadId !== null ||
-      thread.lineage.relationshipToParent !== null
+      !isStandaloneExpertBindingIdentity(binding, thread.projectId) ||
+      binding.threadId !== thread.id ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      !isStandaloneExpertThreadIdentity(thread)
     ) {
       return yield* unavailable();
     }

@@ -160,6 +160,7 @@ export class LinxMcpTransportError extends Schema.TaggedError<LinxMcpTransportEr
   {
     endpoint: Schema.String,
     category: Schema.String,
+    cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
   override get message(): string {

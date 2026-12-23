@@ -7,7 +7,7 @@ import {
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
-import type { Effect } from "effect/Effect";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import type { RuntimePolicyV2Error } from "./RuntimePolicy.ts";
@@ -42,5 +42,6 @@ export interface RuntimePolicyV2Shape {
 }
 
 export class RuntimePolicyV2 extends Context.Service<RuntimePolicyV2, RuntimePolicyV2Shape>()(
+  // oxlint-disable-next-line effecttsgo/deterministic-keys -- Preserve the existing service identity after extracting the interface.
   "t3/orchestration-v2/RuntimePolicy/RuntimePolicyV2",
 ) {}

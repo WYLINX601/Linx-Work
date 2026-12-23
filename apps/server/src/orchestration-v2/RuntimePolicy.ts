@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { checkCodexProjectMcp } from "../provider/CodexExpertRuntime.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
@@ -214,7 +215,7 @@ export const layerFromProjectStore: Layer.Layer<
               message: "The standalone Expert policy is unavailable.",
             });
           }
-          return yield* resolveStandaloneExpertPolicy(
+          const standalone = yield* resolveStandaloneExpertPolicy(
             providerInstances,
             input.thread,
             input.modelSelection,
@@ -225,6 +226,10 @@ export const layerFromProjectStore: Layer.Layer<
             Effect.provideService(SkillPackageService, expertSkills.value),
             Effect.provideService(FileSystem.FileSystem, fileSystem),
           );
+          if (instance?.driverKind === "codex" && standalone.expertNativeExecution) {
+            yield* checkCodexProjectMcp(fileSystem, cwd);
+          }
+          return standalone;
         }
         if (suiteV2ThreadRole(input.thread.id) !== undefined) {
           if (Option.isNone(suiteV2Policy)) {
@@ -232,7 +237,14 @@ export const layerFromProjectStore: Layer.Layer<
               message: "Suite v2 execution policy is unavailable.",
             });
           }
-          return yield* suiteV2Policy.value.resolve(input.thread, input.modelSelection, base);
+          const suite = yield* suiteV2Policy.value.resolve(
+            input.thread,
+            input.modelSelection,
+            base,
+          );
+          if (instance?.driverKind === "codex" && suite.cwd)
+            yield* checkCodexProjectMcp(fileSystem, suite.cwd);
+          return suite;
         }
         return yield* resolveSuitePolicy(suitePolicy, input.thread, input.modelSelection, base);
       }),
@@ -250,7 +262,7 @@ export function layerWithOverride(
       return {
         resolve: (input) =>
           base.resolve(input).pipe(
-            Effect.map((policy) =>
+            Effect.map((policy: ProviderAdapter.ProviderAdapterRuntimePolicy) =>
               ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                 ...policy,
                 ...(override.cwd === undefined ? {} : { cwd: override.cwd }),

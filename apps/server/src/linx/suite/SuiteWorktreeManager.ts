@@ -9,6 +9,7 @@ import {
   type LinxSuiteWorktreeStatusResult,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -601,7 +602,7 @@ export const layer = Layer.effect(
           if (ancestor.exitCode === 0) {
             yield* sql`
               UPDATE suite_v2_delegations
-              SET merge_status = 'merged'
+              SET merge_status = 'merged', updated_at = ${DateTime.formatIso(yield* DateTime.now)}
               WHERE command_id = ${row.command_id}
             `.pipe(Effect.mapError(() => storageFailure));
             yield* cleanupParallelCheckout(projectRoot, row).pipe(Effect.ignore);
@@ -625,7 +626,7 @@ export const layer = Layer.effect(
             const conflictingFiles = parseMergeTreeConflicts(mergeTree.stdout);
             yield* sql`
               UPDATE suite_v2_delegations
-              SET merge_status = 'conflict'
+              SET merge_status = 'conflict', updated_at = ${DateTime.formatIso(yield* DateTime.now)}
               WHERE command_id = ${row.command_id}
             `.pipe(Effect.mapError(() => storageFailure));
             return {
@@ -657,7 +658,9 @@ export const layer = Layer.effect(
             );
             if (cachedEmpty.exitCode === 0) {
               yield* sql`
-                UPDATE suite_v2_delegations SET merge_status = 'merged' WHERE command_id = ${row.command_id}
+                UPDATE suite_v2_delegations
+                SET merge_status = 'merged', updated_at = ${DateTime.formatIso(yield* DateTime.now)}
+                WHERE command_id = ${row.command_id}
               `.pipe(Effect.mapError(() => storageFailure));
               yield* cleanupParallelCheckout(projectRoot, row).pipe(Effect.ignore);
               return {
@@ -698,7 +701,9 @@ export const layer = Layer.effect(
             UPDATE suite_contexts SET context_head_sha = ${newHead} WHERE suite_context_id = ${suiteContextId}
           `.pipe(Effect.mapError(() => storageFailure));
           yield* sql`
-            UPDATE suite_v2_delegations SET merge_status = 'merged' WHERE command_id = ${row.command_id}
+            UPDATE suite_v2_delegations
+            SET merge_status = 'merged', updated_at = ${DateTime.formatIso(yield* DateTime.now)}
+            WHERE command_id = ${row.command_id}
           `.pipe(Effect.mapError(() => storageFailure));
           const cleaned = yield* cleanupParallelCheckout(projectRoot, row).pipe(Effect.isSuccess);
           return {
@@ -760,7 +765,9 @@ export const layer = Layer.effect(
         }
         yield* cleanupParallelCheckout(projectRoot, row);
         yield* sql`
-          UPDATE suite_v2_delegations SET merge_status = 'discarded' WHERE command_id = ${row.command_id}
+          UPDATE suite_v2_delegations
+          SET merge_status = 'discarded', updated_at = ${DateTime.formatIso(yield* DateTime.now)}
+          WHERE command_id = ${row.command_id}
         `.pipe(Effect.mapError(() => storageFailure));
         return { taskId, discarded: true };
       }, integrationLock.withPermits(1));

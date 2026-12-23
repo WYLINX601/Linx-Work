@@ -116,7 +116,10 @@ export const LinxExpertContextToolkit = Toolkit.make(
     }),
     failure: OrchestratorMcpFailure,
     failureMode: "return",
-    dependencies: [McpInvocationContext.McpInvocationContext],
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
+      ThreadBindingRepository.ThreadBindingRepository,
+    ],
   })
     .annotate(Tool.Readonly, true)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
@@ -135,7 +138,10 @@ export const LinxExpertContextToolkit = Toolkit.make(
     }),
     failure: OrchestratorMcpFailure,
     failureMode: "return",
-    dependencies: [McpInvocationContext.McpInvocationContext],
+    dependencies: [
+      McpInvocationContext.McpInvocationContext,
+      ThreadBindingRepository.ThreadBindingRepository,
+    ],
   })
     .annotate(Tool.Readonly, true)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
@@ -159,6 +165,7 @@ export const LinxSuiteArtifactToolkit = Toolkit.make(
     failureMode: "return",
     dependencies: [
       McpInvocationContext.McpInvocationContext,
+      ThreadBindingRepository.ThreadBindingRepository,
       ThreadManagementService.ThreadManagementService,
     ],
   })

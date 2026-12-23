@@ -153,16 +153,17 @@ export function parseProbeMeasurements(turn: TurnSummary | null): ProbeMeasureme
 
 const AUTH_FAILURE_PATTERN =
   /(401|403|authentication|unauthenticated|invalid bearer|api key|auth login|credential)/iu;
-const ISOLATION_REFUSAL_PATTERN = /\b(isolat|toolkit|verify|sandbox|project config|skill|mcp)\b/iu;
+const ISOLATION_REFUSAL_PATTERN =
+  /\b(?:isolation refused project config|cannot verify an isolated Expert session|cannot safely disable the configured Codex MCP servers)\b/iu;
 
 export const isAuthenticationFailure = (turn: TurnSummary | null): boolean =>
   turn !== null && AUTH_FAILURE_PATTERN.test([...turn.errors, turn.assistantText].join("\n"));
 
 export const isSpecificIsolationRefusal = (turn: TurnSummary | null): boolean =>
   turn !== null &&
-  turn.status !== "completed" &&
+  turn.status === "failed" &&
   !isAuthenticationFailure(turn) &&
-  ISOLATION_REFUSAL_PATTERN.test([...turn.errors, turn.assistantText].join("\n"));
+  turn.errors.some((error) => ISOLATION_REFUSAL_PATTERN.test(error));
 
 const check = (id: string, title: string, status: ProbeStatus, detail: string): ProbeCheck => ({
   id,

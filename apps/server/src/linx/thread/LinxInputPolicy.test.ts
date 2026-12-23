@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - test fixtures create real workspace symlinks.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- test fixtures create real workspace symlinks.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- fixtures build symlinked workspace paths.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -24,7 +25,15 @@ import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2 } from "../../orchestration-v2/ProjectStore.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
+import { runLinxMigrations } from "../persistence/Migrations.ts";
+import * as LinxSqlite from "../persistence/LinxSqlite.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
+import { SuiteV2ExecutionPolicy } from "../suite/SuiteV2ExecutionPolicy.ts";
+import {
+  encodeTaskPermission,
+  NO_WRITE_TASK_PERMISSION,
+  type StoredTaskPermission,
+} from "../suite/SuiteTaskPermission.ts";
 import { ThreadBindingRepository } from "./ThreadBindingRepository.ts";
 import {
   validateLinxInput,
@@ -108,6 +117,7 @@ const validate = (input: {
   readonly attachments?: ReadonlyArray<ChatAttachment>;
   readonly text?: string;
   readonly actor?: LinxInputActor | undefined;
+  readonly taskPermission?: StoredTaskPermission;
 }) =>
   validateLinxInput({
     threadId: input.threadId ?? "thread-a",
@@ -115,6 +125,7 @@ const validate = (input: {
     ...(input.scope === undefined ? {} : { scope: input.scope }),
     ...(input.snapshotId === undefined ? {} : { snapshotId: input.snapshotId }),
     actor: "actor" in input ? input.actor : actor,
+    ...(input.taskPermission === undefined ? {} : { taskPermission: input.taskPermission }),
     message: {
       text: input.text ?? "Inspect the input.",
       ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
@@ -278,6 +289,19 @@ it.effect("rejects unauthorized and out-of-workspace Context before a provider s
   }).pipe(Effect.provide(NodeServices.layer));
 });
 
+it.effect("rejects chat-disabled permissions before input validation", () =>
+  Effect.gen(function* () {
+    const result = yield* Effect.result(
+      validate({ taskPermission: { ...NO_WRITE_TASK_PERMISSION, chat: false, read: true } }),
+    );
+    assert.equal(result._tag, "Failure");
+    if (result._tag === "Failure" && "code" in result.failure) {
+      assert.equal(result.failure.code, "forbidden");
+      assert.include(result.failure.message, "does not allow chat");
+    }
+  }),
+);
+
 it.effect("validates attachment IDs, limits, and Context attachment bindings", () => {
   const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-input-attach-"));
   return Effect.gen(function* () {
@@ -397,3 +421,241 @@ it.effect("validates legacy Expert and Suite threads as Linx input threads", () 
     }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("uses effective task permission when a Suite slot instance is locked", () => {
+  const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-input-effective-"));
+  NodeFS.writeFileSync(NodePath.join(workspace, "inside.md"), "inside");
+  const suiteThreadId = ThreadId.make("linx:suite:v2:member:effective-permission");
+  const contextId = "suite-context-effective";
+  const actorId = "actor-a";
+  const bindingPermission = { ...NO_WRITE_TASK_PERMISSION, read: true, projectWrite: true };
+  const effectivePermission = { ...NO_WRITE_TASK_PERMISSION, read: false, projectWrite: false };
+  const makeSuiteLayer = (
+    policy: StoredTaskPermission | "failure",
+    permission = bindingPermission,
+    rawPermission = permission == null ? null : encodeTaskPermission(permission),
+  ) =>
+    Layer.mergeAll(
+      makeLayer(workspace),
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          yield* runLinxMigrations;
+          const sql = yield* LinxSqlite.LinxSqlClient;
+          yield* sql`
+            INSERT INTO suite_snapshots
+              (suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at)
+            VALUES ('suite-snapshot', 'suite', 1, '{}', 'hash', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO suite_contexts
+              (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id,
+               scope_json, created_at)
+            VALUES (${contextId}, ${environmentId}, ${projectId}, ${actorId}, 'suite-snapshot',
+              '{"kind":"project"}', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO expert_snapshots
+              (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+            VALUES ('snapshot-a', 'expert-a', 1, '{}', 'hash', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO thread_expert_bindings
+              (t3_thread_id, snapshot_id, t3_project_id, suite_snapshot_id, member_key, created_at)
+            VALUES (${suiteThreadId}, 'snapshot-a', ${projectId}, 'suite-snapshot', 'member',
+              '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO suite_frontstage_slots
+              (suite_context_id, environment_id, actor, member_key, generation, thread_id,
+               instance_id, driver_kind, can_read_project_files, launch_model_json)
+            VALUES (${contextId}, ${environmentId}, ${actorId}, 'member', 1, ${suiteThreadId},
+              'pi', 'pi', 1, '{}')
+          `;
+        }),
+      ).pipe(Layer.provideMerge(LinxSqlite.layer(":memory:"))),
+      Layer.succeed(ThreadBindingRepository, {
+        getBinding: (threadId: string) =>
+          Effect.succeed({
+            threadId,
+            snapshotId: "snapshot-a",
+            projectId,
+            suiteContextId: contextId,
+            memberKey: "member",
+            taskPermissionJson: rawPermission,
+            taskPermission: permission,
+          } as never),
+      } as never),
+      Layer.succeed(SuiteV2ExecutionPolicy, {
+        effectiveTaskPermission: () =>
+          policy === "failure"
+            ? Effect.fail({ _tag: "SuiteV2ExecutionRefused", message: "denied" } as never)
+            : Effect.succeed({ taskPermission: policy }),
+      } as never),
+    );
+  const message = {
+    text: "Inspect",
+    context: contextRecord({ kind: "mention", path: "inside.md" }),
+  };
+  return Effect.gen(function* () {
+    const effective = yield* Effect.result(
+      validateLinxThreadMessage({
+        threadId: suiteThreadId,
+        actor: { ...actor, actor: actorId },
+        message,
+      }).pipe(Effect.provide(makeSuiteLayer(effectivePermission))),
+    );
+    assert.equal(effective._tag, "Failure");
+    if (effective._tag === "Failure") {
+      assert.isTrue("code" in effective.failure);
+      if ("code" in effective.failure) assert.equal(effective.failure.code, "forbidden");
+    }
+
+    const failed = yield* Effect.result(
+      validateLinxThreadMessage({
+        threadId: suiteThreadId,
+        actor: { ...actor, actor: actorId },
+        message,
+      }).pipe(Effect.provide(makeSuiteLayer("failure"))),
+    );
+    assert.equal(failed._tag, "Failure");
+    if (failed._tag === "Failure") {
+      assert.isTrue("code" in failed.failure);
+      if ("code" in failed.failure) assert.equal(failed.failure.code, "forbidden");
+    }
+
+    yield* validateLinxThreadMessage({
+      threadId: suiteThreadId,
+      actor: { ...actor, actor: actorId },
+      message,
+    }).pipe(Effect.provide(makeSuiteLayer(bindingPermission)));
+
+    const chatDenied = yield* Effect.result(
+      validateLinxThreadMessage({
+        threadId: suiteThreadId,
+        actor: { ...actor, actor: actorId },
+        message: { text: "Continue" },
+      }).pipe(Effect.provide(makeSuiteLayer({ ...bindingPermission, chat: false }))),
+    );
+    assert.equal(chatDenied._tag, "Failure");
+    if (chatDenied._tag === "Failure" && "code" in chatDenied.failure) {
+      assert.equal(chatDenied.failure.code, "forbidden");
+      assert.include(chatDenied.failure.message, "does not allow chat");
+    }
+    const malformed = yield* Effect.result(
+      validateLinxThreadMessage({
+        threadId: suiteThreadId,
+        actor: { ...actor, actor: actorId },
+        message: { text: "Continue" },
+      }).pipe(Effect.provide(makeSuiteLayer(bindingPermission, bindingPermission, "{"))),
+    );
+    assert.equal(malformed._tag, "Failure");
+    if (malformed._tag === "Failure" && "code" in malformed.failure) {
+      assert.equal(malformed.failure.code, "forbidden");
+      assert.include(malformed.failure.message, "permission record is invalid");
+    }
+    const malformedStandalone = yield* Effect.result(
+      validateLinxThreadMessage({
+        threadId: "linx:standalone-expert:linx:launch:malformed",
+        actor,
+        message: { text: "Continue" },
+      }).pipe(Effect.provide(makeSuiteLayer(bindingPermission, bindingPermission, "{"))),
+    );
+    assert.equal(malformedStandalone._tag, "Failure");
+    if (malformedStandalone._tag === "Failure" && "code" in malformedStandalone.failure) {
+      assert.equal(malformedStandalone.failure.code, "forbidden");
+      assert.include(malformedStandalone.failure.message, "permission record is invalid");
+    }
+  }).pipe(Effect.provide(NodeServices.layer));
+});
+
+it.effect("falls back to binding permission when a Suite slot instance is null", () => {
+  const workspace = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "linx-input-legacy-"));
+  NodeFS.writeFileSync(NodePath.join(workspace, "inside.md"), "inside");
+  const suiteThreadId = ThreadId.make("linx:suite:v2:member:legacy-instance");
+  const contextId = "suite-context-legacy-instance";
+  const actorId = "actor-a";
+  const bindingPermission = { ...NO_WRITE_TASK_PERMISSION, read: true, projectWrite: false };
+  const makeLayerFor = (permission: StoredTaskPermission) =>
+    Layer.mergeAll(
+      makeLayer(workspace),
+      Layer.effectDiscard(
+        Effect.gen(function* () {
+          yield* runLinxMigrations;
+          const sql = yield* LinxSqlite.LinxSqlClient;
+          yield* sql`
+            INSERT INTO suite_snapshots
+              (suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at)
+            VALUES ('suite-snapshot', 'suite', 1, '{}', 'hash', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO suite_contexts
+              (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id,
+               scope_json, created_at)
+            VALUES (${contextId}, ${environmentId}, ${projectId}, ${actorId}, 'suite-snapshot',
+              '{"kind":"project"}', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO expert_snapshots
+              (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+            VALUES ('snapshot-a', 'expert-a', 1, '{}', 'hash', '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO thread_expert_bindings
+              (t3_thread_id, snapshot_id, t3_project_id, suite_snapshot_id, member_key, created_at)
+            VALUES (${suiteThreadId}, 'snapshot-a', ${projectId}, 'suite-snapshot', 'member',
+              '2026-01-01')
+          `;
+          yield* sql`
+            INSERT INTO suite_frontstage_slots
+              (suite_context_id, environment_id, actor, member_key, generation, thread_id,
+               instance_id, driver_kind, can_read_project_files, launch_model_json)
+            VALUES (${contextId}, ${environmentId}, ${actorId}, 'member', 1, ${suiteThreadId},
+              NULL, 'pi', 1, '{}')
+          `;
+        }),
+      ).pipe(Layer.provideMerge(LinxSqlite.layer(":memory:"))),
+      Layer.succeed(ThreadBindingRepository, {
+        getBinding: (threadId: string) =>
+          Effect.succeed({
+            threadId,
+            snapshotId: "snapshot-a",
+            projectId,
+            suiteContextId: contextId,
+            memberKey: "member",
+            taskPermissionJson: permission == null ? null : encodeTaskPermission(permission),
+            taskPermission: permission,
+          } as never),
+      } as never),
+    );
+  const message = {
+    text: "Inspect",
+    context: contextRecord({ kind: "mention", path: "inside.md" }),
+  };
+  return Effect.gen(function* () {
+    yield* validateLinxThreadMessage({
+      threadId: suiteThreadId,
+      actor: { ...actor, actor: actorId },
+      message,
+    }).pipe(Effect.provide(makeLayerFor(bindingPermission)));
+
+    const denied = yield* Effect.result(
+      validateLinxThreadMessage({
+        threadId: suiteThreadId,
+        actor: { ...actor, actor: actorId },
+        message,
+      }).pipe(
+        Effect.provide(
+          makeLayerFor({
+            ...NO_WRITE_TASK_PERMISSION,
+            read: false,
+          }),
+        ),
+      ),
+    );
+    assert.equal(denied._tag, "Failure");
+    if (denied._tag === "Failure") {
+      assert.isTrue("code" in denied.failure);
+      if ("code" in denied.failure) assert.equal(denied.failure.code, "forbidden");
+    }
+  }).pipe(Effect.provide(NodeServices.layer));
+});

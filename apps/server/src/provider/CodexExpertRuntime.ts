@@ -1,5 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off - Normalize and confine local Codex catalog paths against CODEX_HOME.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Normalize and confine local Codex catalog paths against CODEX_HOME.
 import * as NodePath from "node:path";
+import { parse as parseToml } from "smol-toml";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import type { CodexEffectiveRuntime } from "./CodexManagedRuntime.ts";
@@ -322,6 +323,42 @@ export const readCodexExpertLogin = Effect.fnUntraced(
   Effect.mapError(() => isolationFailure()),
   Effect.withTracerEnabled(false),
 );
+
+// Codex may trust the cwd during thread/start, after config/read has returned an empty list.
+// A post-start server inventory is too late to prevent a project stdio command from running.
+export const checkCodexProjectMcp = Effect.fn("CodexExpertRuntime.checkProjectMcp")(function* (
+  fs: FileSystem.FileSystem,
+  cwd: string,
+) {
+  const refused = () =>
+    new SuiteExecutionRefused({
+      message: "Codex isolation refused project config with MCP servers or unverifiable settings.",
+    });
+  let dir = yield* fs.realPath(cwd).pipe(Effect.mapError(refused));
+  while (true) {
+    const file = NodePath.join(dir, ".codex", "config.toml");
+    const stat = yield* fs
+      .lstat(file)
+      .pipe(
+        Effect.catch((error) =>
+          error.reason._tag === "NotFound" ? Effect.undefined : Effect.fail(refused()),
+        ),
+      );
+    if (stat !== undefined) {
+      if (stat.type !== "File" || stat.size > 1048576n) return yield* refused();
+      const source = yield* fs.readFileString(file).pipe(Effect.mapError(refused));
+      const config = yield* Effect.try({ try: () => parseToml(source), catch: refused });
+      if (Object.hasOwn(config, "mcp_servers")) return yield* refused();
+    }
+    const parent = NodePath.dirname(dir);
+    if (
+      parent === dir ||
+      (yield* fs.exists(NodePath.join(dir, ".git")).pipe(Effect.mapError(refused)))
+    )
+      break;
+    dir = parent;
+  }
+});
 
 /** Isolation that must hold for every Expert turn, native execution or Toolkit-only. */
 const residentIsolationConfig = {

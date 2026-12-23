@@ -10,6 +10,7 @@ import {
   CommandId,
   EnvironmentId,
   ModelSelection,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -67,7 +68,8 @@ import {
   SuiteWorktreeManager,
 } from "./SuiteWorktreeManager.ts";
 import { SuiteSessionAdmission } from "./SuiteSessionAdmission.ts";
-import { suiteContextWorktreeBranch } from "./SuiteWorktree.ts";
+import { encodeTaskPermission, NO_WRITE_TASK_PERMISSION } from "./SuiteTaskPermission.ts";
+import { suiteContextWorktreeBranch, suiteWorktreeBranch } from "./SuiteWorktree.ts";
 import { SuiteContextService, type ResolvedSuiteContext } from "./SuiteContextService.ts";
 import {
   intersectSuiteRuntimePolicy,
@@ -673,6 +675,15 @@ const baseSuitePolicy = (
   ...overrides,
 });
 
+const resolvedTaskPermission = {
+  chat: true,
+  read: true,
+  scratchWrite: false,
+  projectWrite: false,
+  mcpTools: [],
+  nativeTools: [],
+} as const;
+
 it("narrows a Suite seat to the target thread's own runtime mode", () => {
   assert.equal(
     intersectSuiteRuntimePolicy({
@@ -770,6 +781,451 @@ it("exposes only the verified worktree as a write root", () => {
   assert.equal(policy.expertNativeExecution, true);
 });
 
+it("does not open a project write root when the task permission denies project writes", () => {
+  const policy = intersectSuiteRuntimePolicy({
+    base: baseSuitePolicy(),
+    seat: { runtimeMode: "auto-accept-edits" },
+    entry: "direct-member-root",
+    verifiedWorktreeRoot: "/worktrees/member",
+    replayFrozen: false,
+    taskPermission: {
+      ...resolvedTaskPermission,
+      read: true,
+    },
+  });
+  assert.deepEqual(policy.sandboxPolicy, { type: "readOnly", networkAccess: false });
+});
+
+it("does not open a Scratch write root from a project worktree", () => {
+  const policy = intersectSuiteRuntimePolicy({
+    base: baseSuitePolicy(),
+    seat: { runtimeMode: "auto-accept-edits" },
+    entry: "direct-member-root",
+    verifiedWorktreeRoot: "/worktrees/member",
+    replayFrozen: false,
+    taskPermission: {
+      ...resolvedTaskPermission,
+      projectWrite: true,
+      scratchWrite: true,
+    },
+  });
+  assert.deepEqual(policy.sandboxPolicy, { type: "readOnly", networkAccess: false });
+});
+
+it("opens a verified project worktree for an explicit projectWrite task", () => {
+  const policy = intersectSuiteRuntimePolicy({
+    base: baseSuitePolicy(),
+    seat: { runtimeMode: "auto-accept-edits" },
+    entry: "direct-member-root",
+    verifiedWorktreeRoot: "/worktrees/member",
+    replayFrozen: false,
+    taskPermission: {
+      ...resolvedTaskPermission,
+      projectWrite: true,
+    },
+  });
+  assert.deepEqual(policy.sandboxPolicy, {
+    type: "workspaceWrite",
+    writableRoots: ["/worktrees/member"],
+    networkAccess: false,
+  });
+});
+
+it.effect("rejects malformed, workflow-bound, and non-root standalone Expert identities", () =>
+  Effect.gen(function* () {
+    const standaloneThread = standaloneExpertThreadId("standalone-identity-test");
+    const deniedThreads = new Map<ThreadId, OrchestrationV2AppThread>();
+    const piDriver = ProviderDriverKind.make("pi");
+    const providerSnapshot: ServerProvider = {
+      instanceId: model.instanceId,
+      driver: piDriver,
+      displayName: "Pi",
+      accentColor: "#000000",
+      enabled: true,
+      installed: true,
+      version: "1.5.2",
+      status: "ready",
+      availability: "available",
+      auth: { status: "authenticated" },
+      modelsRetained: false,
+      checkedAt: "2026-12-10T00:00:00Z",
+      models: [{ slug: model.model, name: model.model, isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    };
+    const projectRow = {
+      projectId,
+      title: "Synthetic project",
+      hasCustomTitle: false,
+      workspaceRoot: "/project",
+      defaultModelSelection: null,
+      defaultThreadEnvMode: null,
+      autoPull: false,
+      faviconPath: null,
+      projectIcon: null,
+      scripts: [],
+      trackedFolders: [],
+      pinnedAt: null,
+      archivedAt: null,
+      createdAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
+      updatedAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
+      deletedAt: null,
+    } as unknown as ProjectRow;
+    const instance = {
+      instanceId: model.instanceId,
+      driverKind: piDriver,
+      enabled: true,
+      managedExpertProfile: true,
+      snapshot: { getSnapshot: Effect.succeed(providerSnapshot) },
+    } as unknown as ProviderInstance;
+    const standaloneServices = layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(SessionStore)({ cookieName: "synthetic", legacyCookieName: undefined }),
+          Layer.succeed(ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(environmentId),
+          }),
+          Layer.mock(ProviderInstanceRegistry)({
+            getInstance: (id) => Effect.succeed(id === model.instanceId ? instance : undefined),
+          }),
+          providerRegistryOverSnapshot(providerSnapshot),
+          Layer.mock(ProjectStoreV2)({
+            get: (id) => Effect.succeed(id === projectId ? Option.some(projectRow) : Option.none()),
+          }),
+          Layer.mock(ProjectionStoreV2)({
+            getThread: (id) => Effect.succeed(deniedThreads.get(id) ?? makeThread(id)),
+          }),
+          ServerSettings.layerTest({}),
+          Layer.mock(SuiteContextService)({}),
+          threadBindingLayer,
+          Layer.mock(ExpertSnapshotService)({}),
+          Layer.mock(SkillPackageService)({}),
+        ),
+      ),
+      Layer.provideMerge(threadBindingLayer),
+      Layer.provideMerge(
+        Layer.effectDiscard(runLinxMigrations).pipe(Layer.provideMerge(sqliteLayer(":memory:"))),
+      ),
+      Layer.provide(NodeServices.layer),
+    );
+
+    yield* Effect.gen(function* () {
+      const bindings = yield* ThreadBindingRepository;
+      const sql = yield* LinxSqlClient;
+      const policy = yield* SuiteV2ExecutionPolicy;
+      yield* sql`
+          INSERT INTO expert_snapshots (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+          VALUES ('snap-standalone', 'exp-standalone', 1, '{}', 'hash', '2026-12-10T00:00:00Z')
+        `;
+      yield* sql`
+          INSERT INTO suite_snapshots (suite_snapshot_id, suite_id, revision, content_json, content_hash, created_at)
+          VALUES ('suite-snap-invalid', 'suite-invalid', 1, '{}', 'hash', '2026-12-10T00:00:00Z')
+        `;
+      yield* sql`
+          INSERT INTO suite_contexts (suite_context_id, environment_id, project_id, owner_actor, suite_snapshot_id, scope_json, context_revision, created_at)
+          VALUES ('suite-context', ${environmentId}, ${projectId}, 'actor-1', 'suite-snap-invalid', '{"kind":"project"}', 1, '2026-12-10T00:00:00Z')
+        `;
+      yield* sql`
+          INSERT INTO skill_assembly_locks (assembly_hash, assembly_json)
+          VALUES ('hash', '{}')
+        `;
+      yield* bindings.bindAndEnqueue({
+        idempotencyKey: "standalone-identity-key",
+        kind: "launch",
+        requestHash: "req-identity",
+        commandId: "cmd-identity",
+        threadId: standaloneThread,
+        projectId,
+        snapshotId: "snap-standalone",
+      });
+      yield* sql`
+          UPDATE thread_expert_bindings SET task_permission_json = '{'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      yield* sql`
+          UPDATE thread_expert_bindings SET task_permission_json = NULL
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      yield* sql`
+          UPDATE thread_expert_bindings SET workflow_id = 'workflow-1'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      yield* sql`
+          UPDATE thread_expert_bindings SET workflow_id = NULL, suite_context_id = 'suite-context'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      yield* sql`
+          UPDATE thread_expert_bindings SET suite_context_id = NULL
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      yield* sql`
+          UPDATE thread_expert_bindings SET parent_thread_id = 'parent-thread'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      yield* sql`
+          UPDATE thread_expert_bindings SET parent_thread_id = NULL, member_key = 'member'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      yield* sql`
+          UPDATE thread_expert_bindings SET member_key = NULL, suite_snapshot_id = 'suite-snapshot'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      yield* sql`
+          UPDATE thread_expert_bindings
+          SET suite_snapshot_id = NULL, workflow_skill_ref_json = '{}', workflow_assembly_hash = 'hash'
+          WHERE t3_thread_id = ${standaloneThread}
+        `;
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+      for (const lineage of [
+        {
+          parentThreadId: null,
+          relationshipToParent: null,
+          rootThreadId: standaloneThread,
+          sideChat: true,
+        },
+        {
+          parentThreadId: null,
+          relationshipToParent: null,
+          rootThreadId: standaloneThread,
+          workflowStep: true,
+        },
+      ]) {
+        deniedThreads.set(standaloneThread, {
+          ...makeThread(standaloneThread),
+          lineage: lineage as OrchestrationV2AppThread["lineage"],
+        });
+        assert.equal(
+          (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+          "BINDING_LOCKED",
+        );
+      }
+      deniedThreads.set(standaloneThread, {
+        ...makeThread(standaloneThread),
+        forkedFrom: {
+          type: "node",
+          nodeId: NodeId.make("fork-node"),
+        },
+      });
+      assert.equal(
+        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+        "BINDING_LOCKED",
+      );
+    }).pipe(
+      Effect.provide(standaloneServices),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+    );
+  }),
+);
+
+it.effect(
+  "restores archived standalone Experts without weakening selection or identity gates",
+  () =>
+    Effect.gen(function* () {
+      const standaloneThread = standaloneExpertThreadId("standalone-restoration-test");
+      const piDriver = ProviderDriverKind.make("pi");
+      const providerSnapshot: ServerProvider = {
+        instanceId: model.instanceId,
+        driver: piDriver,
+        displayName: "Pi",
+        accentColor: "#000000",
+        enabled: true,
+        installed: true,
+        version: "1.5.2",
+        status: "ready",
+        availability: "available",
+        auth: { status: "authenticated" },
+        modelsRetained: false,
+        checkedAt: "2026-12-10T00:00:00Z",
+        models: [{ slug: model.model, name: model.model, isCustom: false, capabilities: null }],
+        slashCommands: [],
+        skills: [],
+      };
+      const projectRow = {
+        projectId,
+        title: "Synthetic project",
+        hasCustomTitle: false,
+        workspaceRoot: "/project",
+        defaultModelSelection: null,
+        defaultThreadEnvMode: null,
+        autoPull: false,
+        faviconPath: null,
+        projectIcon: null,
+        scripts: [],
+        trackedFolders: [],
+        pinnedAt: null,
+        archivedAt: null,
+        createdAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
+        updatedAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
+        deletedAt: null,
+      } as unknown as ProjectRow;
+      const instance = {
+        instanceId: model.instanceId,
+        driverKind: piDriver,
+        enabled: true,
+        managedExpertProfile: true,
+        snapshot: { getSnapshot: Effect.succeed(providerSnapshot) },
+      } as unknown as ProviderInstance;
+      const threads = new Map<ThreadId, OrchestrationV2AppThread>();
+      const restorationServices = layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(SessionStore)({ cookieName: "synthetic", legacyCookieName: undefined }),
+            Layer.succeed(ServerEnvironmentIdentity, {
+              getEnvironmentId: Effect.succeed(environmentId),
+            }),
+            Layer.mock(ProviderInstanceRegistry)({
+              getInstance: (id) => Effect.succeed(id === model.instanceId ? instance : undefined),
+            }),
+            providerRegistryOverSnapshot(providerSnapshot),
+            Layer.mock(ProjectStoreV2)({
+              get: (id) =>
+                Effect.succeed(id === projectId ? Option.some(projectRow) : Option.none()),
+            }),
+            Layer.mock(ProjectionStoreV2)({
+              getThread: (id) =>
+                Effect.succeed(
+                  threads.get(id) ?? {
+                    ...makeThread(id),
+                    archivedAt: DateTime.makeUnsafe("2026-12-11T00:00:00Z"),
+                  },
+                ),
+            }),
+            ServerSettings.layerTest({}),
+            Layer.mock(SuiteContextService)({}),
+            threadBindingLayer,
+            Layer.mock(ExpertSnapshotService)({
+              getById: () => Effect.succeed({ expertId: "exp-standalone" } as never),
+            }),
+            Layer.mock(SkillPackageService)({}),
+          ),
+        ),
+        Layer.provideMerge(threadBindingLayer),
+        Layer.provideMerge(
+          Layer.effectDiscard(runLinxMigrations).pipe(Layer.provideMerge(sqliteLayer(":memory:"))),
+        ),
+        Layer.provide(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const bindings = yield* ThreadBindingRepository;
+        const sql = yield* LinxSqlClient;
+        const policy = yield* SuiteV2ExecutionPolicy;
+        yield* sql`
+          INSERT INTO expert_snapshots (snapshot_id, expert_id, revision, content_json, content_hash, created_at)
+          VALUES ('snap-standalone', 'exp-standalone', 1, '{}', 'hash', '2026-12-10T00:00:00Z')
+        `;
+        yield* sql`
+          INSERT INTO expert_definitions
+            (expert_id, current_revision, title, archived_at, created_at, updated_at)
+          VALUES ('exp-standalone', 1, 'Standalone', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')
+        `;
+        yield* bindings.bindAndEnqueue({
+          idempotencyKey: "standalone-restoration-key",
+          kind: "launch",
+          requestHash: "req-restoration",
+          commandId: "cmd-restoration",
+          threadId: standaloneThread,
+          projectId,
+          snapshotId: "snap-standalone",
+        });
+
+        const archivedThread = {
+          ...makeThread(standaloneThread),
+          archivedAt: DateTime.makeUnsafe("2026-12-11T00:00:00Z"),
+        };
+        threads.set(standaloneThread, archivedThread);
+
+        assert.equal(
+          (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
+          "BINDING_LOCKED",
+        );
+        yield* policy.validateSelection(standaloneThread, model, { allowArchived: true });
+        yield* policy.validateStandaloneRestoration(standaloneThread);
+
+        threads.set(standaloneThread, {
+          ...archivedThread,
+          deletedAt: DateTime.makeUnsafe("2026-12-11T00:00:00Z"),
+        });
+        assert.equal(
+          (yield* Effect.flip(
+            policy.validateSelection(standaloneThread, model, { allowArchived: true }),
+          )).reason,
+          "BINDING_LOCKED",
+        );
+        assert.equal(
+          (yield* Effect.flip(policy.validateStandaloneRestoration(standaloneThread)))._tag,
+          "SuiteV2ExecutionRefused",
+        );
+
+        threads.set(standaloneThread, {
+          ...archivedThread,
+          forkedFrom: { type: "node", nodeId: NodeId.make("fork-node") },
+        });
+        assert.equal(
+          (yield* Effect.flip(
+            policy.validateSelection(standaloneThread, model, { allowArchived: true }),
+          )).reason,
+          "BINDING_LOCKED",
+        );
+        assert.equal(
+          (yield* Effect.flip(policy.validateStandaloneRestoration(standaloneThread)))._tag,
+          "SuiteV2ExecutionRefused",
+        );
+        threads.set(standaloneThread, archivedThread);
+
+        yield* sql`
+          UPDATE expert_definitions SET archived_at = '2026-12-11T00:00:00Z'
+          WHERE expert_id = 'exp-standalone'
+        `;
+        assert.equal(
+          (yield* Effect.flip(policy.validateStandaloneRestoration(standaloneThread)))._tag,
+          "SuiteV2ExecutionRefused",
+        );
+        yield* sql`
+          UPDATE expert_definitions SET archived_at = NULL
+          WHERE expert_id = 'exp-standalone'
+        `;
+        yield* sql`DELETE FROM expert_definitions WHERE expert_id = 'exp-standalone'`;
+        assert.equal(
+          (yield* Effect.flip(policy.validateStandaloneRestoration(standaloneThread)))._tag,
+          "SuiteV2ExecutionRefused",
+        );
+      }).pipe(
+        Effect.provide(restorationServices),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Architecture, "arm64"),
+      );
+    }),
+);
+
 it.effect(
   "validates shared ctx-wt, enforces write lease, and checkpoints settled serial tasks",
   () =>
@@ -857,6 +1313,16 @@ it.effect(
         const delCmd = CommandId.make(`${IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX}ctx-wt-1`);
         const childThread = IdAllocator.derive.delegatedTaskThread({ commandId: delCmd });
         const childTaskId = IdAllocator.derive.delegatedTaskNode({ commandId: delCmd });
+        const parallelCmd = CommandId.make(
+          `${IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX}ctx-wt-parallel`,
+        );
+        const parallelThread = IdAllocator.derive.delegatedTaskThread({ commandId: parallelCmd });
+        const parallelTaskId = IdAllocator.derive.delegatedTaskNode({ commandId: parallelCmd });
+        const deniedCmd = CommandId.make(
+          `${IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX}ctx-wt-denied`,
+        );
+        const deniedThread = IdAllocator.derive.delegatedTaskThread({ commandId: deniedCmd });
+        const deniedTaskId = IdAllocator.derive.delegatedTaskNode({ commandId: deniedCmd });
         const foreignThread = ThreadId.make("foreign-context-thread");
 
         const threads = new Map<ThreadId, OrchestrationV2AppThread>([
@@ -872,6 +1338,32 @@ it.effect(
                 rootThreadId: coordThread,
               },
               forkedFrom: { type: "node", nodeId: childTaskId },
+            },
+          ],
+          [
+            parallelThread,
+            {
+              ...makeThread(parallelThread),
+              runtimeMode: "auto",
+              lineage: {
+                parentThreadId: coordThread,
+                relationshipToParent: "subagent",
+                rootThreadId: coordThread,
+              },
+              forkedFrom: { type: "node", nodeId: parallelTaskId },
+            },
+          ],
+          [
+            deniedThread,
+            {
+              ...makeThread(deniedThread),
+              runtimeMode: "auto",
+              lineage: {
+                parentThreadId: coordThread,
+                relationshipToParent: "subagent",
+                rootThreadId: coordThread,
+              },
+              forkedFrom: { type: "node", nodeId: deniedTaskId },
             },
           ],
         ]);
@@ -891,6 +1383,24 @@ it.effect(
           updatedAt: DateTime.makeUnsafe("2026-12-10T00:00:00Z"),
           result: null,
         } as unknown as OrchestrationV2Subagent;
+        const makeChildSubagent = (
+          taskId: NodeId,
+          childThreadId: ThreadId,
+          title: string,
+        ): OrchestrationV2Subagent =>
+          ({
+            ...childSubagent,
+            id: taskId,
+            childThreadId,
+            title,
+          }) as unknown as OrchestrationV2Subagent;
+        const parallelSubagent = makeChildSubagent(
+          parallelTaskId,
+          parallelThread,
+          "Parallel Writer",
+        );
+        const deniedSubagent = makeChildSubagent(deniedTaskId, deniedThread, "Read-only Writer");
+        const subagents = [childSubagent, parallelSubagent, deniedSubagent];
 
         let resolvedContext!: ResolvedSuiteContext;
         const testLayer = layer.pipe(
@@ -938,7 +1448,10 @@ it.effect(
                   ),
                 getThreadRecords: (_threadId, _fields, filter) =>
                   Effect.succeed({
-                    subagents: [childSubagent],
+                    subagents:
+                      filter?.subagentIds === undefined
+                        ? subagents
+                        : subagents.filter((subagent) => filter.subagentIds!.includes(subagent.id)),
                     runs: filter?.runIds?.includes(coordRunId)
                       ? [{ id: coordRunId, ordinal: 1, restartContinuationOfRunId: null }]
                       : [],
@@ -1062,6 +1575,7 @@ it.effect(
             scopeRoot: repoRoot,
             workspaceRoot: repoRoot,
             modelSelection: null,
+            taskPermission: null,
             contextRevision: 1,
             snapshot: {
               version: 2,
@@ -1165,6 +1679,56 @@ it.effect(
               'req-wt-1', 'h-wt-1', ${delCmd}, ${childThread}, ${childTaskId}, ${model.instanceId}, 'pi', ${canonicalExpertV2Json(model)},
               '[]', '[]', 1, 'accepted', '2026-12-10T00:00:00Z', 'serial')
           `;
+          yield* bindings.bindAndEnqueue({
+            idempotencyKey: "bind-parallel-child",
+            kind: "suite-v2-delegation",
+            requestHash: "h-parallel-child",
+            commandId: parallelCmd,
+            threadId: parallelThread,
+            parentThreadId: coordThread,
+            projectId,
+            snapshotId: writerExp.snapshotId,
+            suiteSnapshotId: "suite-snap-shared",
+            suiteContextId: "ctx-shared-test",
+            memberKey: "writer",
+          });
+          yield* sql`
+            INSERT INTO suite_v2_delegations
+            (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id,
+             client_request_id, request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json,
+             handoff_targets_json, handoff_receipts_json, can_read_project_files, task_permission_json,
+             state, created_at, workspace_mode)
+            VALUES (${environmentId}, 'ctx-shared-test', ${actorId}, 'writer', ${coordThread}, 'coord-run-1',
+              'req-wt-parallel', 'h-wt-parallel', ${parallelCmd}, ${parallelThread}, ${parallelTaskId}, ${model.instanceId}, 'pi',
+              ${canonicalExpertV2Json(model)}, '[]', '[]', 1,
+              ${encodeTaskPermission({ ...NO_WRITE_TASK_PERMISSION, read: true, projectWrite: true })},
+              'accepted', '2026-12-10T00:00:00Z', 'parallel')
+          `;
+          yield* bindings.bindAndEnqueue({
+            idempotencyKey: "bind-denied-child",
+            kind: "suite-v2-delegation",
+            requestHash: "h-denied-child",
+            commandId: deniedCmd,
+            threadId: deniedThread,
+            parentThreadId: coordThread,
+            projectId,
+            snapshotId: writerExp.snapshotId,
+            suiteSnapshotId: "suite-snap-shared",
+            suiteContextId: "ctx-shared-test",
+            memberKey: "writer",
+          });
+          yield* sql`
+            INSERT INTO suite_v2_delegations
+            (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id,
+             client_request_id, request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json,
+             handoff_targets_json, handoff_receipts_json, can_read_project_files, task_permission_json,
+             state, created_at, workspace_mode)
+            VALUES (${environmentId}, 'ctx-shared-test', ${actorId}, 'writer', ${coordThread}, 'coord-run-1',
+              'req-wt-denied', 'h-wt-denied', ${deniedCmd}, ${deniedThread}, ${deniedTaskId}, ${model.instanceId}, 'pi',
+              ${canonicalExpertV2Json(model)}, '[]', '[]', 1,
+              ${encodeTaskPermission({ ...NO_WRITE_TASK_PERMISSION, read: true, projectWrite: false })},
+              'accepted', '2026-12-10T00:00:00Z', 'serial')
+          `;
 
           // Dynamic frontstage escalation attaches shared ctx-wt.
           const attached = yield* policy.ensureWritableWorktreeForThread(coordThread);
@@ -1186,6 +1750,48 @@ it.effect(
           // Both same-context threads validate cleanly on shared ctx-wt.
           yield* policy.validateWorkspace(coordThread);
           yield* policy.validateWorkspace(childThread);
+
+          // A parallel child on the shared context worktree and a project-write-denied
+          // child on a writable workspace must both be refused.
+          threads.set(parallelThread, {
+            ...threads.get(parallelThread)!,
+            worktreePath: attached.worktreePath,
+            branch: attached.branch,
+          });
+          assert.equal(
+            (yield* Effect.flip(policy.validateWorkspace(parallelThread)))._tag,
+            "SuiteV2ExecutionRefused",
+          );
+          const parallelWorktree = path.join(worktreesDir, "worktrees", "repo", "parallel-task");
+          yield* fs.makeDirectory(path.dirname(parallelWorktree), { recursive: true });
+          yield* run(
+            repoRoot,
+            "worktree",
+            "add",
+            "-b",
+            suiteWorktreeBranch(parallelThread),
+            parallelWorktree,
+            "HEAD",
+          );
+          threads.set(parallelThread, {
+            ...threads.get(parallelThread)!,
+            worktreePath: parallelWorktree,
+            branch: suiteWorktreeBranch(parallelThread),
+          });
+          yield* policy.validateWorkspace(parallelThread);
+          assert.isTrue(yield* policy.canWriteWorktree(parallelThread, model.instanceId));
+          threads.delete(parallelThread);
+
+          threads.set(deniedThread, {
+            ...threads.get(deniedThread)!,
+            worktreePath: attached.worktreePath,
+            branch: attached.branch,
+          });
+          assert.equal(
+            (yield* Effect.flip(policy.validateWorkspace(deniedThread)))._tag,
+            "SuiteV2ExecutionRefused",
+          );
+          threads.delete(deniedThread);
 
           // Cross-context overlap on the same path is rejected.
           threads.set(foreignThread, {

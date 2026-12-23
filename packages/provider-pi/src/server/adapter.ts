@@ -598,9 +598,31 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
             ...(mcpBearerFilePath === undefined ? {} : { mcpBearerFilePath }),
             standaloneExpertPromptPath: expertPromptPath,
           });
+          // Native tools and their descendants must not inherit access to server state.
+          // Keep paths out of the profile source and reopen only the verified Skill projection.
+          const command = options.settings.binaryPath || "pi";
+          const sandbox =
+            expertInstructions !== undefined && (yield* HostProcess.Platform) === "darwin";
+          const projection = input.runtimePolicy.expertSkillProjection;
+          const args = sandbox
+            ? [
+                "-D",
+                "STATE=" + (yield* fileSystem.realPath(host.paths.stateDir)),
+                ...(projection ? ["-D", "SKILLS=" + (yield* fileSystem.realPath(projection))] : []),
+                "-p",
+                '(version 1)(allow default)(deny file-read* file-write* (subpath (param "STATE")))' +
+                  (projection
+                    ? '(allow file-read* (subpath (param "SKILLS")))(deny file-write* (subpath (param "SKILLS")))'
+                    : ""),
+                "/usr/bin/env",
+                "--",
+                command,
+                ...launch.args,
+              ]
+            : launch.args;
           const scopedLaunch = yield* agentScope.wrap({
-            command: options.settings.binaryPath || "pi",
-            args: launch.args,
+            command: sandbox ? "/usr/bin/sandbox-exec" : command,
+            args,
             name: "pi",
             threadId: input.threadId,
             env: launch.env,

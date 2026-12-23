@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - request ids are hashed with node:crypto.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- request ids are hashed with node:crypto.
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
@@ -29,6 +29,11 @@ import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
 import { ThreadLauncher } from "./ThreadLauncher.ts";
 import { normalizeLinxInputMessage } from "./LinxInputDigest.ts";
 import { validateLinxInput } from "./LinxInputPolicy.ts";
+import {
+  encodeTaskPermission,
+  resolveSuiteTaskPermission,
+  taskPermissionDenialReasons,
+} from "../suite/SuiteTaskPermission.ts";
 
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -60,6 +65,7 @@ const requestHashFor = (input: LinxLaunchThreadInput): string =>
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy: input.workspaceStrategy,
+      taskPermission: input.taskPermission ?? null,
       initialMessage: normalizeLinxInputMessage(input.initialMessage),
     }),
   );
@@ -151,6 +157,32 @@ export const layer = Layer.effect(
       const threadId = authority === undefined ? commandId : standaloneExpertThreadId(commandId);
       const messageId = commandId;
       const requestHash = requestHashFor(input);
+      let taskPermission: ReturnType<typeof resolveSuiteTaskPermission> | null = null;
+      if (snapshot.schemaVersion === 2) {
+        const resolved = resolveSuiteTaskPermission(input.taskPermission, {
+          scope: "project",
+          canReadProjectFiles: principal?.canReadProjectFiles === true,
+          canWriteProjectFiles: principal?.canWriteProjectFiles === true,
+          policy: { maxActiveDelegations: 1 },
+          seat: {},
+          expert: {
+            nativeTools: snapshot.configuration.nativeTools,
+            mcpGrants: snapshot.configuration.mcpGrants,
+          },
+        });
+        const reasons = taskPermissionDenialReasons(input.taskPermission, resolved);
+        if (reasons.length > 0) {
+          return yield* Effect.fail(
+            failure(
+              "forbidden",
+              `Requested task capabilities are unavailable: ${reasons.join(", ")}.`,
+            ),
+          );
+        }
+        taskPermission = resolved;
+      }
+      const taskPermissionJson =
+        taskPermission === null ? undefined : encodeTaskPermission(taskPermission);
       let lockedModel: ModelSelection | undefined;
 
       if (snapshot.assemblyHash !== undefined) {
@@ -215,6 +247,7 @@ export const layer = Layer.effect(
         scope: { kind: "project" },
         snapshotId: snapshot.snapshotId,
         actor: principal,
+        taskPermission,
         message: input.initialMessage,
       });
       const preferredModel =
@@ -291,6 +324,7 @@ export const layer = Layer.effect(
           threadId,
           projectId: input.projectId,
           snapshotId: snapshot.snapshotId,
+          ...(taskPermissionJson === undefined ? {} : { taskPermissionJson }),
           // A binding created under the native-command policy may execute once its host and
           // driver are admitted. Pre-upgrade rows keep the migration default of 1.
           ...(snapshot.schemaVersion === 2 ? { commandPolicyVersion: 2 } : {}),

@@ -17,11 +17,7 @@ import { OrchestrationV2ThreadLaunchWorkspaceStrategy } from "./orchestrationV2.
 import { ProviderInteractionMode } from "./providerPolicy.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { ProjectIconColor, ProjectMonogramText } from "./project.ts";
-import {
-  LINX_AVATAR_MAX_BASE64_LENGTH,
-  LINX_AVATAR_MAX_BYTES,
-  LinxAvatarAssetPath,
-} from "./linxAssetSchema.ts";
+import { LINX_AVATAR_MAX_BASE64_LENGTH, LinxAvatarAssetPath } from "./linxAssetSchema.ts";
 
 const Sha256Hex = Schema.String.pipe(Schema.check(Schema.isPattern(/^[0-9a-f]{64}$/)));
 
@@ -773,14 +769,14 @@ const LinxSuiteV2Policy = Schema.Struct({
     Schema.isGreaterThanOrEqualTo(1),
     Schema.isLessThanOrEqualTo(4),
   ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(4))),
-  sandbox: Schema.Literals(["read-only", "workspace-write"]),
-  workspaceIsolation: Schema.Literals(["shared", "worktree"]),
-  approval: Schema.Literals(["never", "on-request"]),
+  sandbox: Schema.optionalKey(Schema.Literals(["read-only", "workspace-write"])),
+  workspaceIsolation: Schema.optionalKey(Schema.Literals(["shared", "worktree"])),
+  approval: Schema.optionalKey(Schema.Literals(["never", "on-request"])),
 }).check(
   Schema.makeFilter(
     (policy) =>
       policy.sandbox !== "workspace-write" ||
-      policy.workspaceIsolation === "worktree" ||
+      (policy.workspaceIsolation ?? "shared") === "worktree" ||
       "Workspace writes require an isolated worktree.",
   ),
 );
@@ -820,19 +816,15 @@ export type LinxSuiteV2Workflow = typeof LinxSuiteV2Workflow.Type;
 
 const suiteV2ConfigurationFields = {
   name: LinxExpertV2Identifier,
-  coordinator: LinxSuiteV2Coordinator,
-  specialists: Schema.Array(LinxSuiteV2Specialist).check(
-    Schema.isMinLength(1),
-    Schema.isMaxLength(8),
-    Schema.makeFilter(
-      (seats) => seats.some((seat) => seat.enabled) || "Enable at least one Specialist.",
-    ),
-  ),
-  workflows: Schema.Array(LinxSuiteV2Workflow).check(
-    Schema.isMaxLength(32),
-    uniqueBy(
-      (workflow: LinxSuiteV2Workflow) => workflow.workflowId,
-      "Workflow ids must be unique.",
+  coordinator: Schema.optionalKey(LinxSuiteV2Coordinator),
+  specialists: Schema.Array(LinxSuiteV2Specialist).check(Schema.isMaxLength(8)),
+  workflows: Schema.optionalKey(
+    Schema.Array(LinxSuiteV2Workflow).check(
+      Schema.isMaxLength(32),
+      uniqueBy(
+        (workflow: LinxSuiteV2Workflow) => workflow.workflowId,
+        "Workflow ids must be unique.",
+      ),
     ),
   ),
   instructions: LinxExpertV2Text,
@@ -847,24 +839,22 @@ const suiteV2ConfigurationFields = {
 
 export const LinxSuiteV2Configuration = Schema.Struct(suiteV2ConfigurationFields).check(
   Schema.makeFilter((configuration) => {
-    const seats = [configuration.coordinator, ...configuration.specialists];
+    const seats = [
+      ...(configuration.coordinator === undefined ? [] : [configuration.coordinator]),
+      ...configuration.specialists,
+    ];
+    if (seats.length === 0) return "A Suite requires at least one Expert member.";
     const rank = (sandbox: "read-only" | "workspace-write") =>
       sandbox === "workspace-write" ? 1 : 0;
+    const policySandbox = configuration.policy.sandbox ?? "read-only";
     if (
-      seats.some(
-        (seat) =>
-          seat.sandbox !== undefined && rank(seat.sandbox) > rank(configuration.policy.sandbox),
-      )
+      seats.some((seat) => seat.sandbox !== undefined && rank(seat.sandbox) > rank(policySandbox))
     ) {
       return "A Suite seat sandbox cannot be wider than the Suite sandbox.";
     }
-    if (seats.some((seat) => seat.roleType === "coordinator" && seat.enabled !== true)) {
-      return "A Suite requires exactly one enabled Coordinator.";
-    }
     return seats.some(
       (seat) =>
-        (seat.sandbox ?? configuration.policy.sandbox) === "read-only" &&
-        seat.runtimeMode === "auto-accept-edits",
+        (seat.sandbox ?? policySandbox) === "read-only" && seat.runtimeMode === "auto-accept-edits",
     )
       ? "A read-only seat cannot accept edits automatically."
       : undefined;
@@ -985,6 +975,51 @@ export type LinxSuiteContextScope = typeof LinxSuiteContextScope.Type;
 export const LinxSuiteSessionProtocol = Schema.Literal(1);
 export type LinxSuiteSessionProtocol = typeof LinxSuiteSessionProtocol.Type;
 
+/**
+ * User-requested capabilities for one thread task. This is an intent ceiling, not a grant:
+ * the server intersects it with live session scopes, the frozen Expert snapshot, Suite
+ * policy, project scope and host isolation before any tool or write is allowed.
+ */
+export const LinxTaskPermission = Schema.Struct({
+  chat: Schema.optionalKey(Schema.Boolean),
+  read: Schema.optionalKey(Schema.Boolean),
+  scratchWrite: Schema.optionalKey(Schema.Boolean),
+  projectWrite: Schema.optionalKey(Schema.Boolean),
+  delegate: Schema.optionalKey(Schema.Boolean),
+  worktree: Schema.optionalKey(Schema.Boolean),
+  mcpTools: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        connectionId: LinxExpertV2Identifier,
+        tools: Schema.Array(LinxExpertV2Identifier).check(
+          Schema.isMinLength(1),
+          uniqueBy((tool: string) => tool, "Task MCP tool names must be unique."),
+        ),
+      }),
+    ).check(uniqueBy((grant) => grant.connectionId, "Task MCP connection IDs must be unique.")),
+  ),
+  nativeTools: Schema.optionalKey(
+    Schema.Array(LinxExpertV2Identifier).check(
+      uniqueBy((tool: string) => tool, "Task native tool names must be unique."),
+    ),
+  ),
+});
+export type LinxTaskPermission = typeof LinxTaskPermission.Type;
+
+export interface LinxResolvedTaskPermission {
+  readonly chat: boolean;
+  readonly read: boolean;
+  readonly scratchWrite: boolean;
+  readonly projectWrite: boolean;
+  readonly delegate?: boolean;
+  readonly worktree?: boolean;
+  readonly mcpTools: ReadonlyArray<{
+    readonly connectionId: string;
+    readonly tools: ReadonlyArray<string>;
+  }>;
+  readonly nativeTools: ReadonlyArray<string>;
+}
+
 const suiteReaders = Schema.NullOr(
   Schema.Array(LinxExpertV2Identifier).check(
     uniqueBy((actor: string) => actor, "Reader identities must be unique."),
@@ -1103,6 +1138,7 @@ export const LinxOpenSuiteContextInput = Schema.Struct({
   sessionProtocol: Schema.optionalKey(LinxSuiteSessionProtocol),
   clientRequestId: LinxExpertV2Identifier,
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
+  taskPermission: Schema.optionalKey(LinxTaskPermission),
 });
 export type LinxOpenSuiteContextInput = typeof LinxOpenSuiteContextInput.Type;
 
@@ -1213,6 +1249,17 @@ export const LinxSuiteWorkspaceCatalog = Schema.Struct({
           memberKey: LinxExpertV2Identifier,
           active: Schema.Boolean,
           entryKind: Schema.Literals(["coordinator-root", "direct-member-root", "delegated-child"]),
+          parentThreadId: Schema.optionalKey(ThreadId),
+          taskId: Schema.optionalKey(Schema.String),
+          status: Schema.optionalKey(Schema.String),
+          failureReason: Schema.optionalKey(Schema.String),
+          result: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          workspaceMode: Schema.optionalKey(LinxSuiteDelegationWorkspaceMode),
+          mergeStatus: Schema.optionalKey(LinxSuiteDelegationMergeStatus),
+          changedFiles: Schema.optionalKey(Schema.Array(Schema.String)),
+          baseCommitSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          resultCommitSha: Schema.optionalKey(Schema.NullOr(Schema.String)),
+          updatedAt: Schema.optionalKey(Schema.String),
         }),
       ),
     }),
@@ -1243,6 +1290,7 @@ export const LinxOpenSuiteMemberInput = Schema.Struct({
   clientRequestId: Schema.optionalKey(LinxExpertV2Identifier),
   expectedGeneration: Schema.optionalKey(LinxExpertV2Revision),
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
+  taskPermission: Schema.optionalKey(LinxTaskPermission),
   initialMessage: Schema.optionalKey(
     Schema.Struct({
       clientRequestId: LinxExpertV2Identifier,
@@ -1322,6 +1370,7 @@ export const LinxLaunchSuiteInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
+  taskPermission: Schema.optionalKey(LinxTaskPermission),
   initialMessage: LinxInitialMessage,
 });
 export type LinxLaunchSuiteInput = typeof LinxLaunchSuiteInput.Type;
@@ -1352,6 +1401,7 @@ export const LinxSuiteDelegateInput = Schema.Struct({
   objective: TrimmedNonEmptyString,
   acceptance: Schema.String,
   workspaceMode: Schema.optionalKey(LinxSuiteDelegationWorkspaceMode),
+  taskPermission: Schema.optionalKey(LinxTaskPermission),
   references: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -1453,6 +1503,7 @@ export const LinxLaunchThreadInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
+  taskPermission: Schema.optionalKey(LinxTaskPermission),
   initialMessage: LinxInitialMessage,
 });
 export type LinxLaunchThreadInput = typeof LinxLaunchThreadInput.Type;

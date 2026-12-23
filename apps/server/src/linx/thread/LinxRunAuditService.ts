@@ -7,8 +7,10 @@ import {
   ModelSelection,
   type LinxAuditRunInput,
   type LinxFailure,
+  type LinxResolvedTaskPermission,
   type LinxReplayRunResult,
   type LinxRunAudit,
+  type LinxSuiteV2Configuration,
 } from "@t3tools/contracts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
@@ -35,6 +37,7 @@ import { validateLinxInput } from "./LinxInputPolicy.ts";
 import { ServerConfig } from "../../config.ts";
 import { toSafeThreadAttachmentSegment } from "../../attachmentStore.ts";
 import { deriveSuiteArtifactEvidence } from "../suite/SuiteArtifactEvidenceAudit.ts";
+import { isMalformedStoredTaskPermission } from "../suite/SuiteTaskPermission.ts";
 import { SuiteV2LaunchAuthority } from "../suite/SuiteV2LaunchAuthority.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
 import { ExpertSnapshotService } from "../expert/ExpertSnapshotService.ts";
@@ -100,6 +103,23 @@ const unavailable: LinxFailure = {
 const encodeReplayKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const decodeModel = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 
+export const taskPermissionAllowsReplay = (
+  permission: LinxResolvedTaskPermission | null | undefined,
+) =>
+  permission == null ||
+  (permission.chat !== false &&
+    !permission.projectWrite &&
+    !permission.scratchWrite &&
+    permission.delegate !== true &&
+    permission.worktree !== true &&
+    permission.nativeTools.length === 0 &&
+    permission.mcpTools.length === 0);
+
+export const suitePolicyAllowsReplay = (policy: LinxSuiteV2Configuration["policy"] | undefined) =>
+  policy === undefined ||
+  ((policy.sandbox ?? "read-only") === "read-only" &&
+    (policy.workspaceIsolation ?? "shared") === "shared");
+
 export class LinxRunAuditService extends Context.Service<
   LinxRunAuditService,
   {
@@ -152,6 +172,9 @@ export const layer = Layer.effect(
       }
       const binding = yield* bindings.getBinding(threadId).pipe(Effect.mapError(() => unavailable));
       if (binding === null) return yield* Effect.fail(unavailable);
+      if (isMalformedStoredTaskPermission(binding.taskPermissionJson)) {
+        return yield* Effect.fail(unavailable);
+      }
       const [thread, run] = yield* Effect.all([
         native.getThreadShell(threadId),
         native.getRun(threadId, runId),
@@ -377,11 +400,14 @@ export const layer = Layer.effect(
         suiteReplayTextHash(providerText) === seal;
       const providerTextConflict = message !== undefined && seal != null && !textMatches;
       const effectiveInputConflict = inputConflict || providerTextConflict;
+      const taskPermission = binding.taskPermission;
+      const taskAllowsReplay = taskPermissionAllowsReplay(taskPermission);
       const replayable =
         verification === "verified" &&
         suite?.entryKind === "direct-member-root" &&
         !isSuiteIsolatedReplay(threadId) &&
-        context?.snapshot.configuration.policy.sandbox === "read-only" &&
+        suitePolicyAllowsReplay(context?.snapshot.configuration.policy) &&
+        taskAllowsReplay &&
         thread.worktreePath === null &&
         run.ordinal === 1 &&
         run.status === "completed" &&
@@ -507,7 +533,14 @@ export const layer = Layer.effect(
           suiteSnapshotId: context?.suiteSnapshotId ?? null,
           memberKey: suite?.memberKey ?? null,
           sandbox:
-            context?.snapshot.configuration.policy.sandbox ?? (suite === null ? "read-only" : null),
+            taskPermission === null
+              ? context?.scope.kind === "scratch"
+                ? "read-only"
+                : (context?.snapshot.configuration.policy.sandbox ??
+                  (suite === null ? "read-only" : null))
+              : taskPermission.projectWrite && !taskPermission.scratchWrite
+                ? "workspace-write"
+                : "read-only",
           providerVersion: identityConflict ? null : (receipt?.provider_version ?? null),
           modelSelection: identityConflict ? null : modelSelection,
           continuationOfRunId,
@@ -575,6 +608,7 @@ export const layer = Layer.effect(
           suiteContextId: source.suiteContextId,
           memberKey: source.memberKey,
           actor,
+          taskPermission: binding.taskPermission,
           message,
         }),
       );

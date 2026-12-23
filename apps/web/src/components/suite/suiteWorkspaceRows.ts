@@ -12,8 +12,13 @@ export function frontstageWorkspaces(workspaces: readonly SidebarSuiteWorkspace[
       ...workspace.context,
       threads: workspace.context.threads.filter((thread) => {
         const id = thread.threadId;
-        if (thread.entryKind !== "coordinator-root" && thread.entryKind !== "direct-member-root")
+        if (
+          thread.entryKind !== "coordinator-root" &&
+          thread.entryKind !== "direct-member-root" &&
+          thread.entryKind !== "delegated-child"
+        )
           return false;
+        if (thread.entryKind === "delegated-child") return true;
         if (
           id.startsWith("linx:suite:v2:") &&
           (!id.startsWith(

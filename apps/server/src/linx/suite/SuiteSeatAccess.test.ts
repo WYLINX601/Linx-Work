@@ -17,3 +17,11 @@ it("narrows foreground and child seats before allocating a directory", () => {
     expect(seatAccess(writable, { sandbox: "read-only", runtimeMode }, "project", true)).toBeNull();
   }
 });
+
+it("defaults omitted policy fields to read-only shared access", () => {
+  expect(seatAccess({}, {}, "project", true)).toBe("root");
+  expect(seatAccess({}, {}, "scratch", true)).toBe("managed-scratch");
+  expect(seatAccess({}, { sandbox: "workspace-write" }, "project", true)).toBeNull();
+  expect(seatAccess({}, { sandbox: "workspace-write" }, "scratch", true)).toBeNull();
+  expect(seatAccess({ sandbox: "workspace-write" }, {}, "project", true)).toBeNull();
+});

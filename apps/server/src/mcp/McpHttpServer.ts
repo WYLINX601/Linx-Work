@@ -28,6 +28,7 @@ import {
   managedCapabilityDenial,
   OrchestratorMcpFailure,
   PreviewAutomationError,
+  type ProviderInstanceId,
   ProviderInteractionMode,
   type RunId,
   RuntimeMode,
@@ -89,7 +90,19 @@ import {
   SuiteV2ExecutionPolicy,
   suiteV2ThreadRole,
 } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
-import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
+import {
+  isStandaloneExpertBindingIdentity,
+  isStandaloneExpertThread,
+  isStandaloneExpertThreadIdentity,
+} from "../linx/thread/StandaloneExpertPolicy.ts";
+import {
+  isMalformedStoredTaskPermission,
+  taskPermissionAllowsDelegation,
+  taskPermissionAllowsNativeTool,
+  taskPermissionAllowsProjectWrite,
+  taskPermissionAllowsRead,
+  taskPermissionAllowsWorktreeManagement,
+} from "../linx/suite/SuiteTaskPermission.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
 import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
@@ -372,31 +385,60 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const bindings = yield* Effect.serviceOption(ThreadBindingRepository);
   const expertSnapshots = yield* Effect.serviceOption(ExpertSnapshotService);
+  const suitePolicies = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
   const expertToolScope = Effect.fn("McpHttpServer.expertToolScope")(function* (
     thread: McpInvocationContext.McpThreadCaller | undefined,
   ) {
-    if (thread === undefined) return undefined;
+    if (thread === undefined) return { nativeTools: undefined, taskPermission: null };
     const missing = isStandaloneExpertThread(thread.threadId) ? null : undefined;
-    if (Option.isNone(bindings) || Option.isNone(expertSnapshots)) return missing;
+    if (Option.isNone(bindings) || Option.isNone(expertSnapshots)) {
+      return { nativeTools: missing, taskPermission: null };
+    }
     const binding = yield* bindings.value.getBinding(thread.threadId);
-    if (binding === null) return missing;
+    if (binding === null) return { nativeTools: missing, taskPermission: null };
+    if (isMalformedStoredTaskPermission(binding.taskPermissionJson)) {
+      return { nativeTools: null, taskPermission: null };
+    }
+    let taskPermission = binding.taskPermission;
+    if (suiteV2ThreadRole(thread.threadId) !== undefined) {
+      if (Option.isNone(suitePolicies)) {
+        return { nativeTools: null, taskPermission: null };
+      }
+      const effective = yield* suitePolicies.value
+        .effectiveTaskPermission(thread.threadId, thread.providerInstanceId)
+        .pipe(Effect.result);
+      if (effective._tag === "Failure") return { nativeTools: null, taskPermission: null };
+      taskPermission = effective.success.taskPermission ?? null;
+    }
     if (missing === null) {
-      if (Option.isNone(projections)) return null;
+      if (Option.isNone(projections)) {
+        return { nativeTools: null, taskPermission };
+      }
       const shell = yield* projections.value.getThreadShell(thread.threadId);
       if (
         shell === null ||
+        shell.archivedAt !== null ||
+        shell.deletedAt !== null ||
         shell.projectId !== binding.projectId ||
-        shell.lineage.relationshipToParent !== null ||
-        binding.parentThreadId !== null ||
-        binding.suiteSnapshotId !== null ||
-        binding.memberKey !== null
+        !isStandaloneExpertThreadIdentity(shell) ||
+        !isStandaloneExpertBindingIdentity(binding, shell.projectId) ||
+        binding.threadId !== thread.threadId
       ) {
-        return null;
+        return { nativeTools: null, taskPermission };
       }
     }
     const snapshot = yield* expertSnapshots.value.getById(binding.snapshotId);
-    if (snapshot === null) return missing === null ? null : new Set<string>();
-    return snapshot.schemaVersion === 2 ? new Set(snapshot.configuration.nativeTools) : missing;
+    if (snapshot === null) {
+      return {
+        nativeTools: missing === null ? null : new Set<string>(),
+        taskPermission,
+      };
+    }
+    return {
+      nativeTools:
+        snapshot.schemaVersion === 2 ? new Set(snapshot.configuration.nativeTools) : missing,
+      taskPermission,
+    };
   });
   // Auth runs once per request, so a response that streams on ends when the outside client's
   // session is revoked or expires. `events/stream` ends itself first with
@@ -525,16 +567,16 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
-    const expertNativeTools = yield* expertToolScope(
+    const expertScope = yield* expertToolScope(
       limited.client === undefined ? limited.thread : undefined,
     ).pipe(
       Effect.orElseSucceed(() =>
         limited.thread !== undefined && isStandaloneExpertThread(limited.thread.threadId)
-          ? null
-          : new Set<string>(),
+          ? { nativeTools: null, taskPermission: null }
+          : { nativeTools: new Set<string>(), taskPermission: null },
       ),
     );
-    if (expertNativeTools === null) {
+    if (expertScope.nativeTools === null) {
       return HttpServerResponse.jsonUnsafe(
         { error: "expert_identity_unavailable" },
         { status: 403 },
@@ -552,7 +594,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       threadGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
-      ...(expertNativeTools === undefined ? {} : { expertNativeTools }),
+      ...(expertScope.nativeTools === undefined
+        ? {}
+        : { expertNativeTools: expertScope.nativeTools }),
+      ...(expertScope.taskPermission == null ? {} : { taskPermission: expertScope.taskPermission }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
     };
   });
@@ -1818,25 +1863,84 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-const suiteLeadTools = {
+const suiteCollaborationTools = {
   linx_suite_members: true,
   linx_suite_delegate: true,
-  linx_suite_worktree_status: true,
-  linx_suite_merge_worktree: true,
-  linx_suite_discard_worktree: true,
   task_status: true,
   task_cancel: true,
 };
 
+const projectReadTools = {
+  linx_reference_read: true,
+  linx_list_context_refs: true,
+  linx_read_context_ref: true,
+};
+
+const suiteWorktreeTools = {
+  linx_suite_worktree_status: true,
+  linx_suite_merge_worktree: true,
+  linx_suite_discard_worktree: true,
+};
+
+const suiteMemberRoleAllowed = (role: string | undefined) =>
+  role === "coordinator-root" || role === "direct-member-root";
+
+const allowsSuiteExternalMcp = Effect.fn("McpHttpServer.allowsSuiteExternalMcp")(function* (
+  threadId: ThreadId,
+  providerInstanceId: ProviderInstanceId,
+) {
+  const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
+  if (Option.isNone(policy)) return false;
+  return yield* policy.value
+    .allowsExternalMcp(threadId, providerInstanceId)
+    .pipe(Effect.orElseSucceed(() => false));
+});
+
 export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, checkIdentity = false) {
-  const caller = Option.getOrUndefined(
+  const scope = Option.getOrUndefined(
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
-  )?.thread;
+  );
+  const caller = scope?.thread;
   if (caller === undefined) return true;
+  const taskPermission = scope?.taskPermission;
+  if (Object.hasOwn(projectReadTools, name) && !taskPermissionAllowsRead(taskPermission)) {
+    return false;
+  }
+  if (
+    (name === "linx_mcp_list_tools" || name === "linx_mcp_call") &&
+    taskPermission !== undefined &&
+    taskPermission !== null &&
+    taskPermission.mcpTools.length === 0
+  ) {
+    return false;
+  }
+  if (
+    (name === "linx_mcp_list_tools" || name === "linx_mcp_call") &&
+    suiteV2ThreadRole(caller.threadId) !== undefined &&
+    !(yield* allowsSuiteExternalMcp(caller.threadId, caller.providerInstanceId))
+  ) {
+    return false;
+  }
+  if (name === "linx_write_worktree_file" && !taskPermissionAllowsProjectWrite(taskPermission)) {
+    return false;
+  }
+  if (
+    (name === "linx_suite_delegate" || name === "task_cancel") &&
+    !taskPermissionAllowsDelegation(taskPermission)
+  ) {
+    return false;
+  }
+  if (
+    Object.hasOwn(suiteWorktreeTools, name) &&
+    !taskPermissionAllowsWorktreeManagement(taskPermission)
+  ) {
+    return false;
+  }
   if (isStandaloneExpertThread(caller.threadId)) {
     if (
       name === "delegate_task" ||
-      Object.hasOwn(suiteLeadTools, name) ||
+      Object.hasOwn(suiteCollaborationTools, name) ||
+      Object.hasOwn(suiteWorktreeTools, name) ||
       Object.hasOwn(suiteV2ReferenceTools, name)
     )
       return false;
@@ -1850,26 +1954,29 @@ export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, check
   }
   const roleV2 = suiteV2ThreadRole(caller.threadId);
   if (roleV2 !== undefined) {
-    const coordinatorTool = Object.hasOwn(suiteLeadTools, name);
+    const collaborationTool = Object.hasOwn(suiteCollaborationTools, name);
+    const worktreeTool = Object.hasOwn(suiteWorktreeTools, name);
     if (
       !Object.hasOwn(suiteContextTools, name) &&
       !Object.hasOwn(suiteV2ReferenceTools, name) &&
-      !(roleV2 === "coordinator-root" && coordinatorTool)
+      !(suiteMemberRoleAllowed(roleV2) && collaborationTool) &&
+      !(roleV2 === "coordinator-root" && worktreeTool)
     )
       return false;
     const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     if (Option.isNone(policy)) return false;
     if (
       (name === "linx_mcp_list_tools" || name === "linx_mcp_call") &&
-      !(yield* policy.value
-        .allowsExternalMcp(caller.threadId, caller.providerInstanceId)
-        .pipe(Effect.orElseSucceed(() => false)))
+      !(yield* allowsSuiteExternalMcp(caller.threadId, caller.providerInstanceId))
     )
       return false;
     if (name === "linx_write_worktree_file") {
-      return yield* policy.value
-        .canWriteWorktree(caller.threadId, caller.providerInstanceId)
-        .pipe(Effect.orElseSucceed(() => false));
+      return (
+        taskPermissionAllowsProjectWrite(taskPermission) &&
+        (yield* policy.value
+          .canWriteWorktree(caller.threadId, caller.providerInstanceId)
+          .pipe(Effect.orElseSucceed(() => false)))
+      );
     }
     return yield* policy.value
       .validateCaller(caller.threadId, caller.providerInstanceId)
@@ -1880,7 +1987,10 @@ export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, check
   if (role === undefined) return true;
   if (
     !Object.hasOwn(suiteContextTools, name) &&
-    !(role === "lead" && Object.hasOwn(suiteLeadTools, name))
+    !(
+      role === "lead" &&
+      (Object.hasOwn(suiteCollaborationTools, name) || Object.hasOwn(suiteWorktreeTools, name))
+    )
   )
     return false;
   if (!checkIdentity) return true;
@@ -1894,7 +2004,7 @@ export const suiteToolAllowed = Effect.fnUntraced(function* (name: string, check
   );
 });
 
-const expertToolAllowed = Effect.fnUntraced(function* (name: string, payload?: unknown) {
+export const expertToolAllowed = Effect.fnUntraced(function* (name: string, payload?: unknown) {
   const scope = Option.getOrUndefined(
     yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
   );
@@ -1903,15 +2013,19 @@ const expertToolAllowed = Effect.fnUntraced(function* (name: string, payload?: u
     return true;
   if (
     scope.thread !== undefined &&
-    suiteV2ThreadRole(scope.thread.threadId) === "coordinator-root" &&
-    Object.hasOwn(suiteLeadTools, name)
+    (() => {
+      const role = suiteV2ThreadRole(scope.thread.threadId);
+      if (Object.hasOwn(suiteCollaborationTools, name)) return suiteMemberRoleAllowed(role);
+      return role === "coordinator-root" && Object.hasOwn(suiteWorktreeTools, name);
+    })()
   )
     return true;
   const capability = expertNativeToolCapability(name);
   if (
     capability === undefined ||
     !scope.capabilities.has(capability) ||
-    !scope.expertNativeTools.has(name)
+    !scope.expertNativeTools.has(name) ||
+    !taskPermissionAllowsNativeTool(scope.taskPermission, name)
   )
     return false;
   if (payload === undefined) return true;

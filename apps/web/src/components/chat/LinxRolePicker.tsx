@@ -505,8 +505,9 @@ export function LinxRolePicker({
                     detail={
                       choice.kind === "existing"
                         ? gt`Resume conversation`
-                        : "workflows" in choice.workspace && choice.workspace.workflows.length > 0
-                          ? gt`${choice.workspace.seats.length} members · ${choice.workspace.workflows.length} Workflows`
+                        : "workflows" in choice.workspace &&
+                            (choice.workspace.workflows?.length ?? 0) > 0
+                          ? gt`${choice.workspace.seats.length} members · ${choice.workspace.workflows?.length ?? 0} Workflows`
                           : gt`${choice.workspace.seats.length} members`
                     }
                     onClick={() => chooseWorkspace(choice)}
@@ -606,9 +607,9 @@ function SuiteSeatChoices({
 }) {
   const gt = useGT();
   if (workspace === null) return null;
-  const coordinators = workspace.seats.filter(({ roleType }) => roleType === "coordinator");
-  const coordinator = coordinators.length === 1 ? coordinators[0] : undefined;
+  const coordinator = workspace.seats.find(({ roleType }) => roleType === "coordinator");
   const specialists = workspace.seats.filter(({ roleType }) => roleType === "specialist");
+  const workflowSeat = coordinator ?? workspace.seats[0];
   // The catalog only carries Workflows for Suite definitions, not existing Contexts.
   const workflows = "workflows" in workspace ? workspace.workflows : [];
   const selectedWorkflowId = selectedSuite?.workflowId ?? null;
@@ -624,8 +625,8 @@ function SuiteSeatChoices({
               avatar={<WorkflowIcon className="size-4 shrink-0" strokeWidth={1.75} />}
               label={workflow.title}
               detail={gt`Read-only runbook`}
-              disabled={!coordinator}
-              onClick={() => coordinator && onSeat(coordinator, workflow.workflowId)}
+              disabled={!workflowSeat}
+              onClick={() => workflowSeat && onSeat(workflowSeat, workflow.workflowId)}
             />
           ))}
         </div>

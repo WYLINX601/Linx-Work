@@ -77,6 +77,7 @@ import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
 import * as SuiteV2ExecutionPolicy from "../linx/suite/SuiteV2ExecutionPolicy.ts";
+import { NO_WRITE_TASK_PERMISSION } from "../linx/suite/SuiteTaskPermission.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const environmentDescriptor = descriptorOf(environmentId, "MCP HTTP server test");
@@ -211,7 +212,11 @@ it.effect("hides external MCP tools from Scratch Suite callers", () =>
       }),
     );
     const policy = Context.get(context, SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy);
-    const allowed = (threadId: ThreadId, name: string) =>
+    const allowed = (
+      threadId: ThreadId,
+      name: string,
+      taskPermission = null as typeof NO_WRITE_TASK_PERMISSION | null,
+    ) =>
       McpHttpServer.suiteToolAllowed(name, true).pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, {
           environmentId,
@@ -224,6 +229,7 @@ it.effect("hides external MCP tools from Scratch Suite callers", () =>
           client: undefined,
           capabilities: new Set(["orchestration"] as const),
           issuedAt: 1,
+          ...(taskPermission === null ? {} : { taskPermission }),
         }),
         Effect.provideService(SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy, policy),
       );
@@ -241,6 +247,34 @@ it.effect("hides external MCP tools from Scratch Suite callers", () =>
       yield* allowed(ThreadId.make("linx:suite:v2:member:project"), "linx_mcp_list_tools"),
     ).toBe(true);
 
+    const readDenied = { ...NO_WRITE_TASK_PERMISSION, chat: true, read: false, projectWrite: true };
+    const projectThread = ThreadId.make("linx:suite:v2:member:project");
+    expect(yield* allowed(projectThread, "linx_expert_context", readDenied)).toBe(true);
+    expect(yield* allowed(projectThread, "linx_skill_search", readDenied)).toBe(true);
+    expect(yield* allowed(projectThread, "linx_skill_read", readDenied)).toBe(true);
+    expect(yield* allowed(projectThread, "linx_reference_read", readDenied)).toBe(false);
+    expect(yield* allowed(projectThread, "linx_list_context_refs", readDenied)).toBe(false);
+    expect(yield* allowed(projectThread, "linx_read_context_ref", readDenied)).toBe(false);
+    expect(yield* allowed(projectThread, "linx_write_worktree_file", readDenied)).toBe(false);
+    expect(
+      yield* allowed(projectThread, "linx_mcp_list_tools", {
+        ...readDenied,
+        mcpTools: [{ connectionId: "conn", tools: ["echo"] }],
+      }),
+    ).toBe(true);
+    expect(
+      yield* allowed(projectThread, "linx_mcp_call", {
+        ...readDenied,
+        mcpTools: [{ connectionId: "conn", tools: ["echo"] }],
+      }),
+    ).toBe(true);
+    expect(
+      yield* allowed(projectThread, "linx_mcp_list_tools", {
+        ...readDenied,
+        mcpTools: [],
+      }),
+    ).toBe(false);
+
     // Suite worktree coordinator tools are allowed for coordinator-root only, denied for direct members and standalone experts.
     for (const wtTool of [
       "linx_suite_worktree_status",
@@ -248,11 +282,85 @@ it.effect("hides external MCP tools from Scratch Suite callers", () =>
       "linx_suite_discard_worktree",
     ]) {
       expect(yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), wtTool)).toBe(true);
+      expect(
+        yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), wtTool, readDenied),
+      ).toBe(false);
+      expect(
+        yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), wtTool, {
+          ...readDenied,
+          worktree: true,
+        }),
+      ).toBe(true);
       expect(yield* allowed(ThreadId.make("linx:suite:v2:member:project"), wtTool)).toBe(false);
       expect(yield* allowed(ThreadId.make("linx:standalone-expert:linx:launch:test"), wtTool)).toBe(
         false,
       );
     }
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), "linx_suite_delegate"),
+    ).toBe(true);
+    expect(
+      yield* allowed(
+        ThreadId.make("linx:suite:v2:coordinator:project"),
+        "linx_suite_delegate",
+        readDenied,
+      ),
+    ).toBe(false);
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), "linx_suite_delegate", {
+        ...readDenied,
+        delegate: true,
+      }),
+    ).toBe(true);
+    expect(yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), "task_cancel")).toBe(
+      true,
+    );
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), "task_cancel", readDenied),
+    ).toBe(false);
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:member:project"), "linx_suite_delegate"),
+    ).toBe(true);
+
+    const ordinaryThread = ThreadId.make("ordinary-handoff-thread");
+    expect(yield* allowed(ordinaryThread, "t3_worktree_handoff")).toBe(true);
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:coordinator:project"), "t3_worktree_handoff"),
+    ).toBe(false);
+    expect(
+      yield* allowed(ThreadId.make("linx:suite:v2:member:project"), "t3_worktree_handoff"),
+    ).toBe(false);
+    expect(yield* allowed(ThreadId.make("linx:suite:launch:lead"), "t3_worktree_handoff")).toBe(
+      false,
+    );
+    expect(
+      yield* allowed(
+        ThreadId.make("thread:delegated-task:linx%3Asuite%3Adelegate%3Amember"),
+        "t3_worktree_handoff",
+      ),
+    ).toBe(false);
+    expect(
+      yield* allowed(
+        ThreadId.make("linx:standalone-expert:linx:launch:test"),
+        "t3_worktree_handoff",
+      ),
+    ).toBe(true);
+  }),
+);
+
+it.effect("keeps worktree handoff behind the Expert native-tool ceiling", () =>
+  Effect.gen(function* () {
+    const scope = (expertNativeTools?: ReadonlySet<string>) => ({
+      ...invocation,
+      ...(expertNativeTools === undefined ? {} : { expertNativeTools }),
+    });
+    const allowed = (expertNativeTools?: ReadonlySet<string>) =>
+      McpHttpServer.expertToolAllowed("t3_worktree_handoff").pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope(expertNativeTools)),
+      );
+    expect(yield* allowed()).toBe(true);
+    expect(yield* allowed(new Set())).toBe(false);
+    expect(yield* allowed(new Set(["t3_worktree_handoff"]))).toBe(false);
   }),
 );
 

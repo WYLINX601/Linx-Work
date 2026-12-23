@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - publication identities use node:crypto.
 import { reservedSuiteReferenceKeys } from "./SuiteProjectRegistry.ts";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- publication identities use node:crypto.
 import * as NodeCrypto from "node:crypto";
 
 import {
@@ -112,15 +112,16 @@ const legacyView = ({
 });
 type PublishedWorkflows = Pick<LinxSuiteV2Revision, "suiteId" | "revision" | "configuration">;
 const seatsFor = (configuration: LinxSuiteV2Configuration): ReadonlyArray<LinxSuiteV2Seat> => [
-  configuration.coordinator,
+  ...(configuration.coordinator === undefined ? [] : [configuration.coordinator]),
   ...configuration.specialists,
 ];
 
 const effectiveSandbox = (policy: LinxSuiteV2Configuration["policy"], seat: LinxSuiteV2Seat) =>
-  seat.sandbox ?? policy.sandbox;
+  seat.sandbox ?? policy.sandbox ?? "read-only";
 
-const sandboxRank = (sandbox: LinxSuiteV2Configuration["policy"]["sandbox"]) =>
-  sandbox === "workspace-write" ? 1 : 0;
+const normalizedSandboxRank = (
+  sandbox: LinxSuiteV2Configuration["policy"]["sandbox"] | undefined,
+) => ((sandbox ?? "read-only") === "workspace-write" ? 1 : 0);
 
 const digest = (domain: string, input: string) =>
   NodeCrypto.createHash("sha256").update(domain).update("\0").update(input).digest("hex");
@@ -132,6 +133,11 @@ const validateSeatReferences = Effect.fn("SuiteV2Service.validateSeatReferences"
 ) {
   const seats = seatsFor(configuration);
   const byKey = new Map(seats.map((seat) => [seat.memberKey, seat]));
+  if (!seats.some((seat) => seat.enabled)) {
+    return yield* new LinxSuitePolicyError({
+      message: "Enable at least one Suite member.",
+    });
+  }
   if (byKey.size !== seats.length) {
     return yield* new LinxSuitePolicyError({ message: "Suite seat keys must be unique." });
   }
@@ -152,11 +158,6 @@ const validateSeatReferences = Effect.fn("SuiteV2Service.validateSeatReferences"
       });
     }
   }
-  if (configuration.coordinator.enabled !== true) {
-    return yield* new LinxSuitePolicyError({
-      message: "A Suite requires exactly one enabled Coordinator.",
-    });
-  }
   for (const seat of seats) {
     if (
       seat.runtimeMode !== undefined &&
@@ -176,12 +177,20 @@ const validateSeatReferences = Effect.fn("SuiteV2Service.validateSeatReferences"
     }
     if (
       seat.sandbox !== undefined &&
-      sandboxRank(seat.sandbox) > sandboxRank(configuration.policy.sandbox)
+      normalizedSandboxRank(seat.sandbox) > normalizedSandboxRank(configuration.policy.sandbox)
     ) {
       return yield* new LinxSuitePolicyError({
         message: `Suite seat ${seat.memberKey} cannot widen the Suite sandbox.`,
       });
     }
+  }
+  if (
+    configuration.policy.sandbox === "workspace-write" &&
+    (configuration.policy.workspaceIsolation ?? "shared") !== "worktree"
+  ) {
+    return yield* new LinxSuitePolicyError({
+      message: "Workspace writes require an isolated worktree.",
+    });
   }
 });
 
@@ -189,7 +198,7 @@ const validateWorkflows = Effect.fn("SuiteV2Service.validateWorkflows")(function
   configuration: LinxSuiteV2Configuration,
 ) {
   const seen = new Set<string>();
-  for (const workflow of configuration.workflows) {
+  for (const workflow of configuration.workflows ?? []) {
     if (seen.has(workflow.workflowId)) {
       return yield* new LinxSuitePolicyError({
         message: `Workflow ${workflow.workflowId} is defined more than once.`,
@@ -458,11 +467,11 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           if (seat.enabled) yield* assertExpertActive(seat);
           const snapshot = yield* snapshots.getByRevision(seat.expertId, seat.expertRevision);
-          if (snapshot?.schemaVersion !== 2 || snapshot.configuration.roleType !== seat.roleType) {
+          if (snapshot?.schemaVersion !== 2) {
             return yield* new LinxDependencyMissingError({
               entity: "suite seat",
               id: seat.memberKey,
-              category: "expert-revision-missing-or-role-mismatch",
+              category: "expert-revision-missing",
             });
           }
           return {
@@ -479,7 +488,7 @@ export const layer = Layer.effect(
 
     const resolveWorkflowAssemblies = Effect.fn("SuiteV2Service.resolveWorkflowAssemblies")(
       function* (configuration: LinxSuiteV2Configuration) {
-        return yield* Effect.forEach(configuration.workflows, (workflow) =>
+        return yield* Effect.forEach(configuration.workflows ?? [], (workflow) =>
           Effect.gen(function* () {
             const installed = yield* skills.getByRef(workflow.skillRef);
             if (installed === null || installed.archived) {
@@ -490,6 +499,12 @@ export const layer = Layer.effect(
               });
             }
             const assembly = yield* skills.resolveV2Assembly([workflow.skillRef]).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("Suite workflow Skill assembly could not be resolved.", {
+                  workflowId: workflow.workflowId,
+                  cause,
+                }),
+              ),
               Effect.mapError(
                 () =>
                   new LinxDependencyMissingError({
@@ -532,12 +547,12 @@ export const layer = Layer.effect(
         });
       const locks = new Map(rows.map((row) => [row.workflow_id, row]));
       if (
-        rows.length !== configuration.workflows.length ||
+        rows.length !== (configuration.workflows ?? []).length ||
         (expected && expected.length !== rows.length)
       )
         return yield* missing();
       const resolved: LinxSuiteV2ResolvedWorkflow[] = [];
-      for (const { workflowId, skillRef } of configuration.workflows) {
+      for (const { workflowId, skillRef } of configuration.workflows ?? []) {
         const lock = locks.get(workflowId);
         if (!lock || lock.skill_ref_json !== canonicalExpertV2Json(skillRef))
           return yield* missing();
@@ -612,6 +627,9 @@ export const layer = Layer.effect(
         return yield* new LinxExpertWriteForbiddenError();
       }
       const input = yield* decodePublish(request).pipe(
+        Effect.tapError((cause) =>
+          Effect.logWarning("Suite v2 publication request failed validation.", { cause }),
+        ),
         Effect.mapError(
           () => new LinxSuitePolicyError({ message: "Invalid Suite v2 publication." }),
         ),
@@ -679,15 +697,36 @@ export const layer = Layer.effect(
           const resolvedSeats = yield* resolveSeats(configuration, false);
           const resolvedWorkflows = yield* resolveWorkflowAssemblies(configuration);
           if (resolvedWorkflows.length > 0) {
-            const coordinatorSeat = resolvedSeats.find(
-              (seat) => seat.memberKey === configuration.coordinator.memberKey,
+            const workflowAssemblies = yield* Effect.forEach(
+              configuration.workflows ?? [],
+              (workflow) =>
+                Effect.gen(function* () {
+                  const [resolved] = yield* resolveWorkflowAssemblies({
+                    ...configuration,
+                    workflows: [workflow],
+                  });
+                  if (resolved === undefined) {
+                    return yield* new LinxSuitePolicyError({
+                      message: `Workflow ${workflow.workflowId} is unavailable.`,
+                    });
+                  }
+                  return { workflowId: workflow.workflowId, assembly: resolved.assembly };
+                }),
             );
-            if (coordinatorSeat === undefined) {
+            const enabledConfigured = seatsFor(configuration).filter((seat) => seat.enabled);
+            const enabledKeys = new Set(enabledConfigured.map((seat) => seat.memberKey));
+            const member =
+              resolvedSeats.find(
+                (seat) =>
+                  seat.memberKey === configuration.coordinator?.memberKey &&
+                  enabledKeys.has(seat.memberKey),
+              ) ?? resolvedSeats.find((seat) => enabledKeys.has(seat.memberKey));
+            if (member === undefined) {
               return yield* new LinxSuitePolicyError({
-                message: "The Coordinator seat is unavailable.",
+                message: "A Workflow Skill requires an available Expert member.",
               });
             }
-            yield* validateWorkflowClosures(coordinatorSeat.assemblyHash, resolvedWorkflows);
+            yield* validateWorkflowClosures(member.assemblyHash, workflowAssemblies);
           }
           const historicalSeats = yield* sql<{
             readonly member_key: string;
@@ -710,17 +749,14 @@ export const layer = Layer.effect(
                 return yield* new LinxSuitePolicyError({
                   message: coordinator
                     ? `Coordinator seat ${seat.memberKey} requires a registered Pi Agent instance.`
-                    : `Specialist seat ${seat.memberKey} requires a registered Pi Agent, managed Codex or Claude Code instance.`,
+                    : `Expert seat ${seat.memberKey} requires a registered Pi Agent, managed Codex or Claude Code instance.`,
                 });
               }
             }
             const historical = historicalByKey.get(seat.memberKey);
-            if (
-              historical &&
-              (historical.expert_id !== seat.expertId || historical.role_type !== seat.roleType)
-            ) {
+            if (historical && historical.expert_id !== seat.expertId) {
               return yield* new LinxSuitePolicyError({
-                message: `Suite seat ${seat.memberKey} cannot change its Expert identity or role.`,
+                message: `Suite seat ${seat.memberKey} cannot change its Expert identity.`,
               });
             }
           }
@@ -761,8 +797,8 @@ export const layer = Layer.effect(
             VALUES (${suiteId}, ${revision}, ${configurationJson},
               ${digest("linx-suite-configuration/2", configurationJson)}, ${createdAt})
           `;
-          for (let index = 0; index < configuration.workflows.length; index += 1) {
-            const workflow = configuration.workflows[index]!;
+          for (let index = 0; index < (configuration.workflows ?? []).length; index += 1) {
+            const workflow = configuration.workflows![index]!;
             const resolved = resolvedWorkflows[index]!;
             yield* freezeExpertAssembly(sql, resolved.assembly);
             yield* sql`
@@ -802,7 +838,7 @@ export const layer = Layer.effect(
       yield* validateIconForSave(input.icon, resources);
       const meta = new Map<string, LinxSkillCatalogEntry>();
       const details: Array<LinxSuiteManualsPreview["details"][number]> = [];
-      const workflows: Array<LinxSuiteV2Configuration["workflows"][number]> = [];
+      const workflows: Array<NonNullable<LinxSuiteV2Configuration["workflows"]>[number]> = [];
       for (const manual of input.manuals) {
         const { workflowId, title, description } = manual;
         const skillRef =

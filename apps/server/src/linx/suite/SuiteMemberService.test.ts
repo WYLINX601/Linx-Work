@@ -1,5 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off - the fixture writes a real pending attachment.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the fixture writes a real pending attachment.
 import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the fixture builds a real attachment path.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -48,6 +49,8 @@ import { layer as bindingLayer } from "../thread/ThreadBindingRepository.ts";
 import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
 import { SuiteContextService, type ResolvedSuiteContext } from "./SuiteContextService.ts";
 import { SuiteMemberService, layer as suiteMemberLayer } from "./SuiteMemberService.ts";
+import { SuiteScratchReservations } from "./SuiteScratchReservations.ts";
+import { NO_WRITE_TASK_PERMISSION } from "./SuiteTaskPermission.ts";
 import { SuiteV2ExecutionPolicy } from "./SuiteV2ExecutionPolicy.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 
@@ -91,6 +94,14 @@ const makeContext = (workspaceRoot: string): ResolvedSuiteContext => ({
   scopeRoot: "",
   workspaceRoot,
   modelSelection: null,
+  taskPermission: {
+    chat: true,
+    read: true,
+    scratchWrite: false,
+    projectWrite: false,
+    mcpTools: [],
+    nativeTools: [],
+  },
   contextRevision: 1,
   snapshot: {
     version: 2,
@@ -178,11 +189,16 @@ const makeStack = (input: {
     readonly threadId: ThreadId;
     readonly projectId: ProjectId;
   };
+  readonly contextOverrides?: Partial<ResolvedSuiteContext>;
 }) => {
-  const context = makeContext(input.workspaceRoot);
+  const context = { ...makeContext(input.workspaceRoot), ...input.contextOverrides };
   const receipts = new Map<CommandId, CommandReceiptV2>();
   const commands: Array<OrchestrationV2Command> = [];
   const launches: Array<{ readonly threadId: string }> = [];
+  const scratchPreparations: Array<{
+    readonly threadId: ThreadId;
+    readonly taskPermissionJson?: string | null;
+  }> = [];
   let projected: {
     readonly threadId: ThreadId;
     readonly runId: string;
@@ -197,7 +213,7 @@ const makeStack = (input: {
     archivedAt: null,
     deletedAt: null,
     latestRunId: null,
-    worktreePath: null,
+    worktreePath: "/tmp/linx-suite-worktree",
   };
   const dependencies = Layer.mergeAll(
     Layer.succeed(SuiteContextService, {
@@ -216,6 +232,10 @@ const makeStack = (input: {
           snapshotId: seatSnapshotId,
           expertId: "researcher-expert",
           schemaVersion: 2,
+          configuration: {
+            nativeTools: ["read_file", "write_file"],
+            mcpGrants: [{ connectionId: "mcp-1", tools: ["search", "write"] }],
+          },
         } as never),
     } as never),
     Layer.succeed(ExpertDefinitionService, {
@@ -293,7 +313,14 @@ const makeStack = (input: {
           request.commandId,
           makeReceipt(request.commandId, ThreadId.make(request.threadId), "thread.create"),
         );
-        return Effect.succeed({ resumed: false, runId: null });
+        return Effect.succeed({
+          resumed: false,
+          runId: null,
+          workspaceStrategy: {
+            type: "existing_worktree",
+            worktreePath: "/tmp/linx-suite-worktree",
+          },
+        });
       },
     } as never),
     Layer.succeed(ThreadManagementService, {
@@ -345,6 +372,21 @@ const makeStack = (input: {
     Layer.succeed(DocumentText.DocumentText, {
       ensure: () => Effect.undefined,
     } as never),
+    Layer.succeed(SuiteScratchReservations, {
+      prepare: (request: {
+        readonly threadId: ThreadId;
+        readonly taskPermissionJson?: string | null;
+      }) => {
+        scratchPreparations.push({
+          threadId: request.threadId,
+          ...(request.taskPermissionJson === undefined
+            ? {}
+            : { taskPermissionJson: request.taskPermissionJson }),
+        });
+        return Effect.succeed({ folder: "/tmp/linx-suite-scratch", commandId: "command" });
+      },
+      release: () => Effect.void,
+    } as never),
   );
   const layer = suiteMemberLayer.pipe(
     Layer.provideMerge(dependencies),
@@ -353,7 +395,7 @@ const makeStack = (input: {
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "linx-suite-member-" })),
     Layer.provideMerge(NodeServices.layer),
   );
-  return { layer, commands, launches, context };
+  return { layer, commands, launches, context, scratchPreparations };
 };
 
 const actor = {
@@ -572,6 +614,204 @@ it.effect("rejects reused initial-message keys with changed attachments or Conte
       const attachmentFailure = yield* Effect.flip(members.open(changedAttachments, actor));
       assert.equal(attachmentFailure.code, "idempotency_conflict");
       assert.lengthOf(stack.commands, 1);
+    }).pipe(Effect.provide(stack.layer));
+  }),
+);
+
+it.effect("persists narrowed member task permissions and intersects them with the Context", () =>
+  Effect.gen(function* () {
+    const fs = yield* Effect.promise(() => import("node:fs/promises"));
+    const workspaceRoot = yield* Effect.acquireRelease(
+      Effect.promise(() => fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-task-"))),
+      (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+    );
+    const stack = makeStack({
+      workspaceRoot,
+      contextOverrides: {
+        snapshot: {
+          ...makeContext(workspaceRoot).snapshot,
+          resolvedWorkflows: [
+            {
+              workflowId: "review",
+              assemblyHash: "a".repeat(64),
+              packageId: "skill_" + "b".repeat(24),
+              revision: 1,
+              contentHash: "c".repeat(64),
+            },
+          ],
+          configuration: {
+            ...makeContext(workspaceRoot).snapshot.configuration,
+            policy: { maxActiveDelegations: 4 },
+            workflows: [],
+          },
+        },
+        taskPermission: {
+          chat: true,
+          read: true,
+          scratchWrite: false,
+          projectWrite: true,
+          mcpTools: [{ connectionId: "mcp-1", tools: ["search"] }],
+          nativeTools: ["read_file"],
+        },
+      },
+    });
+    yield* Effect.gen(function* () {
+      const sql = yield* LinxSqlClient;
+      yield* seedSuiteDatabase(workspaceRoot);
+      const members = yield* SuiteMemberService;
+      yield* members.open(
+        {
+          ...memberInput("member-task", workspaceRoot, { text: "Inspect." }),
+          taskPermission: {
+            read: true,
+            projectWrite: true,
+            mcpTools: [{ connectionId: "mcp-1", tools: ["search"] }],
+            nativeTools: ["read_file"],
+          },
+        },
+        actor,
+      );
+      const [slot] = yield* sql<{ task_permission_json: string | null }>`
+        SELECT task_permission_json FROM suite_frontstage_slots
+        WHERE actor = ${actor.actor} AND member_key = 'researcher'
+      `;
+      const [binding] = yield* sql<{ task_permission_json: string | null }>`
+        SELECT task_permission_json FROM thread_expert_bindings
+        WHERE t3_thread_id IN (SELECT thread_id FROM suite_frontstage_slots WHERE actor = ${actor.actor})
+      `;
+      const expected = JSON.stringify({
+        chat: true,
+        read: true,
+        scratchWrite: false,
+        projectWrite: true,
+        mcpTools: [{ connectionId: "mcp-1", tools: ["search"] }],
+        nativeTools: ["read_file"],
+      });
+      assert.equal(slot?.task_permission_json, expected);
+      assert.equal(binding?.task_permission_json, expected);
+      const mismatch = yield* Effect.flip(
+        members.open(
+          {
+            ...memberInput("member-task-changed", workspaceRoot, { text: "Inspect." }),
+            taskPermission: { read: true },
+          },
+          actor,
+        ),
+      );
+      assert.equal(mismatch.code, "revision_conflict");
+      const workflowMismatch = yield* Effect.flip(
+        members.open(
+          {
+            ...memberInput("member-workflow-changed", workspaceRoot, { text: "Inspect." }),
+            taskPermission: {
+              read: true,
+              projectWrite: true,
+              mcpTools: [{ connectionId: "mcp-1", tools: ["search"] }],
+              nativeTools: ["read_file"],
+            },
+            workflowId: "review",
+          },
+          actor,
+        ),
+      );
+      assert.equal(workflowMismatch.code, "revision_conflict");
+      assert.include(workflowMismatch.message, "different active workflow");
+      assert.lengthOf(stack.commands, 1);
+    }).pipe(Effect.provide(stack.layer));
+  }),
+);
+
+it.effect("rejects explicit task permissions on a legacy Context", () =>
+  Effect.gen(function* () {
+    const fs = yield* Effect.promise(() => import("node:fs/promises"));
+    const workspaceRoot = yield* Effect.acquireRelease(
+      Effect.promise(() => fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-legacy-"))),
+      (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+    );
+    const stack = makeStack({ workspaceRoot, contextOverrides: { taskPermission: null } });
+    yield* Effect.gen(function* () {
+      const sql = yield* LinxSqlClient;
+      yield* seedSuiteDatabase(workspaceRoot);
+      yield* sql`
+        UPDATE suite_contexts SET task_permission_json = NULL
+        WHERE suite_context_id = ${suiteContextId}
+      `;
+      const members = yield* SuiteMemberService;
+      const refused = yield* Effect.flip(
+        members.open(
+          {
+            ...memberInput("member-legacy-task", workspaceRoot, { text: "Inspect." }),
+            taskPermission: { read: true },
+          },
+          actor,
+        ),
+      );
+      assert.equal(refused.code, "revision_conflict");
+      assert.lengthOf(stack.commands, 0);
+    }).pipe(Effect.provide(stack.layer));
+  }),
+);
+
+it.effect("explains writes denied by an explicit read-only Suite policy", () =>
+  Effect.gen(function* () {
+    const fs = yield* Effect.promise(() => import("node:fs/promises"));
+    const workspaceRoot = yield* Effect.acquireRelease(
+      Effect.promise(() => fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-read-only-"))),
+      (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+    );
+    const stack = makeStack({ workspaceRoot });
+    yield* Effect.gen(function* () {
+      yield* seedSuiteDatabase(workspaceRoot);
+      const members = yield* SuiteMemberService;
+      const refused = yield* Effect.flip(
+        members.open(
+          {
+            ...memberInput("member-read-only-policy", workspaceRoot, { text: "Inspect." }),
+            taskPermission: { read: true, projectWrite: true },
+          },
+          { ...actor, canWriteProjectFiles: true },
+        ),
+      );
+      assert.equal(refused.code, "forbidden");
+      assert.include(refused.message, "projectWrite");
+      assert.lengthOf(stack.commands, 0);
+    }).pipe(Effect.provide(stack.layer));
+  }),
+);
+
+it.effect("does not allocate Scratch directories for a read-only member task", () =>
+  Effect.gen(function* () {
+    const fs = yield* Effect.promise(() => import("node:fs/promises"));
+    const workspaceRoot = yield* Effect.acquireRelease(
+      Effect.promise(() => fs.mkdtemp(NodePath.join("/tmp", "linx-suite-member-scratch-"))),
+      (directory) => Effect.promise(() => fs.rm(directory, { recursive: true, force: true })),
+    );
+    const stack = makeStack({
+      workspaceRoot,
+      contextOverrides: {
+        scope: { kind: "scratch" },
+        taskPermission: { ...NO_WRITE_TASK_PERMISSION, read: true },
+      },
+    });
+    yield* Effect.gen(function* () {
+      yield* seedSuiteDatabase(workspaceRoot);
+      const sql = yield* LinxSqlClient;
+      yield* sql`
+        UPDATE suite_contexts SET scope_json = '{"kind":"scratch"}', workspace_root = NULL
+        WHERE suite_context_id = ${suiteContextId}
+      `;
+      const members = yield* SuiteMemberService;
+      yield* members.open(
+        {
+          suiteContextId,
+          memberKey: "researcher",
+          sessionProtocol: 1,
+          clientRequestId: "member-scratch-read",
+          taskPermission: { read: true },
+        },
+        actor,
+      );
+      assert.lengthOf(stack.scratchPreparations, 0);
     }).pipe(Effect.provide(stack.layer));
   }),
 );

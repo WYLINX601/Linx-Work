@@ -2,6 +2,7 @@ import { suiteV2ThreadRole } from "../../linx/suite/SuiteThreadRole.ts";
 import { suiteContextTools, suiteV2ReferenceTools } from "../../linx/expert/ExpertToolkit.ts";
 import { expertNativeToolCapability } from "../../linx/expert/ExpertNativeTools.ts";
 import {
+  checkCodexProjectMcp,
   expertCodexArgs,
   expertCodexNativeArgs,
   expertCodexRestrictedArgs,
@@ -2927,12 +2928,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             ),
             withAppServerDeadline("config/read"),
           );
-        const readSuiteMcpServers = (
+        const readSuiteMcpServers = Effect.fnUntraced(function* (
           policy: ProviderAdapter.ProviderAdapterRuntimePolicy | undefined,
-        ) => {
-          if (policy?.suiteIsolation !== true && policy?.expertNativeExecution !== true)
-            return Effect.succeed([]);
-          return client
+        ) {
+          if (policy?.suiteIsolation !== true && policy?.expertNativeExecution !== true) return [];
+          if (policy.cwd) yield* checkCodexProjectMcp(fileSystem, policy.cwd);
+          return yield* client
             .request("config/read", {
               ...(policy.cwd == null ? {} : { cwd: policy.cwd }),
               includeLayers: false,
@@ -2957,7 +2958,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
               withAppServerDeadline("config/read (Suite)"),
             );
-        };
+        });
         const now = yield* DateTime.now;
         const session = providerSession({
           providerSessionId: input.providerSessionId,

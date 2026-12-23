@@ -242,10 +242,7 @@ import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
-import {
-  isRuntimePolicyAboveCeilingError,
-  RuntimePolicyV2,
-} from "./RuntimePolicyService.ts";
+import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicyService.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import {
@@ -19109,7 +19106,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const selection = requested ?? (yield* findThread(threadId))?.modelSelection;
       if (!selection) return yield* suiteRefusal();
       yield* suiteV2Policy.value
-        .validateSelection(threadId, selection)
+        .validateSelection(
+          threadId,
+          selection,
+          standaloneExpert && command.type === "thread.unarchive"
+            ? { allowArchived: true }
+            : undefined,
+        )
         .pipe(mapDispatchError(command));
     }
     if (standaloneExpert && command.type === "thread.unarchive") {
@@ -19125,7 +19128,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const authority = yield* SuiteV2DelegationAuthority;
       if (
-        suiteV2Role !== "coordinator-root" ||
+        (suiteV2Role !== "coordinator-root" && suiteV2Role !== "direct-member-root") ||
         !command.commandId.startsWith(IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX) ||
         authority?.commandId !== command.commandId ||
         authority.parentThreadId !== command.parentThreadId ||

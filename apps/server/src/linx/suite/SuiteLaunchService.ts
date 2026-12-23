@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - suite launch ids use node:crypto.
 import { suiteLaunchEnabled } from "./SuiteFeature.ts";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- suite launch ids use node:crypto.
 import * as NodeCrypto from "node:crypto";
 
 import * as Context from "effect/Context";
@@ -27,6 +27,11 @@ import { ThreadLauncher } from "../thread/ThreadLauncher.ts";
 import { normalizeLinxInputMessage } from "../thread/LinxInputDigest.ts";
 import { validateLinxInput } from "../thread/LinxInputPolicy.ts";
 import { SuiteService } from "./SuiteService.ts";
+import {
+  encodeTaskPermission,
+  resolveSuiteTaskPermission,
+  taskPermissionDenialReasons,
+} from "./SuiteTaskPermission.ts";
 
 interface SuiteLaunchPrincipal {
   readonly environmentId: string;
@@ -67,6 +72,7 @@ const requestHashFor = (input: LinxLaunchSuiteInput): string =>
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy: input.workspaceStrategy,
+      taskPermission: input.taskPermission ?? null,
       initialMessage: normalizeLinxInputMessage(input.initialMessage),
     }),
   );
@@ -162,6 +168,43 @@ export const layer = Layer.effect(
           ),
         );
 
+      const resolvedTaskPermission = resolveSuiteTaskPermission(input.taskPermission, {
+        scope: "project",
+        canReadProjectFiles: principal?.canReadProjectFiles === true,
+        canWriteProjectFiles: principal?.canWriteProjectFiles === true,
+        policy: {
+          maxActiveDelegations: snapshot.content.policy.maxActiveDelegations,
+          ...(snapshot.content.policy.sandbox === undefined
+            ? {}
+            : { sandbox: snapshot.content.policy.sandbox }),
+          ...(snapshot.content.policy.workspaceIsolation === undefined
+            ? {}
+            : { workspaceIsolation: snapshot.content.policy.workspaceIsolation }),
+          ...(snapshot.content.policy.approval === undefined
+            ? {}
+            : { approval: snapshot.content.policy.approval }),
+        },
+        seat: {},
+        expert:
+          lead.schemaVersion === 2
+            ? {
+                nativeTools: lead.configuration.nativeTools,
+                mcpGrants: lead.configuration.mcpGrants,
+              }
+            : { nativeTools: [], mcpGrants: [] },
+      });
+      const reasons = taskPermissionDenialReasons(input.taskPermission, resolvedTaskPermission);
+      if (reasons.length > 0) {
+        return yield* Effect.fail(
+          failure(
+            "forbidden",
+            `Requested task capabilities are unavailable: ${reasons.join(", ")}.`,
+          ),
+        );
+      }
+      const taskPermission = resolvedTaskPermission;
+      const taskPermissionJson = encodeTaskPermission(taskPermission);
+
       const commandId = commandIdFor(input.clientRequestId);
       const threadId = commandId;
       const requestHash = requestHashFor(input);
@@ -220,6 +263,7 @@ export const layer = Layer.effect(
         scope: { kind: "project" },
         snapshotId: leadSnapshotId,
         actor: principal,
+        taskPermission,
         message: input.initialMessage,
       });
       const bound = yield* bindings
@@ -232,6 +276,7 @@ export const layer = Layer.effect(
           projectId: input.projectId,
           snapshotId: leadSnapshotId,
           suiteSnapshotId: snapshot.suiteSnapshotId,
+          taskPermissionJson,
         })
         .pipe(
           Effect.mapError((error) =>

@@ -1,5 +1,41 @@
 import { assert, it } from "@effect/vitest";
-import { auditWorkflow } from "./LinxRunAuditService.ts";
+import {
+  auditWorkflow,
+  suitePolicyAllowsReplay,
+  taskPermissionAllowsReplay,
+} from "./LinxRunAuditService.ts";
+import { NO_WRITE_TASK_PERMISSION } from "../suite/SuiteTaskPermission.ts";
+
+it("excludes every side-effecting task capability from replay", () => {
+  assert.isTrue(taskPermissionAllowsReplay(null));
+  assert.isTrue(taskPermissionAllowsReplay(undefined));
+  assert.isTrue(taskPermissionAllowsReplay(NO_WRITE_TASK_PERMISSION));
+  for (const permission of [
+    { projectWrite: true },
+    { scratchWrite: true },
+    { delegate: true },
+    { worktree: true },
+    { chat: false },
+    { nativeTools: ["read_file"] },
+    { mcpTools: [{ connectionId: "mcp", tools: ["echo"] }] },
+  ]) {
+    assert.isFalse(taskPermissionAllowsReplay({ ...NO_WRITE_TASK_PERMISSION, ...permission }));
+  }
+  assert.isTrue(suitePolicyAllowsReplay(undefined));
+  assert.isTrue(suitePolicyAllowsReplay({ maxActiveDelegations: 4 }));
+  assert.isTrue(suitePolicyAllowsReplay({ maxActiveDelegations: 4, sandbox: "read-only" }));
+  assert.isFalse(suitePolicyAllowsReplay({ maxActiveDelegations: 4, sandbox: "workspace-write" }));
+  assert.isFalse(
+    suitePolicyAllowsReplay({ maxActiveDelegations: 4, workspaceIsolation: "worktree" }),
+  );
+  assert.isFalse(
+    suitePolicyAllowsReplay({
+      maxActiveDelegations: 4,
+      sandbox: "workspace-write",
+      workspaceIsolation: "worktree",
+    }),
+  );
+});
 
 it("exposes the exact Workflow Ref only when all frozen evidence agrees", () => {
   const ref = { packageId: "skill_" + "a".repeat(24), revision: 2, contentHash: "b".repeat(64) };

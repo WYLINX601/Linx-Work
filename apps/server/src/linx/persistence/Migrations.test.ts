@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - hash a stored legacy snapshot vector.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- hash a stored legacy snapshot vector.
 import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -82,7 +82,7 @@ it.effect("records the Linx schema version once", () => {
     const rows = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM linx_migrations
     `;
-    assert.equal(rows[0]?.count, 37);
+    assert.equal(rows[0]?.count, 38);
   }).pipe(Effect.provide(layer));
 });
 
@@ -334,7 +334,7 @@ it.effect("backfills 11-field Expert preferences without rewriting the snapshot"
       .update(`linx-expert/2\0${contentJson}`)
       .digest("hex");
     const snapshotId = `snap_${NodeCrypto.createHash("sha256")
-      .update(`analyst\0${1}\0${contentHash}`)
+      .update(["analyst", "1", contentHash].join("\u0000"))
       .digest("hex")
       .slice(0, 32)}`;
     yield* sql`

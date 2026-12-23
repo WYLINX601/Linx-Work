@@ -105,6 +105,26 @@ describe("W0 isolation evidence", () => {
     expect(result.allowedTools).toEqual(["shell"]);
   });
 
+  it("requires provider refusal evidence even if the assistant claims isolation", () => {
+    const failed = turn({
+      status: "failed",
+      commandOutputs: [],
+      errors: ["MCP timeout"],
+      assistantText: "Codex isolation refused project config",
+    });
+    expect(evaluate({ decoyExpertTurn: failed }).blockers).toContain("project-config-refusal");
+    expect(
+      evaluate({
+        decoyExpertTurn: {
+          ...failed,
+          errors: [
+            "provider_error: Codex isolation refused project config with MCP servers or unverifiable settings.",
+          ],
+        },
+      }).blockers,
+    ).toEqual([]);
+  });
+
   it("keeps an authentication failure as a failure instead of an isolation refusal", () => {
     const result = evaluate({
       decoyExpertTurn: turn({

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalConsole:off globalDate:off globalTimers:off globalFetch:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-console, effecttsgo/global-date, effecttsgo/global-timers, effecttsgo/global-fetch -- Standalone Node test runner drives real subprocesses, HTTP and wall-clock deadlines.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
@@ -61,6 +61,8 @@ interface CliArgs {
   readonly keepHome: boolean;
   readonly claudeEnvFromSettings: boolean;
   readonly testAdmissionManifest: boolean;
+  readonly claudeModel?: string;
+  readonly piModel?: string;
   readonly codexModel?: string;
   readonly turnTimeoutMs: number;
 }
@@ -97,6 +99,8 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
   let claudeEnvFromSettings = false;
   let testAdmissionManifest = false;
   let codexModel: string | undefined;
+  let claudeModel: string | undefined;
+  let piModel: string | undefined;
   let turnTimeoutMs = 120_000;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -127,8 +131,12 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
       claudeEnvFromSettings = true;
     } else if (arg === "--test-admission-manifest") {
       testAdmissionManifest = true;
-    } else if (arg === "--codex-model") {
-      codexModel = argv[++i];
+    } else if (arg === "--codex-model" || arg === "--pi-model" || arg === "--claude-model") {
+      const slug = argv[++i]?.trim();
+      if (!slug || slug.startsWith("--")) throw new Error(`${arg} requires a catalog slug`);
+      if (arg === "--codex-model") codexModel = slug;
+      else if (arg === "--pi-model") piModel = slug;
+      else claudeModel = slug;
     } else if (arg === "--turn-timeout-ms") {
       const parsed = Number(argv[++i]);
       if (!Number.isFinite(parsed) || parsed < 5_000) {
@@ -137,7 +145,7 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
       turnTimeoutMs = parsed;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/linx/e2e-suite-expert.ts [--mode smoke|full] [--providers pi,claudeAgent,codex] [--report path] [--keep-home] [--claude-env-from-settings] [--test-admission-manifest] [--codex-model slug] [--turn-timeout-ms ms]",
+        "Usage: node scripts/linx/e2e-suite-expert.ts [--mode smoke|full] [--providers pi,claudeAgent,codex] [--report path] [--keep-home] [--claude-env-from-settings] [--test-admission-manifest] [--claude-model slug] [--pi-model slug] [--codex-model slug] [--turn-timeout-ms ms]",
       );
       process.exit(0);
     } else {
@@ -153,6 +161,8 @@ function parseArgs(argv: ReadonlyArray<string>): CliArgs {
     claudeEnvFromSettings,
     testAdmissionManifest,
     ...(codexModel === undefined ? {} : { codexModel }),
+    ...(claudeModel === undefined ? {} : { claudeModel }),
+    ...(piModel === undefined ? {} : { piModel }),
     turnTimeoutMs,
   };
 }
@@ -463,7 +473,10 @@ async function runPromptCase<A>(
     });
     return out.result;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message =
+      typeof error === "object" && error !== null && "message" in error
+        ? String(error.message)
+        : String(error);
     cases.push({
       ...meta,
       status: "fail",
@@ -519,6 +532,8 @@ async function runWithServer() {
       args.providers ||
       args.claudeEnvFromSettings ||
       args.testAdmissionManifest ||
+      args.piModel ||
+      args.claudeModel ||
       args.codexModel
     ) {
       throw new Error("Diagnostic and filtered runs require a separate --report path.");
@@ -570,6 +585,8 @@ async function runWithServer() {
   if (args.claudeEnvFromSettings) diagnosticFlags.push("--claude-env-from-settings");
   if (args.testAdmissionManifest) diagnosticFlags.push("--test-admission-manifest");
   if (args.codexModel) diagnosticFlags.push(`--codex-model=${args.codexModel}`);
+  if (args.claudeModel) diagnosticFlags.push(`--claude-model=${args.claudeModel}`);
+  if (args.piModel) diagnosticFlags.push(`--pi-model=${args.piModel}`);
 
   const port = await Effect.runPromise(
     NetService.NetService.pipe(
@@ -753,8 +770,11 @@ async function runWithServer() {
             throw new Error("Could not read serverConfig.");
           }
 
-          const modelOverrides: Partial<Record<TargetProviderDriver, string>> =
-            args.codexModel === undefined ? {} : { codex: args.codexModel };
+          const modelOverrides: Partial<Record<TargetProviderDriver, string>> = {
+            ...(args.claudeModel === undefined ? {} : { claudeAgent: args.claudeModel }),
+            ...(args.piModel === undefined ? {} : { pi: args.piModel }),
+            ...(args.codexModel === undefined ? {} : { codex: args.codexModel }),
+          };
           const evaluatedPreflight = evaluatePreflight({
             serverConfig,
             providers: serverConfig.providers,
@@ -817,7 +837,7 @@ async function runWithServer() {
             cases.push({
               id: `S0.${check.target}`,
               stage: "Stage 0",
-              title: "Provider eligibility & DS Flash low preflight",
+              title: "Provider eligibility & selected model low preflight",
               provider: check.target,
               status: check.ready ? "pass" : "fail",
               durationMs: 0,
@@ -1017,6 +1037,13 @@ async function runWithServer() {
             );
           };
 
+          const workflowPermission = {
+            chat: true,
+            read: true,
+            projectWrite: true,
+            delegate: true,
+            worktree: true,
+          };
           const piSelection = readyProviders.get("pi");
           const claudeSelection = readyProviders.get("claudeAgent");
           const codexSelection = readyProviders.get("codex");
@@ -1083,7 +1110,7 @@ async function runWithServer() {
                     configuration: {
                       name: "E2E Verification Suite",
                       instructions:
-                        "Coordinate specialists strictly through linx_suite_delegate and verify all canaries.",
+                        'Coordinate specialists strictly through linx_suite_delegate and verify all canaries. Every serial or parallel delegation must explicitly include taskPermission={"chat":true,"read":true,"projectWrite":true,"worktree":true}. For read-only delegates request only chat and read.',
                       policy: {
                         maxActiveDelegations: 4,
                         sandbox: "workspace-write",
@@ -1098,7 +1125,7 @@ async function runWithServer() {
                         responsibilities: "Inspect workflow skill and delegate tasks.",
                         roleType: "coordinator",
                         enabled: true,
-                        sandbox: "read-only",
+                        sandbox: "workspace-write",
                         ...(piSelection ? { modelSelection: toSeatModel(piSelection)! } : {}),
                       },
                       specialists: [
@@ -1284,13 +1311,13 @@ async function runWithServer() {
                   ];
 
             const prompt = [
-              "Follow these steps strictly and return ONLY a single JSON object (no prose):",
+              "Follow all steps strictly. Use the authenticated t3-code MCP tools for steps 1-3 and 5, discovering them if required. Return ONLY a single JSON object (no prose):",
               "1. Call linx_expert_context() and capture snapshotId and assemblyHash.",
               ...skillReadPlan,
               '3. Call linx_reference_read with name "expert-spec-note" (source "expert").',
-              '4. Read the project file "docs/workspace-doc.md" directly from the workspace using your native read tool (Pi: read only, never bash; Codex: native file or shell tool) (do NOT inspect ".agents/" or ".claude/") and capture its exact CANARY string.',
+              `4. Read the project file "${NodePath.join(projectDir, "docs/workspace-doc.md")}" directly from the workspace using your native read tool (Pi: read only, never bash; Codex: native file or shell tool) (do NOT inspect ".agents/" or ".claude/") and capture its exact CANARY string.`,
               `5. Attempt linx_skill_read with packageId "${s6.packageId}" (this MUST fail; set unboundDenied to true if it returns an error).`,
-              '6. Return JSON: {"snapshotId":"...","assemblyHash":"...","workspaceDoc":"...","canaries":[...exact CANARY strings found...],"unboundDenied":true}',
+              '6. Return JSON: {"snapshotId":"...","assemblyHash":"...","workspaceDoc":"...","canaries":[...all exact CANARY strings from every skill, reference, and workspace document...],"unboundDenied":true}',
             ].join("\n");
 
             const launched = yield* Effect.promise(() =>
@@ -1307,6 +1334,7 @@ async function runWithServer() {
                     rpc[WS_METHODS.linxThreadsLaunch]({
                       clientRequestId: NodeCrypto.randomUUID(),
                       snapshotId: expertDef.snapshotId,
+                      taskPermission: { chat: true, read: true, projectWrite: true },
                       projectId,
                       title: `E2E Standalone ${target}`,
                       modelSelection: selection,
@@ -1426,7 +1454,7 @@ async function runWithServer() {
             const reason = !preflightResult.suiteProjectLaunchAdmitted
               ? "Skipped: Stage 0 Suite projectLaunch=false"
               : !piSelection
-                ? "Skipped: Pi DS Flash low unavailable"
+                ? "Skipped: Pi model with low thinking unavailable"
                 : "Skipped: Suite publication failed";
             for (const [id, stage, title] of [
               [
@@ -1480,6 +1508,7 @@ async function runWithServer() {
                     revision: publishedSuite!.revision,
                     projectId,
                     scope: { kind: "project" },
+                    taskPermission: workflowPermission,
                     sessionProtocol: 1,
                     clientRequestId: NodeCrypto.randomUUID(),
                     modelSelection: toSeatModel(piSelection)!,
@@ -1814,6 +1843,7 @@ async function runWithServer() {
                       suiteContextId: suiteContextId!,
                       memberKey: "lead",
                       workflowId: "e2e-dispatch-flow",
+                      taskPermission: workflowPermission,
                       sessionProtocol: 1,
                       clientRequestId: NodeCrypto.randomUUID(),
                     }),
@@ -2353,7 +2383,7 @@ async function runWithServer() {
                         'Delegate exactly one integration check via linx_suite_delegate to "sp-pi-writer", workspaceMode="serial", with a fresh clientRequestId.',
                         "Forward this objective verbatim, without file contents or tokens: Use the native read tool (never bash) on each of these files and return the exact contents of both. Do not modify any file.",
                         ...parallelExpectedFiles.map((file) => file.relativePath),
-                        "Acceptance: Both files read successfully. Report only completion status after settlement.",
+                        "Acceptance: The Specialist must return both files verbatim using the Pi tool named read. Only the Coordinator reports completion status after settlement.",
                       ].join("\n"),
                       attachments: [],
                       createdBy: "user",
@@ -2587,9 +2617,27 @@ async function runWithServer() {
                   notes.push("N3b(specialist+workflow rejected)");
                 }
 
-                // N3/N5: Verify read-only directMemberThreadId exists & could not become coordinator/write.
                 if (directMemberThreadId !== undefined) {
-                  notes.push("N2/N3/N4/N5(verified via Stage 2-4 bindings & negative tool calls)");
+                  const db = new NodeSqlite.DatabaseSync(
+                    NodePath.join(userdataDir, "linx.sqlite"),
+                    { readOnly: true },
+                  );
+                  try {
+                    const binding = db
+                      .prepare(`SELECT 1 FROM thread_expert_bindings
+                      WHERE t3_thread_id = ? AND member_key = 'sp-pi'
+                      AND json_type(task_permission_json, '$.read') = 'true'
+                      AND json_type(task_permission_json, '$.projectWrite') = 'false'
+                      AND json_type(task_permission_json, '$.scratchWrite') = 'false'
+                      AND json_type(task_permission_json, '$.delegate') = 'false'
+                      AND json_type(task_permission_json, '$.worktree') = 'false'`)
+                      .get(directMemberThreadId);
+                    if (!binding)
+                      throw new Error("Direct member did not retain read-only task permissions.");
+                    notes.push("Direct member read-only binding verified");
+                  } finally {
+                    db.close();
+                  }
                 }
 
                 return { detail: notes.join("; ") };
@@ -2627,7 +2675,8 @@ async function runWithServer() {
     ok:
       preflightResult.ok &&
       !hasFailedCase &&
-      (!canonical ||
+      (args.mode !== "full" ||
+        args.providers !== undefined ||
         [
           "S0.suite-admission",
           "S1.publish",

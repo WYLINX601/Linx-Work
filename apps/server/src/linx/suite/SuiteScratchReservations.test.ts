@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - the fixture reproduces the persisted request hash.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the fixture reproduces the persisted request hash.
 import * as NodeCrypto from "node:crypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts";
@@ -11,6 +11,7 @@ import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
 import * as LinxSqlite from "../persistence/LinxSqlite.ts";
+import { encodeTaskPermission, NO_WRITE_TASK_PERMISSION } from "./SuiteTaskPermission.ts";
 import {
   layer as reservationsLayer,
   SuiteScratchReservations,
@@ -311,5 +312,69 @@ it.effect("resumes an interrupted reclaim and quarantines an unverifiable direct
     assert.equal(row?.state, "quarantined");
     assert.equal(row?.reclaim_state, "unverified");
     assert.equal(row?.quarantine_reason, "reclaim_directory_unverified");
+  }).pipe(Effect.provide(services(state)));
+});
+
+it.effect("persists task permission in the request hash and verifies it on replay", () => {
+  const state = { replaced: false, allocations: 0 };
+  const permissionJson = encodeTaskPermission({
+    ...NO_WRITE_TASK_PERMISSION,
+    read: true,
+    scratchWrite: true,
+  });
+  return Effect.gen(function* () {
+    const reservations = yield* SuiteScratchReservations;
+    const sql = yield* LinxSqlite.LinxSqlClient;
+    yield* reservations.prepare(request({ taskPermissionJson: permissionJson }));
+    const [row] = yield* sql<{
+      task_permission_json: string | null;
+      request_hash: string;
+    }>`SELECT task_permission_json, request_hash FROM suite_scratch_directory_reservations
+       WHERE thread_id = ${threadId}`;
+    assert.equal(row?.task_permission_json, permissionJson);
+    assert.equal(
+      row?.request_hash,
+      NodeCrypto.createHash("sha256")
+        .update(canonicalExpertV2Json(request({ taskPermissionJson: permissionJson })))
+        .digest("hex"),
+    );
+    const replayed = yield* reservations.assertReady({
+      threadId,
+      folder,
+      taskPermissionJson: permissionJson,
+    });
+    assert.equal(replayed.folder, folder);
+    const mismatched = yield* Effect.flip(
+      reservations.assertReady({
+        threadId,
+        folder,
+        taskPermissionJson: encodeTaskPermission(NO_WRITE_TASK_PERMISSION),
+      }),
+    );
+    assert.equal(mismatched.code, "launch_failed");
+    const conflict = yield* Effect.flip(
+      reservations.prepare(
+        request({
+          taskPermissionJson: encodeTaskPermission(NO_WRITE_TASK_PERMISSION),
+        }),
+      ),
+    );
+    assert.equal(conflict.code, "launch_failed");
+    assert.equal(state.allocations, 1);
+  }).pipe(Effect.provide(services(state)));
+});
+
+it.effect("fails closed on malformed task permission JSON", () => {
+  const state = { replaced: false, allocations: 0 };
+  return Effect.gen(function* () {
+    const reservations = yield* SuiteScratchReservations;
+    const sql = yield* LinxSqlite.LinxSqlClient;
+    const invalid = yield* Effect.flip(
+      reservations.prepare(request({ taskPermissionJson: "{not-json" })),
+    );
+    assert.equal(invalid.code, "launch_failed");
+    const rows = yield* sql`SELECT * FROM suite_scratch_directory_reservations`;
+    assert.deepEqual(rows, []);
+    assert.equal(state.allocations, 0);
   }).pipe(Effect.provide(services(state)));
 });

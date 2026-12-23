@@ -1,10 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off - the test allocates a temporary Linx resource root.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test allocates a temporary Linx resource root.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test allocates a temporary Linx resource root.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -412,7 +414,13 @@ it.effect("retries a retryable launch with the original thread id", () => {
 });
 
 it.effect("binds Expert v2 identity before dispatch and rechecks access before replay", () => {
-  const principal = { environmentId: "environment", actor: "actor", canManageExperts: true };
+  const principal = {
+    environmentId: "environment",
+    actor: "actor",
+    canManageExperts: true,
+    canReadProjectFiles: true,
+    canWriteProjectFiles: true,
+  };
   const explicit = input("explicit").modelSelection!;
   let denied = false;
   let calls = 0;
@@ -497,7 +505,11 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
       principal,
     );
     const { modelSelection: _explicit, ...defaultRequest } = input("standalone");
-    const request = { ...defaultRequest, snapshotId: expert.snapshotId };
+    const request = {
+      ...defaultRequest,
+      snapshotId: expert.snapshotId,
+      taskPermission: { chat: true, read: true, projectWrite: true },
+    };
     assert.equal((yield* Effect.flip(launches.launch(request, principal))).code, "incompatible");
     assert.deepEqual(yield* sql`SELECT idempotency_key FROM linx_outbox`, []);
     supported = true;
@@ -508,11 +520,35 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
     );
     const first = yield* launches.launch(request, principal);
     const replay = yield* launches.launch(request, principal);
-    const thread = {
-      id: ThreadId.make(first.threadId),
+    const now = DateTime.makeUnsafe("2026-12-14T00:00:00Z");
+    const threadId = ThreadId.make(first.threadId);
+    const thread: OrchestrationV2AppThread = {
+      id: threadId,
       projectId: request.projectId,
-      lineage: { relationshipToParent: null },
-    } as OrchestrationV2AppThread;
+      providerInstanceId: explicit.instanceId,
+      modelSelection: explicit,
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: threadId,
+      },
+      createdBy: "user",
+      creationSource: "web",
+      title: "Standalone Expert",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      activeProviderThreadId: null,
+      branch: null,
+      worktreePath: null,
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      lastVisitedAt: null,
+      archivedAt: null,
+      deletedAt: null,
+      settledAt: null,
+      settledOverride: null,
+    };
     const provider = {
       driverKind: "codex",
       enabled: true,
@@ -551,6 +587,16 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
       "native file and command tools for project work",
     );
     assert.isTrue(next.expertNativeExecution);
+    const deniedThread = {
+      ...thread,
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: thread.id,
+        sideChat: true,
+      },
+    } as OrchestrationV2AppThread;
+    assert.equal((yield* Effect.flip(resume(deniedThread)))._tag, "StandaloneExpertRefused");
     assert.equal(
       (yield* Effect.flip(resume({ ...thread, projectId: "elsewhere" as typeof thread.projectId })))
         ._tag,

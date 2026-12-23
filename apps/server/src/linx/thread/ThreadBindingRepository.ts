@@ -1,4 +1,8 @@
-import { LinxSkillRef, LinxSuiteV2Workflow } from "@t3tools/contracts";
+import {
+  LinxSkillRef,
+  LinxSuiteV2Workflow,
+  type LinxResolvedTaskPermission,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Context from "effect/Context";
@@ -9,6 +13,7 @@ import type * as SqlError from "effect/sql/SqlError";
 
 import { LinxIdempotencyConflictError, LinxStorageError } from "../persistence/Errors.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
+import { decodeStoredTaskPermission } from "../suite/SuiteTaskPermission.ts";
 
 const isWorkflowId = Schema.is(LinxSuiteV2Workflow.fields.workflowId);
 const isAssemblyHash = Schema.is(LinxSkillRef.fields.contentHash);
@@ -34,6 +39,8 @@ export interface LinxThreadBinding {
   readonly commandPolicyVersion: number;
   /** Set only by a verified `thread.runtime-mode.set`; pre-upgrade rows stay NULL. */
   readonly nativeExecutionUnlockedAt: string | null;
+  readonly taskPermissionJson: string | null;
+  readonly taskPermission: LinxResolvedTaskPermission | null;
   readonly createdAt: string;
 }
 
@@ -71,6 +78,7 @@ export interface LinxBindAndEnqueueInput {
   readonly workflowAssemblyHash?: string | null;
   /** New v2 launches record 2 so they may execute once W0 admits the host and driver. */
   readonly commandPolicyVersion?: number;
+  readonly taskPermissionJson?: string | null;
 }
 
 export interface LinxRunSkillAssemblyInput {
@@ -101,6 +109,7 @@ interface BindingRow {
   readonly workflow_assembly_hash: string | null;
   readonly command_policy_version: number;
   readonly native_execution_unlocked_at: string | null;
+  readonly task_permission_json: string | null;
   readonly created_at: string;
 }
 
@@ -133,6 +142,8 @@ const toBinding = (row: BindingRow): LinxThreadBinding => ({
   workflowAssemblyHash: row.workflow_assembly_hash,
   commandPolicyVersion: row.command_policy_version,
   nativeExecutionUnlockedAt: row.native_execution_unlocked_at,
+  taskPermissionJson: row.task_permission_json,
+  taskPermission: decodeStoredTaskPermission(row.task_permission_json),
   createdAt: row.created_at,
 });
 
@@ -197,7 +208,7 @@ export const layer = Layer.effect(
         SELECT t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
                suite_snapshot_id, suite_context_id, member_key, workflow_id,
                workflow_skill_ref_json, workflow_assembly_hash, command_policy_version,
-               native_execution_unlocked_at, created_at
+               native_execution_unlocked_at, task_permission_json, created_at
         FROM thread_expert_bindings
         WHERE t3_thread_id = ${threadId}
       `;
@@ -278,6 +289,8 @@ export const layer = Layer.effect(
               existingBinding.workflow_id !== (input.workflowId ?? null) ||
               existingBinding.workflow_skill_ref_json !== ref ||
               existingBinding.workflow_assembly_hash !== (input.workflowAssemblyHash ?? null) ||
+              (input.taskPermissionJson !== undefined &&
+                existingBinding.task_permission_json !== input.taskPermissionJson) ||
               (input.commandPolicyVersion !== undefined &&
                 existingBinding.command_policy_version !== input.commandPolicyVersion)
             ) {
@@ -305,13 +318,14 @@ export const layer = Layer.effect(
             INSERT INTO thread_expert_bindings
               (t3_thread_id, snapshot_id, t3_project_id, t3_run_id, parent_thread_id,
                suite_snapshot_id, suite_context_id, member_key, workflow_id,
-               workflow_skill_ref_json, workflow_assembly_hash, command_policy_version, created_at)
+               workflow_skill_ref_json, workflow_assembly_hash, command_policy_version,
+               task_permission_json, created_at)
             VALUES
               (${input.threadId}, ${input.snapshotId}, ${input.projectId}, ${input.runId ?? null},
                ${input.parentThreadId ?? null}, ${input.suiteSnapshotId ?? null}, ${input.suiteContextId ?? null},
                ${input.memberKey ?? null}, ${input.workflowId ?? null},
                ${input.workflowSkillRefJson ?? null}, ${input.workflowAssemblyHash ?? null},
-               ${commandPolicyVersion}, ${createdAt})
+               ${commandPolicyVersion}, ${input.taskPermissionJson ?? null}, ${createdAt})
           `;
           yield* sql`
             INSERT INTO linx_outbox

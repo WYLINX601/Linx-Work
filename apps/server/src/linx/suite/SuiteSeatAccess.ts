@@ -8,16 +8,18 @@ export const seatAccess = (
   scope: LinxSuiteContextScope["kind"],
   canWrite: boolean | undefined,
 ) => {
-  const writable = policy.sandbox === "workspace-write";
+  const sandbox = policy.sandbox ?? "read-only";
+  const workspaceIsolation = policy.workspaceIsolation ?? "shared";
+  const writable = sandbox === "workspace-write";
   if (
-    policy.workspaceIsolation !== (writable ? "worktree" : "shared") ||
+    workspaceIsolation !== (writable ? "worktree" : "shared") ||
     (scope === "scratch" && writable) ||
     (!writable && seat.sandbox === "workspace-write") ||
     seat.runtimeMode === "auto" ||
     seat.runtimeMode === "full-access"
   )
     return null;
-  if ((seat.sandbox ?? policy.sandbox) === "workspace-write") return canWrite ? "worktree" : null;
+  if ((seat.sandbox ?? sandbox) === "workspace-write") return canWrite ? "worktree" : null;
   if (seat.runtimeMode === "auto-accept-edits") return null;
   return scope === "scratch" ? "managed-scratch" : "root";
 };
