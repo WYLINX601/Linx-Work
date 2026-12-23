@@ -49,46 +49,25 @@ Linxwork 复用上游 T3 Code 的 `electron-updater` 检测与状态机，发布
 
 ## 4. 发版前验证门禁
 
-发版提交必须在 `linx/integration` 分支上通过以下检查（工具链路径按本机环境设置）：
+发版提交必须在 `linx/integration` 分支上通过以下检查；所有受管命令统一通过 `pnpm linx` 执行，工具链环境由 CLI 自动发现：
 
 ```sh
-export TMPDIR=/tmp
-export PATH="$PWD/node_modules/.bin:/Volumes/LinxSpace/toolchain/node-v26.13.1-darwin-arm64/bin:$PATH"
-
 # 1. 基线与工作区校验
-node scripts/linx/verify-baseline.ts
+pnpm linx verify-baseline
 
-# 2. 格式、Lint、i18n 与死代码检查
-vp fmt --check
-vp lint
-vp run i18n:check
-vp run knip:check
+# 2. 格式、Lint、i18n、knip 与过滤后类型检查
+pnpm linx check
 
-# 3. 核心包类型检查
-vp run \
-  --filter @t3tools/shared \
-  --filter @t3tools/contracts \
-  --filter @t3tools/desktop \
-  --filter @t3tools/web \
-  --filter t3 \
-  --filter @t3tools/scripts \
-  typecheck
+# 3. 更新与打包核心测试（默认单 worker，避免内存压力）
+pnpm linx test release
 
-# 4. 更新与打包核心测试（TMPDIR=/tmp 避免点目录影响 asar 测试）
-vp test run \
-  packages/shared/src/cliRelease.test.ts \
-  apps/server/src/cli/update.test.ts \
-  apps/desktop/src/updates/DesktopUpdates.test.ts \
-  apps/desktop/src/updates/remoteUpdateFlow.test.ts \
-  apps/desktop/src/updates/DesktopRemoteUpdates.test.ts \
-  apps/desktop/src/window/DesktopApplicationMenu.test.ts \
-  apps/web/src/components/desktopUpdate.logic.test.ts \
-  apps/web/src/components/settings/updateTrackSwitch.logic.test.ts \
-  apps/web/src/components/sidebar/SidebarUpdatePill.browser.test.tsx \
-  scripts/build-desktop-artifact.test.ts
+# 4. Linx Expert/Suite 冒烟（改动相关路径或发版要求时）
+pnpm linx test e2e --mode smoke --report .e2e/linx-e2e-smoke.json
 ```
 
 确认全部通过后再 commit，并确保工作区干净（`git status -s` 为空），以保证包内 `t3codeCommitHash` 指向已提交的准确 SHA。
+
+Agent 侧的测试、打包与验证入口统一为 [linx-workflows skill](../../.agents/skills/linx-workflows/SKILL.md)，不要通过其他命令路径绕开 CLI。
 
 ---
 
@@ -96,56 +75,45 @@ vp test run \
 
 ### 5.1 打包命令（macOS arm64）
 
-```sh
-export VERSION="0.1.24" # 替换为本次正式 SemVer
-export TMPDIR=/tmp
-export CARGO_HOME=/Volumes/LinxSpace/toolchain/rust-linxworkos/cargo
-export RUSTUP_HOME=/Volumes/LinxSpace/toolchain/rust-linxworkos/rustup
-export PATH="$PWD/node_modules/.bin:/Volumes/LinxSpace/toolchain/node-v26.13.1-darwin-arm64/bin:/Volumes/LinxSpace/toolchain/rust-linxworkos/cargo/bin:$PATH"
-unset T3CODE_DESKTOP_UPDATE_REPOSITORY GITHUB_REPOSITORY
+统一 CLI 的 `package` 子命令会自动准备 `node_modules/.bin`、`TMPDIR=/tmp` 并清理 CI 更新源变量；未显式配置时还会从仓库同级 `../toolchain` 发现 Node 与 `rust-linxworkos` 工具链。默认按当前主机平台/架构打包，自动读取 `release/linxwork-*`、`v*` Git tag 和 `apps/server/package.json` 中的最高正式 SemVer，递进 patch 后输出到 `release/linxwork-<新版本>`：
 
-node scripts/build-desktop-artifact.ts \
-  --platform mac \
-  --target dmg \
-  --arch arm64 \
-  --build-version "$VERSION" \
-  --output-dir "release/linxwork-$VERSION"
+```sh
+pnpm linx package
 ```
+
+当前 `release/linxwork-*` 最高为 `0.1.29` 时，上述命令会生成 `release/linxwork-0.1.30`。常用选项：
+
+```sh
+pnpm linx package --bump minor                 # 递进 minor
+pnpm linx package --version 0.1.30             # 精确版本，默认输出 release/linxwork-0.1.30
+pnpm linx package --signed                     # 启用签名/公证发现
+pnpm linx package --platform mac --target dmg --arch arm64
+```
+
+`--version` 与 `--bump` 互斥；人工排障可查看 `pnpm linx package --help`，Agent 侧统一按 [linx-workflows skill](../../.agents/skills/linx-workflows/SKILL.md) 调用。
 
 ### 5.2 必做验包 3 项（上传 Release 前）
 
+打包完成后，统一 CLI 会自动选择 `release/linxwork-*` 中最高的正式版本，并检查 `latest-mac.yml`、更新源配置和 `app.asar/package.json`。当前未签名构建直接执行：
+
 ```sh
-OUT="release/linxwork-$VERSION"
-ZIP="$OUT/Linxwork-$VERSION-arm64.zip"
+pnpm linx verify-package
+```
 
-# 1. 校验 latest-mac.yml 存在且版本号匹配
-cat "$OUT/latest-mac.yml"
+指定版本或目录时可以显式传入：
 
-# 2. 校验包内 app-update.yml 指向 WYLINX601/Linx-Work
-unzip -p "$ZIP" "Linxwork.app/Contents/Resources/app-update.yml"
-
-# 3. 校验 app.asar/package.json 中的 version、commitHash 与 linxManualUpdateOnly
-tmp=$(mktemp -d /tmp/linx-verify-asar.XXXXXX)
-unzip -q "$ZIP" "Linxwork.app/Contents/Resources/app.asar" -d "$tmp"
-node --input-type=module -e '
-  import { createRequire } from "node:module";
-  const asar = createRequire(process.cwd() + "/scripts/package.json")("@electron/asar");
-  const pkg = JSON.parse(asar.extractFile(process.argv[1], "package.json").toString("utf8"));
-  console.log({
-    version: pkg.version,
-    buildVersion: pkg.buildVersion,
-    t3codeCommitHash: pkg.t3codeCommitHash,
-    linxManualUpdateOnly: pkg.linxManualUpdateOnly,
-  });
-' "$tmp/Linxwork.app/Contents/Resources/app.asar"
-rm -rf "$tmp"
+```sh
+pnpm linx verify-package --version 0.1.30
+pnpm linx verify-package --output-dir release/linxwork-0.1.30
+pnpm linx verify-package --version 0.1.30 --signed
 ```
 
 验收标准：
 
-- `latest-mac.yml` 中 `version` 等于 `$VERSION`；
-- `app-update.yml` 包含 `owner: WYLINX601`、`repo: Linx-Work`、`provider: github`、`releaseType: release`；
-- 未签名构建中 `linxManualUpdateOnly: true`（若使用 `--signed` 正式签名，则为 `undefined`）；
+- `latest-mac.yml` 存在且 `version` 与产物目录版本匹配，引用的 dmg/zip 文件存在且大小匹配；
+- 包内 `app-update.yml` 包含 `owner: WYLINX601`、`repo: Linx-Work`、`provider: github`、`releaseType: release`；
+- 包内 `app.asar/package.json` 的 `version`、`buildVersion`、`t3codeCommitHash` 有效，未签名构建中的 `linxManualUpdateOnly` 为 `true`；
+- 使用 `--signed` 验证时，`linxManualUpdateOnly` 不存在；
 - `git status -s` 保持干净（脚本会自动还原临时修改的 `package.json` 版本号）。
 
 ---

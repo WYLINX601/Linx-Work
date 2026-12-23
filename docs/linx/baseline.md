@@ -32,7 +32,7 @@ git clone https://github.com/WYLINX601/Linx-Work.git
 cd Linx-Work
 git switch linx/integration
 vp i
-node scripts/linx/verify-baseline.ts
+pnpm linx verify-baseline
 ```
 
 `vp` 安装与固定 Node 版本见 <https://viteplus.dev/guide/>。无 `vp` 时可用 Node 24.13+ 与 pnpm 12.14 执行同一流程，但 CI 以 `vp` 为准。
@@ -55,8 +55,8 @@ vp run dev:desktop
 ## 漂移检查
 
 ```sh
-node scripts/linx/verify-baseline.ts
-node scripts/linx/verify-baseline.ts --allow-dirty   # 开发中跳过工作树清洁检查
+pnpm linx verify-baseline
+pnpm linx verify-baseline --allow-dirty   # 开发中跳过工作树清洁检查
 ```
 
 脚本校验：HEAD 可追溯到固定 Commit、当前分支属于 `linx/*`、锁文件哈希匹配；`--allow-dirty` 只跳过工作树清洁检查。
@@ -78,7 +78,7 @@ node scripts/linx/verify-baseline.ts --allow-dirty   # 开发中跳过工作树�
 
 | 检查                                                                                   | 结果                                                                                                                                                            |
 | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `node scripts/linx/verify-baseline.ts`（干净树）                                       | 通过                                                                                                                                                            |
+| `pnpm linx verify-baseline`（干净树）                                                  | 通过                                                                                                                                                            |
 | 篡改 `pnpm-lock.yaml` 后运行                                                           | 退出码 1，哈希不匹配                                                                                                                                            |
 | `vp fmt --check` / `vp lint`（改动文件）                                               | 通过                                                                                                                                                            |
 | `effect-tsgo tsrs --noEmit`：shared、contracts、desktop、server、web、scripts          | 通过                                                                                                                                                            |

@@ -25,6 +25,7 @@ import { fromYaml } from "@t3tools/shared/schemaYaml";
 import {
   buildDesktopBundles,
   copyDesktopBuildArtifacts,
+  ConflictingDesktopBuildVersionOptionsError,
   DesktopBuildManifestRestoreError,
   BundleNotSelfContainedError,
   BuildCommandFailedError,
@@ -53,6 +54,7 @@ import {
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
+  resolveAutoBumpedVersion,
   resolveBuildOptions,
   shouldUseManualDesktopUpdates,
   stageBrowserSecret,
@@ -2074,6 +2076,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
             target: Option.none(),
             arch: Option.some("universal"),
             buildVersion: Option.none(),
+            bump: Option.none(),
             outputDir: Option.none(),
             skipBuild: Option.none(),
             keepStage: Option.none(),
@@ -2098,6 +2101,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         target: Option.none(),
         arch: Option.some("arm64"),
         buildVersion: Option.none(),
+        bump: Option.none(),
         outputDir: Option.some("release-test"),
         skipBuild: Option.some(false),
         keepStage: Option.some(false),
@@ -2127,6 +2131,45 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       assert.equal(resolved.signed, false);
       assert.equal(resolved.verbose, false);
       assert.equal(resolved.mockUpdates, false);
+    }),
+  );
+
+  it.effect("rejects combining an exact build version with an automatic bump", () =>
+    Effect.gen(function* () {
+      const error = yield* Effect.flip(
+        resolveBuildOptions({
+          platform: Option.some("mac"),
+          target: Option.none(),
+          arch: Option.some("arm64"),
+          buildVersion: Option.some("0.1.29"),
+          bump: Option.some("patch"),
+          outputDir: Option.none(),
+          skipBuild: Option.none(),
+          keepStage: Option.none(),
+          signed: Option.none(),
+          verbose: Option.none(),
+          mockUpdates: Option.none(),
+          mockUpdateServerPort: Option.none(),
+          wslRuntime: Option.none(),
+        }),
+      );
+
+      assert.instanceOf(error, ConflictingDesktopBuildVersionOptionsError);
+    }),
+  );
+
+  it.effect("auto-bumps from the highest stable release directory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-auto-version-" });
+      yield* fs.makeDirectory(path.join(root, "release/linxwork-9.9.9"), { recursive: true });
+      yield* fs.makeDirectory(path.join(root, "release/linxwork-9.9.10-preview.1"), {
+        recursive: true,
+      });
+
+      assert.equal(yield* resolveAutoBumpedVersion(root, "release", "patch"), "9.9.10");
+      assert.equal(yield* resolveAutoBumpedVersion(root, "release", "minor"), "9.10.0");
     }),
   );
 });

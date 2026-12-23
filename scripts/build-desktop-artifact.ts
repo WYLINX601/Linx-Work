@@ -51,6 +51,7 @@ import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
+import { BuildVersionBump, resolveNextReleaseVersion } from "./lib/release-version.ts";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -190,6 +191,7 @@ interface BuildCliInput {
   readonly target: Option.Option<string>;
   readonly arch: Option.Option<typeof BuildArch.Type>;
   readonly buildVersion: Option.Option<string>;
+  readonly bump: Option.Option<BuildVersionBump>;
   readonly outputDir: Option.Option<string>;
   readonly skipBuild: Option.Option<boolean>;
   readonly keepStage: Option.Option<boolean>;
@@ -302,6 +304,30 @@ export class UnsupportedDesktopBuildArchitectureError extends Schema.TaggedError
 ) {
   override get message(): string {
     return `Unsupported architecture '${this.arch}' for ${this.platform}.`;
+  }
+}
+
+export class ConflictingDesktopBuildVersionOptionsError extends Schema.TaggedError<ConflictingDesktopBuildVersionOptionsError>()(
+  "ConflictingDesktopBuildVersionOptionsError",
+  {
+    version: Schema.String,
+    bump: BuildVersionBump,
+  },
+) {
+  override get message(): string {
+    return `Cannot combine --build-version (${this.version}) with --bump (${this.bump}). Use --build-version for an exact version or --bump to auto-increment.`;
+  }
+}
+
+export class MissingDesktopBuildVersionBaselineError extends Schema.TaggedError<MissingDesktopBuildVersionBaselineError>()(
+  "MissingDesktopBuildVersionBaselineError",
+  {
+    bump: BuildVersionBump,
+    releaseDir: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Cannot auto-increment the desktop build version: no stable SemVer was found in ${this.releaseDir}/, Git tags, or apps/server/package.json. Pass --build-version explicitly.`;
   }
 }
 
@@ -1762,6 +1788,7 @@ const BuildEnvConfig = Config.all({
   target: Config.String("T3CODE_DESKTOP_TARGET").pipe(Config.option),
   arch: Config.schema(BuildArch, "T3CODE_DESKTOP_ARCH").pipe(Config.option),
   version: Config.String("T3CODE_DESKTOP_VERSION").pipe(Config.option),
+  bump: Config.schema(BuildVersionBump, "T3CODE_DESKTOP_BUMP").pipe(Config.option),
   outputDir: Config.String("T3CODE_DESKTOP_OUTPUT_DIR").pipe(Config.option),
   skipBuild: Config.Boolean("T3CODE_DESKTOP_SKIP_BUILD").pipe(Config.withDefault(false)),
   keepStage: Config.Boolean("T3CODE_DESKTOP_KEEP_STAGE").pipe(Config.withDefault(false)),
@@ -1805,6 +1832,43 @@ export const resolveMockUpdateServerPort = Effect.fn("resolveMockUpdateServerPor
   return yield* decodeMockUpdateServerPort(port);
 });
 
+export const resolveAutoBumpedVersion = Effect.fn("resolveAutoBumpedVersion")(function* (
+  repoRoot: string,
+  releaseDir: string,
+  bump: BuildVersionBump,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const releaseEntries = yield* fs
+    .readDirectory(path.join(repoRoot, releaseDir))
+    .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+  const tagsResult = yield* spawnAndCollectOutput(
+    ChildProcess.make("git", ["tag", "--list", "v*"], { cwd: repoRoot }),
+  ).pipe(
+    Effect.orElseSucceed(() => ({
+      stdout: "",
+      stderr: "",
+      exitCode: 1,
+    })),
+  );
+  const tags = tagsResult.exitCode === 0 ? tagsResult.stdout.split(/\r?\n/) : [];
+  const resolved = resolveNextReleaseVersion(
+    {
+      releaseEntries,
+      tags,
+      manifestVersion: serverPackageJson.version,
+    },
+    bump,
+  );
+  if (!resolved) {
+    return yield* new MissingDesktopBuildVersionBaselineError({ bump, releaseDir });
+  }
+  yield* Effect.log(
+    `[desktop-artifact] Auto-bumped version ${resolved.current} -> ${resolved.next} (${bump}).`,
+  );
+  return resolved.next;
+});
+
 export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   input: BuildCliInput,
 ) {
@@ -1834,13 +1898,29 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
       supportedArchitectures: [...supportedArchitectures],
     });
   }
-  const version = mergeOptions(input.buildVersion, env.version, undefined);
-  const releaseDir = resolveBooleanFlag(input.mockUpdates, env.mockUpdates)
-    ? "release-mock"
-    : "release";
+  const mockUpdates = resolveBooleanFlag(input.mockUpdates, env.mockUpdates);
+  const releaseDir = mockUpdates ? "release-mock" : "release";
+  const configuredBuildVersion =
+    Option.getOrUndefined(input.buildVersion) ?? Option.getOrUndefined(env.version);
+  const configuredBump = Option.getOrUndefined(input.bump) ?? Option.getOrUndefined(env.bump);
+  if (configuredBuildVersion !== undefined && configuredBump !== undefined) {
+    return yield* new ConflictingDesktopBuildVersionOptionsError({
+      version: configuredBuildVersion,
+      bump: configuredBump,
+    });
+  }
+  const version =
+    configuredBump !== undefined
+      ? yield* resolveAutoBumpedVersion(repoRoot, releaseDir, configuredBump)
+      : configuredBuildVersion;
+  const configuredOutputDir =
+    Option.getOrUndefined(input.outputDir) ?? Option.getOrUndefined(env.outputDir);
   const outputDir = path.resolve(
     repoRoot,
-    mergeOptions(input.outputDir, env.outputDir, releaseDir),
+    configuredOutputDir ??
+      (configuredBump !== undefined && version !== undefined
+        ? path.join(releaseDir, `linxwork-${version}`)
+        : releaseDir),
   );
 
   const skipBuild = resolveBooleanFlag(input.skipBuild, env.skipBuild);
@@ -1848,7 +1928,6 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
   const signed = resolveBooleanFlag(input.signed, env.signed);
   const verbose = resolveBooleanFlag(input.verbose, env.verbose);
 
-  const mockUpdates = resolveBooleanFlag(input.mockUpdates, env.mockUpdates);
   const configuredMockUpdateServerPort = Option.getOrUndefined(env.mockUpdateServerPort);
   const mockUpdateServerPort =
     Option.getOrUndefined(input.mockUpdateServerPort) ??
@@ -4504,6 +4583,12 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   buildVersion: Flag.String("build-version").pipe(
     Flag.withDescription(
       "Compiled bundle and desktop package version (env: T3CODE_DESKTOP_VERSION).",
+    ),
+    Flag.optional,
+  ),
+  bump: Flag.Literals("bump", BuildVersionBump.literals).pipe(
+    Flag.withDescription(
+      "Auto-increment the next stable version from release/, Git tags and manifests (env: T3CODE_DESKTOP_BUMP). Cannot be combined with --build-version.",
     ),
     Flag.optional,
   ),
