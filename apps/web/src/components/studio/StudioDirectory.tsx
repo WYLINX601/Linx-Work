@@ -31,7 +31,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { LinxIdentityAvatar } from "../linx/LinxIdentityAvatar";
 import { Button } from "../ui/button";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { toastManager } from "../ui/toast";
 import { useStudioSearch, useStudioSelection, useStudioValue } from "./StudioWorkspace";
 
@@ -43,6 +43,7 @@ type Target = {
   revision: number;
   archived?: boolean;
   archivedAt?: string | null | undefined;
+  deleted?: boolean | undefined;
   icon?: LinxIdentityIcon | null | undefined;
   legacy?: boolean;
   subtitle?: string;
@@ -70,9 +71,10 @@ export function StudioMenu({
   const gt = useGT();
   const afterClose = useRef<(() => void) | undefined>(undefined);
   const [busy, setBusy] = useState(false);
-  const management =
-    useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
-      .studioManagementV2 === true;
+  const capabilities = useAtomValue(serverEnvironment.configValueAtom(environmentId))?.environment
+    .capabilities;
+  const management = capabilities?.studioManagementV2 === true;
+  const trash = capabilities?.linxStudioTrash === true;
   const preview = useAtomCommand(previewExpertArchive);
   const expert = useAtomCommand(archiveExpertV2);
   const suite = useAtomCommand(archiveStudioSuiteV2);
@@ -80,8 +82,8 @@ export function StudioMenu({
   const suiteArchiveTime = useContext(SuiteArchiveTime);
   const archivedAt = target.archivedAt ?? (isExpert ? undefined : suiteArchiveTime);
   if (!management) return null;
-  const change = async (action: "archive" | "restore") => {
-    if (busy || disabled || (target.archived && !archivedAt)) return;
+  const change = async (action: "archive" | "delete" | "restore") => {
+    if (busy || disabled || (target.archived && !archivedAt && !target.deleted)) return;
     setBusy(true);
     if (action === "archive") {
       let message = gt`Archive ${target.name}? It will be unavailable for new sessions.`;
@@ -103,11 +105,25 @@ export function StudioMenu({
         return;
       }
     }
-    const input = {
-      expectedRevision: target.revision,
-      expectedArchivedAt: archivedAt ?? null,
-      archived: action === "archive",
-    };
+    if (
+      action === "delete" &&
+      !(await requestConfirmDialog(
+        gt`Move ${target.name} to Trash? Existing chats keep their snapshots. You can restore it later.`,
+      ))
+    ) {
+      setBusy(false);
+      return;
+    }
+    const input =
+      action === "delete"
+        ? { expectedRevision: target.revision, action: "delete" as const }
+        : action === "restore" && target.deleted
+          ? { expectedRevision: target.revision, action: "restore" as const }
+          : {
+              expectedRevision: target.revision,
+              expectedArchivedAt: archivedAt ?? null,
+              archived: action === "archive",
+            };
     const result = isExpert
       ? await expert({ environmentId, input: { ...input, expertId: target.id } })
       : await suite({ environmentId, input: { ...input, suiteId: target.id } });
@@ -120,7 +136,9 @@ export function StudioMenu({
       title:
         action === "restore"
           ? gt`Restored ${target.name}`
-          : gt`Archived ${target.name}`,
+          : action === "delete"
+            ? gt`Moved ${target.name} to Trash`
+            : gt`Archived ${target.name}`,
     });
   };
   return (
@@ -172,7 +190,10 @@ export function StudioMenu({
             {gt`Discard draft`}
           </MenuItem>
         ) : target.archived ? (
-          <MenuItem disabled={!archivedAt} onClick={() => void change("restore")}>
+          <MenuItem
+            disabled={!archivedAt && !target.deleted}
+            onClick={() => void change("restore")}
+          >
             <ArchiveRestoreIcon />
             {gt`Restore`}
           </MenuItem>
@@ -182,6 +203,15 @@ export function StudioMenu({
               <ArchiveIcon />
               {isExpert ? gt`Archive expert` : gt`Archive suite`}
             </MenuItem>
+            {trash ? (
+              <>
+                <MenuSeparator />
+                <MenuItem variant="destructive" onClick={() => void change("delete")}>
+                  <Trash2Icon />
+                  {isExpert ? gt`Delete expert` : gt`Delete suite`}
+                </MenuItem>
+              </>
+            ) : null}
           </>
         )}
       </MenuPopup>
@@ -298,6 +328,7 @@ export function StudioDirectory({
       revision: item.currentRevision,
       archived: item.archived,
       archivedAt: item.archivedAt,
+      deleted: item.deleted,
       icon: item.icon,
       legacy: !item.roleType,
       subtitle:
@@ -315,23 +346,29 @@ export function StudioDirectory({
       revision: item.currentRevision,
       archived: item.archived,
       archivedAt: item.archivedAt,
+      deleted: item.deleted,
     })),
   ];
   const groups = [
     {
       key: "expert",
       label: gt`Experts`,
-      items: targets.filter((item) => item.kind === "expert" && !item.archived),
+      items: targets.filter((item) => item.kind === "expert" && !item.archived && !item.deleted),
     },
     {
       key: "suite",
       label: gt`Suites`,
-      items: targets.filter((item) => item.kind === "suite" && !item.archived),
+      items: targets.filter((item) => item.kind === "suite" && !item.archived && !item.deleted),
     },
     {
       key: "archive",
       label: gt`Archived`,
-      items: targets.filter((item) => item.archived),
+      items: targets.filter((item) => item.archived && !item.deleted),
+    },
+    {
+      key: "trash",
+      label: gt`Trash`,
+      items: targets.filter((item) => item.deleted),
     },
   ];
   const go = (kind: Kind) => {

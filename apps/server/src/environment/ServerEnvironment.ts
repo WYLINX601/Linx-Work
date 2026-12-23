@@ -268,6 +268,7 @@ export const make = Effect.gen(function* () {
       suiteManualsV2: true,
       studioManagementV2: true,
       linxStudioV2: true,
+      linxStudioTrash: true,
       linxSuiteStudio: true,
       attachmentUploads: true,
       accessTokenRenewal: true,

@@ -57,6 +57,7 @@ interface SuiteHead {
   readonly current_revision: number;
   readonly schema_version: 1 | 2;
   readonly archived_at: string | null;
+  readonly deleted_at: string | null;
 }
 
 interface RevisionRow {
@@ -315,7 +316,7 @@ export const layer = Layer.effect(
     const resources = yield* LinxResourceStore;
 
     const selectHead = (suiteId: string) => sql<SuiteHead>`
-      SELECT current_revision, schema_version, archived_at
+      SELECT current_revision, schema_version, archived_at, deleted_at
       FROM suite_definitions WHERE suite_id = ${suiteId}
     `;
 
@@ -357,19 +358,23 @@ export const layer = Layer.effect(
         readonly name: string;
         readonly current_revision: number;
         readonly archived_at: string | null;
+        readonly deleted_at: string | null;
         readonly icon_json: string | null;
       }>`
-        SELECT suite_id, name, current_revision, archived_at, icon_json
+        SELECT suite_id, name, current_revision, archived_at, deleted_at, icon_json
         FROM suite_definitions WHERE schema_version = 2 ORDER BY name, suite_id
       `;
-      return rows.map(({ suite_id, name, current_revision, archived_at, icon_json }) => ({
-        ...(icon_json ? { icon: parseStoredIcon(icon_json) } : {}),
-        suiteId: suite_id,
-        name,
-        currentRevision: current_revision,
-        archived: archived_at !== null,
-        ...(archived_at ? { archivedAt: archived_at } : {}),
-      }));
+      return rows.map(
+        ({ suite_id, name, current_revision, archived_at, deleted_at, icon_json }) => ({
+          ...(icon_json ? { icon: parseStoredIcon(icon_json) } : {}),
+          suiteId: suite_id,
+          name,
+          currentRevision: current_revision,
+          archived: archived_at !== null,
+          ...(archived_at ? { archivedAt: archived_at } : {}),
+          ...(deleted_at === null ? {} : { deleted: true }),
+        }),
+      );
     });
 
     const listActive = Effect.fn("SuiteV2Service.listActive")(function* () {
@@ -410,14 +415,20 @@ export const layer = Layer.effect(
           if (head?.schema_version !== 2) {
             return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
           }
-          const archived = transition?.archived ?? true;
+          const action = transition?.action;
+          const archived =
+            action !== undefined ? action === "delete" : (transition?.archived ?? true);
           const changing = archived !== (head.archived_at !== null);
-          if (
-            head.current_revision !== expectedRevision ||
-            (changing &&
-              (!archived || transition?.expectedArchivedAt !== undefined) &&
-              transition?.expectedArchivedAt !== head.archived_at)
-          ) {
+          const expectedMismatch =
+            transition?.expectedArchivedAt !== undefined &&
+            transition.expectedArchivedAt !== head.archived_at;
+          const conflict =
+            action !== undefined
+              ? expectedMismatch
+              : changing &&
+                (!archived || transition?.expectedArchivedAt !== undefined) &&
+                expectedMismatch;
+          if (head.current_revision !== expectedRevision || conflict) {
             return yield* new LinxRevisionConflictError({
               entity: "suite",
               expectedRevision,
@@ -431,9 +442,16 @@ export const layer = Layer.effect(
             });
           }
           const now = DateTime.formatIso(yield* DateTime.now);
-          if (changing)
+          if (action !== undefined) {
+            const archivedAt = archived ? now : null;
+            const deletedAt = action === "delete" ? now : null;
+            yield* sql`UPDATE suite_definitions
+              SET archived_at = ${archivedAt}, deleted_at = ${deletedAt}, updated_at = ${now}
+              WHERE suite_id = ${suiteId} AND current_revision = ${expectedRevision}`;
+          } else if (changing) {
             yield* sql`UPDATE suite_definitions SET archived_at = ${archived ? now : null}, updated_at = ${now}
           WHERE suite_id = ${suiteId} AND current_revision = ${expectedRevision} AND archived_at IS ${head.archived_at}`;
+          }
           return frozen;
         }),
       );

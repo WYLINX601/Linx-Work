@@ -3228,6 +3228,7 @@ export const LinxWsRpcGroup = RpcGroup.make(
     payload: {
       expertId: LinxExpertDefinitionV2.fields.expertId,
       expectedRevision: LinxExpertDefinitionV2.fields.currentRevision,
+      action: Schema.optionalKey(Schema.Literals(["restore", "delete"])),
     },
     success: LinxExpertDefinitionV2,
     error: LinxFailure,

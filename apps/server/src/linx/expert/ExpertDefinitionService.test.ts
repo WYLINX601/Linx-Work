@@ -1164,6 +1164,21 @@ it.effect(
           yield* service.archiveV2(expertId, both.currentRevision, writer, restore),
           both,
         );
+        const deleted = yield* service.archiveV2(expertId, both.currentRevision, writer, {
+          action: "delete",
+        });
+        assert.isTrue(deleted.archived);
+        const trashed = (yield* service.list()).find((item) => item.expertId === expertId);
+        assert.deepEqual(trashed && { archived: trashed.archived, deleted: trashed.deleted }, {
+          archived: true,
+          deleted: true,
+        });
+        const restored = yield* service.archiveV2(expertId, both.currentRevision, writer, {
+          action: "restore",
+        });
+        assert.isFalse(restored.archived);
+        const active = (yield* service.list()).find((item) => item.expertId === expertId);
+        assert.isUndefined(active?.deleted);
       }),
     ),
 );

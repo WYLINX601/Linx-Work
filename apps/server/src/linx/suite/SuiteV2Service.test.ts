@@ -360,6 +360,18 @@ it.effect(
         yield* service.archive(revision.suiteId, 3, authority, restore);
         yield* service.archive(revision.suiteId, 3, authority, restore);
         assert.deepEqual(yield* service.list(), [currentSummary]);
+        yield* service.archive(revision.suiteId, 3, authority, { action: "delete" });
+        const [trashed] = yield* service.list();
+        assert.deepEqual(trashed, {
+          ...currentSummary,
+          archived: true,
+          archivedAt: trashed!.archivedAt!,
+          deleted: true,
+        });
+        assert.deepEqual(yield* service.listActive(), []);
+        assert.deepEqual(yield* service.getRevision(revision.suiteId, 3), revision);
+        yield* service.archive(revision.suiteId, 3, authority, { action: "restore" });
+        assert.deepEqual(yield* service.list(), [currentSummary]);
       }),
     ),
 );

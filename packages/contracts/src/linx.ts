@@ -308,6 +308,7 @@ export type LinxExpertSummary = typeof LinxExpertSummary.Type;
 
 export const LinxExpertDefinitionSummary = Schema.Struct({
   archivedAt: Schema.optionalKey(TrimmedNonEmptyString),
+  deleted: Schema.optionalKey(Schema.Boolean),
   expertId: TrimmedNonEmptyString,
   title: TrimmedNonEmptyString,
   currentRevision: NonNegativeInt,
@@ -348,6 +349,7 @@ export type LinxSaveExpertInput = typeof LinxSaveExpertInput.Type;
 
 export const LinxArchiveExpertInput = Schema.Struct({
   archived: Schema.optionalKey(Schema.Boolean),
+  action: Schema.optionalKey(Schema.Literals(["restore", "delete"])),
   expectedArchivedAt: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   expertId: TrimmedNonEmptyString,
   expectedRevision: NonNegativeInt,
@@ -924,6 +926,7 @@ export type LinxPublishSuiteManualsInput = typeof LinxPublishSuiteManualsInput.T
 
 export const LinxArchiveSuiteV2Input = Schema.Struct({
   archived: Schema.optionalKey(Schema.Boolean),
+  action: Schema.optionalKey(Schema.Literals(["restore", "delete"])),
   expectedArchivedAt: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   suiteId: LinxExpertV2Identifier,
   expectedRevision: LinxExpertV2Revision,
@@ -933,6 +936,7 @@ export type LinxArchiveSuiteV2Input = typeof LinxArchiveSuiteV2Input.Type;
 export const LinxSuiteV2Summary = Schema.Struct({
   icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
   archivedAt: Schema.optionalKey(TrimmedNonEmptyString),
+  deleted: Schema.optionalKey(Schema.Boolean),
   suiteId: LinxExpertV2Identifier,
   name: LinxExpertV2Identifier,
   currentRevision: LinxExpertV2Revision,

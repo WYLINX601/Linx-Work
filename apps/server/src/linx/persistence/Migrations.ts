@@ -37,6 +37,7 @@ import Migration035 from "./Migrations/035_McpMultiTransportAndSecrets.ts";
 import Migration036 from "./Migrations/036_SuiteContextWorktreeAndMerge.ts";
 import Migration037 from "./Migrations/037_LinxInputParity.ts";
 import Migration038 from "./Migrations/038_TaskPermissions.ts";
+import Migration039 from "./Migrations/039_StudioTrash.ts";
 import Migration033 from "./Migrations/033_ExpertNativeCommandPolicy.ts";
 import Migration027 from "./Migrations/027_SuiteIsolatedReplay.ts";
 import Migration026 from "./Migrations/026_SuiteProviderInputEvidence.ts";
@@ -81,6 +82,7 @@ const migrationRecord = {
   "036_SuiteContextWorktreeAndMerge": Migration036,
   "037_LinxInputParity": Migration037,
   "038_TaskPermissions": Migration038,
+  "039_StudioTrash": Migration039,
 };
 
 const migrations = Migrator.fromRecord(migrationRecord);

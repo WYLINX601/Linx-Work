@@ -76,6 +76,7 @@ interface DefinitionRow {
   readonly metadata_revision: number;
   readonly title_utf8: Uint8Array;
   readonly archived_at: string | null;
+  readonly deleted_at: string | null;
   readonly created_at: string;
   readonly updated_at: string;
   readonly icon_json: string | null;
@@ -323,7 +324,7 @@ export const layer = Layer.effect(
     const selectDefinition = (expertId: string) =>
       sql<DefinitionRow>`
         SELECT expert_id, current_revision, metadata_revision, CAST(title AS BLOB) AS title_utf8,
-               archived_at, created_at, updated_at, icon_json, preferred_model_json
+               archived_at, deleted_at, created_at, updated_at, icon_json, preferred_model_json
         FROM expert_definitions WHERE expert_id = ${expertId}
       `;
 
@@ -1156,7 +1157,7 @@ export const layer = Layer.effect(
         }
       >`
         SELECT d.expert_id, d.current_revision, d.metadata_revision, CAST(d.title AS BLOB) AS title_utf8,
-               d.archived_at, d.created_at, d.updated_at, d.icon_json, d.preferred_model_json,
+               d.archived_at, d.deleted_at, d.created_at, d.updated_at, d.icon_json, d.preferred_model_json,
                r.snapshot_id, s.content_hash,
                CASE WHEN s.schema_version = 2 AND json_valid(s.content_json)
                     THEN json_extract(s.content_json, '$[0].roleType') END AS role_type
@@ -1179,6 +1180,7 @@ export const layer = Layer.effect(
         contentHash: row.content_hash,
         archived: row.archived_at !== null,
         ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+        ...(row.deleted_at === null ? {} : { deleted: true }),
         updatedAt: row.updated_at,
         icon: parseStoredIcon(row.icon_json),
       }));
@@ -1196,6 +1198,27 @@ export const layer = Layer.effect(
       if (row.current_revision !== expectedRevision)
         return yield* revisionConflict(expectedRevision, row);
       const snapshot = yield* readRevision(current);
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const action = transition.action;
+      if (action !== undefined) {
+        if (
+          transition.expectedArchivedAt !== undefined &&
+          transition.expectedArchivedAt !== row.archived_at
+        ) {
+          return yield* revisionConflict(expectedRevision, row);
+        }
+        const archivedAt = action === "delete" ? now : null;
+        const deletedAt = action === "delete" ? now : null;
+        yield* sql`
+          UPDATE expert_definitions
+          SET archived_at = ${archivedAt}, deleted_at = ${deletedAt}, updated_at = ${now}
+          WHERE expert_id = ${expertId} AND current_revision = ${expectedRevision}
+        `;
+        return {
+          row: { ...row, archived_at: archivedAt, deleted_at: deletedAt, updated_at: now },
+          snapshot,
+        };
+      }
       const archived = transition.archived ?? true;
       if (schemaVersion === 2 && archived === (row.archived_at !== null)) return { row, snapshot };
       if (
@@ -1203,7 +1226,6 @@ export const layer = Layer.effect(
         transition.expectedArchivedAt !== row.archived_at
       )
         return yield* revisionConflict(expectedRevision, row);
-      const now = DateTime.formatIso(yield* DateTime.now);
       yield* sql`
         UPDATE expert_definitions
         SET archived_at = ${archived ? now : null}, updated_at = ${now}
