@@ -109,8 +109,6 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       replay: Schema.optionalKey(Schema.Boolean),
     }),
   ),
-  /** Legacy v1 Lead / old-client execution switch. New session code does not read it. */
-  linxSuiteExecution: Schema.optionalKey(Schema.Boolean),
   suiteManualsV2: Schema.optionalKey(Schema.Boolean),
   studioManagementV2: Schema.optionalKey(Schema.Boolean),
   linxStudioV2: Schema.optionalKey(Schema.Boolean),

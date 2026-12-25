@@ -2,7 +2,6 @@ import { assert, describe, it } from "@effect/vitest";
 import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 
-import { encodeTaskPermission } from "../suite/SuiteTaskPermission.ts";
 import { resolveExpertNativeExecution } from "./ExpertNativeExecution.ts";
 import type { LinxThreadBinding } from "./ThreadBindingRepository.ts";
 
@@ -19,8 +18,6 @@ const makeBinding = (overrides: Partial<LinxThreadBinding> = {}): LinxThreadBind
   workflowAssemblyHash: null,
   commandPolicyVersion: 2,
   nativeExecutionUnlockedAt: null,
-  taskPermissionJson: null,
-  taskPermission: null,
   createdAt: "2026-12-14T00:00:00Z",
   ...overrides,
 });
@@ -82,69 +79,6 @@ describe("resolveExpertNativeExecution", () => {
             policy: { ...basePolicy, sandboxPolicy: { type: "readOnly" } },
           }),
           { mode: "toolkit", reason: "read-only-runtime-mode" },
-        );
-      }),
-  );
-
-  it.effect(
-    "keeps historical null permissions native and requires explicit read plus project write for current rows",
-    () =>
-      Effect.gen(function* () {
-        assert.deepEqual(
-          yield* resolveExpertNativeExecution({
-            binding: makeBinding(),
-            policy: basePolicy,
-          }),
-          { mode: "native", policy: basePolicy },
-        );
-
-        const allowedPermission = {
-          chat: true,
-          read: true,
-          scratchWrite: false,
-          projectWrite: true,
-          mcpTools: [],
-          nativeTools: [],
-        } as const;
-        const allowedBinding = makeBinding({
-          taskPermissionJson: encodeTaskPermission(allowedPermission),
-          taskPermission: allowedPermission,
-        });
-        assert.deepEqual(
-          yield* resolveExpertNativeExecution({
-            binding: allowedBinding,
-            policy: basePolicy,
-          }),
-          { mode: "native", policy: basePolicy },
-        );
-
-        for (const denied of [
-          { ...allowedPermission, projectWrite: false },
-          { ...allowedPermission, read: false },
-          { ...allowedPermission, scratchWrite: true },
-          { ...allowedPermission, chat: false },
-        ]) {
-          assert.deepEqual(
-            yield* resolveExpertNativeExecution({
-              binding: makeBinding({
-                taskPermissionJson: encodeTaskPermission(denied),
-                taskPermission: denied,
-              }),
-              policy: basePolicy,
-            }),
-            { mode: "toolkit", reason: "task-permission-denied" },
-          );
-        }
-
-        assert.deepEqual(
-          yield* resolveExpertNativeExecution({
-            binding: makeBinding({
-              taskPermissionJson: "{",
-              taskPermission: null,
-            }),
-            policy: basePolicy,
-          }),
-          { mode: "toolkit", reason: "malformed-task-permission" },
         );
       }),
   );

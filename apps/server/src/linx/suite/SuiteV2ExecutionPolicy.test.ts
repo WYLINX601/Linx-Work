@@ -31,7 +31,6 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
-import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../../config.ts";
 import { SessionStore } from "../../auth/SessionStore.ts";
@@ -54,9 +53,6 @@ import { makeExpertModelCatalog } from "../expert/ExpertModelCatalog.ts";
 import { type ExpertAvailabilitySnapshot } from "../expert/ExpertAvailabilitySnapshot.ts";
 import { layer as sqliteLayer, LinxSqlClient } from "../persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "../persistence/Migrations.ts";
-import Migration015 from "../persistence/Migrations/015_SuiteFrontstageSlots.ts";
-import Migration027 from "../persistence/Migrations/027_SuiteIsolatedReplay.ts";
-import Migration026 from "../persistence/Migrations/026_SuiteProviderInputEvidence.ts";
 import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { standaloneExpertThreadId } from "../thread/StandaloneExpertPolicy.ts";
 import {
@@ -68,7 +64,6 @@ import {
   SuiteWorktreeManager,
 } from "./SuiteWorktreeManager.ts";
 import { SuiteSessionAdmission } from "./SuiteSessionAdmission.ts";
-import { encodeTaskPermission, NO_WRITE_TASK_PERMISSION } from "./SuiteTaskPermission.ts";
 import { suiteContextWorktreeBranch, suiteWorktreeBranch } from "./SuiteWorktree.ts";
 import { SuiteContextService, type ResolvedSuiteContext } from "./SuiteContextService.ts";
 import {
@@ -132,7 +127,9 @@ const services = layer.pipe(
       Layer.mock(SkillPackageService)({}),
     ),
   ),
-  Layer.provideMerge(sqliteLayer(":memory:")),
+  Layer.provideMerge(
+    Layer.effectDiscard(runLinxMigrations).pipe(Layer.provideMerge(sqliteLayer(":memory:"))),
+  ),
   Layer.provide(NodeServices.layer),
 );
 
@@ -313,7 +310,9 @@ it.effect(
             Layer.mock(SkillPackageService)({}),
           ),
         ),
-        Layer.provideMerge(sqliteLayer(":memory:")),
+        Layer.provideMerge(
+          Layer.effectDiscard(runLinxMigrations).pipe(Layer.provideMerge(sqliteLayer(":memory:"))),
+        ),
         Layer.provide(NodeServices.layer),
       );
 
@@ -380,7 +379,6 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const sql = yield* LinxSqlClient;
-      yield* Effect.provideService(Migration015, SqlClient.SqlClient, sql);
       const policy = yield* SuiteV2ExecutionPolicy;
       const base = {
         cwd: "/project",
@@ -417,20 +415,11 @@ it.effect(
   "records only authorized run receipts and preserves irreversible evidence conflicts",
   () =>
     Effect.gen(function* () {
-      const sql = yield* LinxSqlClient;
       const policy = yield* SuiteV2ExecutionPolicy;
       const threadId = ThreadId.make("suite-thread");
       const runId = RunId.make("suite-run");
       const turnId = ProviderTurnId.make("suite-provider-turn");
-      yield* sql`
-      CREATE TABLE suite_v2_run_receipts (
-        environment_id TEXT NOT NULL, run_id TEXT NOT NULL, thread_id TEXT NOT NULL,
-        PRIMARY KEY (environment_id, run_id)
-      )
-    `;
-      yield* Effect.provideService(Migration026, SqlClient.SqlClient, sql);
-      yield* Effect.provideService(Migration027, SqlClient.SqlClient, sql);
-      yield* sql`ALTER TABLE suite_provider_input_evidence ADD COLUMN message_attachments_sha256 TEXT`;
+      const sql = yield* LinxSqlClient;
       const evidence = {
         nativeSessionId: "provider-session",
         cutoffEntryId: "leaf",
@@ -438,7 +427,13 @@ it.effect(
         inputSha256: "a".repeat(64),
       };
       yield* Effect.flip(policy.recordProviderInput(threadId, runId, turnId, 1, evidence));
-      yield* sql`INSERT INTO suite_v2_run_receipts VALUES (${environmentId}, ${runId}, ${threadId})`;
+      yield* sql`PRAGMA foreign_keys = OFF`;
+      yield* sql`
+        INSERT INTO suite_v2_run_receipts
+          (environment_id, run_id, thread_id, model_selection_json, provider_version)
+        VALUES (${environmentId}, ${runId}, ${threadId}, '{}', 'test')
+      `;
+      yield* sql`PRAGMA foreign_keys = ON`;
       yield* Effect.flip(
         policy.recordProviderInput(ThreadId.make("other-thread"), runId, turnId, 1, evidence),
       );
@@ -675,15 +670,6 @@ const baseSuitePolicy = (
   ...overrides,
 });
 
-const resolvedTaskPermission = {
-  chat: true,
-  read: true,
-  scratchWrite: false,
-  projectWrite: false,
-  mcpTools: [],
-  nativeTools: [],
-} as const;
-
 it("narrows a Suite seat to the target thread's own runtime mode", () => {
   assert.equal(
     intersectSuiteRuntimePolicy({
@@ -781,57 +767,7 @@ it("exposes only the verified worktree as a write root", () => {
   assert.equal(policy.expertNativeExecution, true);
 });
 
-it("does not open a project write root when the task permission denies project writes", () => {
-  const policy = intersectSuiteRuntimePolicy({
-    base: baseSuitePolicy(),
-    seat: { runtimeMode: "auto-accept-edits" },
-    entry: "direct-member-root",
-    verifiedWorktreeRoot: "/worktrees/member",
-    replayFrozen: false,
-    taskPermission: {
-      ...resolvedTaskPermission,
-      read: true,
-    },
-  });
-  assert.deepEqual(policy.sandboxPolicy, { type: "readOnly", networkAccess: false });
-});
-
-it("does not open a Scratch write root from a project worktree", () => {
-  const policy = intersectSuiteRuntimePolicy({
-    base: baseSuitePolicy(),
-    seat: { runtimeMode: "auto-accept-edits" },
-    entry: "direct-member-root",
-    verifiedWorktreeRoot: "/worktrees/member",
-    replayFrozen: false,
-    taskPermission: {
-      ...resolvedTaskPermission,
-      projectWrite: true,
-      scratchWrite: true,
-    },
-  });
-  assert.deepEqual(policy.sandboxPolicy, { type: "readOnly", networkAccess: false });
-});
-
-it("opens a verified project worktree for an explicit projectWrite task", () => {
-  const policy = intersectSuiteRuntimePolicy({
-    base: baseSuitePolicy(),
-    seat: { runtimeMode: "auto-accept-edits" },
-    entry: "direct-member-root",
-    verifiedWorktreeRoot: "/worktrees/member",
-    replayFrozen: false,
-    taskPermission: {
-      ...resolvedTaskPermission,
-      projectWrite: true,
-    },
-  });
-  assert.deepEqual(policy.sandboxPolicy, {
-    type: "workspaceWrite",
-    writableRoots: ["/worktrees/member"],
-    networkAccess: false,
-  });
-});
-
-it.effect("rejects malformed, workflow-bound, and non-root standalone Expert identities", () =>
+it.effect("rejects workflow-bound and non-root standalone Expert identities", () =>
   Effect.gen(function* () {
     const standaloneThread = standaloneExpertThreadId("standalone-identity-test");
     const deniedThreads = new Map<ThreadId, OrchestrationV2AppThread>();
@@ -938,18 +874,6 @@ it.effect("rejects malformed, workflow-bound, and non-root standalone Expert ide
         projectId,
         snapshotId: "snap-standalone",
       });
-      yield* sql`
-          UPDATE thread_expert_bindings SET task_permission_json = '{'
-          WHERE t3_thread_id = ${standaloneThread}
-        `;
-      assert.equal(
-        (yield* Effect.flip(policy.validateSelection(standaloneThread, model))).reason,
-        "BINDING_LOCKED",
-      );
-      yield* sql`
-          UPDATE thread_expert_bindings SET task_permission_json = NULL
-          WHERE t3_thread_id = ${standaloneThread}
-        `;
       yield* sql`
           UPDATE thread_expert_bindings SET workflow_id = 'workflow-1'
           WHERE t3_thread_id = ${standaloneThread}
@@ -1553,7 +1477,7 @@ it.effect(
             enabled: true as const,
             title: "Lead",
             responsibilities: "Lead",
-            sandbox: "read-only" as const,
+            sandbox: "workspace-write" as const,
           };
           const writerSeat = {
             memberKey: "writer",
@@ -1575,7 +1499,6 @@ it.effect(
             scopeRoot: repoRoot,
             workspaceRoot: repoRoot,
             modelSelection: null,
-            taskPermission: null,
             contextRevision: 1,
             snapshot: {
               version: 2,
@@ -1696,12 +1619,11 @@ it.effect(
             INSERT INTO suite_v2_delegations
             (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id,
              client_request_id, request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json,
-             handoff_targets_json, handoff_receipts_json, can_read_project_files, task_permission_json,
+             handoff_targets_json, handoff_receipts_json, can_read_project_files,
              state, created_at, workspace_mode)
             VALUES (${environmentId}, 'ctx-shared-test', ${actorId}, 'writer', ${coordThread}, 'coord-run-1',
               'req-wt-parallel', 'h-wt-parallel', ${parallelCmd}, ${parallelThread}, ${parallelTaskId}, ${model.instanceId}, 'pi',
               ${canonicalExpertV2Json(model)}, '[]', '[]', 1,
-              ${encodeTaskPermission({ ...NO_WRITE_TASK_PERMISSION, read: true, projectWrite: true })},
               'accepted', '2026-12-10T00:00:00Z', 'parallel')
           `;
           yield* bindings.bindAndEnqueue({
@@ -1721,16 +1643,15 @@ it.effect(
             INSERT INTO suite_v2_delegations
             (environment_id, suite_context_id, actor, member_key, parent_thread_id, parent_run_id,
              client_request_id, request_hash, command_id, child_thread_id, task_id, instance_id, driver_kind, model_json,
-             handoff_targets_json, handoff_receipts_json, can_read_project_files, task_permission_json,
+             handoff_targets_json, handoff_receipts_json, can_read_project_files,
              state, created_at, workspace_mode)
             VALUES (${environmentId}, 'ctx-shared-test', ${actorId}, 'writer', ${coordThread}, 'coord-run-1',
               'req-wt-denied', 'h-wt-denied', ${deniedCmd}, ${deniedThread}, ${deniedTaskId}, ${model.instanceId}, 'pi',
               ${canonicalExpertV2Json(model)}, '[]', '[]', 1,
-              ${encodeTaskPermission({ ...NO_WRITE_TASK_PERMISSION, read: true, projectWrite: false })},
-              'accepted', '2026-12-10T00:00:00Z', 'serial')
+              'accepted', '2026-12-10T00:00:00Z', 'read-only')
           `;
 
-          // Dynamic frontstage escalation attaches shared ctx-wt.
+          // Attach the writable coordinator to the shared context worktree.
           const attached = yield* policy.ensureWritableWorktreeForThread(coordThread);
           assert.equal(attached.branch, suiteContextWorktreeBranch("ctx-shared-test"));
           assert.isTrue(yield* policy.isAllowedWorktreeBranch(coordThread, attached.branch));
@@ -1751,8 +1672,7 @@ it.effect(
           yield* policy.validateWorkspace(coordThread);
           yield* policy.validateWorkspace(childThread);
 
-          // A parallel child on the shared context worktree and a project-write-denied
-          // child on a writable workspace must both be refused.
+          // Parallel writes require a separate worktree. Read-only children cannot write to the shared one.
           threads.set(parallelThread, {
             ...threads.get(parallelThread)!,
             worktreePath: attached.worktreePath,
@@ -1787,10 +1707,8 @@ it.effect(
             worktreePath: attached.worktreePath,
             branch: attached.branch,
           });
-          assert.equal(
-            (yield* Effect.flip(policy.validateWorkspace(deniedThread)))._tag,
-            "SuiteV2ExecutionRefused",
-          );
+          yield* policy.validateWorkspace(deniedThread);
+          assert.isFalse(yield* policy.canWriteWorktree(deniedThread, model.instanceId));
           threads.delete(deniedThread);
 
           // Cross-context overlap on the same path is rejected.
@@ -1804,6 +1722,22 @@ it.effect(
             "SuiteV2ExecutionRefused",
           );
           threads.delete(foreignThread);
+
+          // An explicit seat restriction still applies in auto mode on a verified worktree.
+          const writableContext = resolvedContext;
+          resolvedContext = {
+            ...writableContext,
+            snapshot: {
+              ...writableContext.snapshot,
+              configuration: {
+                ...writableContext.snapshot.configuration,
+                coordinator: { ...coordSeat, sandbox: "read-only" },
+              },
+            },
+          };
+          assert.isFalse(yield* policy.canWriteWorktree(coordThread, model.instanceId));
+          resolvedContext = writableContext;
+          assert.isTrue(yield* policy.canWriteWorktree(coordThread, model.instanceId));
 
           // Single-writer lease blocks coordinator write access while active serial child holds it.
           assert.deepEqual(

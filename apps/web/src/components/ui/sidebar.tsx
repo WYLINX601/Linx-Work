@@ -632,13 +632,16 @@ function SidebarRail({
     let collapsePending = false;
     if (canCollapse) wrapper.dataset.sidebarDragState = "expanded";
     let width = clampSidebarWidth(sidebarContainer.getBoundingClientRect().width, options);
-    // Write width only to gap/container during drag; inherited --sidebar-width restyles the whole app, so
-    // update it at commit.
+    // Keep live width local to avoid restyling the entire workspace on every pointer move.
+    const titlebarSidebar =
+      side === "left" ? wrapper.querySelector<HTMLElement>('[data-slot="titlebar-sidebar"]') : null;
+    titlebarSidebar?.style.setProperty("transition-duration", "0ms");
     const widthTargets = [
       sidebarRoot.querySelector<HTMLElement>("[data-slot='sidebar-gap']"),
       sidebarContainer,
     ].filter((element): element is HTMLElement => element !== null);
     const setTargetWidth = (value: number) => {
+      titlebarSidebar?.style.setProperty("--sidebar-width", `${collapsePending ? 0 : value}px`);
       widthTargets.forEach((element) => {
         element.style.setProperty(
           "width",
@@ -690,6 +693,8 @@ function SidebarRail({
           delete wrapper.dataset.sidebarDragState;
           sidebarContainer.style.removeProperty("left");
         }
+        titlebarSidebar?.style.removeProperty("--sidebar-width");
+        titlebarSidebar?.style.removeProperty("transition-duration");
         widthTargets.forEach((element) => {
           element.style.removeProperty("width");
           element.style.removeProperty("transition-duration");
@@ -732,7 +737,7 @@ function SidebarRail({
       aria-label={railLabel}
       className={cn(
         /* A collapsed offcanvas rail overlaps the native scrollbar on Windows and Linux. */
-        "-translate-x-1/2 group-data-[side=left]:-right-4 absolute inset-y-0 z-20 hidden w-4 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] hover:after:bg-sidebar-border group-data-[side=right]:left-0 sm:flex [[data-collapsible=offcanvas][data-state=collapsed]_&]:pointer-events-none",
+        "-translate-x-1/2 group-data-[side=left]:-right-4 absolute inset-y-0 z-20 hidden w-4 after:absolute after:inset-y-0 after:left-1/2 after:w-px after:bg-sidebar-border/80 hover:after:w-[2px] hover:after:bg-sidebar-border group-data-[side=right]:left-0 sm:flex [[data-collapsible=offcanvas][data-state=collapsed]_&]:pointer-events-none",
         "[[data-panel-animations=true]_&]:transition-all [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-out",
         "touch-none",
         "group-data-[shell-chrome=workspace]/sidebar-wrapper:z-35",

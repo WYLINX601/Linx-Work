@@ -1,26 +1,7 @@
 import { assert, it } from "@effect/vitest";
-import {
-  auditWorkflow,
-  suitePolicyAllowsReplay,
-  taskPermissionAllowsReplay,
-} from "./LinxRunAuditService.ts";
-import { NO_WRITE_TASK_PERMISSION } from "../suite/SuiteTaskPermission.ts";
+import { auditWorkflow, suitePolicyAllowsReplay } from "./LinxRunAuditService.ts";
 
-it("excludes every side-effecting task capability from replay", () => {
-  assert.isTrue(taskPermissionAllowsReplay(null));
-  assert.isTrue(taskPermissionAllowsReplay(undefined));
-  assert.isTrue(taskPermissionAllowsReplay(NO_WRITE_TASK_PERMISSION));
-  for (const permission of [
-    { projectWrite: true },
-    { scratchWrite: true },
-    { delegate: true },
-    { worktree: true },
-    { chat: false },
-    { nativeTools: ["read_file"] },
-    { mcpTools: [{ connectionId: "mcp", tools: ["echo"] }] },
-  ]) {
-    assert.isFalse(taskPermissionAllowsReplay({ ...NO_WRITE_TASK_PERMISSION, ...permission }));
-  }
+it("excludes writable and isolated Suite policies from replay", () => {
   assert.isTrue(suitePolicyAllowsReplay(undefined));
   assert.isTrue(suitePolicyAllowsReplay({ maxActiveDelegations: 4 }));
   assert.isTrue(suitePolicyAllowsReplay({ maxActiveDelegations: 4, sandbox: "read-only" }));

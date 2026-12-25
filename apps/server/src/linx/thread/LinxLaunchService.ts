@@ -29,11 +29,6 @@ import { standaloneExpertThreadId } from "./StandaloneExpertPolicy.ts";
 import { ThreadLauncher } from "./ThreadLauncher.ts";
 import { normalizeLinxInputMessage } from "./LinxInputDigest.ts";
 import { validateLinxInput } from "./LinxInputPolicy.ts";
-import {
-  encodeTaskPermission,
-  resolveSuiteTaskPermission,
-  taskPermissionDenialReasons,
-} from "../suite/SuiteTaskPermission.ts";
 
 const sha256 = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value).digest("hex");
@@ -65,7 +60,6 @@ const requestHashFor = (input: LinxLaunchThreadInput): string =>
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy: input.workspaceStrategy,
-      taskPermission: input.taskPermission ?? null,
       initialMessage: normalizeLinxInputMessage(input.initialMessage),
     }),
   );
@@ -136,53 +130,22 @@ export const layer = Layer.effect(
             failure("snapshot_missing", "The selected expert is archived or no longer exists."),
           ),
         );
-      const authority = snapshot.schemaVersion === 2 ? principal : undefined;
-      if (snapshot.schemaVersion === 2) {
-        if (
-          authority === undefined ||
-          launcher.assertProjectAccess === undefined ||
-          launcher.resolveExpertModel === undefined
-        ) {
-          return yield* Effect.fail(
-            failure("forbidden", "An authenticated Expert launch context is required."),
-          );
-        }
-        yield* launcher.assertProjectAccess(input);
+      const authority = principal;
+      if (
+        authority === undefined ||
+        launcher.assertProjectAccess === undefined ||
+        launcher.resolveExpertModel === undefined
+      ) {
+        return yield* Effect.fail(
+          failure("forbidden", "An authenticated Expert launch context is required."),
+        );
       }
-      const idempotencyKey =
-        authority === undefined
-          ? input.clientRequestId
-          : `expert-v2:${sha256(stableJson([authority.environmentId, authority.actor, input.clientRequestId]))}`;
+      yield* launcher.assertProjectAccess(input);
+      const idempotencyKey = `expert-v2:${sha256(stableJson([authority.environmentId, authority.actor, input.clientRequestId]))}`;
       const commandId = commandIdFor(idempotencyKey);
-      const threadId = authority === undefined ? commandId : standaloneExpertThreadId(commandId);
+      const threadId = standaloneExpertThreadId(commandId);
       const messageId = commandId;
       const requestHash = requestHashFor(input);
-      let taskPermission: ReturnType<typeof resolveSuiteTaskPermission> | null = null;
-      if (snapshot.schemaVersion === 2) {
-        const resolved = resolveSuiteTaskPermission(input.taskPermission, {
-          scope: "project",
-          canReadProjectFiles: principal?.canReadProjectFiles === true,
-          canWriteProjectFiles: principal?.canWriteProjectFiles === true,
-          policy: { maxActiveDelegations: 1 },
-          seat: {},
-          expert: {
-            nativeTools: snapshot.configuration.nativeTools,
-            mcpGrants: snapshot.configuration.mcpGrants,
-          },
-        });
-        const reasons = taskPermissionDenialReasons(input.taskPermission, resolved);
-        if (reasons.length > 0) {
-          return yield* Effect.fail(
-            failure(
-              "forbidden",
-              `Requested task capabilities are unavailable: ${reasons.join(", ")}.`,
-            ),
-          );
-        }
-        taskPermission = resolved;
-      }
-      const taskPermissionJson =
-        taskPermission === null ? undefined : encodeTaskPermission(taskPermission);
       let lockedModel: ModelSelection | undefined;
 
       if (snapshot.assemblyHash !== undefined) {
@@ -247,19 +210,13 @@ export const layer = Layer.effect(
         scope: { kind: "project" },
         snapshotId: snapshot.snapshotId,
         actor: principal,
-        taskPermission,
         message: input.initialMessage,
       });
-      const preferredModel =
-        snapshot.schemaVersion === 2
-          ? yield* definitions
-              .identity(snapshot.expertId)
-              .pipe(
-                Effect.mapError(() =>
-                  failure("launch_failed", "The Expert metadata could not be read."),
-                ),
-              )
-          : null;
+      const preferredModel = yield* definitions
+        .identity(snapshot.expertId)
+        .pipe(
+          Effect.mapError(() => failure("launch_failed", "The Expert metadata could not be read.")),
+        );
       const preferred =
         preferredModel?.preferredModel != null
           ? {
@@ -267,37 +224,25 @@ export const layer = Layer.effect(
               instanceId: ProviderInstanceId.make(preferredModel.preferredModel.instanceId),
             }
           : null;
-      const modelSelection =
-        snapshot.schemaVersion === 2 && launcher.resolveExpertModel !== undefined
-          ? yield* launcher.resolveExpertModel(
-              lockedModel === undefined ? input : { ...input, modelSelection: lockedModel },
-              preferred,
-            )
-          : input.modelSelection;
-      if (modelSelection === undefined) {
-        return yield* Effect.fail(
-          failure("invalid_request", "This legacy Expert launch requires an explicit model."),
-        );
-      }
+      const modelSelection = yield* launcher.resolveExpertModel(
+        lockedModel === undefined ? input : { ...input, modelSelection: lockedModel },
+        preferred,
+      );
       const resolvedInput = { ...input, modelSelection };
       const launchModelJson = authority === undefined ? undefined : stableJson(modelSelection);
 
       const assembly = yield* Effect.gen(function* () {
-        if (snapshot.assemblyHash === undefined) {
-          const legacy = yield* skills.resolveAssembly(snapshot.skillSelection);
-          return { ...legacy, access: undefined };
-        }
         const environment = yield* launcher.isolatedSkillEnvironment(
           resolvedInput,
-          snapshot.schemaVersion === 2,
+          true,
         );
-        if (snapshot.schemaVersion === 2 && environment?.expertPolicyEnforced !== true) {
+        if (environment?.expertPolicyEnforced !== true) {
           return yield* Effect.fail(
             failure("incompatible", "This harness cannot enforce the standalone Expert policy."),
           );
         }
         const frozen = yield* skills.prepareFrozenRuntime(snapshot.assemblyHash, environment);
-        if (frozen === null || (snapshot.schemaVersion === 2 && frozen.access.mode !== "toolkit")) {
+        if (frozen === null || frozen.access.mode !== "toolkit") {
           return yield* Effect.fail(failure("incompatible", frozenSkillIsolationMessage));
         }
         return frozen;
@@ -324,10 +269,9 @@ export const layer = Layer.effect(
           threadId,
           projectId: input.projectId,
           snapshotId: snapshot.snapshotId,
-          ...(taskPermissionJson === undefined ? {} : { taskPermissionJson }),
           // A binding created under the native-command policy may execute once its host and
           // driver are admitted. Pre-upgrade rows keep the migration default of 1.
-          ...(snapshot.schemaVersion === 2 ? { commandPolicyVersion: 2 } : {}),
+          commandPolicyVersion: 2,
         })
         .pipe(
           Effect.mapError((error) =>

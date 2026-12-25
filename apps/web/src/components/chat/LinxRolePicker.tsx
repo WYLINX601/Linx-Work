@@ -102,7 +102,7 @@ export function LinxRolePicker({
   );
   const experts = useEnvironmentQuery(
     canOperate && view === "experts"
-      ? linxExperts({ environmentId, input: { includeV2: true } })
+      ? linxExperts({ environmentId, input: {} })
       : null,
   );
   if (!canOperate) return null;

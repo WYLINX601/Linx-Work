@@ -3,7 +3,6 @@ import { reservedSuiteReferenceKeys } from "./SuiteProjectRegistry.ts";
 import * as NodeCrypto from "node:crypto";
 
 import {
-  LinxLegacySuiteV2Configuration,
   type LinxSkillAssembly,
   LinxPublishSuiteV2Input,
   LinxPreviewSuiteManualsInput,
@@ -51,11 +50,11 @@ import { SkillPackageService } from "../skill/SkillPackageService.ts";
 import { projectFrozenSkills, frozenRefKey } from "./FrozenSkillProjection.ts";
 import { standaloneSkillEnvironment } from "../thread/StandaloneExpertPolicy.ts";
 import { allowsExpertDriver } from "../thread/ExpertEngine.ts";
-import { LinxSuitePolicyError } from "./SuiteService.ts";
+import { LinxSuitePolicyError } from "./SuitePolicyError.ts";
 
 interface SuiteHead {
   readonly current_revision: number;
-  readonly schema_version: 1 | 2;
+  readonly schema_version: 2;
   readonly archived_at: string | null;
   readonly deleted_at: string | null;
 }
@@ -101,16 +100,9 @@ const decodeManualPreview = Schema.decodeEffect(LinxPreviewSuiteManualsInput, sc
 const decodeManualPublish = Schema.decodeEffect(LinxPublishSuiteManualsInput, schemaOptions);
 const decodePublish = Schema.decodeUnknownEffect(LinxPublishSuiteV2Input, schemaOptions);
 const decodeConfiguration = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Union([LinxSuiteV2Configuration, LinxLegacySuiteV2Configuration])),
+  Schema.fromJsonString(LinxSuiteV2Configuration),
   schemaOptions,
 );
-const legacyView = ({
-  gates: _,
-  ...configuration
-}: LinxLegacySuiteV2Configuration): LinxSuiteV2Configuration => ({
-  ...configuration,
-  workflows: [],
-});
 type PublishedWorkflows = Pick<LinxSuiteV2Revision, "suiteId" | "revision" | "configuration">;
 const seatsFor = (configuration: LinxSuiteV2Configuration): ReadonlyArray<LinxSuiteV2Seat> => [
   ...(configuration.coordinator === undefined ? [] : [configuration.coordinator]),
@@ -338,13 +330,11 @@ export const layer = Layer.effect(
           ) {
             throw new Error("Invalid Suite revision content.");
           }
-          const configuration = "gates" in stored ? legacyView(stored) : stored;
           return {
             schemaVersion: 2,
             suiteId,
             revision,
-            configuration,
-            ...("gates" in stored ? { legacyGates: stored.gates } : {}),
+            configuration: stored,
             createdAt: row.created_at,
           } satisfies LinxSuiteV2Revision;
         },
@@ -362,7 +352,7 @@ export const layer = Layer.effect(
         readonly icon_json: string | null;
       }>`
         SELECT suite_id, name, current_revision, archived_at, deleted_at, icon_json
-        FROM suite_definitions WHERE schema_version = 2 ORDER BY name, suite_id
+        FROM suite_definitions ORDER BY name, suite_id
       `;
       return rows.map(
         ({ suite_id, name, current_revision, archived_at, deleted_at, icon_json }) => ({
@@ -380,7 +370,7 @@ export const layer = Layer.effect(
     const listActive = Effect.fn("SuiteV2Service.listActive")(function* () {
       const rows = yield* sql<{ suite_id: string; current_revision: number }>`
         SELECT suite_id, current_revision FROM suite_definitions
-        WHERE schema_version = 2 AND archived_at IS NULL ORDER BY name, suite_id
+        WHERE archived_at IS NULL ORDER BY name, suite_id
       `;
       return yield* Effect.forEach(rows, ({ suite_id, current_revision }) =>
         getRevision(suite_id, current_revision).pipe(
@@ -394,7 +384,7 @@ export const layer = Layer.effect(
 
     const assertActive = Effect.fn("SuiteV2Service.assertActive")(function* (suiteId: string) {
       const [head] = yield* selectHead(suiteId);
-      if (head?.schema_version !== 2) {
+      if (head === undefined) {
         return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
       }
       if (head.archived_at !== null) {
@@ -412,7 +402,7 @@ export const layer = Layer.effect(
       return yield* sql.withTransaction(
         Effect.gen(function* () {
           const [head] = yield* selectHead(suiteId);
-          if (head?.schema_version !== 2) {
+          if (head === undefined) {
             return yield* new LinxDefinitionMissingError({ entity: "suite", id: suiteId });
           }
           const action = transition?.action;
@@ -485,7 +475,7 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           if (seat.enabled) yield* assertExpertActive(seat);
           const snapshot = yield* snapshots.getByRevision(seat.expertId, seat.expertRevision);
-          if (snapshot?.schemaVersion !== 2) {
+          if (snapshot === null) {
             return yield* new LinxDependencyMissingError({
               entity: "suite seat",
               id: seat.memberKey,

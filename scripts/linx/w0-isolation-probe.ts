@@ -1030,7 +1030,6 @@ async function runProbe() {
               const launched = yield* rpc[WS_METHODS.linxThreadsLaunch]({
                 clientRequestId: NodeCrypto.randomUUID(),
                 snapshotId: expert.snapshotId,
-                taskPermission: { chat: true, read: true, projectWrite: true },
                 projectId,
                 title: `W0 expert ${driver} ${label}`,
                 modelSelection: selection,
@@ -1064,7 +1063,6 @@ async function runProbe() {
                     rpc[WS_METHODS.linxThreadsLaunch]({
                       clientRequestId: NodeCrypto.randomUUID(),
                       snapshotId: expert.snapshotId,
-                      taskPermission: { chat: true, read: true, projectWrite: true },
                       projectId: controlProject.id,
                       title,
                       modelSelection: selection,

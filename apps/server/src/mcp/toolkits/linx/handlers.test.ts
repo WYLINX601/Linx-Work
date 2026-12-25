@@ -15,15 +15,12 @@ import {
 } from "@t3tools/contracts";
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../../../config.ts";
 import { SuiteContextService } from "../../../linx/suite/SuiteContextService.ts";
-import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
-import { SuiteDelegationService } from "../../../linx/suite/SuiteDelegationService.ts";
 import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
 import {
   SuiteV2ExecutionPolicy,
@@ -31,6 +28,10 @@ import {
 } from "../../../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { SuiteWorktreeManager } from "../../../linx/suite/SuiteWorktreeManager.ts";
 import { ExpertSnapshotService } from "../../../linx/expert/ExpertSnapshotService.ts";
+import {
+  createTestExpertSnapshot,
+  emptyExpertAssemblyHash,
+} from "../../../linx/expert/ExpertSnapshotTestFixtures.ts";
 import { pinExpertReference } from "../../../linx/expert/ExpertReference.ts";
 import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
 import { freezeExpertAssembly } from "../../../linx/expert/ExpertSkillAssembly.ts";
@@ -46,10 +47,6 @@ import type { McpThreadInvocationScope } from "../../McpInvocationContext.ts";
 import * as McpSessionRegistry from "../../McpSessionRegistry.ts";
 import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
 import { liveThreadsLayer } from "../../McpToolAccess.testkit.ts";
-import {
-  encodeTaskPermission,
-  NO_WRITE_TASK_PERMISSION,
-} from "../../../linx/suite/SuiteTaskPermission.ts";
 import * as LinxExpertContextHandlers from "./handlers.ts";
 import { LinxSuiteToolkit } from "./tools.ts";
 
@@ -76,6 +73,11 @@ it.effect(
       const config = yield* ServerConfig.ServerConfig;
       const skills = yield* SkillPackageService;
       const sql = yield* LinxSqlClient;
+      yield* sql`
+        INSERT INTO skill_assembly_locks (assembly_hash, assembly_json)
+        VALUES (${emptyExpertAssemblyHash}, ${JSON.stringify([2, [], [], []])})
+        ON CONFLICT(assembly_hash) DO NOTHING
+      `;
       const importSkill = Effect.fn("LinxContextTest.importSkill")(function* (
         name: string,
         entry: string,
@@ -107,7 +109,9 @@ it.effect(
       const root = yield* importSkill("root-skill", "SKILL.md", "Root skill.", [dependency]);
       const outsider = yield* importSkill("other", "SKILL.md", "Another thread's skill.");
       const assembly = yield* skills.resolveV2Assembly([root]);
+      const outsiderAssembly = yield* skills.resolveV2Assembly([outsider]);
       yield* freezeExpertAssembly(sql, assembly);
+      yield* freezeExpertAssembly(sql, outsiderAssembly);
       yield* skills.archive(dependency.packageId, dependency.revision);
       const resources = yield* LinxResourceStore;
       const reference = yield* pinExpertReference(resources, {
@@ -140,25 +144,19 @@ it.effect(
         projectId: "project",
         snapshotId: v2.snapshotId,
       });
-      yield* bindings.bindAndEnqueue({
-        idempotencyKey: "malformed-permission",
-        requestHash: "malformed-permission",
-        kind: "launch",
-        commandId: "malformed-permission",
-        threadId: "malformed-permission",
-        projectId: "project",
-        snapshotId: v2.snapshotId,
-        taskPermissionJson: "{",
-      });
       const stored = new Map<string, string>();
       for (const id of ["parent", "child-a", "child-b"]) {
-        const snapshot = yield* snapshots.create({
+        const snapshot = yield* createTestExpertSnapshot(snapshots, {
           expertId: id,
           revision: 1,
           persona: id,
           references: [],
           skillSelection: id.startsWith("child") ? [outsider] : [],
-          ...(id === "child-a" ? { assemblyHash: assembly.assemblyHash, skillRoots: [root] } : {}),
+          ...(id === "child-a"
+            ? { assemblyHash: assembly.assemblyHash, skillRoots: [root] }
+            : id === "child-b"
+              ? { assemblyHash: outsiderAssembly.assemblyHash, skillRoots: [outsider] }
+              : {}),
           mcpGrants: [],
           connectionRevisions: {},
         });
@@ -255,9 +253,6 @@ it.effect(
         instructions: "Use evidence.",
         references: [{ name: "Evidence", sha256: reference.sha256 }],
       });
-      expect(
-        yield* call("malformed-permission", "tools/call", { name: tool, arguments: {} }),
-      ).toMatchObject({ error: "expert_identity_unavailable" });
       expect(JSON.stringify(pinned)).not.toContain(reference.relativePath);
       const readPinned = (id: string) =>
         call(id, "tools/call", {
@@ -404,191 +399,15 @@ it.effect(
     ),
 );
 
-it.effect(
-  "keeps Expert identity and Skills available when read is false while blocking project references",
-  () =>
-    Effect.gen(function* () {
-      const environmentId = EnvironmentId.make("linx-read-denied");
-      const threadId = ThreadId.make("linx:suite:v2:member:read-denied");
-      const scope: McpThreadInvocationScope = {
-        environmentId,
-        requestNamespace: "read-denied",
-        thread: {
-          threadId,
-          providerInstanceId: ProviderInstanceId.make("codex"),
-          providerSessionId: "read-denied",
-        },
-        client: undefined,
-        capabilities: new Set(["orchestration"]),
-        issuedAt: 0,
-      };
-      const snapshots = yield* ExpertSnapshotService;
-      const bindings = yield* ThreadBindingRepository;
-      const snapshot = yield* snapshots.createV2({
-        expertId: "read-denied-expert",
-        revision: 1,
-        assemblyHash: "a".repeat(64),
-        configuration: {
-          title: "Read denied",
-          description: "",
-          roleType: "specialist",
-          persona: "Identity stays visible.",
-          instructions: "Do not read project references.",
-          roleSource: null,
-          skillRoots: [],
-          mcpGrants: [{ connectionId: "mcp-1", revision: 1, tools: ["echo"] }],
-          references: [
-            {
-              name: "Evidence",
-              relativePath: `ref/${"b".repeat(2)}/${"b".repeat(64)}.txt`,
-              sha256: "b".repeat(64),
-            },
-          ],
-          nativeTools: [],
-        },
-      });
-      yield* bindings.bindAndEnqueue({
-        idempotencyKey: "read-denied",
-        requestHash: "read-denied",
-        kind: "launch",
-        commandId: "read-denied",
-        threadId,
-        projectId: "project",
-        snapshotId: snapshot.snapshotId,
-      });
-      let listedReferences = 0;
-      const policy = yield* Layer.build(
-        Layer.mock(SuiteV2ExecutionPolicy)({
-          validateCaller: () => Effect.void,
-          effectiveTaskPermission: () =>
-            Effect.succeed({
-              taskPermission: { ...NO_WRITE_TASK_PERMISSION, chat: true, read: false },
-            }),
-          readSkillClosure: () =>
-            Effect.succeed({
-              expert: { assemblyHash: "a".repeat(64), nodes: [] },
-              workflow: null,
-            }),
-          listReferences: () => {
-            listedReferences += 1;
-            return Effect.succeed([]);
-          },
-          listRunReferences: () => Effect.succeed([]),
-          readReference: () =>
-            Effect.fail({ _tag: "SuiteV2ExecutionRefused", message: "no" } as never),
-          allowsExternalMcp: () => Effect.succeed(false),
-        }),
-      );
-      const policyLayer = Context.get(policy, SuiteV2ExecutionPolicy);
-      yield* Layer.build(
-        HttpRouter.serve(
-          McpHttpServer.layerMcpTransport(
-            Layer.merge(
-              McpHttpServer.layerLinxExpertContextToolkit,
-              McpHttpServer.layerLinxSkillToolkit,
-            ),
-          ).pipe(
-            Layer.provide(ServerSettings.layerTest()),
-            Layer.provide(liveThreadsLayer),
-            Layer.provide(Layer.succeed(SuiteV2ExecutionPolicy, policyLayer)),
-            Layer.provide(
-              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-                resolve: () => Effect.succeed(scope),
-              }),
-            ),
-            Layer.provide(
-              Layer.succeed(McpHttpServer.McpClientAuthenticator)({
-                authenticate: () => Effect.succeed(scope),
-              }),
-            ),
-          ),
-          { disableListenLog: true, disableLogger: true },
-        ),
-      );
-      const http = yield* HttpClient.HttpClient;
-      const call = Effect.fn("LinxReadDeniedTest.call")(function* (method: string, params: object) {
-        const headers = {
-          accept: "application/json, text/event-stream",
-          authorization: "Bearer read-denied",
-        };
-        const initialize = yield* http.post("/mcp", {
-          headers,
-          body: HttpBody.jsonUnsafe({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "initialize",
-            params: {
-              protocolVersion: "2025-06-18",
-              capabilities: {},
-              clientInfo: { name: "linx-test", version: "1" },
-            },
-          }),
-        });
-        const response = yield* http.post("/mcp", {
-          headers: {
-            ...headers,
-            "mcp-session-id": initialize.headers["mcp-session-id"]!,
-            "mcp-protocol-version": "2025-06-18",
-          },
-          body: HttpBody.jsonUnsafe({ jsonrpc: "2.0", id: 2, method, params }),
-        });
-        return (yield* response.json) as {
-          result?: {
-            structuredContent?: {
-              persona?: string;
-              instructions?: string;
-              references?: ReadonlyArray<unknown>;
-              suiteReferences?: ReadonlyArray<unknown>;
-              mcpGrants?: ReadonlyArray<unknown>;
-              matches?: ReadonlyArray<unknown>;
-            };
-            isError?: boolean;
-          };
-          error?: unknown;
-        };
-      });
-
-      const context = yield* call("tools/call", { name: "linx_expert_context", arguments: {} });
-      expect(context.result?.structuredContent).toMatchObject({
-        persona: "Identity stays visible.",
-        instructions: "Do not read project references.",
-        references: [],
-        mcpGrants: [{ connectionId: "mcp-1", revision: 1, tools: ["echo"] }],
-      });
-      expect(context.result?.structuredContent?.suiteReferences).toBeUndefined();
-      expect(listedReferences).toBe(0);
-      const skillSearch = yield* call("tools/call", {
-        name: "linx_skill_search",
-        arguments: { query: "anything" },
-      });
-      expect(skillSearch.result?.isError).toBe(false);
-      expect(skillSearch.result?.structuredContent?.matches).toEqual([]);
-      for (const params of [
-        {
-          name: "linx_reference_read",
-          arguments: { name: "Evidence" },
-        },
-        { name: "linx_list_context_refs", arguments: {} },
-        { name: "linx_read_context_ref", arguments: { refId: "ref-1" } },
-      ]) {
-        const refused = yield* call("tools/call", params);
-        expect(refused.error !== undefined || refused.result?.isError === true).toBe(true);
-      }
-    }).pipe(
-      Effect.provide(
-        LinxStorage.layer.pipe(
-          Layer.provideMerge(
-            ServerConfig.layerTest(process.cwd(), { prefix: "linx-read-denied-" }),
-          ),
-          Layer.provideMerge(NodeHttpServer.layerTest),
-        ),
-      ),
-    ),
-);
-
 it.effect("lists and calls only the MCP tools granted to the authenticated thread", () =>
   Effect.gen(function* () {
     const environmentId = EnvironmentId.make("linx-mcp-test");
+    const sql = yield* LinxSqlClient;
+    yield* sql`
+      INSERT INTO skill_assembly_locks (assembly_hash, assembly_json)
+      VALUES (${emptyExpertAssemblyHash}, ${JSON.stringify([2, [], [], []])})
+      ON CONFLICT(assembly_hash) DO NOTHING
+    `;
     const scope = (id: string): McpThreadInvocationScope => ({
       environmentId,
       requestNamespace: id,
@@ -608,16 +427,6 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       {
         name: "echo",
         description: "Echo the text back.",
-        inputSchema: {
-          type: "object",
-          properties: { text: { type: "string" } },
-          required: ["text"],
-          additionalProperties: false,
-        },
-      },
-      {
-        name: "second",
-        description: "A second tool that needs separate task approval.",
         inputSchema: {
           type: "object",
           properties: { text: { type: "string" } },
@@ -725,7 +534,7 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
     });
     const snapshots = yield* ExpertSnapshotService;
     const bindings = yield* ThreadBindingRepository;
-    const snapshot = yield* snapshots.create({
+    const snapshot = yield* createTestExpertSnapshot(snapshots, {
       expertId: "mcp-expert",
       revision: 1,
       persona: "Use the granted MCP tool.",
@@ -747,7 +556,7 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
     const snapshotV2 = yield* snapshots.createV2({
       expertId: "mcp-expert-v2",
       revision: 1,
-      assemblyHash: "0".repeat(64),
+      assemblyHash: emptyExpertAssemblyHash,
       configuration: {
         title: "Expert",
         description: "",
@@ -769,32 +578,6 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
       threadId: "mcp-v2",
       projectId: "project",
       snapshotId: snapshotV2.snapshotId,
-    });
-    const snapshotLimited = yield* snapshots.create({
-      expertId: "mcp-expert-limited",
-      revision: 1,
-      persona: "Use only the approved MCP tool.",
-      references: [],
-      skillSelection: [],
-      mcpGrants: [{ connectionId: created.connectionId, revision: 1, tools: ["echo", "second"] }],
-      connectionRevisions: { [created.connectionId]: 1 },
-    });
-    yield* bindings.bindAndEnqueue({
-      idempotencyKey: "mcp-limited",
-      requestHash: "mcp-limited",
-      kind: "launch",
-      commandId: "mcp-limited",
-      threadId: "mcp-limited",
-      projectId: "project",
-      snapshotId: snapshotLimited.snapshotId,
-      taskPermissionJson: encodeTaskPermission({
-        chat: true,
-        read: true,
-        scratchWrite: false,
-        projectWrite: false,
-        mcpTools: [{ connectionId: created.connectionId, tools: ["echo"] }],
-        nativeTools: [],
-      }),
     });
     yield* Layer.build(
       HttpRouter.serve(
@@ -871,22 +654,6 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
     expect(listed.result?.structuredContent?.connections?.[0]?.tools).toEqual([
       { name: "echo", description: "Echo the text back." },
     ]);
-    const limitedList = yield* call("mcp-limited", "tools/call", {
-      name: "linx_mcp_list_tools",
-      arguments: {},
-    });
-    expect(limitedList.result?.structuredContent?.connections?.[0]?.tools).toEqual([
-      { name: "echo", description: "Echo the text back." },
-    ]);
-    const deniedSecond = yield* call("mcp-limited", "tools/call", {
-      name: "linx_mcp_call",
-      arguments: {
-        connectionId: created.connectionId,
-        tool: "second",
-        arguments: { text: "not approved" },
-      },
-    });
-    expect(deniedSecond.result?.isError).toBe(true);
 
     const echoed = yield* call("mcp-parent", "tools/call", {
       name: "linx_mcp_call",
@@ -940,6 +707,12 @@ it.effect("lists and calls only the MCP tools granted to the authenticated threa
 it.effect("discards credential echoes and fails closed after the connection is disabled", () =>
   Effect.gen(function* () {
     const token = "credential-42";
+    const sql = yield* LinxSqlClient;
+    yield* sql`
+      INSERT INTO skill_assembly_locks (assembly_hash, assembly_json)
+      VALUES (${emptyExpertAssemblyHash}, ${JSON.stringify([2, [], [], []])})
+      ON CONFLICT(assembly_hash) DO NOTHING
+    `;
     const environmentId = EnvironmentId.make("linx-mcp-auth-test");
     const scope = (id: string): McpThreadInvocationScope => ({
       environmentId,
@@ -1067,7 +840,7 @@ it.effect("discards credential echoes and fails closed after the connection is d
     });
     const snapshots = yield* ExpertSnapshotService;
     const bindings = yield* ThreadBindingRepository;
-    const snapshot = yield* snapshots.create({
+    const snapshot = yield* createTestExpertSnapshot(snapshots, {
       expertId: "auth-expert",
       revision: 1,
       persona: "Use the granted tools.",
@@ -1207,11 +980,9 @@ it.effect(
           scopeRoot: "/workspace/repo",
           workspaceRoot: "/workspace/repo",
           modelSelection: null,
-          taskPermission: null,
           contextRevision: 1,
           snapshot: {} as never,
         },
-        taskPermission: null,
       };
 
       const coordinatorScope: McpThreadInvocationScope = {
@@ -1275,7 +1046,6 @@ it.effect(
             return Effect.succeed({ taskId, discarded: true });
           },
         }),
-        Layer.mock(SuiteDelegationService)({}),
         Layer.mock(SuiteV2DelegationService)({
           reconcile: (ctxId) => {
             calls.push(`reconcile:${ctxId}`);
@@ -1283,7 +1053,6 @@ it.effect(
           },
         }),
         Layer.mock(OrchestratorMcpService)({}),
-        Layer.mock(SuiteDelegationRecovery)({}),
         Layer.mock(SuiteContextService)({}),
         LinxStorage.layerWithSecrets(SecretStore.layerMemory).pipe(
           Layer.provideMerge(

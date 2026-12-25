@@ -9,7 +9,11 @@ it("narrows foreground and child seats before allocating a directory", () => {
   expect(seatAccess(writable, {}, "project", false)).toBeNull();
   for (const write of [true, false]) {
     expect(seatAccess(writable, { sandbox: "read-only" }, "project", write)).toBe("root");
-    expect(seatAccess(writable, { sandbox: "read-only" }, "scratch", write)).toBeNull();
+    expect(seatAccess(writable, { sandbox: "read-only" }, "scratch", write)).toBe(
+      "managed-scratch",
+    );
+    expect(seatAccess(writable, {}, "scratch", write)).toBe("managed-scratch");
+    expect(seatAccess(shared, { runtimeMode: "auto-accept-edits" }, "scratch", write)).toBeNull();
     expect(seatAccess(shared, {}, "scratch", write)).toBe("managed-scratch");
     expect(seatAccess(shared, { sandbox: "workspace-write" }, "project", write)).toBeNull();
   }

@@ -368,16 +368,6 @@ export function StudioSuiteV2Editor({
       fail(gt`Check the seats, policy and references.`);
       return;
     }
-    if (
-      !review &&
-      base?.legacyGates &&
-      !(await requestConfirmDialog(
-        gt`Publishing removes the following historical rules. No rules will be converted into manuals.` +
-          "\n" +
-          JSON.stringify(base.legacyGates, null, 2),
-      ))
-    )
-      return;
     setBusy(true);
     fail("");
     await (async () => {
@@ -795,26 +785,12 @@ export function StudioSuiteV2Editor({
               onChange={setRevision}
             />
           )}
-          {base?.legacyGates && (
-            <details className="rounded-lg border p-3">
-              <summary>{gt`Historical rules (read only)`}</summary>
-              <pre className="whitespace-pre-wrap break-all">
-                {JSON.stringify(base.legacyGates, null, 2)}
-              </pre>
-            </details>
-          )}
           {revision !== null ? (
             <div>
               {history.data ? (
                 <>
                   <pre className="whitespace-pre-wrap break-all">
-                    {JSON.stringify(
-                      history.data.legacyGates
-                        ? { ...history.data.configuration, legacyGates: history.data.legacyGates }
-                        : history.data.configuration,
-                      null,
-                      2,
-                    )}
+                    {JSON.stringify(history.data.configuration, null, 2)}
                   </pre>
                   {canWrite && (
                     <Button
@@ -826,15 +802,6 @@ export function StudioSuiteV2Editor({
                             !(await requestConfirmDialog(
                               gt`Replace unsaved configuration changes?`,
                             )))
-                        )
-                          return;
-                        if (
-                          target.legacyGates &&
-                          !(await requestConfirmDialog(
-                            gt`Load without historical rules?` +
-                              "\n" +
-                              JSON.stringify(target.legacyGates, null, 2),
-                          ))
                         )
                           return;
                         update({ ...fromRevision(target), icon: draft.icon });

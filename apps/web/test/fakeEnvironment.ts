@@ -117,7 +117,15 @@ const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
   settings: Partial<ServerConfig["settings"]> | Record<string, unknown> = {},
-  linxSuiteExecution?: boolean,
+  linxSuiteSession?: {
+    version: number;
+    manage?: boolean;
+    projectLaunch?: boolean;
+    scratchLaunch?: boolean;
+    delegations?: boolean;
+    history?: boolean;
+    replay?: boolean;
+  },
   scratchWorkspaceRoot?: string,
 ): ServerConfig => ({
   ...decodeServerConfig({
@@ -126,7 +134,7 @@ const makeServerConfig = (
       capabilities: {
         ...descriptor.capabilities,
         issues: supportsIssues,
-        ...(linxSuiteExecution === undefined ? {} : { linxSuiteExecution }),
+        ...(linxSuiteSession === undefined ? {} : { linxSuiteSession }),
       },
     },
     auth,
@@ -674,7 +682,15 @@ export function installFakeEnvironment(
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
     readonly settings?: Partial<ServerConfig["settings"]> | Record<string, unknown>;
-    readonly linxSuiteExecution?: boolean;
+    readonly linxSuiteSession?: {
+      version: number;
+      manage?: boolean;
+      projectLaunch?: boolean;
+      scratchLaunch?: boolean;
+      delegations?: boolean;
+      history?: boolean;
+      replay?: boolean;
+    };
     readonly scratchWorkspaceRoot?: string;
   },
 ): Disposable {
@@ -684,7 +700,7 @@ export function installFakeEnvironment(
       options?.providers ?? [CODEX_PROVIDER],
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       options?.settings,
-      options?.linxSuiteExecution,
+      options?.linxSuiteSession,
       options?.scratchWorkspaceRoot,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,

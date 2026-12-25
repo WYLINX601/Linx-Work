@@ -1,4 +1,3 @@
-import { suiteLaunchEnabled } from "../linx/suite/SuiteFeature.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 import {
   CommandId,
@@ -175,13 +174,11 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { SuiteDelegationService } from "../linx/suite/SuiteDelegationService.ts";
 import {
   SuiteV2DelegationAuthority,
   suiteV2TaskOutcome,
 } from "../linx/suite/SuiteV2DelegationAuthority.ts";
 import { SuiteV2ExecutionPolicy, suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
-import { SuiteDelegationAuthority, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
 
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
@@ -237,9 +234,6 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
   ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
-  readonly resolveSuiteParentRun: (
-    scope: McpInvocationScope,
-  ) => Effect.Effect<RunId, OrchestratorMcpFailure>;
   readonly resolveSuiteV2ParentRun: (
     scope: McpInvocationScope,
   ) => Effect.Effect<RunId, OrchestratorMcpFailure>;
@@ -1630,8 +1624,6 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
-  const suiteDelegations = yield* Effect.serviceOption(SuiteDelegationService);
-  const suiteEnabled = yield* suiteLaunchEnabled;
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -2842,30 +2834,6 @@ const make = Effect.gen(function* () {
     return task;
   });
 
-  const resolveSuiteParentRun = Effect.fn("OrchestratorMcpService.resolveSuiteParentRun")(
-    function* (callerScope: McpInvocationScope) {
-      const { scope, parent } = yield* loadThreadCaller(callerScope, "linx_suite_delegate");
-      const run = ThreadManagementService.latestActiveRun(parent);
-      if (
-        !suiteEnabled ||
-        suiteThreadRole(scope.thread.threadId) !== "lead" ||
-        scope.client !== undefined
-      ) {
-        return yield* failure(
-          "capability_denied",
-          "Only an authenticated Suite Lead may delegate.",
-        );
-      }
-      if (run?.rootNodeId == null || run.providerInstanceId !== scope.thread.providerInstanceId) {
-        return yield* failure(
-          "parent_not_active",
-          "Delegation requires the active Suite Lead run.",
-        );
-      }
-      return run.id;
-    },
-  );
-
   const resolveSuiteV2ParentRun = Effect.fn("OrchestratorMcpService.resolveSuiteV2ParentRun")(
     function* (callerScope: McpInvocationScope) {
       const { scope, parent } = yield* loadThreadCaller(callerScope, "linx_suite_delegate");
@@ -2926,18 +2894,8 @@ const make = Effect.gen(function* () {
         );
       }
     }
-    const callerRole =
-      callerScope.thread === undefined ? undefined : suiteThreadRole(callerScope.thread.threadId);
-    if (trusted === undefined && callerRole !== undefined) {
-      return yield* failure(
-        "capability_denied",
-        "Suite threads must use the frozen Suite delegation entry.",
-      );
-    }
     if (trusted !== undefined) {
-      const activeRunId = yield* v2Permit === undefined
-        ? resolveSuiteParentRun(callerScope)
-        : resolveSuiteV2ParentRun(callerScope);
+      const activeRunId = yield* resolveSuiteV2ParentRun(callerScope);
       if (
         activeRunId !== trusted.parentRunId ||
         input.target?.environmentId !== undefined ||
@@ -3143,24 +3101,6 @@ const make = Effect.gen(function* () {
         // ThreadManagementService.dispatch is the chokepoint for this command
         // type's own enablement check, using the same command id and its
         // receipt-replay exemption, so no separate assert runs here.
-        if (trusted !== undefined && v2Permit === undefined) {
-          if (Option.isNone(suiteDelegations)) {
-            return yield* failure(
-              "capability_denied",
-              "Suite authorization storage is unavailable.",
-            );
-          }
-          yield* suiteDelegations.value
-            .assertSubmission({
-              commandId,
-              parentThreadId: scope.thread.threadId,
-              parentRunId: parentRun.id,
-              parentProjectId: parent.thread.projectId,
-              expectedChildThreadId: IdAllocator.derive.delegatedTaskThread({ commandId }),
-              nativeInput: input,
-            })
-            .pipe(Effect.mapError((error) => failure("capability_denied", error.message)));
-        }
         v2Permit?.onDispatchStart?.();
         const result = yield* threadManagement
           .dispatch({
@@ -3183,16 +3123,6 @@ const make = Effect.gen(function* () {
             completionWake: input.mode === "wait" ? "settled_only" : "always",
           })
           .pipe(
-            Effect.provideService(
-              SuiteDelegationAuthority,
-              trusted === undefined || v2Permit !== undefined
-                ? undefined
-                : {
-                    commandId,
-                    parentThreadId: scope.thread.threadId,
-                    parentRunId: parentRun.id,
-                  },
-            ),
             Effect.mapError((error) =>
               error._tag === "ThreadManagementProviderInstanceDisabledError"
                 ? threadManagementFailure(error)
@@ -3805,7 +3735,6 @@ const make = Effect.gen(function* () {
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask.public")(function* (scope, input) {
       return yield* delegateTaskImpl(scope, input);
     }),
-    resolveSuiteParentRun,
     resolveSuiteV2ParentRun,
     delegateTaskWithCommand: Effect.fn("OrchestratorMcpService.delegateTaskWithCommand")(
       function* (scope, input, commandId, parentRunId) {

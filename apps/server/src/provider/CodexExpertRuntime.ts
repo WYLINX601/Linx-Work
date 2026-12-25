@@ -7,7 +7,7 @@ import type { CodexEffectiveRuntime } from "./CodexManagedRuntime.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
-import { SuiteExecutionRefused } from "../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteV2ExecutionRefused } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 
 export { supportsCodexExpert } from "./ExpertHost.ts";
 
@@ -331,7 +331,7 @@ export const checkCodexProjectMcp = Effect.fn("CodexExpertRuntime.checkProjectMc
   cwd: string,
 ) {
   const refused = () =>
-    new SuiteExecutionRefused({
+    new SuiteV2ExecutionRefused({
       message: "Codex isolation refused project config with MCP servers or unverifiable settings.",
     });
   let dir = yield* fs.realPath(cwd).pipe(Effect.mapError(refused));
@@ -409,7 +409,7 @@ export const expertCodexNativeArgs = Object.entries({
 } as const).flatMap(([name, value]) => ["-c", name + "=" + JSON.stringify(value)]);
 
 export const isolationFailure = () =>
-  new SuiteExecutionRefused({
+  new SuiteV2ExecutionRefused({
     message: "Codex cannot verify an isolated Expert session with the authenticated toolkit.",
   });
 

@@ -1,15 +1,13 @@
 import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts";
 
 export interface SuiteSessionCapabilities {
-  /** The object was complete and understood, or the legacy contract was usable. */
+  /** The object was complete and understood. */
   readonly supported: boolean;
   readonly manage: boolean;
   readonly projectLaunch: boolean;
   readonly scratchLaunch: boolean;
   readonly history: boolean;
   readonly replay: boolean;
-  /** True only when the legacy protocol is in use, so new request fields must be omitted. */
-  readonly legacy: boolean;
 }
 
 const closed: SuiteSessionCapabilities = {
@@ -19,12 +17,11 @@ const closed: SuiteSessionCapabilities = {
   scratchLaunch: false,
   history: false,
   replay: false,
-  legacy: false,
 };
 
 /**
  * Reads the all-or-nothing Suite session contract. A present but partial or unknown-version
- * object is a refusal, not a reason to fall back to the legacy execution switch.
+ * object is a refusal.
  */
 export function resolveSuiteSessionCapabilities(
   capabilities: ExecutionEnvironmentCapabilities | null | undefined,
@@ -54,20 +51,9 @@ export function resolveSuiteSessionCapabilities(
       scratchLaunch: session.scratchLaunch,
       history: session.history,
       replay: session.replay,
-      legacy: false,
     };
   }
-
-  const legacyExecution = capabilities.linxSuiteExecution === true;
-  return {
-    supported: capabilities.linxSuiteStudio === true || legacyExecution,
-    manage: capabilities.linxSuiteStudio === true,
-    projectLaunch: legacyExecution,
-    scratchLaunch: false,
-    history: legacyExecution,
-    replay: legacyExecution,
-    legacy: true,
-  };
+  return closed;
 }
 
 import type { LinxSuiteDraftLaunch } from "../composerDraftStore";

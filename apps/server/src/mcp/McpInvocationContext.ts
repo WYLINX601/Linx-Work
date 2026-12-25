@@ -11,7 +11,6 @@ import {
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
-import type { StoredTaskPermission } from "../linx/suite/SuiteTaskPermission.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -185,8 +184,6 @@ export interface McpInvocationScope {
   readonly forge?: boolean;
   /** Native tool ceiling from a verified Expert v2 thread binding. */
   readonly expertNativeTools?: ReadonlySet<string>;
-  /** Persisted task-level ceiling for a new Linx thread; unset or null preserves legacy behavior. */
-  readonly taskPermission?: StoredTaskPermission;
   /** Set from `t3-tool-exposure` when an ACP client defers optional T3 MCP tools. */
   readonly toolExposure?: McpToolExposureMode | undefined;
 }

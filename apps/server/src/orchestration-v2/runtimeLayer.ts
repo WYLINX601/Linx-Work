@@ -75,7 +75,6 @@ import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import * as LinxMcpServices from "../linx/LinxMcpServices.ts";
-import * as SuiteExecutionPolicy from "../linx/suite/SuiteExecutionPolicy.ts";
 
 export const layerEventInfrastructure = Layer.mergeAll(
   OrchestrationEventStore.layer,
@@ -86,15 +85,10 @@ const layerWorkspaceFoldersProvided = WorkspaceFolders.layer.pipe(
   Layer.provide(Layer.mergeAll(ProjectStore.layer, TaskFolderStore.layer, GitVcsDriver.layer)),
 );
 
-const layerSuiteExecutionPolicy = SuiteExecutionPolicy.layer.pipe(
-  Layer.provide(Layer.mergeAll(LinxMcpServices.layer, ProjectStore.layer, ProjectionStore.layer)),
-);
-
 const layerRuntimePolicyProvided = RuntimePolicy.layerFromProjectStore.pipe(
   Layer.provide(LinxMcpServices.layer),
   Layer.provide(layerWorkspaceFoldersProvided),
   Layer.provide(ProjectStore.layer),
-  Layer.provide(layerSuiteExecutionPolicy),
   Layer.provide(NodeServices.layer),
 );
 
@@ -451,7 +445,6 @@ export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(
 export const layerProduction = Layer.mergeAll(
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
   layerCore,
-  layerSuiteExecutionPolicy,
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerThreadImportProvided,

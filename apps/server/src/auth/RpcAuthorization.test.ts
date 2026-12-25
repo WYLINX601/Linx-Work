@@ -46,10 +46,7 @@ describe("RPC authorization scopes", () => {
     expect(new Set(Object.keys(RPC_REQUIRED_SCOPES))).toEqual(new Set(WsRpcGroup.requests.keys()));
   });
 
-  it("requires operate access to create an expert snapshot or launch one", () => {
-    expect(requiredScopeForRpcMethod(WS_METHODS.linxExpertsCreateSnapshot)).toBe(
-      AuthOrchestrationOperateScope,
-    );
+  it("requires operate access to launch an Expert", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.linxThreadsLaunch)).toBe(
       AuthOrchestrationOperateScope,
     );

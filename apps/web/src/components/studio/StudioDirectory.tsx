@@ -315,7 +315,6 @@ export function StudioDirectory({
   );
   const expert = useStudioSelection(environmentId, "expert");
   const suite = useStudioSelection(environmentId, "suite");
-  const [edition, setEdition] = useStudioValue<"v2" | "legacy">(environmentId, "suite:edition");
   const [query, setQuery] = useState("");
   const [collapsed, setCollapsed] = useState<readonly string[]>([]);
   const needle = query.trim().toLocaleLowerCase();
@@ -372,7 +371,6 @@ export function StudioDirectory({
     },
   ];
   const go = (kind: Kind) => {
-    if (kind === "suite") setEdition("v2");
     void navigate({ to: kind === "expert" ? "/studio/experts" : "/studio/suites", search });
   };
   return (
@@ -478,8 +476,7 @@ export function StudioDirectory({
                           }}
                           selected={
                             selection.draftId === draftId &&
-                            path === `/studio/${{ kind }}s` &&
-                            (kind !== "suite" || edition !== "legacy")
+                            path === `/studio/${{ kind }}s`
                           }
                           open={() => {
                             selection.resume(draftId);
@@ -501,7 +498,6 @@ export function StudioDirectory({
                         canManage={canManage}
                         selected={
                           path === `/studio/${item.kind}s` &&
-                          (item.kind !== "suite" || edition !== "legacy") &&
                           !active.draftId &&
                           (active.id ?? first?.id) === item.id
                         }
@@ -528,9 +524,7 @@ export function StudioDirectory({
                         ? gt`No matches`
                         : kind === "expert"
                           ? gt`No experts yet`
-                          : useTeams
-                            ? gt`No suites yet.`
-                            : gt`Legacy suites`}
+                            : gt`No suites yet.`}
                     </Link>
                   ) : null}
                 </div>

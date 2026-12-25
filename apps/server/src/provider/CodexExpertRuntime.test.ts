@@ -65,14 +65,14 @@ it.effect("rejects external profiles, local overrides, and foreign links on resu
     const { prepare, fs, dir, digest } = yield* fixture;
     assert.equal(
       (yield* Effect.flip(prepareExpertCodex(undefined, dir, "one", "first", fs, digest)))._tag,
-      "SuiteExecutionRefused",
+      "SuiteV2ExecutionRefused",
     );
     const first = yield* prepare();
     yield* fs.writeFileString(first.settings.homePath + "/config.toml", "");
-    assert.equal((yield* Effect.flip(prepare()))._tag, "SuiteExecutionRefused");
+    assert.equal((yield* Effect.flip(prepare()))._tag, "SuiteV2ExecutionRefused");
     const other = yield* prepare("other");
     yield* fs.symlink(dir + "/missing", other.cwd + "/.agents");
-    assert.equal((yield* Effect.flip(prepare("other")))._tag, "SuiteExecutionRefused");
+    assert.equal((yield* Effect.flip(prepare("other")))._tag, "SuiteV2ExecutionRefused");
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
 
@@ -82,8 +82,8 @@ it.effect("rejects hooks and instruction overrides introduced between managed tu
     for (const name of ["hooks.json", "instructions.md", "rules", "hooks"]) {
       const first = yield* prepare(name);
       yield* fs.writeFileString(first.settings.homePath + "/" + name, "foreign");
-      assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteExecutionRefused");
-      assert.equal((yield* Effect.flip(prepare(name)))._tag, "SuiteExecutionRefused");
+      assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteV2ExecutionRefused");
+      assert.equal((yield* Effect.flip(prepare(name)))._tag, "SuiteV2ExecutionRefused");
     }
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
@@ -109,7 +109,7 @@ it.effect("accepts only app-server project trust in the private Codex config", (
       ].join("\n"),
       { mode: 0o600 },
     );
-    assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteExecutionRefused");
+    assert.equal((yield* Effect.flip(first.verify))._tag, "SuiteV2ExecutionRefused");
   }).pipe(Effect.scoped, Effect.provide(services)),
 );
 
@@ -313,7 +313,7 @@ it.effect("refuses project MCP config before native startup and rechecks changed
     ]) {
       yield* fs.writeFileString(file, content);
       const error = yield* Effect.flip(checkCodexProjectMcp(fs, cwd));
-      assert.equal(error._tag, "SuiteExecutionRefused");
+      assert.equal(error._tag, "SuiteV2ExecutionRefused");
       assert.notInclude(error.message, content);
     }
   }).pipe(Effect.provide(services)),

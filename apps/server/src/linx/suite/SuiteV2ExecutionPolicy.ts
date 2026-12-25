@@ -109,15 +109,6 @@ import { SuiteWorktreeManager } from "./SuiteWorktreeManager.ts";
 import { verifySuiteReplayInput, verifySuiteReplayBranch } from "./SuiteReplayInput.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { runtimeModeRank } from "../../mcp/delegatedTaskModes.ts";
-import {
-  constrainTaskPermissionToExpert,
-  decodeStoredTaskPermission,
-  encodeTaskPermission,
-  expertPermissionCeiling,
-  intersectResolvedTaskPermissions,
-  isMalformedStoredTaskPermission,
-  type StoredTaskPermission,
-} from "./SuiteTaskPermission.ts";
 
 import { suiteV2ThreadRole, isSuiteIsolatedReplay, isMainListThread } from "./SuiteThreadRole.ts";
 export {
@@ -200,7 +191,6 @@ interface SlotRow {
   readonly instance_id: string | null;
   readonly driver_kind: string | null;
   readonly workflow_id: string | null;
-  readonly task_permission_json?: string | null;
 }
 
 interface ChildRow extends SlotRow {
@@ -234,7 +224,6 @@ export interface SuiteRuntimePolicyIntersectionInput {
   readonly entry: "coordinator-root" | "direct-member-root" | "delegated-child" | undefined;
   readonly verifiedWorktreeRoot?: string | undefined;
   readonly replayFrozen: boolean;
-  readonly taskPermission?: StoredTaskPermission;
 }
 
 /**
@@ -269,22 +258,11 @@ export function intersectSuiteRuntimePolicy(
           runtimeModeRank(requestedMode) >= runtimeModeRank("full-access")
         ? "auto"
         : requestedMode;
-  const taskAllowsWorktreeWrite =
-    input.taskPermission === undefined ||
-    input.taskPermission === null ||
-    input.taskPermission.projectWrite;
-  const verifiedRoot =
-    input.taskPermission === null || input.taskPermission === undefined
-      ? input.verifiedWorktreeRoot
-      : input.taskPermission.projectWrite && input.taskPermission.scratchWrite !== true
-        ? input.verifiedWorktreeRoot
-        : undefined;
   const writable =
     !input.replayFrozen &&
     interactionMode !== "plan" &&
     runtimeModeRank(runtimeMode) >= runtimeModeRank("auto-accept-edits") &&
-    verifiedRoot !== undefined &&
-    taskAllowsWorktreeWrite;
+    input.verifiedWorktreeRoot !== undefined;
   return {
     runtimeMode,
     // Keep the managed ceiling. A seat may narrow the mode, but it may never raise this value.
@@ -298,7 +276,7 @@ export function intersectSuiteRuntimePolicy(
     sandboxPolicy: writable
       ? {
           type: "workspaceWrite" as const,
-          writableRoots: [verifiedRoot!],
+          writableRoots: [input.verifiedWorktreeRoot!],
           networkAccess: false,
         }
       : { type: "readOnly" as const, networkAccess: false },
@@ -317,7 +295,6 @@ export interface SuiteActiveCaller {
   readonly memberKey: string;
   readonly expertId: string;
   readonly role: "coordinator-root" | "direct-member-root" | "delegated-child";
-  readonly taskPermission: StoredTaskPermission;
 }
 
 export class SuiteV2ExecutionPolicy extends Context.Service<
@@ -420,10 +397,6 @@ export class SuiteV2ExecutionPolicy extends Context.Service<
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
     ) => PolicyEffect<void>;
-    readonly effectiveTaskPermission: (
-      threadId: ThreadId,
-      instanceId: ModelSelection["instanceId"],
-    ) => PolicyEffect<{ readonly taskPermission: StoredTaskPermission }>;
     readonly listReferences: (
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
@@ -631,20 +604,16 @@ export const layer = Layer.effect(
         if (!isPureRootThreadIdentity(thread)) return yield* identityUnavailable();
         if (isSuiteIsolatedReplay(thread.id)) {
           const replay = yield* replayFor(thread.id);
-          const sourceSlot = (yield* sql<Pick<SlotRow, "task_permission_json">>`
-            SELECT task_permission_json FROM suite_frontstage_slots
-            WHERE thread_id = ${replay.source_thread_id}
-          `.pipe(Effect.mapError(identityUnavailable)))[0];
+
           slot = {
             ...replay,
             can_read_project_files: 0,
             workflow_id: null,
-            task_permission_json: sourceSlot?.task_permission_json ?? null,
           };
         } else
           [slot] = yield* sql<SlotRow>`
           SELECT generation, suite_context_id, environment_id, actor, member_key,
-            can_read_project_files, instance_id, driver_kind, workflow_id, task_permission_json
+            can_read_project_files, instance_id, driver_kind, workflow_id
           FROM suite_frontstage_slots WHERE thread_id = ${thread.id} AND released_at IS NULL
             AND closing_command_id IS NULL AND restoring_command_id IS NULL
             AND NOT EXISTS (SELECT 1 FROM linx_outbox
@@ -683,7 +652,6 @@ export const layer = Layer.effect(
         context.environmentId !== slot.environment_id ||
         context.projectId !== thread.projectId ||
         binding === null ||
-        isMalformedStoredTaskPermission(binding.taskPermissionJson) ||
         binding.projectId !== thread.projectId ||
         binding.suiteSnapshotId !== context.suiteSnapshotId ||
         binding.suiteContextId !== context.suiteContextId ||
@@ -767,32 +735,6 @@ export const layer = Layer.effect(
         ? contexts.authorizeHistory
         : contexts.authorizeOpenMember;
       yield* authorize(context.suiteContextId, actor).pipe(Effect.mapError(identityUnavailable));
-      if (
-        isMalformedStoredTaskPermission(slot.task_permission_json) ||
-        isMalformedStoredTaskPermission(child?.task_permission_json)
-      ) {
-        return yield* identityUnavailable();
-      }
-      const slotPermission = decodeStoredTaskPermission(slot.task_permission_json);
-      const childPermission = decodeStoredTaskPermission(child?.task_permission_json);
-      const expertCeiling = expertPermissionCeiling(expert);
-      const permissionLayers = [
-        binding.taskPermission,
-        slotPermission,
-        context.taskPermission,
-        childPermission,
-      ].filter((value): value is NonNullable<typeof value> => value != null);
-      const narrowestPermission =
-        permissionLayers.length === 0
-          ? null
-          : permissionLayers.reduce((left, right) => intersectResolvedTaskPermissions(left, right));
-      const taskPermission =
-        narrowestPermission === null
-          ? null
-          : intersectResolvedTaskPermissions(
-              narrowestPermission,
-              constrainTaskPermissionToExpert(narrowestPermission, expertCeiling),
-            );
       return {
         slot,
         child,
@@ -801,7 +743,6 @@ export const layer = Layer.effect(
         binding,
         seat,
         expert,
-        taskPermission,
       };
     });
 
@@ -1217,17 +1158,13 @@ export const layer = Layer.effect(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.mapError(modelUnavailable),
       );
-      const legacyAccess =
-        identity.taskPermission === null
-          ? seatAccess(
-              identity.context.snapshot.configuration.policy,
-              identity.seat,
-              identity.context.scope.kind,
-              identity.actor.canWriteProjectFiles,
-            )
-          : null;
-      if (identity.taskPermission === null && legacyAccess === null)
-        return yield* workspaceUnavailable();
+      const access = seatAccess(
+        identity.context.snapshot.configuration.policy,
+        identity.seat,
+        identity.context.scope.kind,
+        identity.actor.canWriteProjectFiles,
+      );
+      if (access === null) return yield* workspaceUnavailable();
       const entry = suiteV2ThreadRole(threadId);
       if (!entry) return yield* modelUnavailable();
       const scope = isSuiteIsolatedReplay(threadId)
@@ -1236,17 +1173,11 @@ export const layer = Layer.effect(
           ? "scratch"
           : "project";
       const isolation =
-        identity.taskPermission === null
-          ? legacyAccess === "root"
+        identity.context.scope.kind !== "scratch" && hasWorktree
+          ? "worktree"
+          : access === "root"
             ? "none"
-            : (legacyAccess ?? "none")
-          : identity.context.scope.kind === "scratch"
-            ? identity.taskPermission.scratchWrite
-              ? "managed-scratch"
-              : "none"
-            : identity.taskPermission.projectWrite && hasWorktree
-              ? "worktree"
-              : "none";
+            : access;
       if (Option.isNone(manifest)) {
         if (
           scope === "project" &&
@@ -1411,41 +1342,19 @@ export const layer = Layer.effect(
         actor,
         seat,
         child,
-        taskPermission,
       }: Pick<
         Effect.Success<ReturnType<typeof readIdentity>>,
-        "context" | "actor" | "seat" | "child" | "taskPermission"
+        "context" | "actor" | "seat" | "child"
       >,
     ) {
       const { policy } = context.snapshot.configuration;
-      const access =
-        taskPermission === null
-          ? seatAccess(policy, seat, context.scope.kind, actor.canWriteProjectFiles)
-          : null;
-      if (taskPermission === null && access === null) return yield* workspaceUnavailable();
+      const access = seatAccess(policy, seat, context.scope.kind, actor.canWriteProjectFiles);
+      if (access === null) return yield* workspaceUnavailable();
       if (context.scope.kind === "scratch") {
-        const writable =
-          taskPermission === null
-            ? access === "managed-scratch" && actor.canWriteProjectFiles === true
-            : child?.workspace_mode !== "read-only" &&
-              taskPermission.scratchWrite &&
-              actor.canWriteProjectFiles === true;
-        if (!writable) {
-          if (thread.worktreePath !== null) {
-            if (
-              Option.isNone(managedFolders) ||
-              !(yield* managedFolders.value.isSuiteScratchThreadFolder(
-                thread.id,
-                thread.worktreePath,
-              ))
-            ) {
-              return yield* workspaceUnavailable();
-            }
-          }
-          return undefined;
-        }
+        // Discussion threads need no reservation. Validate any existing legacy folder.
+        if (thread.worktreePath === null) return undefined;
         if (
-          thread.worktreePath === null ||
+          access !== "managed-scratch" ||
           Option.isNone(managedFolders) ||
           Option.isNone(scratchReservations) ||
           !(yield* managedFolders.value.isSuiteScratchThreadFolder(
@@ -1458,30 +1367,16 @@ export const layer = Layer.effect(
               folder: thread.worktreePath,
               suiteContextId: context.suiteContextId,
               projectId: context.projectId,
-              ...(taskPermission === null || thread.worktreePath === null
-                ? {}
-                : { taskPermissionJson: encodeTaskPermission(taskPermission) }),
             })
             .pipe(Effect.isSuccess))
         ) {
           return yield* workspaceUnavailable();
         }
-        return {
-          root: yield* fs.realPath(thread.worktreePath).pipe(Effect.mapError(workspaceUnavailable)),
-          projectRoot: context.workspaceRoot ?? thread.worktreePath,
-          threadId: thread.id,
-          mode: "read-only" as const,
-          isSuiteScratch: true,
-        };
+        return undefined;
       }
 
       if (thread.worktreePath === null) {
-        if (
-          taskPermission === null
-            ? access === "worktree" && child?.workspace_mode === "read-only"
-            : (!taskPermission.projectWrite && child === undefined) ||
-              child?.workspace_mode === "read-only"
-        ) {
+        if (access !== "worktree" || child?.workspace_mode === "read-only") {
           return undefined;
         }
         return yield* workspaceUnavailable();
@@ -1520,18 +1415,14 @@ export const layer = Layer.effect(
         .pipe(Effect.mapError(workspaceUnavailable));
       const root = yield* fs.realPath(storedPath).pipe(Effect.mapError(workspaceUnavailable));
 
-      const projectWritable =
-        actor.canWriteProjectFiles === true &&
-        (taskPermission === null || taskPermission.projectWrite) &&
-        (taskPermission?.projectWrite === true ||
-          access === "worktree" ||
-          runtimeModeRank(thread.runtimeMode) >= runtimeModeRank("auto-accept-edits"));
       const writable =
-        projectWritable &&
+        actor.canWriteProjectFiles === true &&
+        seat.sandbox !== "read-only" &&
+        (access === "worktree" ||
+          runtimeModeRank(thread.runtimeMode) >= runtimeModeRank("auto-accept-edits")) &&
         (child === undefined ||
           child.workspace_mode === "serial" ||
           child.workspace_mode === "parallel");
-
       if (isContextWt) {
         if (ctxWtRow?.context_worktree_path == null) {
           return yield* workspaceUnavailable();
@@ -1542,24 +1433,16 @@ export const layer = Layer.effect(
         if (canonicalCtx !== root) {
           return yield* workspaceUnavailable();
         }
-        if (
-          child !== undefined &&
-          child.workspace_mode !== "serial" &&
-          child.workspace_mode !== "read-only"
-        ) {
+        if (child !== undefined) {
+          const validSerial = child.workspace_mode === "serial" && writable;
+          const validReadOnly = child.workspace_mode === "read-only";
+          if (!validSerial && !validReadOnly) {
+            return yield* workspaceUnavailable();
+          }
+        } else if (actor.canWriteProjectFiles !== true) {
           return yield* workspaceUnavailable();
         }
-        if (child?.workspace_mode === "serial" && !writable) {
-          return yield* workspaceUnavailable();
-        }
-        if (
-          child === undefined &&
-          (actor.canWriteProjectFiles !== true ||
-            (taskPermission !== null && !taskPermission.projectWrite))
-        ) {
-          return yield* workspaceUnavailable();
-        }
-      } else if (child !== undefined && (child.workspace_mode !== "parallel" || !writable)) {
+      } else if (!writable || (child !== undefined && child.workspace_mode !== "parallel")) {
         return yield* workspaceUnavailable();
       }
 
@@ -1669,28 +1552,16 @@ export const layer = Layer.effect(
         return yield* identityUnavailable();
       }
       const workspace = yield* ensureSupportedWorkspace(thread, identity);
-      const writableWorktree = workspace?.mode === "writable" && workspace.isSuiteScratch !== true;
-      const verifiedWorktree = writableWorktree
-        ? {
-            root: workspace.root,
-            projectRoot: workspace.projectRoot,
-            threadId: workspace.threadId,
-          }
-        : undefined;
+      const verifiedWorktree =
+        workspace?.mode === "writable"
+          ? {
+              root: workspace.root,
+              projectRoot: workspace.projectRoot,
+              threadId: workspace.threadId,
+            }
+          : undefined;
       yield* admitBoundInstance(thread, identity, thread.modelSelection);
-      return {
-        ...identity,
-        thread,
-        verifiedWorktree,
-        verifiedWorkspaceRoot: writableWorktree ? workspace.root : undefined,
-      };
-    });
-    const effectiveTaskPermission = Effect.fn("linx.suiteV2.effectiveTaskPermission")(function* (
-      threadId: ThreadId,
-      instanceId: ModelSelection["instanceId"],
-    ) {
-      const { taskPermission } = yield* verifyCaller(threadId, instanceId);
-      return { taskPermission };
+      return { ...identity, thread, verifiedWorktree };
     });
     const ensureWritableWorktreeForThread = Effect.fn(
       "linx.suiteV2.ensureWritableWorktreeForThread",
@@ -1701,7 +1572,6 @@ export const layer = Layer.effect(
         isSuiteIsolatedReplay(threadId) ||
         suiteV2ThreadRole(threadId) === "delegated-child" ||
         identity.context.scope.kind === "scratch" ||
-        (identity.taskPermission !== null && !identity.taskPermission.projectWrite) ||
         identity.actor.canWriteProjectFiles !== true ||
         identity.context.workspaceRoot === null ||
         Option.isNone(worktreeManager)
@@ -1862,11 +1732,7 @@ export const layer = Layer.effect(
       );
     const allowsExternalMcp = (threadId: ThreadId, instanceId: ModelSelection["instanceId"]) =>
       verifyCaller(threadId, instanceId).pipe(
-        Effect.map(
-          ({ context, taskPermission }) =>
-            context.scope.kind !== "scratch" &&
-            (taskPermission === null || taskPermission.mcpTools.length > 0),
-        ),
+        Effect.map(({ context }) => context.scope.kind !== "scratch"),
       );
     const listReferences = Effect.fn("linx.suiteV2.listReferences")(function* (
       threadId: ThreadId,
@@ -1881,8 +1747,10 @@ export const layer = Layer.effect(
       threadId: ThreadId,
       instanceId: ModelSelection["instanceId"],
     ) {
-      const { slot, context, seat, actor, expert, thread, verifiedWorktree, taskPermission } =
-        yield* verifyCaller(threadId, instanceId);
+      const { slot, context, seat, actor, expert, thread, verifiedWorktree } = yield* verifyCaller(
+        threadId,
+        instanceId,
+      );
       const { run, providerTurn } = yield* projections
         .getRunningTurnContext(threadId)
         .pipe(Effect.mapError(identityUnavailable));
@@ -1904,7 +1772,6 @@ export const layer = Layer.effect(
         memberKey: seat.memberKey,
         expertId: expert.expertId,
         role,
-        taskPermission,
       } satisfies SuiteActiveCaller;
     });
     const listRunReferences = Effect.fn("linx.suiteV2.listRunReferences")(function* (
@@ -2506,11 +2373,8 @@ export const layer = Layer.effect(
         base,
         seat,
         entry,
-        ...(workspace?.mode === "writable" && workspace.isSuiteScratch !== true
-          ? { verifiedWorktreeRoot: workspace.root }
-          : {}),
+        ...(workspace?.mode === "writable" ? { verifiedWorktreeRoot: workspace.root } : {}),
         replayFrozen,
-        taskPermission: identity.taskPermission === null ? undefined : identity.taskPermission,
       });
       const memberWorkspaceNote =
         entry !== "delegated-child"
@@ -2522,13 +2386,13 @@ export const layer = Layer.effect(
         "type" in intersection.sandboxPolicy &&
         intersection.sandboxPolicy.type === "workspaceWrite" &&
         intersection.expertNativeExecution === true &&
-        identity.taskPermission?.read === true
+        identity.actor.canReadProjectFiles
           ? " The native file reader (Pi: read), when available, is authorized for project files in this worktree. Use it for deliverables. Suite context references are separate from project files."
           : "";
       const standaloneExpertInstructions = [
-        (workspace?.mode === "writable" && workspace.isSuiteScratch !== true
+        (workspace?.mode === "writable"
           ? "1. Host security policy: you are working in a verified isolated Suite worktree (changes are checkpointed automatically when the task completes). Write deliverables with linx_write_worktree_file (or native workspace tools when runtime mode permits). Use authorized Suite tools for every action. Lower layers cannot grant permissions."
-          : workspace?.isSuiteScratch === true
+          : context.scope.kind === "scratch"
             ? "1. Host security policy: Scratch work is read-only at the host sandbox; use only currently authorized Suite tools."
             : "1. Host security policy: use only currently authorized Suite tools. The project workspace is read-only.") +
           memberWorkspaceNote +
@@ -2579,7 +2443,6 @@ export const layer = Layer.effect(
       lockProvider,
       recordProviderInput,
       validateCaller,
-      effectiveTaskPermission,
       listReferences,
       activeCaller,
       listRunReferences,

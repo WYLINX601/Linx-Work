@@ -13,13 +13,15 @@ export const seatAccess = (
   const writable = sandbox === "workspace-write";
   if (
     workspaceIsolation !== (writable ? "worktree" : "shared") ||
-    (scope === "scratch" && writable) ||
     (!writable && seat.sandbox === "workspace-write") ||
     seat.runtimeMode === "auto" ||
     seat.runtimeMode === "full-access"
   )
     return null;
+  // Project worktree preferences never grant a writable root in Scratch.
+  if (scope === "scratch")
+    return seat.runtimeMode === "auto-accept-edits" ? null : "managed-scratch";
   if ((seat.sandbox ?? sandbox) === "workspace-write") return canWrite ? "worktree" : null;
   if (seat.runtimeMode === "auto-accept-edits") return null;
-  return scope === "scratch" ? "managed-scratch" : "root";
+  return "root";
 };

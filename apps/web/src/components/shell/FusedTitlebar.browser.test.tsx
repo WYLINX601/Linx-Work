@@ -303,6 +303,37 @@ describe("Fused titlebar portal slot", () => {
     using _capture = vi
       .spyOn(HTMLElement.prototype, "setPointerCapture")
       .mockImplementation(() => {});
+    const rail = document.querySelector<HTMLElement>('[data-slot="sidebar-rail"]')!;
+    const gap = document.querySelector<HTMLElement>('[data-slot="sidebar-gap"]')!;
+    const main = document.querySelector<HTMLElement>('[data-slot="titlebar-main-slot"]')!;
+    const edge = () => gap.getBoundingClientRect().right;
+    const expectAligned = () =>
+      expect(Math.abs(main.getBoundingClientRect().left - edge())).toBeLessThan(1);
+    const originalEdge = edge();
+    expectAligned();
+    const dragSidebar = (type: string, clientX: number) =>
+      rail.dispatchEvent(
+        new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 8, clientX }),
+      );
+    dragSidebar("pointerdown", originalEdge);
+    dragSidebar("pointermove", originalEdge + 36);
+    await vi.waitFor(() => {
+      expect(edge()).toBeGreaterThan(originalEdge + 20);
+      expectAligned();
+    });
+    dragSidebar("pointerup", originalEdge + 36);
+    await vi.waitFor(() => {
+      expect(edge()).toBeCloseTo(originalEdge + 36);
+      expectAligned();
+    });
+    dragSidebar("pointerdown", edge());
+    dragSidebar("pointermove", originalEdge);
+    dragSidebar("pointerup", originalEdge);
+    await vi.waitFor(() => {
+      expect(edge()).toBeCloseTo(originalEdge);
+      expectAligned();
+    });
+
     const initialPanelLeft = document
       .querySelector<HTMLElement>('[data-preview-panel-mode="inline"]')!
       .getBoundingClientRect().left;

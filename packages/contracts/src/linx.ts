@@ -89,17 +89,6 @@ export const LinxSnapshotMcpGrant = Schema.Struct({
 });
 export type LinxSnapshotMcpGrant = typeof LinxSnapshotMcpGrant.Type;
 
-export const LinxCreateSnapshotInput = Schema.Struct({
-  expertId: TrimmedNonEmptyString,
-  revision: NonNegativeInt,
-  persona: Schema.String,
-  references: Schema.Array(LinxSnapshotReference),
-  skillSelection: Schema.Array(LinxSnapshotSkillSelection),
-  mcpGrants: Schema.Array(LinxSnapshotMcpGrant),
-  connectionRevisions: Schema.Record(TrimmedNonEmptyString, NonNegativeInt),
-});
-export type LinxCreateSnapshotInput = typeof LinxCreateSnapshotInput.Type;
-
 export const LinxSkillRef = Schema.Struct({
   packageId: Schema.String.check(Schema.isPattern(/^skill_[0-9a-f]{24}$/), Schema.isMaxLength(30)),
   revision: Schema.Int.check(Schema.isGreaterThan(0)),
@@ -183,13 +172,6 @@ export const LinxExpertPreferredModel = Schema.Struct({
   model: LinxExpertV2Identifier,
 });
 export type LinxExpertPreferredModel = typeof LinxExpertPreferredModel.Type;
-
-/** The 11-field v2 configuration persisted before preferredModel moved to Definition metadata. */
-export const LinxLegacyExpertConfiguration = Schema.Struct({
-  ...LinxExpertConfiguration.fields,
-  preferredModel: Schema.NullOr(LinxExpertPreferredModel),
-});
-export type LinxLegacyExpertConfiguration = typeof LinxLegacyExpertConfiguration.Type;
 
 const expertV2RevisionFields = {
   schemaVersion: Schema.Literal(2),
@@ -295,7 +277,7 @@ export type LinxExpertSnapshot = typeof LinxExpertSnapshot.Type;
 
 export const LinxExpertSummary = Schema.Struct({
   preferredModel: Schema.optionalKey(Schema.NullOr(LinxExpertPreferredModel)),
-  schemaVersion: Schema.optionalKey(Schema.Literals([1, 2])),
+  schemaVersion: Schema.optionalKey(Schema.Literal(2)),
   expertId: LinxExpertSnapshot.fields.expertId,
   title: TrimmedNonEmptyString,
   snapshotId: LinxExpertSnapshot.fields.snapshotId,
@@ -322,30 +304,6 @@ export const LinxExpertDefinitionSummary = Schema.Struct({
   icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
 export type LinxExpertDefinitionSummary = typeof LinxExpertDefinitionSummary.Type;
-
-export const LinxExpertDefinition = Schema.Struct({
-  ...LinxExpertDefinitionSummary.fields,
-  persona: Schema.String,
-  references: Schema.Array(LinxSnapshotReference),
-  skillSelection: Schema.Array(LinxSnapshotSkillSelection),
-  mcpGrants: Schema.Array(LinxSnapshotMcpGrant),
-  assemblyHash: Schema.optionalKey(Sha256Hex),
-  skillRoots: Schema.optionalKey(Schema.Array(LinxSkillRef)),
-  createdAt: TrimmedNonEmptyString,
-});
-export type LinxExpertDefinition = typeof LinxExpertDefinition.Type;
-
-export const LinxSaveExpertInput = Schema.Struct({
-  expertId: Schema.optionalKey(TrimmedNonEmptyString),
-  expectedRevision: Schema.optionalKey(NonNegativeInt),
-  title: TrimmedNonEmptyString,
-  persona: Schema.String,
-  references: Schema.Array(LinxSnapshotReference),
-  skillSelection: Schema.Array(LinxSnapshotSkillSelection),
-  mcpGrants: Schema.Array(LinxSnapshotMcpGrant),
-  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
-});
-export type LinxSaveExpertInput = typeof LinxSaveExpertInput.Type;
 
 export const LinxArchiveExpertInput = Schema.Struct({
   archived: Schema.optionalKey(Schema.Boolean),
@@ -379,14 +337,6 @@ export const LinxPreviewExpertSkillsInput = Schema.Struct({
   skillRoots: Schema.Array(LinxSkillRef),
 });
 export type LinxPreviewExpertSkillsInput = typeof LinxPreviewExpertSkillsInput.Type;
-
-const { skillSelection: _skillSelection, ...expertPublishFields } = LinxSaveExpertInput.fields;
-export const LinxPublishExpertSkillsInput = Schema.Struct({
-  ...expertPublishFields,
-  skillRoots: LinxPreviewExpertSkillsInput.fields.skillRoots,
-  approvedAssemblyHash: Sha256Hex,
-});
-export type LinxPublishExpertSkillsInput = typeof LinxPublishExpertSkillsInput.Type;
 
 export const LinxExpertSkillPreview = Schema.Struct({
   assembly: LinxSkillAssembly,
@@ -864,16 +814,6 @@ export const LinxSuiteV2Configuration = Schema.Struct(suiteV2ConfigurationFields
 );
 export type LinxSuiteV2Configuration = typeof LinxSuiteV2Configuration.Type;
 
-const { workflows: _suiteV2Workflows, ...legacySuiteV2ConfigurationFields } =
-  suiteV2ConfigurationFields;
-
-/** Historical Suite snapshots persisted `gates[]` instead of governed `workflows[]`. */
-export const LinxLegacySuiteV2Configuration = Schema.Struct({
-  ...legacySuiteV2ConfigurationFields,
-  gates: Schema.Array(Schema.Unknown),
-});
-export type LinxLegacySuiteV2Configuration = typeof LinxLegacySuiteV2Configuration.Type;
-
 export const LinxPublishSuiteV2Input = Schema.Struct({
   suiteId: Schema.optionalKey(LinxExpertV2Identifier),
   expectedRevision: Schema.optionalKey(LinxExpertV2Revision),
@@ -883,6 +823,7 @@ export const LinxPublishSuiteV2Input = Schema.Struct({
 export type LinxPublishSuiteV2Input = typeof LinxPublishSuiteV2Input.Type;
 
 const { skillRef: _manualRef, ...manualFields } = LinxSuiteV2Workflow.fields;
+const { workflows: _manualWorkflows, ...manualConfigurationFields } = suiteV2ConfigurationFields;
 const draftedManualFields = {
   ...manualFields,
   logicalName: Schema.String.check(Schema.isMaxLength(64), Schema.isPattern(workflowIdPattern)),
@@ -897,7 +838,7 @@ export type LinxSuiteManual = typeof LinxSuiteManual.Type;
 export const LinxPreviewSuiteManualsInput = Schema.Struct({
   suiteId: LinxPublishSuiteV2Input.fields.suiteId,
   expectedRevision: LinxPublishSuiteV2Input.fields.expectedRevision,
-  configuration: Schema.Struct(legacySuiteV2ConfigurationFields),
+  configuration: Schema.Struct(manualConfigurationFields),
   manuals: Schema.Array(LinxSuiteManual).check(Schema.isMaxLength(32)),
   icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
 });
@@ -945,7 +886,6 @@ export const LinxSuiteV2Summary = Schema.Struct({
 export type LinxSuiteV2Summary = typeof LinxSuiteV2Summary.Type;
 
 export const LinxSuiteV2Revision = Schema.Struct({
-  legacyGates: Schema.optionalKey(Schema.Array(Schema.Unknown)),
   schemaVersion: Schema.Literal(2),
   suiteId: LinxExpertV2Identifier,
   revision: LinxExpertV2Revision,
@@ -978,51 +918,6 @@ export type LinxSuiteContextScope = typeof LinxSuiteContextScope.Type;
 /** Version of the new Suite session request contract. It never grants access by itself. */
 export const LinxSuiteSessionProtocol = Schema.Literal(1);
 export type LinxSuiteSessionProtocol = typeof LinxSuiteSessionProtocol.Type;
-
-/**
- * User-requested capabilities for one thread task. This is an intent ceiling, not a grant:
- * the server intersects it with live session scopes, the frozen Expert snapshot, Suite
- * policy, project scope and host isolation before any tool or write is allowed.
- */
-export const LinxTaskPermission = Schema.Struct({
-  chat: Schema.optionalKey(Schema.Boolean),
-  read: Schema.optionalKey(Schema.Boolean),
-  scratchWrite: Schema.optionalKey(Schema.Boolean),
-  projectWrite: Schema.optionalKey(Schema.Boolean),
-  delegate: Schema.optionalKey(Schema.Boolean),
-  worktree: Schema.optionalKey(Schema.Boolean),
-  mcpTools: Schema.optionalKey(
-    Schema.Array(
-      Schema.Struct({
-        connectionId: LinxExpertV2Identifier,
-        tools: Schema.Array(LinxExpertV2Identifier).check(
-          Schema.isMinLength(1),
-          uniqueBy((tool: string) => tool, "Task MCP tool names must be unique."),
-        ),
-      }),
-    ).check(uniqueBy((grant) => grant.connectionId, "Task MCP connection IDs must be unique.")),
-  ),
-  nativeTools: Schema.optionalKey(
-    Schema.Array(LinxExpertV2Identifier).check(
-      uniqueBy((tool: string) => tool, "Task native tool names must be unique."),
-    ),
-  ),
-});
-export type LinxTaskPermission = typeof LinxTaskPermission.Type;
-
-export interface LinxResolvedTaskPermission {
-  readonly chat: boolean;
-  readonly read: boolean;
-  readonly scratchWrite: boolean;
-  readonly projectWrite: boolean;
-  readonly delegate?: boolean;
-  readonly worktree?: boolean;
-  readonly mcpTools: ReadonlyArray<{
-    readonly connectionId: string;
-    readonly tools: ReadonlyArray<string>;
-  }>;
-  readonly nativeTools: ReadonlyArray<string>;
-}
 
 const suiteReaders = Schema.NullOr(
   Schema.Array(LinxExpertV2Identifier).check(
@@ -1142,7 +1037,6 @@ export const LinxOpenSuiteContextInput = Schema.Struct({
   sessionProtocol: Schema.optionalKey(LinxSuiteSessionProtocol),
   clientRequestId: LinxExpertV2Identifier,
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
-  taskPermission: Schema.optionalKey(LinxTaskPermission),
 });
 export type LinxOpenSuiteContextInput = typeof LinxOpenSuiteContextInput.Type;
 
@@ -1294,7 +1188,6 @@ export const LinxOpenSuiteMemberInput = Schema.Struct({
   clientRequestId: Schema.optionalKey(LinxExpertV2Identifier),
   expectedGeneration: Schema.optionalKey(LinxExpertV2Revision),
   modelSelection: Schema.optionalKey(suiteV2ModelSelection),
-  taskPermission: Schema.optionalKey(LinxTaskPermission),
   initialMessage: Schema.optionalKey(
     Schema.Struct({
       clientRequestId: LinxExpertV2Identifier,
@@ -1312,100 +1205,12 @@ export const LinxOpenSuiteMemberResult = Schema.Struct({
 });
 export type LinxOpenSuiteMemberResult = typeof LinxOpenSuiteMemberResult.Type;
 
-export const LinxSaveSuiteInput = Schema.Struct({
-  suiteId: Schema.optionalKey(TrimmedNonEmptyString),
-  expectedRevision: Schema.optionalKey(NonNegativeInt),
-  name: TrimmedNonEmptyString,
-  leadExpertId: TrimmedNonEmptyString,
-  leadExpertRevision: NonNegativeInt,
-  members: Schema.Array(LinxSuiteMemberInput),
-  policy: LinxSuitePolicy,
-  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
-});
-export type LinxSaveSuiteInput = typeof LinxSaveSuiteInput.Type;
-
-export const LinxArchiveSuiteInput = Schema.Struct({
-  suiteId: TrimmedNonEmptyString,
-  expectedRevision: NonNegativeInt,
-});
-export type LinxArchiveSuiteInput = typeof LinxArchiveSuiteInput.Type;
-
-export const LinxSuiteMember = Schema.Struct({
-  memberKey: TrimmedNonEmptyString,
-  expertId: TrimmedNonEmptyString,
-  revision: NonNegativeInt,
-  snapshotId: TrimmedNonEmptyString,
-  title: TrimmedNonEmptyString,
-  modelSelection: Schema.optionalKey(ModelSelection),
-  runtimeMode: Schema.optionalKey(RuntimeMode),
-  interactionMode: Schema.optionalKey(ProviderInteractionMode),
-  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
-});
-export type LinxSuiteMember = typeof LinxSuiteMember.Type;
-
-export const LinxSuiteSummary = Schema.Struct({
-  suiteId: TrimmedNonEmptyString,
-  name: TrimmedNonEmptyString,
-  currentRevision: NonNegativeInt,
-  leadExpertId: TrimmedNonEmptyString,
-  memberCount: NonNegativeInt,
-  archived: Schema.Boolean,
-  updatedAt: TrimmedNonEmptyString,
-  icon: Schema.optionalKey(Schema.NullOr(LinxIdentityIcon)),
-});
-export type LinxSuiteSummary = typeof LinxSuiteSummary.Type;
-
-export const LinxSuiteDetail = Schema.Struct({
-  ...LinxSuiteSummary.fields,
-  leadExpertRevision: NonNegativeInt,
-  leadSnapshotId: TrimmedNonEmptyString,
-  members: Schema.Array(LinxSuiteMember),
-  policy: LinxSuitePolicy,
-});
-export type LinxSuiteDetail = typeof LinxSuiteDetail.Type;
-
-export const LinxLaunchSuiteInput = Schema.Struct({
-  clientRequestId: TrimmedNonEmptyString,
-  suiteId: TrimmedNonEmptyString,
-  suiteRevision: Schema.optionalKey(NonNegativeInt),
-  projectId: ProjectId,
-  title: TrimmedNonEmptyString,
-  modelSelection: ModelSelection,
-  runtimeMode: RuntimeMode,
-  interactionMode: ProviderInteractionMode,
-  workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  taskPermission: Schema.optionalKey(LinxTaskPermission),
-  initialMessage: LinxInitialMessage,
-});
-export type LinxLaunchSuiteInput = typeof LinxLaunchSuiteInput.Type;
-
-export const LinxSuiteLaunchResult = Schema.Struct({
-  threadId: ThreadId,
-  suiteSnapshotId: TrimmedNonEmptyString,
-  leadSnapshotId: TrimmedNonEmptyString,
-  resumed: Schema.Boolean,
-});
-export type LinxSuiteLaunchResult = typeof LinxSuiteLaunchResult.Type;
-
-export const LinxSuiteBinding = Schema.Struct({
-  threadId: ThreadId,
-  suiteId: TrimmedNonEmptyString,
-  suiteRevision: NonNegativeInt,
-  suiteSnapshotId: TrimmedNonEmptyString,
-  leadExpertId: TrimmedNonEmptyString,
-  leadRevision: NonNegativeInt,
-  projectId: ProjectId,
-  createdAt: TrimmedNonEmptyString,
-});
-export type LinxSuiteBinding = typeof LinxSuiteBinding.Type;
-
 export const LinxSuiteDelegateInput = Schema.Struct({
   memberKey: TrimmedNonEmptyString,
   clientRequestId: TrimmedNonEmptyString,
   objective: TrimmedNonEmptyString,
   acceptance: Schema.String,
   workspaceMode: Schema.optionalKey(LinxSuiteDelegationWorkspaceMode),
-  taskPermission: Schema.optionalKey(LinxTaskPermission),
   references: Schema.optionalKey(
     Schema.Array(
       Schema.Struct({
@@ -1507,7 +1312,6 @@ export const LinxLaunchThreadInput = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
-  taskPermission: Schema.optionalKey(LinxTaskPermission),
   initialMessage: LinxInitialMessage,
 });
 export type LinxLaunchThreadInput = typeof LinxLaunchThreadInput.Type;

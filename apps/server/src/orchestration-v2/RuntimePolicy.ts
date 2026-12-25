@@ -26,11 +26,6 @@ import {
   StandaloneExpertRefused,
 } from "../linx/thread/StandaloneExpertPolicy.ts";
 import {
-  resolveSuitePolicy,
-  SuiteExecutionPolicy,
-  SuiteExecutionRefused,
-} from "../linx/suite/SuiteExecutionPolicy.ts";
-import {
   SuiteV2ExecutionPolicy,
   SuiteV2ExecutionRefused,
   suiteV2ThreadRole,
@@ -61,7 +56,6 @@ export class RuntimePolicyResolveError extends Schema.TaggedError<RuntimePolicyR
 export const RuntimePolicyV2Error = Schema.Union([
   RuntimePolicyResolveError,
   RuntimePolicyAboveCeilingError,
-  SuiteExecutionRefused,
   SuiteV2ExecutionRefused,
   StandaloneExpertRefused,
 ]);
@@ -140,7 +134,6 @@ export const layerFromProjectStore: Layer.Layer<
     const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     // The same ceiling the orchestrator enforces, fixed for the server's life.
     const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
-    const suitePolicy = yield* Effect.serviceOption(SuiteExecutionPolicy);
     const suiteV2Policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
     const expertBindings = yield* Effect.serviceOption(ThreadBindingRepository);
     const expertSnapshots = yield* Effect.serviceOption(ExpertSnapshotService);
@@ -246,7 +239,7 @@ export const layerFromProjectStore: Layer.Layer<
             yield* checkCodexProjectMcp(fileSystem, suite.cwd);
           return suite;
         }
-        return yield* resolveSuitePolicy(suitePolicy, input.thread, input.modelSelection, base);
+        return base;
       }),
     });
   }),

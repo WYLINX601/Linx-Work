@@ -306,6 +306,9 @@ export const ChatHeader = memo(function ChatHeader({
       )}
       onContextMenu={handleHeaderContextMenu}
     >
+      {isServerThread && fused ? (
+        <LinxThreadBindingBadge threadRef={activeThreadRef} compact={fused} avatarOnly />
+      ) : null}
       <WorkspaceBreadcrumb
         ariaLabel={gt`Thread breadcrumb`}
         className={cn("flex-1 overflow-clip [overflow-clip-margin:2px]", fused && "min-w-16")}
@@ -461,7 +464,7 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      {isServerThread ? (
+      {isServerThread && !fused ? (
         <LinxThreadBindingBadge threadRef={activeThreadRef} compact={fused} />
       ) : null}
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} compact={fused} /> : null}

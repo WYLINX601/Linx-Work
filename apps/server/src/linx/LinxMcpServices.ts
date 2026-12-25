@@ -17,11 +17,6 @@ import { SecretStore, layer as secretStoreLayer } from "./secret/SecretStore.ts"
 import { LinxSqlClient, layer as linxSqliteLayer } from "./persistence/LinxSqlite.ts";
 import { runLinxMigrations } from "./persistence/Migrations.ts";
 import { SkillPackageService, layer as skillPackageLayer } from "./skill/SkillPackageService.ts";
-import {
-  SuiteDelegationService,
-  layer as suiteDelegationLayer,
-} from "./suite/SuiteDelegationService.ts";
-import { SuiteService, layer as suiteLayer } from "./suite/SuiteService.ts";
 import { SuiteV2Service, layer as suiteV2Layer } from "./suite/SuiteV2Service.ts";
 import {
   layer as threadBindingLayer,
@@ -35,9 +30,7 @@ export const layerWithSecrets = (
   | ExpertSnapshotService
   | ThreadBindingRepository
   | SkillPackageService
-  | SuiteService
   | SuiteV2Service
-  | SuiteDelegationService
   | McpConnectionService
   | ExternalMcpClient
   | SecretStore
@@ -61,22 +54,15 @@ export const layerWithSecrets = (
             });
         }),
       ).pipe(Layer.provideMerge(skillPackageLayer), Layer.provide(resources));
-      const suites = suiteLayer.pipe(Layer.provide(expertSnapshotLayer), Layer.provide(resources));
-      const suiteDelegations = suiteDelegationLayer.pipe(
-        Layer.provide(suites),
-        Layer.provide(threadBindingLayer),
-      );
       return Layer.mergeAll(
         expertSnapshotLayer,
         threadBindingLayer,
         skills,
-        suites,
         suiteV2Layer.pipe(
           Layer.provide(expertSnapshotLayer),
           Layer.provide(skills),
           Layer.provide(resources),
         ),
-        suiteDelegations,
         mcpConnectionLayer.pipe(
           Layer.provideMerge(externalMcpLayer),
           Layer.provideMerge(secretLayer),

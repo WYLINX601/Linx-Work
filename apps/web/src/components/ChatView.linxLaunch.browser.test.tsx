@@ -204,7 +204,7 @@ it.each([
       },
     };
     using _environment = installFakeEnvironment([], {
-      linxSuiteExecution: true,
+      linxSuiteSession: { version: 1, manage: true, projectLaunch: true, scratchLaunch: false, history: true, replay: true },
       providers: [
         withExpertCatalog({
           ...CODEX_PROVIDER,
@@ -385,7 +385,7 @@ it.each([
 it("gates attachments for a Suite and keeps its launch idempotent across reselection", async () => {
   await page.viewport(1280, 800);
   using _environment = installFakeEnvironment([], {
-    linxSuiteExecution: true,
+    linxSuiteSession: { version: 1, manage: true, projectLaunch: true, scratchLaunch: false, history: true, replay: true },
     providers: [withExpertCatalog({ ...CODEX_PROVIDER, linxExpertReady: true })],
   });
   __setClientSettingsForTests({
@@ -480,7 +480,7 @@ it.each(["new", "existing", "conflict"] as const)(
     const specialist = threadWithHistory("direct-suite-researcher", 0);
     using _environment = installFakeEnvironment([specialist], {
       acceptCommands: true,
-      linxSuiteExecution: true,
+      linxSuiteSession: { version: 1, manage: true, projectLaunch: true, scratchLaunch: false, history: true, replay: true },
       providers: [withExpertCatalog({ ...CODEX_PROVIDER, linxExpertReady: true })],
     });
     __setClientSettingsForTests({
@@ -652,7 +652,7 @@ it.each(["new", "existing", "conflict"] as const)(
 );
 
 it("displays the open Suite worktree status strip and merges changes to main", async () => {
-  using _environment = installFakeEnvironment([], { linxSuiteExecution: true });
+  using _environment = installFakeEnvironment([], { linxSuiteSession: { version: 1, manage: true, projectLaunch: true, scratchLaunch: false, history: true, replay: true } });
   const merge = vi.fn((input: LinxSuiteMergeContextToMainInput) =>
     Effect.succeed(
       input.suiteContextId === "ctx-conflict"

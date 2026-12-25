@@ -27,6 +27,7 @@ import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentS
 import * as ServerConfig from "../config.ts";
 import { ExpertDefinitionService } from "../linx/expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
+import { createTestExpertSnapshot } from "../linx/expert/ExpertSnapshotTestFixtures.ts";
 import * as LinxServices from "../linx/LinxServices.ts";
 import { LinxLaunchService } from "../linx/thread/LinxLaunchService.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
@@ -902,14 +903,22 @@ it.effect("rejects frozen Skill launches in the T3 adapter before durable effect
     const bindings = yield* ThreadBindingRepository;
     const draft = { skillRoots: [] };
     const preview = yield* definitions.previewSkills(draft);
-    const published = yield* definitions.publishSkills({
-      ...draft,
-      title: "Frozen Expert",
-      persona: "Use only approved skills.",
-      references: [],
-      mcpGrants: [],
+    const published = yield* definitions.publishV2({
+      clientRequestId: "publish-frozen",
       approvedAssemblyHash: preview.assembly.assemblyHash,
-    });
+      configuration: {
+        title: "Frozen Expert",
+        description: "",
+        roleType: "specialist",
+        persona: "Use only approved skills.",
+        instructions: "",
+        roleSource: null,
+        skillRoots: [],
+        references: [],
+        nativeTools: [],
+        mcpGrants: [],
+      },
+    }, { environmentId: "environment", actor: "test", canManageExperts: true });
     const error = yield* Effect.flip(
       launches.launch({
         clientRequestId: "frozen-skill-admission",
@@ -956,7 +965,7 @@ it.effect(
       const launches = yield* LinxLaunchService;
       const bindings = yield* ThreadBindingRepository;
       const threads = yield* ThreadManagement.ThreadManagementService;
-      const snapshot = yield* snapshots.create({
+      const snapshot = yield* createTestExpertSnapshot(snapshots, {
         expertId: "receipt-reviewer",
         revision: 1,
         persona: "Review carefully.",

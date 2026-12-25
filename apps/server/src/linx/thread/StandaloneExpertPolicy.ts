@@ -20,7 +20,6 @@ import {
   frozenSkillIsolationMessage,
   frozenSkillPreparationMessage,
 } from "../skill/SkillPackageService.ts";
-import { isMalformedStoredTaskPermission } from "../suite/SuiteTaskPermission.ts";
 import { ThreadBindingRepository, type LinxThreadBinding } from "./ThreadBindingRepository.ts";
 import { resolveExpertNativeExecution } from "./ExpertNativeExecution.ts";
 
@@ -41,7 +40,6 @@ type StandaloneBindingIdentity = Pick<
   | "workflowId"
   | "workflowSkillRefJson"
   | "workflowAssemblyHash"
-  | "taskPermissionJson"
 >;
 
 type StandaloneThreadIdentity = Pick<
@@ -63,8 +61,7 @@ export const isStandaloneExpertBindingIdentity = (
   binding.parentThreadId === null &&
   binding.workflowId === null &&
   binding.workflowSkillRefJson === null &&
-  binding.workflowAssemblyHash === null &&
-  !isMalformedStoredTaskPermission(binding.taskPermissionJson);
+  binding.workflowAssemblyHash === null;
 
 /** A standalone Expert is a pure root thread, not a side chat, workflow step, fork, or delegation. */
 export const isStandaloneExpertThreadIdentity = (thread: StandaloneThreadIdentity): boolean =>

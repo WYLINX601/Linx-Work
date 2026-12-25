@@ -9,7 +9,6 @@ import * as Option from "effect/Option";
 import { ManagedProjectFolders } from "../../project/ManagedProjectFolders.ts";
 import { canonicalExpertV2Json } from "../expert/ExpertV2Fingerprint.ts";
 import { LinxSqlClient } from "../persistence/LinxSqlite.ts";
-import { isMalformedStoredTaskPermission } from "./SuiteTaskPermission.ts";
 
 const failure = (code: LinxFailure["code"], message: string): LinxFailure => ({ code, message });
 const unavailable = failure(
@@ -43,7 +42,6 @@ interface ReservationRow {
   readonly reclaim_started_at: string | null;
   readonly reclaimed_at: string | null;
   readonly quarantine_reason: string | null;
-  readonly task_permission_json: string | null;
 }
 
 export interface SuiteScratchReservationInput {
@@ -57,7 +55,6 @@ export interface SuiteScratchReservationInput {
   readonly kind: "foreground" | "delegated";
   readonly parentThreadId?: ThreadId;
   readonly parentRunId?: RunId;
-  readonly taskPermissionJson?: string | null;
 }
 
 export interface SuiteScratchReady {
@@ -85,7 +82,6 @@ export class SuiteScratchReservations extends Context.Service<
       readonly suiteContextId?: string;
       readonly projectId?: ProjectId;
       readonly commandId?: CommandId;
-      readonly taskPermissionJson?: string | null;
     }) => Effect.Effect<SuiteScratchReady, LinxFailure>;
     /** Release the quota/ownership record. The directory remains for history cleanup. */
     readonly release: (threadId: ThreadId) => Effect.Effect<void, LinxFailure>;
@@ -113,7 +109,6 @@ const matches = (row: ReservationRow, input: SuiteScratchReservationInput) =>
   row.kind === input.kind &&
   row.parent_thread_id === (input.parentThreadId ?? null) &&
   row.parent_run_id === (input.parentRunId ?? null) &&
-  row.task_permission_json === (input.taskPermissionJson ?? null) &&
   row.request_hash === hash(input);
 
 export const layer = Layer.effect(
@@ -175,13 +170,12 @@ export const layer = Layer.effect(
             yield* sql`
               INSERT INTO suite_scratch_directory_reservations
                 (environment_id, project_id, suite_context_id, actor, member_key, kind,
-                 parent_thread_id, parent_run_id, thread_id, command_id, request_hash, task_permission_json,
+                 parent_thread_id, parent_run_id, thread_id, command_id, request_hash,
                  state, created_at, updated_at)
               VALUES (${input.environmentId}, ${input.projectId}, ${input.suiteContextId},
                 ${input.actor}, ${input.memberKey}, ${input.kind},
                 ${input.parentThreadId ?? null}, ${input.parentRunId ?? null},
-                ${input.threadId}, ${input.commandId}, ${requestHash}, ${input.taskPermissionJson ?? null},
-                'reserved', ${now}, ${now})
+                ${input.threadId}, ${input.commandId}, ${requestHash}, 'reserved', ${now}, ${now})
             `;
             return (yield* read(input.threadId))!;
           }),
@@ -192,9 +186,6 @@ export const layer = Layer.effect(
     const prepare = Effect.fn("SuiteScratchReservations.prepare")(function* (
       input: SuiteScratchReservationInput,
     ) {
-      if (isMalformedStoredTaskPermission(input.taskPermissionJson)) {
-        return yield* Effect.fail(unavailable);
-      }
       if (Option.isNone(folders)) return yield* Effect.fail(unavailable);
       const reserved = yield* reserve(input);
       if (reserved.state === "quarantined") return yield* Effect.fail(unavailable);
@@ -256,11 +247,7 @@ export const layer = Layer.effect(
       readonly suiteContextId?: string;
       readonly projectId?: ProjectId;
       readonly commandId?: CommandId;
-      readonly taskPermissionJson?: string | null;
     }) {
-      if (isMalformedStoredTaskPermission(input.taskPermissionJson)) {
-        return yield* Effect.fail(unavailable);
-      }
       if (Option.isNone(folders)) return yield* Effect.fail(unavailable);
       const row = yield* read(input.threadId).pipe(Effect.mapError(() => unavailable));
       if (
@@ -270,8 +257,6 @@ export const layer = Layer.effect(
         (input.suiteContextId !== undefined && row.suite_context_id !== input.suiteContextId) ||
         (input.projectId !== undefined && row.project_id !== input.projectId) ||
         (input.commandId !== undefined && row.command_id !== input.commandId) ||
-        (input.taskPermissionJson !== undefined &&
-          row.task_permission_json !== input.taskPermissionJson) ||
         !(yield* folders.value.isSuiteScratchThreadFolder(input.threadId, input.folder))
       ) {
         return yield* Effect.fail(unavailable);

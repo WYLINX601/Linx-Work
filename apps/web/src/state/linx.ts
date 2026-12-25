@@ -1,18 +1,13 @@
 import { randomUUID } from "../lib/utils";
 import {
   runStudioSync,
-  archiveLinxExpert,
   archiveLinxSkill,
-  archiveLinxSuite,
   exportLinxSkillBundle,
-  launchLinxSuite,
-  saveLinxSuite,
   disableLinxConnection,
   importLinxSkill,
   importLinxSkillBundle,
   launchLinxThread,
   saveLinxConnection,
-  saveLinxExpert,
   testLinxConnection,
   uploadLinxAvatar,
 } from "@t3tools/client-runtime/operations";
@@ -101,13 +96,6 @@ export const linxExpertDefinitions = createEnvironmentRpcQueryAtomFamily(connect
   staleTimeMs: 0,
 });
 
-export const linxExpertDefinition = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
-  label: "web:linx:expert-definition",
-  refreshTrigger: refreshOnIdentityChange,
-  tag: WS_METHODS.linxExpertsGetDefinition,
-  staleTimeMs: 0,
-});
-
 export const linxSkillPackages = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:skill-packages",
   tag: WS_METHODS.linxSkillsList,
@@ -117,20 +105,6 @@ export const linxSkillPackages = createEnvironmentRpcQueryAtomFamily(connectionA
 export const linxSkillCatalog = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
   label: "web:linx:skill-catalog",
   tag: WS_METHODS.linxSkillsSearch,
-  staleTimeMs: 0,
-});
-
-export const linxSuites = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
-  label: "web:linx:suites",
-  refreshTrigger: refreshOnIdentityChange,
-  tag: WS_METHODS.linxSuitesList,
-  staleTimeMs: 0,
-});
-
-export const linxSuiteDetail = createEnvironmentRpcQueryAtomFamily(connectionAtomRuntime, {
-  label: "web:linx:suite",
-  refreshTrigger: refreshOnIdentityChange,
-  tag: WS_METHODS.linxSuitesGet,
   staleTimeMs: 0,
 });
 
@@ -146,34 +120,9 @@ export const linxMcpConnection = createEnvironmentRpcQueryAtomFamily(connectionA
   staleTimeMs: 0,
 });
 
-export const launchSuiteThread = createEnvironmentCommand(connectionAtomRuntime, {
-  label: "web:linx:launch-suite",
-  execute: launchLinxSuite,
-});
-
-export const saveSuite = createEnvironmentCommand(connectionAtomRuntime, {
-  label: "web:linx:save-suite",
-  execute: saveLinxSuite,
-});
-
-export const archiveSuite = createEnvironmentCommand(connectionAtomRuntime, {
-  label: "web:linx:archive-suite",
-  execute: archiveLinxSuite,
-});
-
 export const launchExpertThread = createEnvironmentCommand(connectionAtomRuntime, {
   label: "web:linx:launch",
   execute: launchLinxThread,
-});
-
-export const saveExpert = createEnvironmentCommand(connectionAtomRuntime, {
-  label: "web:linx:save-expert",
-  execute: saveLinxExpert,
-});
-
-export const archiveExpert = createEnvironmentCommand(connectionAtomRuntime, {
-  label: "web:linx:archive-expert",
-  execute: archiveLinxExpert,
 });
 
 export const uploadAvatar = createEnvironmentCommand(connectionAtomRuntime, {

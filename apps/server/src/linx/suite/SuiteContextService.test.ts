@@ -31,7 +31,6 @@ import {
   SuiteContextService,
   type SuiteContextActor,
 } from "./SuiteContextService.ts";
-import { NO_WRITE_TASK_PERMISSION } from "./SuiteTaskPermission.ts";
 import { SuiteV2Service } from "./SuiteV2Service.ts";
 
 const commandId = CommandId.make(IdAllocator.SUITE_V2_DELEGATION_COMMAND_PREFIX + "catalog");
@@ -308,13 +307,13 @@ it.effect("rejects legacy and project-scoped access before writing a Context", (
   ),
 );
 
-it.effect("allows a writable legacy policy to open a read-only Scratch Context by default", () =>
+it.effect("opens Scratch without a project worktree even for a writable project policy", () =>
   Effect.gen(function* () {
     const contexts = yield* SuiteContextService;
     const opened = yield* contexts.open(input("writable-scratch"), actor);
     const resolved = yield* contexts.read(opened.suiteContextId);
-    assert.isFalse(resolved.taskPermission?.projectWrite ?? true);
-    assert.isFalse(resolved.taskPermission?.scratchWrite ?? true);
+    assert.equal(resolved.scope.kind, "scratch");
+    assert.isNull(resolved.workspaceRoot);
   }).pipe(
     Effect.provide(
       services(
@@ -323,169 +322,6 @@ it.effect("allows a writable legacy policy to open a read-only Scratch Context b
           sandbox: "workspace-write",
           workspaceIsolation: "worktree",
           approval: "on-request",
-        }),
-      ),
-    ),
-  ),
-);
-
-it.effect("persists requested task permissions and keeps legacy Context rows null", () =>
-  Effect.gen(function* () {
-    const contexts = yield* SuiteContextService;
-    const sql = yield* LinxSqlClient;
-    const requested = {
-      ...input("task-permission"),
-      scope: { kind: "project" } as const,
-      taskPermission: {
-        read: true,
-        projectWrite: true,
-        nativeTools: ["read_file"],
-        mcpTools: [{ connectionId: "mcp-1", tools: ["search"] }],
-      },
-    } satisfies LinxOpenSuiteContextInput;
-    const activeActor: SuiteContextActor = {
-      ...actor,
-      canReadProjectFiles: true,
-      canWriteProjectFiles: true,
-    };
-    const opened = yield* contexts.open(requested, activeActor);
-    const resolved = yield* contexts.read(opened.suiteContextId);
-    assert.deepEqual(resolved.taskPermission, {
-      chat: true,
-      read: true,
-      scratchWrite: false,
-      projectWrite: true,
-      mcpTools: [{ connectionId: "mcp-1", tools: ["search"] }],
-      nativeTools: ["read_file"],
-    });
-    const [row] = yield* sql<{ task_permission_json: string | null }>`
-      SELECT task_permission_json FROM suite_contexts
-      WHERE suite_context_id = ${opened.suiteContextId}
-    `;
-    assert.isNotNull(row?.task_permission_json);
-
-    const fallback = yield* contexts.open(
-      { ...input("legacy-null"), scope: { kind: "project" } },
-      activeActor,
-    );
-    yield* sql`
-      UPDATE suite_contexts SET task_permission_json = NULL
-      WHERE suite_context_id = ${fallback.suiteContextId}
-    `;
-    const legacy = yield* contexts.read(fallback.suiteContextId);
-    assert.isNull(legacy.taskPermission);
-  }).pipe(
-    Effect.provide(
-      projectServices(
-        configuration({
-          maxActiveDelegations: 2,
-          sandbox: "workspace-write",
-          workspaceIsolation: "worktree",
-          approval: "on-request",
-        }),
-      ),
-    ),
-  ),
-);
-
-it.effect("fails closed on malformed stored task permissions", () =>
-  Effect.gen(function* () {
-    const contexts = yield* SuiteContextService;
-    const sql = yield* LinxSqlClient;
-    const opened = yield* contexts.open(input("malformed-task-permission"), actor);
-    yield* sql`
-      UPDATE suite_contexts SET task_permission_json = '{bad'
-      WHERE suite_context_id = ${opened.suiteContextId}
-    `;
-    const failure = yield* Effect.flip(contexts.read(opened.suiteContextId));
-    assert.equal(failure.code, "snapshot_integrity");
-  }).pipe(
-    Effect.provide(
-      services(
-        configuration({
-          maxActiveDelegations: 2,
-          sandbox: "read-only",
-          workspaceIsolation: "shared",
-          approval: "never",
-        }),
-      ),
-    ),
-  ),
-);
-
-it.effect("rejects requested writes under an explicit read-only Suite policy", () =>
-  Effect.gen(function* () {
-    const contexts = yield* SuiteContextService;
-    const sql = yield* LinxSqlClient;
-    const requested = {
-      ...input("read-only-policy"),
-      scope: { kind: "project" } as const,
-      taskPermission: { read: true, projectWrite: true },
-    } satisfies LinxOpenSuiteContextInput;
-    const failure = yield* Effect.flip(
-      contexts.open(requested, {
-        ...actor,
-        canReadProjectFiles: true,
-        canWriteProjectFiles: true,
-      }),
-    );
-    assert.equal(failure.code, "forbidden");
-    assert.include(failure.message, "read-only policy");
-    const rows = yield* sql<{ count: number }>`
-      SELECT COUNT(*) AS count FROM suite_contexts WHERE project_id = ${projectId}
-    `;
-    assert.equal(rows[0]?.count, 0);
-  }).pipe(
-    Effect.provide(
-      projectServices(
-        configuration({
-          maxActiveDelegations: 2,
-          sandbox: "read-only",
-          workspaceIsolation: "shared",
-          approval: "never",
-        }),
-      ),
-    ),
-  ),
-);
-
-it.effect("hides and refuses project references when task read is denied", () =>
-  Effect.gen(function* () {
-    const contexts = yield* SuiteContextService;
-    const activeActor: SuiteContextActor = {
-      ...actor,
-      canReadProjectFiles: true,
-    };
-    const opened = yield* contexts.open(
-      {
-        ...input("read-denied-context"),
-        scope: { kind: "project" },
-        taskPermission: { ...NO_WRITE_TASK_PERMISSION, read: false },
-      },
-      activeActor,
-    );
-    const context = yield* contexts.authorizeOpenMember(opened.suiteContextId, activeActor);
-    assert.isFalse(context.taskPermission?.read ?? true);
-    assert.deepEqual(
-      yield* contexts.listSeatReferences(context, producer.memberKey, activeActor),
-      [],
-    );
-    assert.isFalse(
-      yield* contexts.canReadDecisionDocument(
-        context,
-        activeActor,
-        "PROJECT.md",
-        producer.memberKey,
-      ),
-    );
-  }).pipe(
-    Effect.provide(
-      projectServices(
-        configuration({
-          maxActiveDelegations: 2,
-          sandbox: "read-only",
-          workspaceIsolation: "shared",
-          approval: "never",
         }),
       ),
     ),

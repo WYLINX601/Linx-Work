@@ -18,8 +18,7 @@ import * as ExternalMcpClient from "../../../linx/mcp/ExternalMcpClient.ts";
 import * as McpConnectionService from "../../../linx/mcp/McpConnectionService.ts";
 import { LinxResourceStore } from "../../../linx/persistence/LinxResourceStore.ts";
 import * as SecretStore from "../../../linx/secret/SecretStore.ts";
-import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
-import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
+import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
 import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SkillPackageService from "../../../linx/skill/SkillPackageService.ts";
@@ -116,10 +115,7 @@ export const LinxExpertContextToolkit = Toolkit.make(
     }),
     failure: OrchestratorMcpFailure,
     failureMode: "return",
-    dependencies: [
-      McpInvocationContext.McpInvocationContext,
-      ThreadBindingRepository.ThreadBindingRepository,
-    ],
+    dependencies: [McpInvocationContext.McpInvocationContext],
   })
     .annotate(Tool.Readonly, true)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
@@ -138,10 +134,7 @@ export const LinxExpertContextToolkit = Toolkit.make(
     }),
     failure: OrchestratorMcpFailure,
     failureMode: "return",
-    dependencies: [
-      McpInvocationContext.McpInvocationContext,
-      ThreadBindingRepository.ThreadBindingRepository,
-    ],
+    dependencies: [McpInvocationContext.McpInvocationContext],
   })
     .annotate(Tool.Readonly, true)
     .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
@@ -165,7 +158,6 @@ export const LinxSuiteArtifactToolkit = Toolkit.make(
     failureMode: "return",
     dependencies: [
       McpInvocationContext.McpInvocationContext,
-      ThreadBindingRepository.ThreadBindingRepository,
       ThreadManagementService.ThreadManagementService,
     ],
   })
@@ -319,7 +311,7 @@ export const LinxSuiteToolkit = Toolkit.make(
     failureMode: "return",
     dependencies: [
       McpInvocationContext.McpInvocationContext,
-      SuiteDelegationService.SuiteDelegationService,
+      SuiteV2DelegationService,
     ],
   })
     .annotate(Tool.Readonly, true)
@@ -334,9 +326,8 @@ export const LinxSuiteToolkit = Toolkit.make(
     failureMode: "return",
     dependencies: [
       McpInvocationContext.McpInvocationContext,
-      SuiteDelegationService.SuiteDelegationService,
       OrchestratorMcpService,
-      SuiteDelegationRecovery,
+      SuiteV2DelegationService,
       ThreadManagementService.ThreadManagementService,
     ],
   })

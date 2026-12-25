@@ -48,7 +48,7 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
 import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
-import { SuiteExecutionRefused } from "../../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteV2ExecutionRefused } from "../../linx/suite/SuiteV2ExecutionPolicy.ts";
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
@@ -2946,7 +2946,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 // The app server interprets dots in overrides as separate configuration keys.
                 if (names.some((name) => !/^[A-Za-z0-9_-]+$/.test(name))) {
                   return Effect.fail(
-                    new SuiteExecutionRefused({
+                    new SuiteV2ExecutionRefused({
                       message:
                         "Cannot safely disable the configured Codex MCP servers for a Suite turn.",
                     }),
@@ -3233,7 +3233,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           ) {
             const effective = yield* decodeAppliedPermissionProfile(response);
             if (effective.activePermissionProfile.id !== profile || effective.cwd !== policy.cwd) {
-              return yield* new SuiteExecutionRefused({
+              return yield* new SuiteV2ExecutionRefused({
                 message: "Codex did not activate the requested Suite sandbox.",
               });
             }
@@ -9662,7 +9662,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 verified?.[0] !== turnInput.runtimePolicy.cwd ||
                 verified?.[1] !== turnInput.runtimePolicy.runtimeMode
               ) {
-                return yield* new SuiteExecutionRefused({
+                return yield* new SuiteV2ExecutionRefused({
                   message: "The Codex Suite sandbox could not be verified for this turn.",
                 });
               }

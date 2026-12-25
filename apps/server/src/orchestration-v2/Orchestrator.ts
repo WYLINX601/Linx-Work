@@ -258,12 +258,7 @@ import {
 import { replayRootCommands } from "../linx/suite/SuiteReplayInput.ts";
 import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
 import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
-import {
-  SuiteDelegationAuthority,
-  SuiteProvisioningThread,
-  suiteDelegateIdPrefix,
-  suiteThreadRole,
-} from "../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteV2ProvisioningThread } from "../linx/suite/SuiteV2LaunchAuthority.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -19043,7 +19038,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
 
     const threadId = commandThreadId(command);
-    const role = suiteThreadRole(threadId);
     const standaloneExpert = isStandaloneExpertThread(threadId);
     if (
       (standaloneExpert &&
@@ -19053,7 +19047,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.guest-share.open" ||
           (command.type === "thread.metadata.update" &&
             command.worktreePath !== undefined &&
-            (yield* SuiteProvisioningThread) !== threadId))) ||
+            (yield* SuiteV2ProvisioningThread) !== threadId))) ||
       ((command.type === "thread.fork" || command.type === "thread.merge_back") &&
         (standaloneExpert || isStandaloneExpertThread(command.sourceThreadId)))
     ) {
@@ -19204,7 +19198,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         command.type === "thread.metadata.update" &&
         (command.worktreePath !== undefined || command.branch !== undefined) &&
-        ((yield* SuiteProvisioningThread) !== threadId ||
+        ((yield* SuiteV2ProvisioningThread) !== threadId ||
           (command.worktreePath != null &&
             (Option.isNone(suiteV2Policy) ||
               !(yield* suiteV2Policy.value
@@ -19221,42 +19215,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .validateSelection(threadId, model)
           .pipe(mapDispatchError(command));
       }
-    }
-    if (
-      command.type === "delegated_task.request" &&
-      (role !== undefined || command.commandId.startsWith(suiteDelegateIdPrefix))
-    ) {
-      const authorized = yield* SuiteDelegationAuthority;
-      if (
-        role !== "lead" ||
-        !command.commandId.startsWith(suiteDelegateIdPrefix) ||
-        authorized?.commandId !== command.commandId ||
-        authorized.parentThreadId !== command.parentThreadId ||
-        authorized.parentRunId !== command.parentRunId
-      )
-        return yield* suiteRefusal();
-    }
-    if (
-      (command.type === "thread.fork" || command.type === "thread.merge_back") &&
-      (role !== undefined || suiteThreadRole(command.sourceThreadId) !== undefined)
-    ) {
-      return yield* suiteRefusal();
-    }
-    if (role !== undefined) {
-      if (
-        command.type === "provider.switch" ||
-        command.type === "thread.model-selection.set" ||
-        command.type === "thread.project.adopt-folder" ||
-        command.type === "thread.guest-share.open" ||
-        (role === "member" && command.type === "thread.runtime-mode.set")
-      )
-        return yield* suiteRefusal();
-      if (
-        command.type === "thread.metadata.update" &&
-        command.worktreePath !== undefined &&
-        (yield* SuiteProvisioningThread) !== threadId
-      )
-        return yield* suiteRefusal();
     }
     const firstMessageId = threadId + ":first";
     const suiteFirstMessage =

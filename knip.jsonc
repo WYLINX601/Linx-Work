@@ -37,7 +37,6 @@
         "fixtures/*/*.js",
         "knip-schemas.ts",
         "linx/e2e-suite-expert.ts",
-        "linx/launch-expert.ts",
         "linx/w0-admission-manifest.ts",
         "linx/w0-isolation-probe.ts",
         "linux-after-pack.ts",

@@ -36,7 +36,6 @@ import { StudioExpertModel } from "./StudioExpertModel";
 import { m } from "../../i18n/messages";
 import { randomUUID } from "../../lib/utils";
 import {
-  linxExpertDefinition,
   linxExpertDefinitions,
   linxMcpConnection,
   linxMcpConnections,
@@ -169,7 +168,6 @@ function ExpertEditor({
 
   const [capabilities, setCapabilities] = useState<ExpertEditorForm | null>(null);
   const [iconDialogOpen, setIconDialogOpen] = useState(false);
-  const [upgradeKey, setUpgradeKey] = useState<string | null>(null);
 
   const previewTrigger = useRef<HTMLButtonElement>(null);
 
@@ -199,36 +197,38 @@ function ExpertEditor({
       (v2Enabled ? experts.find((expert) => !expert.archived) : visibleExperts[0])?.expertId ??
       null);
 
-  const detail = useEnvironmentQuery(
-    effectiveSelectedId !== null && !creating
-      ? linxExpertDefinition({ environmentId, input: { expertId: effectiveSelectedId } })
-      : null,
-  );
-
   const v2Detail = useEnvironmentQuery(
     v2Enabled && effectiveSelectedId !== null
       ? expertV2Definition({ environmentId, input: { expertId: effectiveSelectedId } })
       : null,
   );
-  const loaded = creating ? null : detail.data;
   const loadedV2 = v2Detail.data;
+  const loaded = loadedV2 === null || loadedV2 === undefined
+    ? null
+    : {
+        expertId: loadedV2.expertId,
+        currentRevision: loadedV2.currentRevision,
+        metadataRevision: loadedV2.metadataRevision,
+        title: loadedV2.configuration.title,
+        persona: loadedV2.configuration.persona,
+        references: loadedV2.configuration.references,
+        skillSelection: [],
+        skillRoots: loadedV2.configuration.skillRoots,
+        mcpGrants: loadedV2.configuration.mcpGrants,
+        icon: loadedV2.icon,
+        archived: loadedV2.archived,
+      };
   const archived =
     experts.find((item) => item.expertId === effectiveSelectedId)?.archived ??
-    loaded?.archived ??
+    loadedV2?.archived ??
     false;
   const selectionKey = creating
     ? selection.draftId!
-    : loaded === null || loaded === undefined
+    : loadedV2 === null || loadedV2 === undefined
       ? "empty"
-      : loaded.expertId;
-  const wantsUpgrade = upgradeKey === selectionKey;
-  const v2Mode = v2Enabled && (creating || loadedV2 !== null || wantsUpgrade);
-  const revisionReady =
-    creating ||
-    (loaded !== null &&
-      (!v2Enabled ||
-        (v2Detail.isSuccess &&
-          (loadedV2 === null || loadedV2.currentRevision === loaded.currentRevision))));
+      : loadedV2.expertId;
+  const v2Mode = v2Enabled;
+  const revisionReady = creating || v2Detail.isSuccess;
   const [pending = null, setPending] = useStudioValue<string | null>(
     environmentId,
     `expert:pending:${{ selectionKey }}`,
@@ -238,8 +238,6 @@ function ExpertEditor({
     `expert:metadata-request:${{ selectionKey }}`,
   );
   const canEdit = canManage && !archived && pending === null && revisionReady;
-  const canUpgrade = v2Enabled && loaded !== null && loadedV2 === null && v2Detail.isSuccess;
-  const upgradeBlocked = canUpgrade && loaded.references.length > 0;
   const [publication = null, setPublication] = useStudioValue<ExpertPublication | null>(
     environmentId,
     `expert:publication:${{ selectionKey }}`,
@@ -345,21 +343,18 @@ function ExpertEditor({
   const diff = selectedPublication?.preview?.diff;
   const publishable =
     creating ||
-    wantsUpgrade ||
     changes.length > 0 ||
     !!(diff && (diff.added.length || diff.removed.length || diff.changed.length));
 
   const startNew = () => {
     if (pending !== null) return;
     selection.create();
-    setUpgradeKey(null);
     setPublication(null);
     setError(null);
   };
 
   const selectExpert = (expertId: string) => {
     if (pending !== null) return;
-    setUpgradeKey(null);
     setPublication(null);
     selection.select(expertId);
     setError(null);
@@ -411,10 +406,6 @@ function ExpertEditor({
       return;
     }
     if (v2Mode) {
-      if (upgradeBlocked) {
-        setError(gt`Migrate this expert’s legacy references before upgrading.`);
-        return;
-      }
       if (form.persona.trim() === "") {
         setError(gt`Enter a persona for the expert.`);
         return;
@@ -455,7 +446,7 @@ function ExpertEditor({
           refreshLinxIdentityCaches();
         } else setError(errorText(result));
         definitions.refresh();
-        detail.refresh();
+        v2Detail.refresh();
         v2Detail.refresh();
         return;
       }
@@ -528,10 +519,9 @@ function ExpertEditor({
       setPublication(null);
       setEdit(undefined);
       selection.finish(result.value.expertId);
-      setUpgradeKey(null);
-      refreshLinxIdentityCaches();
+        refreshLinxIdentityCaches();
       definitions.refresh();
-      detail.refresh();
+      v2Detail.refresh();
       v2Detail.refresh();
       return;
     }
@@ -555,7 +545,7 @@ function ExpertEditor({
       ...(failure?.resolution === undefined && !revisionChanged ? {} : { preview: null }),
     });
     if (revisionChanged || review.input.expectedMetadataRevision !== undefined) {
-      detail.refresh();
+      v2Detail.refresh();
       v2Detail.refresh();
     }
   };
@@ -569,7 +559,6 @@ function ExpertEditor({
       return;
     }
     setEdit(undefined);
-    setUpgradeKey(null);
     setError(null);
   };
   const filteredPackages = packages.filter(
@@ -756,7 +745,7 @@ function ExpertEditor({
                 {gt`New expert`}
               </Button>
             </Empty>
-          ) : !creating && !revisionReady && (detail.isPending || v2Detail.isPending) ? (
+          ) : !creating && !revisionReady && (v2Detail.isPending || v2Detail.isPending) ? (
             <div className="flex flex-1 items-center justify-center">
               <Spinner />
             </div>
@@ -791,25 +780,20 @@ function ExpertEditor({
                       role="status"
                       className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
                     >
-                      {detail.error ??
+                      {v2Detail.error ??
                         v2Detail.error ??
                         gt`The current expert revision is unavailable.`}
                       <Button
                         size="xs"
                         variant="outline"
                         onClick={() => {
-                          detail.refresh();
+                          v2Detail.refresh();
                           v2Detail.refresh();
                         }}
                       >
                         {gt`Reload`}
                       </Button>
                     </div>
-                  ) : null}
-                  {upgradeBlocked ? (
-                    <p role="status" className="text-sm text-muted-foreground">
-                      {gt`Migrate this expert’s legacy references before upgrading.`}
-                    </p>
                   ) : null}
                   {v2Mode ? (
                     <>
@@ -921,7 +905,7 @@ function ExpertEditor({
                               onDiscard={creating ? cancelEdit : undefined}
                               onChanged={() => {
                                 definitions.refresh();
-                                detail.refresh();
+                                v2Detail.refresh();
                                 v2Detail.refresh();
                                 selection.select(null);
                               }}
@@ -1328,25 +1312,6 @@ function ExpertEditor({
                           {gt`Cancel`}
                         </Button>
                       ) : null}
-                      {canUpgrade && !upgradeBlocked && !wantsUpgrade ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={!canEdit}
-                          onClick={() => {
-                            setUpgradeKey(selectionKey);
-                            const storedRoots = loaded.skillRoots;
-                            if (
-                              storedRoots !== undefined &&
-                              form.skills === loaded.skillSelection
-                            ) {
-                              updateForm((current) => ({ ...current, skills: storedRoots }));
-                            }
-                          }}
-                        >
-                          {gt`Upgrade to v2`}
-                        </Button>
-                      ) : null}
                       <Button
                         ref={previewTrigger}
                         size="sm"
@@ -1655,9 +1620,9 @@ function StudioMcpGrantPicker({
           </span>
         ) : null}
       </div>
-      {grant === undefined ? null : detail.isPending ? (
+      {grant === undefined ? null : v2Detail.isPending ? (
         <p className="pl-6 text-xs text-muted-foreground">{gt`Loading tools…`}</p>
-      ) : detail.error ? (
+      ) : v2Detail.error ? (
         <p className="pl-6 text-xs text-destructive">{gt`Tools could not be loaded.`}</p>
       ) : (
         <ul className="space-y-1 pl-6">

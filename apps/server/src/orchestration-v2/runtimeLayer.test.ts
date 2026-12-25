@@ -120,6 +120,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as LinxMcpServices from "../linx/LinxMcpServices.ts";
 import { ExpertSnapshotService } from "../linx/expert/ExpertSnapshotService.ts";
+import { createTestExpertSnapshot } from "../linx/expert/ExpertSnapshotTestFixtures.ts";
 import { ThreadBindingRepository } from "../linx/thread/ThreadBindingRepository.ts";
 import { standaloneExpertThreadId } from "../linx/thread/StandaloneExpertPolicy.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -3692,7 +3693,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         runtimeMode: "approval-required" as const,
       };
       yield* orchestrator.dispatch(historicalSelection);
-      const snapshot = yield* snapshots.create({
+      const snapshot = yield* createTestExpertSnapshot(snapshots, {
         expertId: "native-unlock-expert",
         revision: 1,
         persona: "Review the native unlock.",

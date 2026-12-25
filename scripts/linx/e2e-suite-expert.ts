@@ -1037,13 +1037,6 @@ async function runWithServer() {
             );
           };
 
-          const workflowPermission = {
-            chat: true,
-            read: true,
-            projectWrite: true,
-            delegate: true,
-            worktree: true,
-          };
           const piSelection = readyProviders.get("pi");
           const claudeSelection = readyProviders.get("claudeAgent");
           const codexSelection = readyProviders.get("codex");
@@ -1110,7 +1103,7 @@ async function runWithServer() {
                     configuration: {
                       name: "E2E Verification Suite",
                       instructions:
-                        'Coordinate specialists strictly through linx_suite_delegate and verify all canaries. Every serial or parallel delegation must explicitly include taskPermission={"chat":true,"read":true,"projectWrite":true,"worktree":true}. For read-only delegates request only chat and read.',
+                        "Coordinate specialists strictly through linx_suite_delegate and verify all canaries.",
                       policy: {
                         maxActiveDelegations: 4,
                         sandbox: "workspace-write",
@@ -1334,7 +1327,6 @@ async function runWithServer() {
                     rpc[WS_METHODS.linxThreadsLaunch]({
                       clientRequestId: NodeCrypto.randomUUID(),
                       snapshotId: expertDef.snapshotId,
-                      taskPermission: { chat: true, read: true, projectWrite: true },
                       projectId,
                       title: `E2E Standalone ${target}`,
                       modelSelection: selection,
@@ -1508,7 +1500,6 @@ async function runWithServer() {
                     revision: publishedSuite!.revision,
                     projectId,
                     scope: { kind: "project" },
-                    taskPermission: workflowPermission,
                     sessionProtocol: 1,
                     clientRequestId: NodeCrypto.randomUUID(),
                     modelSelection: toSeatModel(piSelection)!,
@@ -1843,7 +1834,6 @@ async function runWithServer() {
                       suiteContextId: suiteContextId!,
                       memberKey: "lead",
                       workflowId: "e2e-dispatch-flow",
-                      taskPermission: workflowPermission,
                       sessionProtocol: 1,
                       clientRequestId: NodeCrypto.randomUUID(),
                     }),
@@ -2626,15 +2616,11 @@ async function runWithServer() {
                     const binding = db
                       .prepare(`SELECT 1 FROM thread_expert_bindings
                       WHERE t3_thread_id = ? AND member_key = 'sp-pi'
-                      AND json_type(task_permission_json, '$.read') = 'true'
-                      AND json_type(task_permission_json, '$.projectWrite') = 'false'
-                      AND json_type(task_permission_json, '$.scratchWrite') = 'false'
-                      AND json_type(task_permission_json, '$.delegate') = 'false'
-                      AND json_type(task_permission_json, '$.worktree') = 'false'`)
-                      .get(directMemberThreadId);
-                    if (!binding)
-                      throw new Error("Direct member did not retain read-only task permissions.");
-                    notes.push("Direct member read-only binding verified");
+                      AND parent_thread_id IS NULL
+                      AND suite_context_id = ?`)
+                      .get(directMemberThreadId, suiteContextId);
+                    if (!binding) throw new Error("Direct member binding lost its Suite identity.");
+                    notes.push("Direct member binding verified");
                   } finally {
                     db.close();
                   }

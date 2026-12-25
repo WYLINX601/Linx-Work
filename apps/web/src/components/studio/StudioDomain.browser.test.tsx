@@ -1,10 +1,9 @@
 import {
   EnvironmentId,
-  type LinxExpertDefinition,
   type LinxExpertDefinitionSummary,
   type LinxMcpConnectionSummary,
   type LinxSkillPackageSummary,
-  type LinxSuiteDetail,
+  type LinxSuiteV2Summary,
 } from "@t3tools/contracts";
 import {
   createMemoryHistory,
@@ -73,10 +72,10 @@ const fixture = vi.hoisted(() => ({
   isReady: true,
   canManage: true,
   expertsByEnv: {} as Record<string, ReadonlyArray<LinxExpertDefinitionSummary>>,
-  expertDetailByKey: {} as Record<string, LinxExpertDefinition>,
+  expertDetailByKey: {} as Record<string, { title: string; persona: string; [key: string]: unknown }>,
   skillsByEnv: {} as Record<string, ReadonlyArray<LinxSkillPackageSummary>>,
   mcpByEnv: {} as Record<string, ReadonlyArray<LinxMcpConnectionSummary>>,
-  suitesByEnv: {} as Record<string, ReadonlyArray<LinxSuiteDetail>>,
+  suitesByEnv: {} as Record<string, ReadonlyArray<LinxSuiteV2Summary>>,
   command: vi.fn(),
 }));
 
@@ -156,21 +155,6 @@ vi.mock(import("../../state/linx"), async (original) => ({
     environmentId,
     id: input.connectionId,
   })) as never,
-  linxSuites: (({ environmentId }: { environmentId: EnvironmentId }) => ({
-    kind: "suites",
-    environmentId,
-  })) as never,
-  linxSuiteDetail: (({
-    environmentId,
-    input,
-  }: {
-    environmentId: EnvironmentId;
-    input: { suiteId: string };
-  }) => ({
-    kind: "suiteDetail",
-    environmentId,
-    id: input.suiteId,
-  })) as never,
 }));
 vi.mock(import("../../state/linxSuiteStudio"), async (original) => ({
   ...(await original()),
@@ -201,7 +185,7 @@ vi.mock(import("../../state/server"), async (original) => {
           suiteManualsV2: linxStudioV2,
           linxStudioV2,
           linxSuiteStudio: linxStudioV2,
-          linxSuiteExecution: false,
+          linxSuiteSession: { version: 1, manage: false, projectLaunch: false, scratchLaunch: false, history: false, replay: false },
         },
       },
     });

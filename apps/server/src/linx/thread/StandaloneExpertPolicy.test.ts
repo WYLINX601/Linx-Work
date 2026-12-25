@@ -24,8 +24,7 @@ const makeBinding = (overrides: Partial<LinxThreadBinding> = {}): LinxThreadBind
   workflowAssemblyHash: null,
   commandPolicyVersion: 2,
   nativeExecutionUnlockedAt: null,
-  taskPermissionJson: null,
-  taskPermission: null,
+
   createdAt: "2026-12-14T00:00:00Z",
   ...overrides,
 });
@@ -72,7 +71,6 @@ it("accepts only a standalone root binding and rejects Suite, workflow, parent, 
     makeBinding({ workflowId: "workflow" }),
     makeBinding({ workflowSkillRefJson: "{}" }),
     makeBinding({ workflowAssemblyHash: "hash" }),
-    makeBinding({ taskPermissionJson: "{", taskPermission: null }),
   ]) {
     assert.isFalse(isStandaloneExpertBindingIdentity(binding, "project-1"));
   }

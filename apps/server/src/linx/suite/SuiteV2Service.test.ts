@@ -289,93 +289,6 @@ it.effect(
     ),
 );
 
-it.effect(
-  "continues revision numbering on an explicit upgrade and preserves legacy revisions",
-  () =>
-    withServices(() =>
-      Effect.gen(function* () {
-        const service = yield* SuiteV2Service;
-        const sql = yield* LinxSqlClient;
-        yield* sql`
-        INSERT INTO suite_definitions
-          (suite_id, name, current_revision, created_at, updated_at)
-        VALUES ('legacy-suite', 'Legacy', 2, 'created', 'updated')
-      `;
-        assert.deepEqual(yield* service.list(), []);
-
-        yield* sql`
-        INSERT INTO suite_revisions
-          (suite_id, revision, lead_expert_id, lead_expert_revision, members_json, policy_json, created_at)
-        VALUES ('legacy-suite', 2, 'legacy-lead', 1, '[]', '{}', 'updated')
-      `;
-        const revision = yield* service.publish(
-          {
-            suiteId: "legacy-suite",
-            expectedRevision: 2,
-            clientRequestId: "upgrade",
-            configuration,
-          },
-          authority,
-        );
-        assert.equal(revision.suiteId, "legacy-suite");
-        assert.equal(revision.revision, 3);
-        const currentSummary = {
-          suiteId: revision.suiteId,
-          name: configuration.name,
-          currentRevision: 3,
-          archived: false,
-        };
-        assert.deepEqual(yield* service.list(), [currentSummary]);
-        yield* service.assertActive("legacy-suite");
-        yield* service.archive(revision.suiteId, 3, authority);
-        const [entry] = yield* service.list();
-        assert.isString(entry?.archivedAt);
-        assert.deepEqual(entry, {
-          ...currentSummary,
-          archived: true,
-          archivedAt: entry!.archivedAt!,
-        });
-        assert.deepEqual(yield* service.listActive(), []);
-        assert.deepEqual(
-          yield* sql`
-        SELECT lead_expert_id FROM suite_revisions WHERE suite_id = 'legacy-suite' AND revision = 2
-      `,
-          [{ lead_expert_id: "legacy-lead" }],
-        );
-        assert.isNull(yield* service.getRevision("legacy-suite", 2));
-        assert.equal(
-          (yield* Effect.flip(service.assertActive("legacy-suite")))._tag,
-          "LinxDefinitionArchivedError",
-        );
-        const restore = { archived: false, expectedArchivedAt: entry!.archivedAt! };
-        assert.equal(
-          (yield* Effect.flip(
-            service.archive(revision.suiteId, 3, authority, {
-              ...restore,
-              expectedArchivedAt: "wrong",
-            }),
-          ))._tag,
-          "LinxRevisionConflictError",
-        );
-        yield* service.archive(revision.suiteId, 3, authority, restore);
-        yield* service.archive(revision.suiteId, 3, authority, restore);
-        assert.deepEqual(yield* service.list(), [currentSummary]);
-        yield* service.archive(revision.suiteId, 3, authority, { action: "delete" });
-        const [trashed] = yield* service.list();
-        assert.deepEqual(trashed, {
-          ...currentSummary,
-          archived: true,
-          archivedAt: trashed!.archivedAt!,
-          deleted: true,
-        });
-        assert.deepEqual(yield* service.listActive(), []);
-        assert.deepEqual(yield* service.getRevision(revision.suiteId, 3), revision);
-        yield* service.archive(revision.suiteId, 3, authority, { action: "restore" });
-        assert.deepEqual(yield* service.list(), [currentSummary]);
-      }),
-    ),
-);
-
 it.effect("rejects invalid seat, workflow and selector configurations before persisting", () =>
   withServices(() =>
     Effect.gen(function* () {
@@ -769,34 +682,6 @@ it.effect("rejects a Suite with no enabled members", () =>
         ),
       );
       assert.equal(error._tag, "LinxSuitePolicyError");
-    }),
-  ),
-);
-
-it.effect("reads mixed legacy and current revisions without rewriting gate bytes", () =>
-  withServices(() =>
-    Effect.gen(function* () {
-      const suite = yield* SuiteV2Service;
-      const sql = yield* LinxSqlClient;
-      const old = yield* suite.publish({ clientRequestId: "historical", configuration }, authority);
-      yield* suite.publish(
-        { clientRequestId: "modern", configuration: { ...configuration, name: "Modern" } },
-        authority,
-      );
-      const { workflows: _, ...rest } = old.configuration;
-      const json = canonicalExpertV2Json({ ...rest, gates: [{ id: "old" }] });
-      const digest = NodeCrypto.createHash("sha256")
-        .update("linx-suite-configuration/2\0")
-        .update(json)
-        .digest("hex");
-      yield* sql`UPDATE suite_v2_revisions SET configuration_json=${json},configuration_hash=${digest} WHERE suite_id=${old.suiteId}`;
-      assert.deepEqual((yield* suite.getRevision(old.suiteId, 1))?.configuration.workflows, []);
-      assert.deepEqual((yield* suite.getRevision(old.suiteId, 1))?.legacyGates, [{ id: "old" }]);
-      assert.equal((yield* suite.listActive()).length, 2);
-      assert.deepEqual(
-        yield* sql`SELECT configuration_json FROM suite_v2_revisions WHERE suite_id=${old.suiteId}`,
-        [{ configuration_json: json }],
-      );
     }),
   ),
 );

@@ -1,10 +1,6 @@
 import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 
-import {
-  decodeStoredTaskPermission,
-  isMalformedStoredTaskPermission,
-} from "../suite/SuiteTaskPermission.ts";
 import type { LinxThreadBinding } from "./ThreadBindingRepository.ts";
 
 export interface ExpertNativeExecutionInput {
@@ -36,27 +32,6 @@ export const resolveExpertNativeExecution = (
     }
     if (input.policy.sandboxPolicy !== undefined && isReadOnlySandbox(input.policy.sandboxPolicy)) {
       return { mode: "toolkit", reason: "read-only-runtime-mode" } satisfies ExpertNativeExecution;
-    }
-    if (isMalformedStoredTaskPermission(input.binding.taskPermissionJson)) {
-      return {
-        mode: "toolkit",
-        reason: "malformed-task-permission",
-      } satisfies ExpertNativeExecution;
-    }
-    if (input.binding.taskPermissionJson != null) {
-      const taskPermission = decodeStoredTaskPermission(input.binding.taskPermissionJson);
-      if (
-        taskPermission === null ||
-        taskPermission.chat !== true ||
-        taskPermission.read !== true ||
-        taskPermission.projectWrite !== true ||
-        taskPermission.scratchWrite === true
-      ) {
-        return {
-          mode: "toolkit",
-          reason: "task-permission-denied",
-        } satisfies ExpertNativeExecution;
-      }
     }
     return {
       mode: "native",

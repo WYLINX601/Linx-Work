@@ -13,7 +13,7 @@ import {
 } from "../SidebarStageBackdrop";
 import { HistoryNavigationButton } from "../sidebar/SidebarChrome";
 import { Badge } from "../ui/badge";
-import { SidebarTrigger } from "../ui/sidebar";
+import { SidebarTrigger, useSidebar } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { type TitlebarRightTrackView, useTitlebarSlotHost } from "./TitlebarSlotContext";
 
@@ -33,6 +33,7 @@ export function WindowTitlebar({
   sidebarUnavailable: boolean;
 }) {
   const gt = useGT();
+  const { state: sidebarState } = useSidebar();
   const slotHost = useTitlebarSlotHost();
   const mainAreaProxy = slotHost?.mainAreaProxy ?? "conversation";
   const titlebarRef = useRef<HTMLDivElement | null>(null);
@@ -83,44 +84,56 @@ export function WindowTitlebar({
     <div
       ref={titlebarRef}
       data-slot="window-titlebar"
-      className={cn(
-        "drag-region relative z-40 hidden h-(--shell-top-offset) w-full shrink-0 items-center gap-0 overflow-x-clip overflow-y-visible bg-sidebar pr-0 md:flex",
-        isMacosDesktop && !isWindowFullscreen
-          ? // oxlint-disable-next-line shadcn/no-arbitrary-values -- native traffic lights require the 90px fallback before window metrics arrive
-            "pl-[var(--desktop-window-controls-inset,90px)]"
-          : "pl-2.5",
-      )}
+      className="drag-region relative z-40 hidden h-(--shell-top-offset) w-full shrink-0 items-center gap-0 overflow-x-clip overflow-y-visible bg-sidebar pr-0 md:flex"
     >
       {backdropVariant ? (
         <div aria-hidden className="pointer-events-none absolute inset-0 z-0 overflow-hidden">
           <SidebarStageBackdrop variant={backdropVariant} />
         </div>
       ) : null}
-      <div className="relative z-10 flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]">
-        <Tooltip>
-          <TooltipTrigger render={<span className="inline-flex" />}>
-            <SidebarTrigger
-              aria-label={sidebarLabel}
-              className="relative top-auto translate-y-0"
-              disabled={sidebarUnavailable}
-              variant={backdropVariant ? "media-navigation" : "ghost"}
-            />
-          </TooltipTrigger>
-          <TooltipPopup side="bottom">{sidebarLabel}</TooltipPopup>
-        </Tooltip>
-        {isElectron ? (
-          <>
-            <HistoryNavigationButton direction="back" onBackdrop={backdropVariant !== null} />
-            <HistoryNavigationButton direction="forward" onBackdrop={backdropVariant !== null} />
-          </>
-        ) : null}
-        {pillLabel ? (
-          <div className="ml-1 flex h-7 items-center">
-            <Badge data-environment-identification="pill" size="sm" variant="secondary">
-              {pillLabel}
-            </Badge>
-          </div>
-        ) : null}
+      <div
+        data-slot="titlebar-sidebar"
+        className={cn(
+          "relative z-10 box-border flex min-w-max shrink-0 items-center",
+          "[[data-panel-animations=true]_&]:transition-[width] [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-out",
+          isMacosDesktop && !isWindowFullscreen
+            ? // oxlint-disable-next-line shadcn/no-arbitrary-values -- native traffic lights require the 90px fallback before window metrics arrive
+              "pl-[var(--desktop-window-controls-inset,90px)]"
+            : "pl-2.5",
+        )}
+        style={{
+          width:
+            !sidebarUnavailable && sidebarState === "expanded"
+              ? "calc(var(--global-nav-rail-width) + var(--sidebar-width))"
+              : "var(--global-nav-rail-width)",
+        }}
+      >
+        <div className="flex items-center gap-1 [-webkit-app-region:no-drag]">
+          <Tooltip>
+            <TooltipTrigger render={<span className="inline-flex" />}>
+              <SidebarTrigger
+                aria-label={sidebarLabel}
+                className="relative top-auto translate-y-0"
+                disabled={sidebarUnavailable}
+                variant={backdropVariant ? "media-navigation" : "ghost"}
+              />
+            </TooltipTrigger>
+            <TooltipPopup side="bottom">{sidebarLabel}</TooltipPopup>
+          </Tooltip>
+          {isElectron ? (
+            <>
+              <HistoryNavigationButton direction="back" onBackdrop={backdropVariant !== null} />
+              <HistoryNavigationButton direction="forward" onBackdrop={backdropVariant !== null} />
+            </>
+          ) : null}
+          {pillLabel ? (
+            <div className="ml-1 flex h-7 items-center">
+              <Badge data-environment-identification="pill" size="sm" variant="secondary">
+                {pillLabel}
+              </Badge>
+            </div>
+          ) : null}
+        </div>
       </div>
       <div
         ref={titlebarVisible ? slotHost?.slotRefs.main : undefined}

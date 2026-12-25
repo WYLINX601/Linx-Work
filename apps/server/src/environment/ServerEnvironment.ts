@@ -25,7 +25,6 @@ import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
-import { suiteLaunchEnabled } from "../linx/suite/SuiteFeature.ts";
 import {
   noSuiteSessionAdmission,
   SuiteSessionAdmission,
@@ -224,7 +223,6 @@ export const make = Effect.gen(function* () {
     serverConfig.desktopTelemetryControlFd !== undefined;
 
   const databaseMigration = databaseMigrationHead(serverConfig.dbPath);
-  const legacySuiteExecution = yield* suiteLaunchEnabled;
   const suiteSessionAdmission = yield* Effect.serviceOption(SuiteSessionAdmission);
   const hostAdmissionLayer = SuiteSessionAdmission.layerForHost({
     build: SUITE_BUILD_ID,
@@ -264,7 +262,6 @@ export const make = Effect.gen(function* () {
         history: true,
         replay: suiteSession.replay,
       },
-      linxSuiteExecution: legacySuiteExecution,
       suiteManualsV2: true,
       studioManagementV2: true,
       linxStudioV2: true,

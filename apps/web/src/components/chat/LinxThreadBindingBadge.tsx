@@ -18,11 +18,13 @@ export function LinxThreadBindingBadge({
   className,
   memberDetail = false,
   compact = false,
+  avatarOnly = false,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly className?: string;
   readonly memberDetail?: boolean;
   readonly compact?: boolean;
+  readonly avatarOnly?: boolean;
 }) {
   const gt = useGT();
   const canRead = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
@@ -42,19 +44,37 @@ export function LinxThreadBindingBadge({
   const pill =
     binding === null || binding === undefined ? null : (
       <span className="flex min-w-0 items-center gap-1">
-        <Badge className={cn("max-w-full", className)} variant="secondary" size="sm">
-          <span className="flex min-w-0 items-center gap-1.5">
+        {avatarOnly ? (
+          <span
+            className={cn("inline-flex shrink-0 items-center", className)}
+            title={name}
+            aria-label={name}
+            data-linx-binding-identity={name}
+          >
             <LinxIdentityAvatar
               environmentId={environmentId}
               icon={icon}
               name={name}
               entityId={isSuiteLead ? (suite.suiteId ?? name) : binding.expertId}
               kind={isSuiteLead ? "suite" : "expert"}
-              size="xs"
+              size="md"
             />
-            <span className="truncate">{name}</span>
           </span>
-        </Badge>
+        ) : (
+          <Badge className={cn("max-w-full", className)} variant="secondary" size="sm">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <LinxIdentityAvatar
+                environmentId={environmentId}
+                icon={icon}
+                name={name}
+                entityId={isSuiteLead ? (suite.suiteId ?? name) : binding.expertId}
+                kind={isSuiteLead ? "suite" : "expert"}
+                size="xs"
+              />
+              <span className="truncate">{name}</span>
+            </span>
+          </Badge>
+        )}
         {toolkitOnly ? (
           <Badge
             variant="outline"

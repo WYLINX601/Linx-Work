@@ -381,12 +381,6 @@ it("locks approval, clears automatic edits, and keeps required seats visible", a
   expect(config.specialists[0].runtimeMode).toBe("approval-required");
   expect(config.specialists[0]).not.toHaveProperty("sandbox");
 });
-it("shows historical rules separately before replacing them", async () => {
-  await using screen = await editor({ ...configuration, legacyGates: [{ title: "Old rule" }] });
-  await screen.getByText("Historical rules (read only)").click();
-  await expect.element(screen.getByText(/Old rule/)).toBeVisible();
-});
-
 it("keeps the settings card sticky at 876px and stacks it at 690px without overflow", async () => {
   await page.viewport(1280, 900);
   await using screen = await editor();

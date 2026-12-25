@@ -1809,16 +1809,12 @@ export default function ChatView(props: ChatViewProps) {
           input: {
             target,
             projectId: activeProjectRef.projectId,
-            ...(suiteSession.legacy
-              ? {}
-              : {
-                  sessionProtocol: 1 as const,
-                  scope:
-                    draftSuite?.scope ??
-                    (activeProjectIsScratch
-                      ? { kind: "scratch" as const }
-                      : { kind: "project" as const }),
-                }),
+            sessionProtocol: 1 as const,
+            scope:
+              draftSuite?.scope ??
+              (activeProjectIsScratch
+                ? { kind: "scratch" as const }
+                : { kind: "project" as const }),
             candidates,
             ...(explicit ? { explicit } : {}),
           },
@@ -4965,7 +4961,7 @@ export default function ChatView(props: ChatViewProps) {
                                       key={`${composerDraftTargetKey}:${environmentId}:${activeProjectRef?.projectId ?? ""}:${suiteScopeLaunchAllowed}`}
                                       environmentId={environmentId}
                                       draftTarget={composerDraftTarget}
-                                      suiteNextSession={!suiteSession.legacy}
+                                      suiteNextSession
                                       suiteUnavailableReason={
                                         serverConfig === null
                                           ? gt`Checking Suite availability…`

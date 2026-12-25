@@ -23,7 +23,6 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as Schema from "effect/Schema";
 import * as RpcAuthorization from "../../auth/RpcAuthorization.ts";
 import { WorkspaceAssetImport } from "../../assets/WorkspaceAssetImport.ts";
-import { SuiteLaunchService } from "../suite/SuiteLaunchService.ts";
 import { ExpertDefinitionService } from "../expert/ExpertDefinitionService.ts";
 import { LinxLaunchService } from "../thread/LinxLaunchService.ts";
 import { studioLayer, ExpertRpcActor } from "../rpc.ts";
@@ -256,7 +255,6 @@ it.effect(
     const deps = Layer.mergeAll(
       services(),
       Layer.mock(WorkspaceAssetImport)({}),
-      Layer.mock(SuiteLaunchService)({}),
       Layer.mock(ExpertDefinitionService)({}),
       Layer.mock(LinxLaunchService)({}),
     );

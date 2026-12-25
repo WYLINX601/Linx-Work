@@ -1511,7 +1511,7 @@ export const layer: Layer.Layer<
         const error = resolvedPolicy.failure;
         if (error._tag === "RuntimePolicyResolveError") return yield* error;
         const suiteRefused =
-          error._tag === "SuiteExecutionRefused" || error._tag === "SuiteV2ExecutionRefused";
+          error._tag === "SuiteV2ExecutionRefused";
         yield* settleStartFailure({
           signal: suiteRefused ? "suite-execution-refused" : "runtime-mode-above-ceiling",
           title: suiteRefused ? "Suite execution refused" : "Thread mode is above the policy limit",

@@ -22,9 +22,6 @@ import * as SecretStore from "../../../linx/secret/SecretStore.ts";
 import { isSuiteWorktreeFile } from "../../../linx/suite/SuiteWorktree.ts";
 import { SuiteWorktreeManager } from "../../../linx/suite/SuiteWorktreeManager.ts";
 import { SuiteV2DelegationService } from "../../../linx/suite/SuiteV2DelegationService.ts";
-import { SuiteDelegationRecovery } from "../../../linx/suite/SuiteDelegationRecovery.ts";
-import * as SuiteDelegationService from "../../../linx/suite/SuiteDelegationService.ts";
-import { SuiteExecutionPolicy, suiteThreadRole } from "../../../linx/suite/SuiteExecutionPolicy.ts";
 import {
   SuiteV2ExecutionPolicy,
   suiteV2ThreadRole,
@@ -32,14 +29,7 @@ import {
 import type { LinxExpertSnapshot } from "../../../linx/expert/ExpertSnapshotService.ts";
 import * as SkillPackageService from "../../../linx/skill/SkillPackageService.ts";
 import * as ThreadBindingRepository from "../../../linx/thread/ThreadBindingRepository.ts";
-import type { LinxThreadBinding } from "../../../linx/thread/ThreadBindingRepository.ts";
 import { WorkspaceFileSystem } from "../../../workspace/WorkspaceFileSystem.ts";
-import {
-  isMalformedStoredTaskPermission,
-  taskPermissionAllowsMcpTool,
-  taskPermissionAllowsProjectWrite,
-  taskPermissionAllowsRead,
-} from "../../../linx/suite/SuiteTaskPermission.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { OrchestratorMcpService } from "../../OrchestratorMcpService.ts";
@@ -61,8 +51,7 @@ const isSuiteCaller = Effect.gen(function* () {
   const { thread } = yield* McpInvocationContext.McpInvocationContext;
   return (
     thread !== undefined &&
-    (suiteThreadRole(thread.threadId) !== undefined ||
-      suiteV2ThreadRole(thread.threadId) !== undefined)
+    suiteV2ThreadRole(thread.threadId) !== undefined
   );
 });
 
@@ -80,36 +69,13 @@ const assertExternalMcpAllowed = Effect.gen(function* () {
   }
 });
 
-const effectiveTaskPermission = Effect.fn("linx.effectiveTaskPermission")(function* (
-  binding: LinxThreadBinding,
-) {
-  const scope = yield* McpInvocationContext.McpInvocationContext;
-  if (scope.thread === undefined || suiteV2ThreadRole(scope.thread.threadId) === undefined) {
-    return { available: true, permission: binding.taskPermission } as const;
-  }
-  const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
-  if (Option.isNone(policy)) return { available: false, permission: null } as const;
-  const result = yield* policy.value
-    .effectiveTaskPermission(scope.thread.threadId, scope.thread.providerInstanceId)
-    .pipe(Effect.result);
-  return result._tag === "Failure"
-    ? ({ available: false, permission: null } as const)
-    : ({ available: true, permission: result.success.taskPermission } as const);
-});
-
-const resolveContextBinding = Effect.gen(function* () {
+const resolveContext = Effect.gen(function* () {
   const scope = yield* McpInvocationContext.McpInvocationContext;
   if (scope.thread === undefined) {
     return yield* invalid("This tool requires a Linx thread.");
   }
   if (suiteV2ThreadRole(scope.thread.threadId) !== undefined) {
     const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
-    if (Option.isNone(policy)) return yield* invalid("The Suite thread identity is unavailable.");
-    yield* policy.value
-      .validateCaller(scope.thread.threadId, scope.thread.providerInstanceId)
-      .pipe(Effect.mapError(() => invalid("The Suite thread identity is unavailable.")));
-  } else if (suiteThreadRole(scope.thread.threadId) !== undefined) {
-    const policy = yield* Effect.serviceOption(SuiteExecutionPolicy);
     if (Option.isNone(policy)) return yield* invalid("The Suite thread identity is unavailable.");
     yield* policy.value
       .validateCaller(scope.thread.threadId, scope.thread.providerInstanceId)
@@ -121,26 +87,6 @@ const resolveContextBinding = Effect.gen(function* () {
     .pipe(Effect.mapError(() => invalid("The Linx thread binding could not be read.")));
   if (binding === null) {
     return yield* invalid("This thread has no Linx expert binding.");
-  }
-  if (isMalformedStoredTaskPermission(binding.taskPermissionJson)) {
-    return yield* invalid("The task permission record is invalid. Start a new task.");
-  }
-  return binding;
-});
-
-const resolveContext = Effect.gen(function* () {
-  const { snapshot, taskPermission } = yield* resolveContextSnapshot;
-  if (!taskPermissionAllowsRead(taskPermission)) {
-    return yield* invalid("This task is not authorized to read project context.");
-  }
-  return snapshot;
-});
-
-const resolveContextSnapshot = Effect.gen(function* () {
-  const binding = yield* resolveContextBinding;
-  const effective = yield* effectiveTaskPermission(binding);
-  if (!effective.available) {
-    return yield* invalid("The task permission is unavailable.");
   }
   const snapshots = yield* ExpertSnapshotService.ExpertSnapshotService;
   const snapshot = yield* snapshots
@@ -155,11 +101,7 @@ const resolveContextSnapshot = Effect.gen(function* () {
   if (snapshot === null) {
     return yield* invalid("The Linx expert snapshot no longer exists.");
   }
-  return {
-    binding,
-    snapshot: snapshot satisfies LinxExpertSnapshot,
-    taskPermission: effective.permission,
-  };
+  return snapshot satisfies LinxExpertSnapshot;
 });
 
 const suiteReferenceCaller = Effect.gen(function* () {
@@ -238,7 +180,7 @@ const searchSkills = Effect.fn("linx.skillSearch")(function* (input: {
     return yield* invalid("The skill search cursor is invalid.");
   }
   const offset = Number(offsetText);
-  const { snapshot } = yield* resolveContextSnapshot;
+  const snapshot = yield* resolveContext;
   const skills = yield* SkillPackageService.SkillPackageService;
   const needle = query.toLowerCase();
   const matches = new Map<
@@ -299,7 +241,7 @@ const readSkill = Effect.fn("linx.skillRead")(function* (input: {
   readonly packageId: string;
   readonly path?: string;
 }) {
-  const { snapshot } = yield* resolveContextSnapshot;
+  const snapshot = yield* resolveContext;
   const selection = yield* boundSkills(snapshot);
   const choice = selection.find((entry) => entry.packageId === input.packageId);
   if (choice === undefined) {
@@ -342,14 +284,10 @@ const readSkill = Effect.fn("linx.skillRead")(function* (input: {
 export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
   linx_expert_context: McpToolAccess.readsAsCaller(() =>
     Effect.gen(function* () {
-      const { snapshot, taskPermission } = yield* resolveContextSnapshot;
+      const snapshot = yield* resolveContext;
       const { thread } = yield* McpInvocationContext.McpInvocationContext;
       let suiteReferences;
-      if (
-        taskPermissionAllowsRead(taskPermission) &&
-        thread !== undefined &&
-        suiteV2ThreadRole(thread.threadId) !== undefined
-      ) {
+      if (thread !== undefined && suiteV2ThreadRole(thread.threadId) !== undefined) {
         const policy = yield* Effect.serviceOption(SuiteV2ExecutionPolicy);
         if (Option.isNone(policy))
           return yield* invalid("The Suite thread identity is unavailable.");
@@ -371,9 +309,8 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
               assemblyHash: snapshot.assemblyHash,
             }
           : {}),
-        references: !taskPermissionAllowsRead(taskPermission)
-          ? []
-          : snapshot.schemaVersion === 2
+        references:
+          snapshot.schemaVersion === 2
             ? snapshot.references.map(({ name, sha256 }) => ({ name, sha256 }))
             : snapshot.references,
         skillSelection: yield* boundSkills(snapshot),
@@ -384,11 +321,6 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
   linx_reference_read: McpToolAccess.readsAsCaller(({ name, source }) =>
     Effect.gen(function* () {
       if (source === "suite") {
-        const binding = yield* resolveContextBinding;
-        const effective = yield* effectiveTaskPermission(binding);
-        if (!effective.available || !taskPermissionAllowsRead(effective.permission)) {
-          return yield* invalid("This task is not authorized to read references.");
-        }
         const { thread, policy } = yield* suiteReferenceCaller;
         const { sha256, content } = yield* policy
           .readReference(thread.threadId, thread.providerInstanceId, name)
@@ -414,11 +346,6 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
   ),
   linx_list_context_refs: McpToolAccess.readsAsCaller(() =>
     Effect.gen(function* () {
-      const binding = yield* resolveContextBinding;
-      const effective = yield* effectiveTaskPermission(binding);
-      if (!effective.available || !taskPermissionAllowsRead(effective.permission)) {
-        return yield* invalid("This task is not authorized to read references.");
-      }
       const { thread, policy } = yield* suiteReferenceCaller;
       const refs = yield* policy
         .listRunReferences(thread.threadId, thread.providerInstanceId)
@@ -428,11 +355,6 @@ export const layer = McpToolAccess.toLayer(LinxExpertContextToolkit, {
   ),
   linx_read_context_ref: McpToolAccess.readsAsCaller(({ refId, version }) =>
     Effect.gen(function* () {
-      const binding = yield* resolveContextBinding;
-      const effective = yield* effectiveTaskPermission(binding);
-      if (!effective.available || !taskPermissionAllowsRead(effective.permission)) {
-        return yield* invalid("This task is not authorized to read references.");
-      }
       const { thread, policy } = yield* suiteReferenceCaller;
       return yield* policy
         .readReference(thread.threadId, thread.providerInstanceId, refId, version)
@@ -451,14 +373,6 @@ const activeSuiteArtifactCaller = Effect.gen(function* () {
 export const artifactLayer = McpToolAccess.toLayer(LinxSuiteArtifactToolkit, {
   linx_write_worktree_file: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
-      const binding = yield* resolveContextBinding;
-      const effective = yield* effectiveTaskPermission(binding);
-      if (!effective.available || !taskPermissionAllowsProjectWrite(effective.permission)) {
-        return yield* new OrchestratorMcpFailure({
-          code: "capability_denied",
-          message: "This task is not authorized to write to a project worktree.",
-        });
-      }
       const { verifiedWorktree } = yield* activeSuiteArtifactCaller;
       const workspace = yield* Effect.serviceOption(WorkspaceFileSystem);
       if (verifiedWorktree === undefined || Option.isNone(workspace)) {
@@ -614,17 +528,8 @@ const verifiedMcpTools = Effect.fn("linx.verifiedMcpTools")(function* (
 });
 
 const listMcpTools = Effect.gen(function* () {
-  const binding = yield* resolveContextBinding;
   yield* assertExternalMcpAllowed;
-  const effective = yield* effectiveTaskPermission(binding);
-  if (!effective.available) {
-    return yield* invalid("The task permission is unavailable.");
-  }
-  const permission = effective.permission;
-  if (permission !== undefined && permission !== null && permission.mcpTools.length === 0) {
-    return { connections: [] };
-  }
-  const { snapshot } = yield* resolveContextSnapshot;
+  const snapshot = yield* resolveContext;
   const suite = yield* isSuiteCaller;
   const connections = yield* McpConnectionService.McpConnectionService;
   const result: Array<{
@@ -633,29 +538,12 @@ const listMcpTools = Effect.gen(function* () {
     tools: Array<{ name: string; description: string }>;
   }> = [];
   for (const grant of snapshot.mcpGrants) {
-    if (
-      permission !== undefined &&
-      permission !== null &&
-      !permission.mcpTools.some(
-        (entry) =>
-          entry.connectionId === grant.connectionId &&
-          grant.tools.some((tool) => entry.tools.includes(tool)),
-      )
-    ) {
-      continue;
-    }
     if (snapshot.schemaVersion === 2) {
       const outcome = yield* Effect.result(verifiedMcpTools(grant, suite));
       if (outcome._tag === "Failure") continue;
       const { policy, runtime, tools } = outcome.success;
       const sanitized = tools
         .map(({ name, description }) => ({ name, description }))
-        .filter(
-          ({ name }) =>
-            permission === undefined ||
-            permission === null ||
-            taskPermissionAllowsMcpTool(permission, grant.connectionId, name),
-        )
         .filter((tool) => !containsCredential(tool, runtime?.protectedValues ?? []));
       if (
         sanitized.length > 0 &&
@@ -681,14 +569,11 @@ const listMcpTools = Effect.gen(function* () {
     const permitted = suite
       ? allowed.filter((tool) => resolved.readOnlyTools.includes(tool.name))
       : allowed;
-    const authorized = permitted.filter((tool) =>
-      taskPermissionAllowsMcpTool(permission, grant.connectionId, tool.name),
-    );
-    if (authorized.length === 0) continue;
+    if (permitted.length === 0) continue;
     result.push({
       connectionId: resolved.connectionId,
       name: resolved.name,
-      tools: authorized.map((tool) => ({ name: tool.name, description: tool.description })),
+      tools: permitted.map((tool) => ({ name: tool.name, description: tool.description })),
     });
   }
   return { connections: result };
@@ -699,16 +584,8 @@ const callMcpTool = Effect.fn("linx.mcpCall")(function* (input: {
   readonly tool: string;
   readonly arguments: Record<string, unknown>;
 }) {
-  const binding = yield* resolveContextBinding;
   yield* assertExternalMcpAllowed;
-  const effective = yield* effectiveTaskPermission(binding);
-  if (
-    !effective.available ||
-    !taskPermissionAllowsMcpTool(effective.permission, input.connectionId, input.tool)
-  ) {
-    return yield* invalid("This MCP tool is not authorized for the current task.");
-  }
-  const { snapshot } = yield* resolveContextSnapshot;
+  const snapshot = yield* resolveContext;
   const suite = yield* isSuiteCaller;
   const grant = snapshot.mcpGrants.find((entry) => entry.connectionId === input.connectionId);
   if (grant === undefined) {
@@ -861,19 +738,7 @@ const suiteMembers = Effect.gen(function* () {
       }),
     };
   }
-  const delegations = yield* SuiteDelegationService.SuiteDelegationService;
-  const members = yield* delegations
-    .members(scope.thread.threadId)
-    .pipe(Effect.mapError(toMcpFailure));
-  return {
-    members: members.map((member) => ({
-      memberKey: member.memberKey,
-      title: member.title,
-      expertId: member.expertId,
-      revision: member.revision,
-      snapshotId: member.snapshotId,
-    })),
-  };
+  return yield* invalid("This thread is not an active Suite v2 member.");
 });
 
 const suiteDelegate = Effect.fn("linx.suiteDelegate")(function* (input: LinxSuiteDelegateInput) {
@@ -886,80 +751,12 @@ const suiteDelegate = Effect.fn("linx.suiteDelegate")(function* (input: LinxSuit
     return yield* invalid("This tool requires an authorized Suite Lead thread.");
   }
   const suiteRole = suiteV2ThreadRole(scope.thread.threadId);
-  if (suiteRole === "coordinator-root" || suiteRole === "direct-member-root") {
-    const service = yield* Effect.serviceOption(SuiteV2DelegationService);
-    if (Option.isNone(service)) return yield* invalid("The Suite delegation is unavailable.");
-    return yield* service.value.delegate(scope, input).pipe(Effect.mapError(toMcpFailure));
+  if (suiteRole !== "coordinator-root" && suiteRole !== "direct-member-root") {
+    return yield* invalid("This thread is not an active Suite v2 member.");
   }
-  if (input.references !== undefined || input.gateReceiptIds !== undefined) {
-    return yield* invalid("This Suite does not support authorized handoff references.");
-  }
-  const delegations = yield* SuiteDelegationService.SuiteDelegationService;
-  const recovery = yield* SuiteDelegationRecovery;
-  const orchestrator = yield* OrchestratorMcpService;
-  const request = { ...input, parentThreadId: scope.thread.threadId };
-  const load = delegations.find(request).pipe(Effect.mapError(toMcpFailure));
-  let reservation = yield* load;
-
-  // Old requests may be looked up from the same authenticated parent thread,
-  // but only the Run that originally reserved an intent may submit it.
-  if (reservation?.state === "pending") {
-    yield* recovery.reconcileKey(reservation.key).pipe(Effect.mapError(toMcpFailure));
-    reservation = yield* load;
-  }
-  if (reservation?.taskId != null) {
-    return { memberKey: reservation.memberKey, taskId: reservation.taskId };
-  }
-  if (reservation?.state === "failed") {
-    return yield* new OrchestratorMcpFailure({
-      code: "orchestration_error",
-      message: "This Suite delegation was not accepted and will not be started.",
-    });
-  }
-
-  if (reservation === null || reservation.canSubmit) {
-    const parentRunId = yield* orchestrator.resolveSuiteParentRun(scope);
-    if (reservation === null) {
-      yield* recovery.reconcile(scope.thread.threadId).pipe(Effect.mapError(toMcpFailure));
-      reservation = yield* delegations
-        .prepare({ ...request, parentRunId })
-        .pipe(Effect.mapError(toMcpFailure));
-    }
-    const prepared = yield* delegations
-      .claimSubmission(reservation.key, parentRunId)
-      .pipe(Effect.mapError(toMcpFailure));
-    if (prepared !== null) {
-      const outcome = yield* orchestrator
-        .delegateTaskWithCommand(
-          scope,
-          prepared.nativeInput,
-          prepared.commandId,
-          prepared.parentRunId,
-        )
-        .pipe(
-          Effect.provideService(
-            SuiteDelegationService.SuiteDelegationSubmissionLease,
-            prepared.token,
-          ),
-          Effect.result,
-        );
-      yield* recovery
-        .reconcileSubmission(prepared, outcome._tag === "Failure")
-        .pipe(Effect.mapError(toMcpFailure));
-    }
-    reservation = yield* load;
-    if (reservation?.taskId != null) {
-      return { memberKey: reservation.memberKey, taskId: reservation.taskId };
-    }
-  }
-
-  return yield* new OrchestratorMcpFailure({
-    code: "orchestration_error",
-    message:
-      reservation?.state === "failed"
-        ? "This Suite delegation was not accepted and will not be started."
-        : "The Suite delegation has no confirmed task yet. Retry with the same clientRequestId to recover its outcome.",
-  });
+  const service = yield* Effect.serviceOption(SuiteV2DelegationService);
+  if (Option.isNone(service)) return yield* invalid("The Suite delegation is unavailable.");
+  return yield* service.value.delegate(scope, input).pipe(Effect.mapError(toMcpFailure));
 });
 
 const activeSuiteCoordinatorWorktreeCaller = Effect.gen(function* () {

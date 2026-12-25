@@ -40,9 +40,6 @@ import { sniffAvatarImage } from "./persistence/IdentityIcon.ts";
 import { invalidJsonToken } from "./persistence/JsonValidation.ts";
 import { LinxResourceStore } from "./persistence/LinxResourceStore.ts";
 import { SkillPackageService } from "./skill/SkillPackageService.ts";
-import { suiteLaunchEnabled } from "./suite/SuiteFeature.ts";
-import { SuiteLaunchService } from "./suite/SuiteLaunchService.ts";
-import { SuiteService } from "./suite/SuiteService.ts";
 import { SuiteV2Service } from "./suite/SuiteV2Service.ts";
 import { SuiteContextService } from "./suite/SuiteContextService.ts";
 import { SuiteMemberService } from "./suite/SuiteMemberService.ts";
@@ -93,7 +90,7 @@ const isExpertV2Write = (
     value.tag === WS_METHODS.linxSuitesMergeContextToMain ||
     value.tag === WS_METHODS.linxSuitesOpenMember ||
     value.tag === WS_METHODS.linxThreadsReplayRun ||
-    value.tag === WS_METHODS.linxSuitesLaunch);
+    value.tag === WS_METHODS.linxSuitesOpenMember);
 
 export const socketSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
   ...RpcSerialization.json,
@@ -239,7 +236,7 @@ const mapSkillRegistrationError = (
 
 const mapExpertSkillError = (
   error: Effect.Error<
-    ReturnType<ExpertDefinitionService["Service"]["publishSkills" | "previewSkills" | "publishV2"]>
+    ReturnType<ExpertDefinitionService["Service"]["previewSkills" | "publishV2"]>
   >,
 ): LinxExpertSkillFailure => {
   switch (error._tag) {
@@ -331,7 +328,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
       const bindings = yield* ThreadBindingRepository;
       const resources = yield* LinxResourceStore;
       const skills = yield* SkillPackageService;
-      const suites = yield* SuiteService;
       const suitesV2 = yield* Effect.serviceOption(SuiteV2Service);
       const providers = yield* Effect.serviceOption(ProviderInstanceRegistry);
       const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -353,7 +349,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
         "unsupported",
         "Suite sessions are not admitted for this scope on this server.",
       );
-      const legacySuiteExecutionEnabled = yield* suiteLaunchEnabled;
       const runAudits = yield* Effect.serviceOption(LinxRunAuditService);
       const auditUnavailable = failure(
         "incompatible",
@@ -367,7 +362,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
               canReadProjectFiles: actor.canReadProjectFiles === true,
             },
       );
-      const suiteLaunches = yield* SuiteLaunchService;
       const connections = yield* McpConnectionService;
       const platform = yield* HostProcess.Platform;
       const mapConnectionError = (error: { readonly _tag: string }) =>
@@ -451,51 +445,9 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
         );
       });
       return LinxWsRpcGroup.of({
-        [WS_METHODS.linxExpertsCreateSnapshot]: Effect.fn("LinxRpc.createSnapshot")(
-          function* (input) {
-            for (const reference of input.references) {
-              const filename = reference.relativePath.split("/").at(-1);
-              const invalid = failure(
-                "invalid_request",
-                "An expert resource is missing or its hash does not match.",
-              );
-              if (filename?.split(".", 1)[0] !== reference.sha256)
-                return yield* Effect.fail(invalid);
-              yield* resources.read(reference.relativePath).pipe(Effect.mapError(() => invalid));
-            }
-            for (const skill of input.skillSelection) {
-              const installed = yield* mapped(skills.get(skill.packageId, skill.revision));
-              if (installed?.revisions[0]?.schemaVersion === 2) {
-                return yield* Effect.fail(
-                  failure("invalid_request", "Skill v2 requires an approved v2 assembly."),
-                );
-              }
-            }
-            return yield* snapshots.create(input).pipe(
-              Effect.mapError((error) => {
-                switch (error._tag) {
-                  case "LinxSnapshotConflictError":
-                    return failure(
-                      "idempotency_conflict",
-                      "This expert revision already has different content.",
-                    );
-                  case "LinxSnapshotIntegrityError":
-                    return failure(
-                      "snapshot_integrity",
-                      "The expert snapshot failed its integrity check.",
-                    );
-                  case "LinxSkillInputError":
-                    return failure("incompatible", error.message);
-                  default:
-                    return failure("launch_failed", "The expert snapshot could not be created.");
-                }
-              }),
-            );
-          },
-        ),
-        [WS_METHODS.linxExpertsList]: ({ includeV2 }) =>
+        [WS_METHODS.linxExpertsList]: () =>
           snapshots
-            .listLatest(includeV2)
+            .listLatest()
             .pipe(
               Effect.mapError((error) =>
                 error._tag === "LinxSnapshotIntegrityError"
@@ -504,12 +456,8 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
               ),
             ),
         [WS_METHODS.linxExpertsListDefinitions]: () => mapped(definitions.list()),
-        [WS_METHODS.linxExpertsGetDefinition]: ({ expertId }) => mapped(definitions.get(expertId)),
-        [WS_METHODS.linxExpertsSave]: (input) => mapped(definitions.save(input)),
         [WS_METHODS.linxExpertsPreviewSkills]: (input) =>
           definitions.previewSkills(input).pipe(Effect.mapError(mapExpertSkillError)),
-        [WS_METHODS.linxExpertsPublishSkills]: (input) =>
-          definitions.publishSkills(input).pipe(Effect.mapError(mapExpertSkillError)),
         [WS_METHODS.linxExpertsPublishV2]: Effect.fn("LinxRpc.publishExpertV2")(function* (input) {
           const actor = yield* ExpertRpcActor;
           return yield* definitions
@@ -558,8 +506,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
         ),
         [WS_METHODS.linxExpertsPinReference]: (input) =>
           mapped(pinExpertReference(resources, input)),
-        [WS_METHODS.linxExpertsArchive]: ({ expertId, expectedRevision }) =>
-          mapped(definitions.archive(expertId, expectedRevision)),
         [WS_METHODS.linxAvatarsUpload]: Effect.fn("LinxRpc.uploadAvatar")(function* ({ base64 }) {
           const bytes = new Uint8Array(Buffer.from(base64, "base64"));
           if (bytes.byteLength > LINX_AVATAR_MAX_BYTES) {
@@ -681,9 +627,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           skills
             .archive(packageId, expectedRevision, schemaVersion)
             .pipe(Effect.mapError(mapSkillRegistrationError)),
-        [WS_METHODS.linxSuitesList]: () => mapped(suites.list()),
-        [WS_METHODS.linxSuitesGet]: ({ suiteId }) => mapped(suites.get(suiteId)),
-        [WS_METHODS.linxSuitesSave]: (input) => mapped(suites.save(input)),
         [WS_METHODS.linxSuitesPreviewSuiteManuals]: Effect.fn("LinxRpc.previewSuiteManuals")(
           function* (input) {
             if (Option.isNone(suitesV2)) return yield* Effect.fail(suiteUnavailable);
@@ -769,7 +712,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
             Effect.map((value) => {
               if (!summaryOnly || !value) return value;
               // No project paths, archived rule payloads or provider presets in reader history.
-              const { legacyGates: _legacy, configuration, ...header } = value;
+              const { configuration, ...header } = value;
               const publicSeat = <
                 T extends
                   | NonNullable<typeof configuration.coordinator>
@@ -815,7 +758,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           candidates,
         }) {
           const denied = failure("invalid_request", "This Expert target cannot be verified.");
-          const suiteTargetEnabled = sessionProtocol === 1 || legacySuiteExecutionEnabled;
+          const suiteTargetEnabled = sessionProtocol === 1;
           const requestedScope = scope ?? { kind: "project" as const };
           if (requestedScope.kind === "scratch" && sessionProtocol !== 1)
             return yield* Effect.fail(denied);
@@ -1050,7 +993,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           sessionProtocol,
         }) {
           const nextProtocol = sessionProtocol === 1;
-          if (!nextProtocol && !legacySuiteExecutionEnabled) {
+          if (!nextProtocol) {
             return { enabled: false, suites: [], contexts: [] };
           }
           if (Option.isNone(suiteContexts)) return yield* Effect.fail(suiteUnavailable);
@@ -1073,7 +1016,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
         }),
         [WS_METHODS.linxSuitesOpenContext]: Effect.fn("LinxRpc.openSuiteContext")(
           function* (input) {
-            if (input.sessionProtocol !== 1 && !legacySuiteExecutionEnabled) {
+            if (input.sessionProtocol !== 1) {
               return yield* Effect.fail(suiteDisabled);
             }
             if (
@@ -1140,7 +1083,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           },
         ),
         [WS_METHODS.linxSuitesOpenMember]: Effect.fn("LinxRpc.openSuiteMember")(function* (input) {
-          if (input.sessionProtocol !== 1 && !legacySuiteExecutionEnabled) {
+          if (input.sessionProtocol !== 1) {
             return yield* Effect.fail(suiteDisabled);
           }
           if (Option.isNone(suiteMembers)) return yield* Effect.fail(suiteUnavailable);
@@ -1158,12 +1101,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           }
           return yield* suiteMembers.value.open(input, yield* suiteActor);
         }),
-        [WS_METHODS.linxSuitesArchive]: ({ suiteId, expectedRevision }) =>
-          mapped(suites.archive(suiteId, expectedRevision)),
-        [WS_METHODS.linxSuitesLaunch]: Effect.fn("LinxRpc.launchSuite")(function* (input) {
-          return yield* suiteLaunches.launch(input, yield* suiteActor);
-        }),
-        [WS_METHODS.linxSuitesGetBinding]: ({ threadId }) => suiteLaunches.getBinding(threadId),
         [WS_METHODS.linxConnectionsList]: () => mapped(connections.list()),
         [WS_METHODS.linxConnectionsGet]: ({ connectionId }) =>
           mapped(connections.get(connectionId)),
@@ -1190,7 +1127,6 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
           return yield* runAudits.value.audit(input, yield* suiteActor);
         }),
         [WS_METHODS.linxThreadsReplayRun]: Effect.fn("LinxRpc.replayRun")(function* (input) {
-          if (!legacySuiteExecutionEnabled) return yield* Effect.fail(suiteDisabled);
           if (Option.isNone(runAudits)) return yield* Effect.fail(auditUnavailable);
           return yield* runAudits.value.replay(input, yield* suiteActor);
         }),
@@ -1250,33 +1186,7 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
               createdAt: binding.createdAt,
             };
           }
-          const suite =
-            binding.suiteSnapshotId === null
-              ? null
-              : yield* mapped(suites.getSnapshot(binding.suiteSnapshotId));
-          const member =
-            binding.memberKey === null
-              ? undefined
-              : suite?.content.members.find(
-                  (candidate) => candidate.memberKey === binding.memberKey,
-                );
-          if (
-            binding.suiteSnapshotId !== null &&
-            (suite === null ||
-              (binding.memberKey !== null && member?.snapshotId !== binding.snapshotId) ||
-              (binding.memberKey === null && suite.content.lead.snapshotId !== binding.snapshotId))
-          ) {
-            return yield* Effect.fail(
-              failure("snapshot_integrity", "The bound suite could not be verified."),
-            );
-          }
-          // Names and icons are current definition metadata, so a rename or new avatar shows
-          // immediately; the frozen snapshot still decides what the expert may do. Read the
-          // definition row only, so a damaged current revision cannot hide an older binding.
           const identity = yield* mapped(definitions.identity(snapshot.expertId));
-          const expertTitle = member?.title ?? identity?.title ?? snapshot.expertId;
-          const suiteIcon =
-            suite === null ? null : yield* mapped(suites.getIcon(suite.content.suiteId));
           return {
             threadId,
             projectId: ProjectId.make(binding.projectId),
@@ -1285,20 +1195,8 @@ const makeLayer = (studioContext?: Context.Context<StudioDependencies>) =>
             revision: snapshot.revision,
             contentHash: snapshot.contentHash,
             ...(yield* frozenSkills()),
-            expertTitle,
+            expertTitle: identity?.title ?? snapshot.expertId,
             expertIcon: identity?.icon ?? null,
-            ...(suite === null
-              ? {}
-              : {
-                  suite: {
-                    suiteId: suite.content.suiteId,
-                    name: suite.content.name ?? suite.content.suiteId,
-                    revision: suite.content.suiteRevision,
-                    role: binding.memberKey === null ? ("lead" as const) : ("member" as const),
-                    ...(member === undefined ? {} : { memberTitle: member.title }),
-                    icon: suiteIcon,
-                  },
-                }),
             ...(execution === undefined ? {} : { execution }),
             createdAt: binding.createdAt,
           };

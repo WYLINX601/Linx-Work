@@ -10,17 +10,12 @@ import {
   OrchestrationV2CheckpointUnavailableError,
   WS_METHODS,
   type ChatAttachment,
-  type LinxArchiveExpertInput,
   type LinxArchiveSkillInput,
   type LinxExportSkillBundleInput,
   type LinxImportSkillInput,
   type LinxImportSkillBundleInput,
   type LinxLaunchThreadInput,
-  type LinxSaveExpertInput,
   type LinxUploadAvatarInput,
-  type LinxLaunchSuiteInput,
-  type LinxSaveSuiteInput,
-  type LinxArchiveSuiteInput,
   type LinxSaveMcpConnectionInput,
   type LinxDisableMcpConnectionInput,
   type LinxTestMcpConnectionInput,
@@ -872,19 +867,6 @@ export const launchLinxThread = Effect.fn("EnvironmentCommands.launchLinxThread"
   return yield* resendAfterSocketLoss(request(WS_METHODS.linxThreadsLaunch, input));
 });
 
-// Linx saves carry an expected revision, so a blind resend could conflict with the first write.
-export const saveLinxExpert = Effect.fn("EnvironmentCommands.saveLinxExpert")(function* (
-  input: LinxSaveExpertInput,
-) {
-  return yield* request(WS_METHODS.linxExpertsSave, input);
-});
-
-export const archiveLinxExpert = Effect.fn("EnvironmentCommands.archiveLinxExpert")(function* (
-  input: LinxArchiveExpertInput,
-) {
-  return yield* request(WS_METHODS.linxExpertsArchive, input);
-});
-
 export const uploadLinxAvatar = Effect.fn("EnvironmentCommands.uploadLinxAvatar")(function* (
   input: LinxUploadAvatarInput,
 ) {
@@ -914,24 +896,6 @@ export const importLinxSkillBundle = Effect.fn("EnvironmentCommands.importLinxSk
     return yield* request(WS_METHODS.linxSkillsImportBundle, input);
   },
 );
-
-export const launchLinxSuite = Effect.fn("EnvironmentCommands.launchLinxSuite")(function* (
-  input: LinxLaunchSuiteInput,
-) {
-  return yield* resendAfterSocketLoss(request(WS_METHODS.linxSuitesLaunch, input));
-});
-
-export const saveLinxSuite = Effect.fn("EnvironmentCommands.saveLinxSuite")(function* (
-  input: LinxSaveSuiteInput,
-) {
-  return yield* request(WS_METHODS.linxSuitesSave, input);
-});
-
-export const archiveLinxSuite = Effect.fn("EnvironmentCommands.archiveLinxSuite")(function* (
-  input: LinxArchiveSuiteInput,
-) {
-  return yield* request(WS_METHODS.linxSuitesArchive, input);
-});
 
 export const saveLinxConnection = Effect.fn("EnvironmentCommands.saveLinxConnection")(function* (
   input: LinxSaveMcpConnectionInput,

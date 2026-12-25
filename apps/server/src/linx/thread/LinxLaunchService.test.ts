@@ -29,6 +29,7 @@ import {
   layer as definitionLayer,
 } from "../expert/ExpertDefinitionService.ts";
 import { ExpertSnapshotService, layer as expertLayer } from "../expert/ExpertSnapshotService.ts";
+import { createTestExpertSnapshot } from "../expert/ExpertSnapshotTestFixtures.ts";
 import { layer as resourcesLayer } from "../persistence/LinxResourceStore.ts";
 import { LinxSqlClient, layer as linxSqliteLayer } from "../persistence/LinxSqlite.ts";
 import { ProjectionStoreV2 } from "../../orchestration-v2/ProjectionStore.ts";
@@ -112,7 +113,7 @@ it.effect("persists the binding before calling the launcher and is idempotent", 
     yield* runLinxMigrations;
     const snapshots = yield* ExpertSnapshotService;
     const launches = yield* LinxLaunchService;
-    const snapshot = yield* snapshots.create({
+    const snapshot = yield* createTestExpertSnapshot(snapshots, {
       expertId: "expert-1",
       revision: 1,
       persona: "Review carefully.",
@@ -148,61 +149,6 @@ it.effect("persists the binding before calling the launcher and is idempotent", 
   }).pipe(Effect.provide(layer));
 });
 
-it.effect("launches old snapshots and rejects frozen assemblies before binding", () => {
-  let calls = 0;
-  const layer = stack(() =>
-    Effect.sync(() => {
-      calls++;
-      return { resumed: false, runId: null };
-    }),
-  );
-  return Effect.gen(function* () {
-    yield* runLinxMigrations;
-    const definitions = yield* ExpertDefinitionService;
-    const launches = yield* LinxLaunchService;
-    const config = {
-      title: "Reviewer",
-      persona: "Review carefully.",
-      references: [],
-      mcpGrants: [],
-    };
-    const old = yield* definitions.save({ ...config, skillSelection: [] });
-    const snapshots = yield* ExpertSnapshotService;
-    yield* snapshots.create({
-      ...config,
-      expertId: old.expertId,
-      revision: 2,
-      skillSelection: [],
-      connectionRevisions: {},
-    });
-    const draft = { expertId: old.expertId, skillRoots: [] };
-    const preview = yield* definitions.previewSkills(draft);
-    const current = yield* definitions.publishSkills({
-      ...config,
-      ...draft,
-      expectedRevision: old.currentRevision,
-      approvedAssemblyHash: preview.assembly.assemblyHash,
-    });
-
-    assert.equal(current.currentRevision, 3);
-    assert.equal((yield* snapshots.listLatest())[0]?.snapshotId, current.snapshotId);
-
-    const denied = yield* Effect.flip(
-      launches.launch({
-        ...input("frozen"),
-        snapshotId: current.snapshotId,
-      }),
-    );
-    assert.equal(denied.code, "incompatible");
-    assert.equal(calls, 0);
-    const sql = yield* LinxSqlClient;
-    assert.deepEqual(yield* sql`SELECT t3_thread_id FROM thread_expert_bindings`, []);
-    assert.deepEqual(yield* sql`SELECT idempotency_key FROM linx_outbox`, []);
-    yield* launches.launch({ ...input("legacy"), snapshotId: old.snapshotId });
-    assert.equal(calls, 1);
-  }).pipe(Effect.provide(layer));
-});
-
 it.effect("passes admitted access only after binding and records the original frozen lock", () => {
   let calls = 0;
   let available = true;
@@ -223,16 +169,25 @@ it.effect("passes admitted access only after binding and records the original fr
     const definitions = yield* ExpertDefinitionService;
     const launches = yield* LinxLaunchService;
     const bindings = yield* ThreadBindingRepository;
+    const actor = { environmentId: "environment", actor: "test", canManageExperts: true } as const;
     const draft = { skillRoots: [] };
     const preview = yield* definitions.previewSkills(draft);
-    const published = yield* definitions.publishSkills({
-      ...draft,
-      title: "Reviewer",
-      persona: "Review carefully.",
-      references: [],
-      mcpGrants: [],
+    const published = yield* definitions.publishV2({
+      clientRequestId: "publish-admitted",
       approvedAssemblyHash: preview.assembly.assemblyHash,
-    });
+      configuration: {
+        title: "Reviewer",
+        description: "",
+        roleType: "specialist",
+        persona: "Review carefully.",
+        instructions: "",
+        roleSource: null,
+        skillRoots: [],
+        references: [],
+        nativeTools: [],
+        mcpGrants: [],
+      },
+    }, actor);
     const request = { ...input("admitted"), snapshotId: published.snapshotId };
     const first = yield* launches.launch(request);
     available = false;
@@ -332,14 +287,22 @@ it.effect.skipIf(process.geteuid === undefined || NodeFS.constants.O_NOFOLLOW ==
         assert.isDefined(importedRef);
         const draft = { skillRoots: [importedRef] };
         const preview = yield* definitions.previewSkills(draft);
-        const published = yield* definitions.publishSkills({
-          ...draft,
-          title: "Reviewer",
-          persona: "Review carefully.",
-          references: [],
-          mcpGrants: [],
+        const published = yield* definitions.publishV2({
+          clientRequestId: "publish-projected",
           approvedAssemblyHash: preview.assembly.assemblyHash,
-        });
+          configuration: {
+            title: "Reviewer",
+            description: "",
+            roleType: "specialist",
+            persona: "Review carefully.",
+            instructions: "",
+            roleSource: null,
+            skillRoots: draft.skillRoots,
+            references: [],
+            nativeTools: [],
+            mcpGrants: [],
+          },
+        }, { environmentId: "environment", actor: "test", canManageExperts: true });
         yield* launches.launch({ ...input("projected"), snapshotId: published.snapshotId });
         assert.isTrue(launched);
       }).pipe(Effect.provide(layer));
@@ -352,7 +315,7 @@ it.effect("returns a conflict for the same request id with a different payload",
     yield* runLinxMigrations;
     const snapshots = yield* ExpertSnapshotService;
     const launches = yield* LinxLaunchService;
-    const snapshot = yield* snapshots.create({
+    const snapshot = yield* createTestExpertSnapshot(snapshots, {
       expertId: "expert-1",
       revision: 1,
       persona: "Review carefully.",
@@ -391,7 +354,7 @@ it.effect("retries a retryable launch with the original thread id", () => {
     yield* runLinxMigrations;
     const snapshots = yield* ExpertSnapshotService;
     const launches = yield* LinxLaunchService;
-    const snapshot = yield* snapshots.create({
+    const snapshot = yield* createTestExpertSnapshot(snapshots, {
       expertId: "expert-1",
       revision: 1,
       persona: "Review carefully.",
@@ -508,7 +471,6 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
     const request = {
       ...defaultRequest,
       snapshotId: expert.snapshotId,
-      taskPermission: { chat: true, read: true, projectWrite: true },
     };
     assert.equal((yield* Effect.flip(launches.launch(request, principal))).code, "incompatible");
     assert.deepEqual(yield* sql`SELECT idempotency_key FROM linx_outbox`, []);
@@ -587,6 +549,17 @@ it.effect("binds Expert v2 identity before dispatch and rechecks access before r
       "native file and command tools for project work",
     );
     assert.isTrue(next.expertNativeExecution);
+    // Legacy rows may still contain a default no-write ceiling from migration 038.
+    const [stored] = yield* sql<{ task_permission_json: string | null }>`
+      SELECT task_permission_json FROM thread_expert_bindings WHERE t3_thread_id = ${threadId}
+    `;
+    assert.isNull(stored?.task_permission_json);
+    yield* sql`UPDATE thread_expert_bindings SET task_permission_json =
+      '{"chat":true,"read":true,"projectWrite":false,"scratchWrite":false,"mcpTools":[],"nativeTools":[]}'
+      WHERE t3_thread_id = ${threadId}`;
+    const restored = yield* resume(thread);
+    assert.isTrue(restored.expertNativeExecution);
+    assert.equal(restored.runtimeMode, "full-access");
     const deniedThread = {
       ...thread,
       lineage: {

@@ -63,10 +63,10 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
-import { SuiteProvisioningThread, suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
+import { SuiteV2ProvisioningThread } from "../linx/suite/SuiteV2LaunchAuthority.ts";
+import { suiteV2ThreadRole } from "../linx/suite/SuiteThreadRole.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import { SuiteV2LaunchAuthority } from "../linx/suite/SuiteV2LaunchAuthority.ts";
-import { suiteV2ThreadRole } from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { isSafeSuiteWorktreeLocation, suiteWorktreeBranch } from "../linx/suite/SuiteWorktree.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -1141,7 +1141,7 @@ const make = Effect.gen(function* () {
             worktreePath,
           })
           .pipe(
-            Effect.provideService(SuiteProvisioningThread, threadId),
+            Effect.provideService(SuiteV2ProvisioningThread, threadId),
             Effect.mapError(mapError(input, "update-thread", threadId)),
             Effect.tap(() =>
               Effect.sync(() => {
@@ -1211,7 +1211,7 @@ const make = Effect.gen(function* () {
                   expectedWorktreePath: worktreeCwd,
                 })
                 .pipe(
-                  Effect.provideService(SuiteProvisioningThread, threadId),
+                  Effect.provideService(SuiteV2ProvisioningThread, threadId),
                   Effect.catchCause((cause) =>
                     Effect.logWarning("Parent thread worktree branch update failed", {
                       threadId,
@@ -1285,7 +1285,7 @@ const make = Effect.gen(function* () {
       const setup =
         worktreePath === null ||
         restrictedExpert ||
-        suiteThreadRole(threadId) !== undefined ||
+        suiteV2ThreadRole(threadId) !== undefined ||
         (yield* projectCommandsNow) !== "permitted"
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
@@ -1471,7 +1471,7 @@ const make = Effect.gen(function* () {
                   worktreePath: null,
                   branch: null,
                 })
-                .pipe(Effect.provideService(SuiteProvisioningThread, threadId), Effect.ignore);
+                .pipe(Effect.provideService(SuiteV2ProvisioningThread, threadId), Effect.ignore);
             }).pipe(
               Effect.catchCause((removeCause) =>
                 Effect.logWarning("Failed to remove an abandoned thread worktree", {

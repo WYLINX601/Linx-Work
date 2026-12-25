@@ -25,16 +25,11 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import { suiteThreadRole } from "../linx/suite/SuiteExecutionPolicy.ts";
-import {
-  isMalformedStoredTaskPermission,
-  taskPermissionAllowsMcpTool,
-} from "../linx/suite/SuiteTaskPermission.ts";
 import { suiteV2ThreadRole } from "../linx/suite/SuiteThreadRole.ts";
 import * as SuiteV2ExecutionPolicy from "../linx/suite/SuiteV2ExecutionPolicy.ts";
 import { isStandaloneExpertThread } from "../linx/thread/StandaloneExpertPolicy.ts";
 import * as ThreadBindingRepository from "../linx/thread/ThreadBindingRepository.ts";
-import * as McpConnectionService from "../linx/mcp/McpConnectionService.ts";
+
 import * as McpAppModelContext from "./McpAppModelContext.ts";
 
 /** Reports stopped sessions without starting them; app views must not spend provider turns. */
@@ -129,105 +124,58 @@ const make = Effect.gen(function* () {
     return { app, providerThread, mcpApps };
   });
 
-  const resolveTaskPermission = Effect.fn("McpAppRequests.resolveTaskPermission")(
-    function* (input: {
-      readonly threadId: ThreadId;
-      readonly providerInstanceId?: ProviderInstanceId;
-    }) {
-      const v2Role = suiteV2ThreadRole(input.threadId);
-      const standaloneExpert = isStandaloneExpertThread(input.threadId);
-      const protectedThread =
-        v2Role !== undefined || suiteThreadRole(input.threadId) !== undefined || standaloneExpert;
-      const threadBindings = yield* Effect.serviceOption(
-        ThreadBindingRepository.ThreadBindingRepository,
+  const assertThreadAccess = Effect.fn("McpAppRequests.assertThreadAccess")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly providerInstanceId?: ProviderInstanceId;
+  }) {
+    const v2Role = suiteV2ThreadRole(input.threadId);
+    const standaloneExpert = isStandaloneExpertThread(input.threadId);
+    const protectedThread =
+      v2Role !== undefined || standaloneExpert;
+    const threadBindings = yield* Effect.serviceOption(
+      ThreadBindingRepository.ThreadBindingRepository,
+    );
+    if (Option.isNone(threadBindings)) {
+      if (protectedThread) return yield* fail(input.threadId, "permission-denied");
+      return;
+    }
+    const binding = yield* threadBindings.value
+      .getBinding(input.threadId)
+      .pipe(Effect.mapError((cause) => fail(input.threadId, "request-failed", cause)));
+    if (binding === null) {
+      if (protectedThread) return yield* fail(input.threadId, "permission-denied");
+      return;
+    }
+
+    if (v2Role !== undefined) {
+      const suitePolicies = yield* Effect.serviceOption(
+        SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy,
       );
-      if (Option.isNone(threadBindings)) {
-        if (protectedThread) return yield* fail(input.threadId, "permission-denied");
-        return { taskPermission: null, externalMcpAllowed: true } as const;
-      }
-      const binding = yield* threadBindings.value
-        .getBinding(input.threadId)
-        .pipe(Effect.mapError((cause) => fail(input.threadId, "request-failed", cause)));
-      if (binding === null) {
-        if (protectedThread) return yield* fail(input.threadId, "permission-denied");
-        return { taskPermission: null, externalMcpAllowed: true } as const;
-      }
-      if (isMalformedStoredTaskPermission(binding.taskPermissionJson)) {
+      if (Option.isNone(suitePolicies) || input.providerInstanceId === undefined) {
         return yield* fail(input.threadId, "permission-denied");
       }
-      if (v2Role !== undefined) {
-        const suitePolicies = yield* Effect.serviceOption(
-          SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy,
-        );
-        if (Option.isNone(suitePolicies) || input.providerInstanceId === undefined) {
-          return yield* fail(input.threadId, "permission-denied");
-        }
-        const effective = yield* suitePolicies.value
-          .effectiveTaskPermission(input.threadId, input.providerInstanceId)
-          .pipe(Effect.result);
-        if (effective._tag === "Failure") {
-          return yield* fail(input.threadId, "permission-denied");
-        }
-        const externalMcp = yield* suitePolicies.value
-          .allowsExternalMcp(input.threadId, input.providerInstanceId)
-          .pipe(Effect.result);
-        if (externalMcp._tag === "Failure") {
-          return yield* fail(input.threadId, "permission-denied");
-        }
-        return {
-          taskPermission: effective.success.taskPermission,
-          externalMcpAllowed: externalMcp.success,
-        } as const;
-      }
-      if (standaloneExpert) {
-        const suitePolicies = yield* Effect.serviceOption(
-          SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy,
-        );
-        if (Option.isNone(suitePolicies) || input.providerInstanceId === undefined) {
-          return yield* fail(input.threadId, "permission-denied");
-        }
-        const identity = yield* suitePolicies.value
-          .validateCaller(input.threadId, input.providerInstanceId)
-          .pipe(Effect.result);
-        if (identity._tag === "Failure") {
-          return yield* fail(input.threadId, "permission-denied");
-        }
-      }
-      return {
-        taskPermission: binding.taskPermission,
-        externalMcpAllowed: true,
-      } as const;
-    },
-  );
 
-  const assertAppAllowed = Effect.fn("McpAppRequests.assertAppAllowed")(function* (
-    threadId: ThreadId,
-    access: Effect.Success<ReturnType<typeof resolveTaskPermission>>,
-    app: McpAppReference,
-    tool = app.tool,
-  ) {
-    const connections = yield* Effect.serviceOption(McpConnectionService.McpConnectionService);
-    const connectionIds = Option.isNone(connections)
-      ? [app.server]
-      : yield* connections.value.list().pipe(
-          Effect.mapError((cause) => fail(threadId, "request-failed", cause)),
-          Effect.map((entries) => {
-            const matches = entries.filter(
-              (entry) =>
-                entry.connectionId === app.server ||
-                entry.name === app.server ||
-                entry.logicalServerKey === app.server,
-            );
-            return matches.length === 0 ? [app.server] : matches.map((entry) => entry.connectionId);
-          }),
-        );
-    if (
-      !access.externalMcpAllowed ||
-      !connectionIds.some((connectionId) =>
-        taskPermissionAllowsMcpTool(access.taskPermission, connectionId, tool),
-      )
-    ) {
-      return yield* fail(threadId, "permission-denied");
+      const externalMcp = yield* suitePolicies.value
+        .allowsExternalMcp(input.threadId, input.providerInstanceId)
+        .pipe(Effect.result);
+      if (externalMcp._tag === "Failure" || !externalMcp.success) {
+        return yield* fail(input.threadId, "permission-denied");
+      }
+      return;
+    }
+    if (standaloneExpert) {
+      const suitePolicies = yield* Effect.serviceOption(
+        SuiteV2ExecutionPolicy.SuiteV2ExecutionPolicy,
+      );
+      if (Option.isNone(suitePolicies) || input.providerInstanceId === undefined) {
+        return yield* fail(input.threadId, "permission-denied");
+      }
+      const identity = yield* suitePolicies.value
+        .validateCaller(input.threadId, input.providerInstanceId)
+        .pipe(Effect.result);
+      if (identity._tag === "Failure") {
+        return yield* fail(input.threadId, "permission-denied");
+      }
     }
   });
 
@@ -244,11 +192,11 @@ const make = Effect.gen(function* () {
 
   const toolInfo = Effect.fn("McpAppRequests.toolInfo")(function* (input: McpAppToolInfoInput) {
     const resolved = yield* resolve(input);
-    const access = yield* resolveTaskPermission({
+    yield* assertThreadAccess({
       threadId: input.threadId,
       providerInstanceId: resolved.providerThread.providerInstanceId,
     });
-    yield* assertAppAllowed(input.threadId, access, resolved.app, input.name);
+
     const tool = yield* findTool(input.threadId, resolved, input.name);
     const title = tool === undefined ? undefined : toolTitle(tool);
     return {
@@ -261,11 +209,11 @@ const make = Effect.gen(function* () {
 
   const callTool = Effect.fn("McpAppRequests.callTool")(function* (input: McpAppCallToolInput) {
     const resolved = yield* resolve(input);
-    const access = yield* resolveTaskPermission({
+    yield* assertThreadAccess({
       threadId: input.threadId,
       providerInstanceId: resolved.providerThread.providerInstanceId,
     });
-    yield* assertAppAllowed(input.threadId, access, resolved.app, input.name);
+
     // Enforce hidden-tool restrictions server-side; client checks cannot enforce the spec.
     const tool = yield* findTool(input.threadId, resolved, input.name);
     if (tool === undefined || !mcpAppToolCallableByApp(tool._meta)) {
@@ -285,11 +233,11 @@ const make = Effect.gen(function* () {
     input: McpAppReadResourceInput,
   ) {
     const resolved = yield* resolve(input);
-    const access = yield* resolveTaskPermission({
+    yield* assertThreadAccess({
       threadId: input.threadId,
       providerInstanceId: resolved.providerThread.providerInstanceId,
     });
-    yield* assertAppAllowed(input.threadId, access, resolved.app);
+
     return yield* resolved.mcpApps
       .readResource({
         providerThread: resolved.providerThread,
@@ -321,13 +269,13 @@ const make = Effect.gen(function* () {
     input: McpAppUpdateModelContextInput,
   ) {
     const { app, providerThread } = yield* resolveProviderThread(input);
-    const access = yield* resolveTaskPermission({
+    yield* assertThreadAccess({
       threadId: input.threadId,
       ...(providerThread === undefined
         ? {}
         : { providerInstanceId: providerThread.providerInstanceId }),
     });
-    yield* assertAppAllowed(input.threadId, access, app);
+
     // Context belongs only to the app's thread or its descendants.
     if (!(yield* descendsFrom(input.conversationThreadId, input.threadId))) {
       return yield* fail(input.threadId, "not-an-app");

@@ -10,7 +10,6 @@ import {
   SuiteV2DelegationService,
   layer as suiteV2DelegationLayer,
 } from "./suite/SuiteV2DelegationService.ts";
-import { layer as suiteLaunchLayer } from "./suite/SuiteLaunchService.ts";
 import { SuiteContextService, layer as suiteContextLayer } from "./suite/SuiteContextService.ts";
 import { SuiteV2ExecutionPolicy } from "./suite/SuiteV2ExecutionPolicy.ts";
 import { SuiteMemberService, layer as suiteMemberLayer } from "./suite/SuiteMemberService.ts";
@@ -25,9 +24,8 @@ import { layer as launchLayer } from "./thread/LinxLaunchService.ts";
 
 const definitions = expertDefinitionLayer;
 const launch = launchLayer.pipe(Layer.provide(t3ThreadLauncherLayer), Layer.provide(definitions));
-const suiteLaunch = suiteLaunchLayer.pipe(Layer.provide(t3ThreadLauncherLayer));
 
-export const layer = Layer.mergeAll(definitions, launch, suiteLaunch).pipe(
+export const layer = Layer.mergeAll(definitions, launch).pipe(
   Layer.provideMerge(storageLayer),
 );
 

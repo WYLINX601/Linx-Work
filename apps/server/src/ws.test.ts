@@ -148,8 +148,6 @@ import { McpConnectionService } from "./linx/mcp/McpConnectionService.ts";
 import { LinxResourceStore } from "./linx/persistence/LinxResourceStore.ts";
 import * as LinxRpc from "./linx/rpc.ts";
 import { SkillPackageService } from "./linx/skill/SkillPackageService.ts";
-import { SuiteLaunchService } from "./linx/suite/SuiteLaunchService.ts";
-import { SuiteService } from "./linx/suite/SuiteService.ts";
 import { LinxLaunchService } from "./linx/thread/LinxLaunchService.ts";
 import { ThreadBindingRepository } from "./linx/thread/ThreadBindingRepository.ts";
 import {
@@ -1785,8 +1783,6 @@ it.live("keys Expert publication receipts by the authenticated WebSocket session
       Layer.mock(ThreadBindingRepository)({}),
       Layer.mock(LinxResourceStore)({}),
       Layer.mock(SkillPackageService)({}),
-      Layer.mock(SuiteService)({}),
-      Layer.mock(SuiteLaunchService)({}),
       Layer.mock(McpConnectionService)({}),
       Layer.mock(LinxLaunchService)({}),
       Layer.mock(WorkspaceAssetImport.WorkspaceAssetImport)({}),
